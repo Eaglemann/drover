@@ -667,3 +667,45 @@ test('a persona stage gets its channel and its command before its agent starts',
   expect(readFileSync(cliPath(run.id), 'utf8')).toContain(`DROVER_RUN_DIR='${runDirOf(run)}' DROVER_CTL_DIR='${ctlDir(run.id)}'`);
   expect(env.herdr.commands(run.paneId!)).toEqual([`fake --run-dir ${runDirOf(run)}`]);
 });
+
+// ---- repos.json, which the intake agent writes (Task 7 review, Important 2) ----
+
+const SECRET = 'c0ffee'.repeat(10) + 'abcd'; // what Bun's JSON parser would quote back
+const BAD_REPOS = (run: StageRun) => ({ code: 'bad_repos_file', message: `${join(runDirOf(run), 'repos.json')} must be a regular file of at most 64 KiB holding a JSON array of strings` });
+const leaks = (repo: Repo): boolean => JSON.stringify([repo.logFor('S-1'), repo.logFor(null), repo.asksForTicket('S-1')]).includes(SECRET.slice(0, 12));
+const plantRepos: [string, (file: string) => void][] = [
+  ['a link to a file holding a secret', file => {
+    const secret = join(temp(), 'human.key');
+    writeFileSync(secret, SECRET);
+    symlinkSync(secret, file);
+  }],
+  ['a FIFO', file => void Bun.spawnSync(['mkfifo', file])],
+];
+
+test.each(plantRepos)('repos.json as %s: the done is refused at once, with nothing of the file in the answer, and other runs are served', async (_, plant) => {
+  const env = await twoTickets();
+  const { one, two } = env;
+  plant(join(runDirOf(one), 'repos.json'));
+  const c = channel(env, 5);
+  const started = Date.now();
+  await expect(call(one, 'done', { status: 'pass', summary: 'ok' })).rejects.toMatchObject(BAD_REPOS(one));
+  expect(Date.now() - started).toBeLessThan(1000);
+  await expect(call(two, 'context', {})).resolves.toMatchObject({ ticket: 'S-2' });
+  await c.pass();
+  expect(env.repo.getRun(one.id)!.state).toBe('working');
+  expect(JSON.stringify(answerTo(one))).not.toContain(SECRET.slice(0, 12));
+  expect(leaks(env.repo)).toBe(false);
+});
+
+test.each(plantRepos)('repos.json as %s when a human approves the intake gate: the ticket fails at once, nothing of the file in the log or the ask', async (_, plant) => {
+  const env = await started('S-1', { stages: [{ id: 'intake', owner: 'planner', prompt: 'prompts/intake.md', gate: 'human' }, { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  const run = liveRun(env.repo);
+  await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
+  plant(join(runDirOf(run), 'repos.json'));
+  const before = Date.now();
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
+  expect(Date.now() - before).toBeLessThan(1000);
+  expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: BAD_REPOS(run).message });
+  expect(leaks(env.repo)).toBe(false);
+});

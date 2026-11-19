@@ -5,6 +5,7 @@ import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Stage, Ticket } from '../types';
 import type { CheckRunner, RunningCheck } from './check';
+import { orderedWorktrees } from './worktrees';
 
 const QUIET_NUDGE_MS = 60_000;
 const QUIET_STOP_MS = 5 * 60_000;
@@ -15,28 +16,41 @@ export interface CheckStep { repo: string; cwd: string; command: string; setup: 
 export interface CheckOutcome { setUp: string[]; passed: string[]; failure: { repo: string; output: string } | null }
 
 /**
+ * The command that runs the project's `setup`: the copy of the script taken when the ticket started,
+ * written to `setup.sh` in the ticket folder, never the project's live file.
+ */
+function setupCommand(ticket: Ticket): string {
+  const config = ticket.config!;
+  const script = config.prompts[config.setup!];
+  if (script === undefined) throw new Error(`ticket ${ticket.key} has no copy of its setup script ${config.setup}`);
+  const file = join(ticketDir(ticket.key), 'setup.sh');
+  writeFileSync(file, script);
+  return `sh ${shellQuote(file)}`;
+}
+
+/**
  * What `stage.check` runs, read from the store inside the queue: one step per repo in config order,
  * in its worktree; a repo without a worktree (pruned at intake) is skipped. A worktree not yet set
- * up runs the project's `setup` first: the copy of the script taken when the ticket started, written
- * to `setup.sh` in the ticket folder, never the project's live file.
+ * up runs the project's `setup` first (`setupCommand`).
  */
 export function checkSteps(repo: Repo, ticket: Ticket, stage: Stage): CheckStep[] {
   const config = ticket.config!;
   const worktrees = repo.worktreesFor(ticket.key);
-  let setupCommand: string | undefined;
-  const setup = (): string => {
-    if (setupCommand) return setupCommand;
-    const script = config.prompts[config.setup!];
-    if (script === undefined) throw new Error(`ticket ${ticket.key} has no copy of its setup script ${config.setup}`);
-    const file = join(ticketDir(ticket.key), 'setup.sh');
-    writeFileSync(file, script);
-    return (setupCommand = `sh ${shellQuote(file)}`);
-  };
-  return Object.entries(stage.check!).flatMap(([name, command]) => {
+  let command: string | undefined;
+  const setup = (): string => (command ??= setupCommand(ticket));
+  return Object.entries(stage.check!).flatMap(([name, check]) => {
     const wt = worktrees.find(w => w.repo === name);
     if (!wt) return [];
-    return [{ repo: name, cwd: wt.path, command, setup: config.setup && !wt.setupDone ? setup() : null }];
+    return [{ repo: name, cwd: wt.path, command: check, setup: config.setup && !wt.setupDone ? setup() : null }];
   });
+}
+
+/** The project's `setup` as steps, one per worktree not yet set up, in config repo order; none without a `setup`. */
+export function setupSteps(repo: Repo, ticket: Ticket): CheckStep[] {
+  const todo = ticket.config!.setup ? orderedWorktrees(repo, ticket).filter(w => !w.setupDone) : [];
+  if (!todo.length) return [];
+  const command = setupCommand(ticket);
+  return todo.map(w => ({ repo: w.repo, cwd: w.path, command, setup: null }));
 }
 
 /**

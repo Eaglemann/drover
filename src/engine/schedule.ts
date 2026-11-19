@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ticketDir } from '../paths';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
@@ -7,6 +7,7 @@ import { deliver } from './asks';
 import { restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
+import { readRegular } from './folder';
 import { ticketTo } from './transitions';
 import { holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { createWorktrees } from './worktrees';
@@ -21,6 +22,7 @@ import { createWorktrees } from './worktrees';
  */
 
 const pendingFile = (key: string): string => join(ticketDir(key), 'pending-feedback.md');
+const PENDING_LIMIT = 8 * 1024 * 1024; // more than a request can carry (channel.ts)
 
 /** Whether the project has room for `ticket` to be active with a live agent; its own slot and agent are not counted. */
 export function slotFree(repo: Repo, ticket: Ticket): boolean {
@@ -60,16 +62,19 @@ export function deferAnswer(repo: Repo, ticket: Ticket, ask: Ask): void {
   park(repo, ticket.key);
 }
 
+/** Removes the pending feedback, whatever is in its place: a directory there does not make this throw. */
 export function discardPendingFeedback(key: string): void {
-  rmSync(pendingFile(key), { force: true });
+  rmSync(pendingFile(key), { force: true, recursive: true });
 }
 
-/** The pending feedback written for `stageId`; a file written for another stage is stale and is deleted. */
+/**
+ * The pending feedback written for `stageId`; a file written for another stage is stale and is
+ * deleted, and so is anything there that is not a regular file of at most 8 MiB.
+ */
 export function pendingFeedback(key: string, stageId: string): string | undefined {
-  if (!existsSync(pendingFile(key))) return undefined;
-  const text = readFileSync(pendingFile(key), 'utf8');
-  const nl = text.indexOf('\n');
-  if (nl >= 0 && text.slice(0, nl) === `stage: ${stageId}`) return text.slice(nl + 1);
+  const text = readRegular(pendingFile(key), PENDING_LIMIT);
+  const nl = text?.indexOf('\n') ?? -1;
+  if (nl >= 0 && text!.slice(0, nl) === `stage: ${stageId}`) return text!.slice(nl + 1);
   discardPendingFeedback(key);
   return undefined;
 }

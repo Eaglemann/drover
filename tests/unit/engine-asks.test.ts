@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { cliPath } from '../../src/agents/channel';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
@@ -12,10 +13,12 @@ afterEach(teardown);
 
 const MIN = 60_000;
 const pass = { status: 'pass', summary: 'built it' } as const;
-const NUDGE_61 = 'You have been working for 61 minutes. If you are finished, run drover done. If you are stuck, run drover ask.';
+const NUDGE_61 = (id: number) => `You have been working for 61 minutes. If you are finished, run ${cliPath(id)} done. If you are stuck, run ${cliPath(id)} ask.`;
 const actions = (repo: Repo, key = 'SHOP-1') => repo.logFor(key).map(e => e.action);
 const closed = (herdr: MockHerdr, paneId: string) => herdr.calls.some(c => c.method === 'closePane' && c.args[0] === paneId);
 const splits = (herdr: MockHerdr) => herdr.calls.filter(c => c.method === 'splitPane').length;
+/** What an answer to the run's latest answered ask is delivered as. */
+const answered = (repo: Repo, runId: number, text: string) => `Your ask ${repo.lastAnsweredAsk(runId)!.id} was answered: ${text}`;
 const feedbackOf = (run: StageRun) => readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8');
 
 async function done(engine: Engine, runId: number, r: { status: 'pass' | 'reject'; summary: string } = pass) {
@@ -79,7 +82,7 @@ test('prompts to a fake persona carry fake: true; prompts to a claude persona ca
   const run = liveRun(fake.repo);
   const ask = await fake.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
   await fake.engine.answerAsk(ask.id, { answer: 'jobs' });
-  expect(prompts(fake.herdr, run.paneId!)).toEqual([[run.paneId, 'Answer to "Which queue?": jobs', { fake: true }]]);
+  expect(prompts(fake.herdr, run.paneId!)).toEqual([[run.paneId, `Your ask ${ask.id} was answered: jobs`, { fake: true }]]);
   teardown();
 
   const real = await setup();
@@ -92,7 +95,7 @@ test('prompts to a fake persona carry fake: true; prompts to a claude persona ca
   const calls = prompts(real.herdr, claude.paneId!);
   expect(calls).toHaveLength(2); // the launch prompt, then the answer
   for (const args of calls) expect(args).toHaveLength(2);
-  expect(calls[1]).toEqual([claude.paneId, 'Answer to "Which queue?": jobs']);
+  expect(calls[1]).toEqual([claude.paneId, `Your ask ${ask2.id} was answered: jobs`]);
 });
 
 test('answer is delivered to the pane', async () => {
@@ -100,7 +103,7 @@ test('answer is delivered to the pane', async () => {
   const run = liveRun(repo);
   const ask = await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?', body: 'Two queues exist.' });
   await engine.answerAsk(ask.id, { answer: 'the job queue', note: 'see ADR 4' });
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe('Answer to "Which queue?": the job queue\nNote: see ADR 4');
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(`Your ask ${ask.id} was answered: the job queue\nNote: see ADR 4`);
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'build' });
   expect(liveRun(repo)).toMatchObject({ id: run.id, state: 'working' });
   expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'the job queue', note: 'see ADR 4' });
@@ -112,7 +115,7 @@ test("an agent's own approve ask is answered on its pane, not as a gate", async 
   const run = liveRun(repo);
   const ask = await engine.raiseAsk({ runId: run.id }, { type: 'approve', title: 'Drop the old table?' });
   await engine.answerAsk(ask.id, { answer: 'reject' });
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe('Answer to "Drop the old table?": reject');
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(`Your ask ${ask.id} was answered: reject`);
   expect(repo.getRun(run.id)!.state).toBe('working');
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'build' });
 });
@@ -197,7 +200,7 @@ test('an answer to an agent whose pane is gone restarts the stage with the answe
   expect(repo.getRun(run.id)).toMatchObject({ state: 'interrupted', endedAt: expect.any(Number) });
   const again = liveRun(repo);
   expect(again).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
-  expect(feedbackOf(again)).toContain('Answer to "Which queue?": the job queue');
+  expect(feedbackOf(again)).toContain(answered(repo, run.id, 'the job queue'));
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'build' });
   expect(actions(repo)).toContain('stage.restart');
 });
@@ -361,7 +364,7 @@ test('take over pauses; resume continues the same run', async () => {
   expect(herdr.prompts(run.paneId!).length).toBe(prompts);
   clock.t += 31 * MIN;
   await tick(engine);
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe(NUDGE_61);
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(NUDGE_61(run.id));
   expect(herdr.calls.filter(c => c.method === 'prompt').at(-1)!.args[2]).toEqual({ fake: true });
 });
 
@@ -432,7 +435,7 @@ test('an ask raised while checking discards the check, which runs again after th
   expect(repo.getRun(run.id)).toMatchObject({ state: 'checking', proof: null });
   expect(actions(repo)).toContain('check.discard');
   await answer(engine, repo, 'SHOP-1', 'jobs');
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe('Answer to "Which queue?": jobs');
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(answered(repo, run.id, 'jobs'));
   await tick(engine);
   expect(repo.getRun(run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'review' });
@@ -448,7 +451,7 @@ test('pause while waiting on a human keeps the ask; resume returns to it', async
   await engine.resumeTicket('SHOP-1');
   expect(repo.getTicket('SHOP-1')!.state).toBe('waiting_human');
   await engine.answerAsk(ask.id, { answer: 'jobs' });
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe('Answer to "Which queue?": jobs');
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(answered(repo, run.id, 'jobs'));
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
 });
 
@@ -631,7 +634,7 @@ test('no timers fire while waiting on a human', async () => {
   expect(herdr.prompts(run.paneId!).length).toBe(1); // the answer only
   clock.t += 31 * MIN;
   await tick(engine);
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe(NUDGE_61);
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(NUDGE_61(run.id));
 });
 
 test('asks survive a new Engine on the same store', async () => {
@@ -643,7 +646,7 @@ test('asks survive a new Engine on the same store', async () => {
   await tick(fresh);
   expect(repo.openAsks()).toEqual(before);
   await fresh.answerAsk(before[0]!.id, { answer: 'the job queue' });
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe('Answer to "Which queue?": the job queue');
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(answered(repo, run.id, 'the job queue'));
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
 });
 
@@ -668,7 +671,7 @@ test('an answer given while herdr cannot be read is deferred, not spent, and del
   expect(repo.logFor('SHOP-1').length).toBe(entries);
   down = false;
   await tick(engine);
-  expect(herdr.prompts(run.paneId!)).toEqual(['Answer to "Which queue?": jobs']);
+  expect(herdr.prompts(run.paneId!)).toEqual([answered(repo, run.id, 'jobs')]);
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
   expect(repo.logFor('SHOP-1').filter(e => e.action === 'ask.deliver' && e.reason === String(ask.id))).toHaveLength(1);
 });

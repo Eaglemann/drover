@@ -228,7 +228,7 @@ test('a dry ticket runs a claude persona as the fake agent and prompts it with f
   await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
   await answer(engine, repo, 'SHOP-1', 'jobs');
   expect(herdr.calls.filter(c => c.method === 'prompt')).toEqual([
-    { method: 'prompt', args: [run.paneId, 'Answer to "Which queue?": jobs', { fake: true }] },
+    { method: 'prompt', args: [run.paneId, `Your ask ${repo.lastAnsweredAsk(run.id)!.id} was answered: jobs`, { fake: true }] },
   ]);
   expect(herdr.calls.some(c => c.method === 'startAgent')).toBe(false);
 });

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Engine } from '../../src/engine/engine';
 import { HerdrError } from '../../src/herdr/driver';
@@ -348,4 +348,72 @@ test('an answer stored for a ticket that ended before the restart is only marked
   expect(repo.getAsk(ask.id)!.appliedAt).not.toBeNull();
   expect(applies(repo, ask.id)).toBe(1);
   expect(repo.logFor('S-1').filter(e => e.action === 'recover.apply')).toEqual([]);
+});
+
+// ---- Task 5 review items ----
+
+const pendingFile = () => join(ticketDir('S-1'), 'pending-feedback.md');
+
+test('more rounds reads the pending feedback before the ticket changes: if that throws, nothing has changed and recovery applies it later', async () => {
+  const env = await stoppedReview();
+  const { repo } = env;
+  const ask = openAsk(repo, 'S-1');
+  rmSync(pendingFile());
+  mkdirSync(join(pendingFile(), 'x'), { recursive: true }); // neither feedback nor removable while the folder is read-only
+  chmodSync(ticketDir('S-1'), 0o500);
+  try {
+    await expect(env.engine.answerAsk(ask.id, { answer: 'more rounds' })).rejects.toThrow();
+    await env.engine.idle();
+    expect(repo.getTicket('S-1')).toMatchObject({ state: 'waiting_human', stageId: 'build' });
+    expect(repo.liveRuns()).toEqual([]);
+    expect(repo.getAsk(ask.id)!.appliedAt).toBeNull();
+  } finally {
+    chmodSync(ticketDir('S-1'), 0o700);
+  }
+  const next = restarted(env);
+  await next.reconcile();
+  await next.idle();
+  expect(repo.getTicket('S-1')!.state).toBe('active');
+  expect(liveRun(repo).stageId).toBe('build');
+  expect(repo.getAsk(ask.id)!.appliedAt).not.toBeNull();
+  expect(existsSync(pendingFile())).toBe(false);
+});
+
+test('a directory in place of the pending feedback is no feedback: more rounds starts the target without it', async () => {
+  const env = await stoppedReview();
+  rmSync(pendingFile());
+  mkdirSync(join(pendingFile(), 'x'), { recursive: true });
+  await answer(env.engine, env.repo, 'S-1', 'more rounds');
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
+  expect(liveRun(env.repo).stageId).toBe('build');
+  expect(existsSync(join(runDirOf(liveRun(env.repo)), 'feedback.md'))).toBe(false);
+  expect(existsSync(pendingFile())).toBe(false);
+});
+
+test('recovery that cannot continue a ticket fails it instead of leaving it active without a run', async () => {
+  const env = await atStage('S-1', 'build');
+  const run = liveRun(env.repo);
+  env.repo.setRunState(run.id, 'interrupted', { endedAt: 0 });
+  const dir = runDirOf(run);
+  rmSync(dir, { recursive: true });
+  writeFileSync(dir, 'not a directory'); // its feedback cannot be read back: continuing throws
+  const next = restarted(env);
+  await next.reconcile();
+  await next.idle();
+  expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+  expect(env.repo.liveRuns()).toEqual([]);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: expect.stringContaining('EEXIST') });
+});
+
+test('retry on a failed ticket is applied even with a directory in place of the pending feedback', async () => {
+  const env = await failedAtLaunch();
+  const { repo } = env;
+  const ask = openAsk(repo, 'S-1');
+  mkdirSync(join(pendingFile(), 'x'), { recursive: true });
+  await answer(env.engine, repo, 'S-1', 'retry');
+  expect(repo.getAsk(ask.id)!.appliedAt).not.toBeNull();
+  expect(repo.getTicket('S-1')!.state).toBe('active');
+  expect(liveRun(repo)).toMatchObject({ stageId: 'intake', state: 'working' });
+  expect(existsSync(pendingFile())).toBe(false);
+  expect(repo.openAsks()).toEqual([]);
 });

@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { ctlDir } from '../agents/channel';
+import { cliPath, ctlDir } from '../agents/channel';
 import type { PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Ask, Stage, StageRun, Ticket, TicketState, Worktree } from '../types';
@@ -11,12 +11,12 @@ import { CHECK_PGID, killRecordedCheck } from './check';
 import { cancel, closeLeftPanes, closePane, openRun, pause, promptRun, restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
-import { readRegular, runDir } from './folder';
+import { readRegular, readTicketRepos, runDir } from './folder';
 import { present } from './ownership';
 import { discardPendingFeedback, park, pendingFeedback, slotFree, undelivered } from './schedule';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, worktreeAsks } from './worktree-recovery';
-import { removeWorktree } from './worktrees';
+import { pruneWorktrees, removeWorktree } from './worktrees';
 
 /*
  * Reconciliation of the store with herdr when the daemon starts, from one snapshot. Every action is
@@ -33,7 +33,8 @@ import { removeWorktree } from './worktrees';
  * (`unapplied` in asks.ts), each once. Missing worktrees are in worktree-recovery.ts.
  */
 
-const NUDGE = 'The drover daemon was restarted. If you had already finished, run drover done again; otherwise carry on.';
+const nudgeText = (run: StageRun): string =>
+  `The drover daemon was restarted. If you had already finished, run ${cliPath(run.id)} done again; otherwise carry on.`;
 const INTERRUPTED = 'The previous attempt was interrupted.';
 const FEEDBACK_LIMIT = 1024 * 1024;
 const CHECKED: TicketState[] = ['active', 'waiting_human', 'paused', 'queued'];
@@ -172,7 +173,8 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
 
 /**
  * A ticket that is active, waiting on the human or parked, with no open ask. By its open run:
- * - none: an active or waiting ticket goes on from its latest run (`continueTicket`); a parked one is the scheduler's;
+ * - none: an active or waiting ticket goes on from its latest run (`continueTicket`), and fails if that
+ *   throws, rather than stay active without a run; a parked one is the scheduler's;
  * - at a gate: the stored answer is applied, or the ask raised again when it was never stored (`settleGate`);
  * - live: see `settleLive`.
  * With `seen` null (no snapshot: after a worktree is recreated) a live run is left as it is.
@@ -183,7 +185,11 @@ export async function settle(core: Core, ticket: Ticket, seen: Seen | null, sent
   if (!run) {
     if (ticket.state === 'queued') return;
     if (ticket.state !== 'active') ticketTo(repo, ticket.key, 'active');
-    return continueTicket(core, ticket, sentence);
+    try {
+      return await continueTicket(core, ticket, sentence);
+    } catch (e) {
+      return core.failTicket(ticket, message(e));
+    }
   }
   if (run.state === 'waiting_gate') return settleGate(core, ticket, run);
   if (seen) await settleLive(core, ticket, run, seen);
@@ -191,11 +197,11 @@ export async function settle(core: Core, ticket: Ticket, seen: Seen | null, sent
 
 /**
  * A live run of a ticket with no open ask. A parked ticket is left to the scheduler unless an answer
- * was neither delivered nor deferred. Otherwise: a run whose pane is gone, or that was still starting,
- * is interrupted; a stop whose ask was never stored has it raised again; an answer never delivered is
- * delivered (through the slot check when the ticket is not active); else the ticket goes back to work
- * through the slot check and a working agent is nudged once, since whether its last prompt arrived is
- * not known.
+ * was neither delivered nor deferred. A run whose setup this engine is running is left to it.
+ * Otherwise: a run whose pane is gone, or that was still starting, is interrupted; a stop whose ask
+ * was never stored has it raised again; an answer never delivered is delivered (through the slot
+ * check when the ticket is not active); else the ticket goes back to work through the slot check
+ * and a working agent is nudged once, since whether its last prompt arrived is not known.
  */
 async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, first, cause }: Seen): Promise<void> {
   const { repo } = core.deps;
@@ -211,6 +217,7 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
     const stopCause = run.stopCause ?? '';
     return raiseStop(core, ticket, run, stopCause, run.lastOutput ?? '', 'recover.reask', stopCause);
   }
+  if (run.state === 'starting' && core.hasCheck(run.id)) return; // its setup, in flight in this engine, goes on
   const there = core.runPane(ticket, run, panes) !== undefined;
   if (!there || run.state === 'starting') {
     return interrupt(core, ticket, run, there, cause === 'reconnect' ? 'herdr_restarted' : 'daemon_restarted', panes);
@@ -286,7 +293,8 @@ async function settleGate(core: Core, ticket: Ticket, run: StageRun): Promise<vo
 /**
  * A ticket with no open run, active: the daemon died between a run's end and what follows, and the
  * latest run says where. Passed on the ticket's stage: on as the pass would have gone (its pane
- * closed, the next stage or done); a gated run passes only through its gate's answer.
+ * closed, after intake the worktrees of the repos it did not keep removed, the next stage or done); a
+ * gated run passes only through its gate's answer.
  * Rejected to another stage: that stage, with the summary as feedback. Otherwise the ticket's stage
  * starts, with `sentence` and, after an interrupted run of it, that run's feedback (see `feedbackAfter`),
  * or after a run of it rejected back to itself, that run's summary.
@@ -299,6 +307,8 @@ async function continueTicket(core: Core, ticket: Ticket, sentence?: string): Pr
     discardPendingFeedback(ticket.key); // a pass carries no feedback forward
     log(core, ticket.key, 'recover.advance', `${stage.id} passed`);
     if (last.paneId) await closePane(core, ticket.key, last.paneId);
+    const kept = stage.id === 'intake' ? readTicketRepos(ticket.key) : null;
+    if (kept) await pruneWorktrees(core.deps, ticket, kept, await core.snapshot());
     return core.advance(ticket, stage);
   }
   if (last?.stageId === stage.id && last.state === 'rejected' && stage.onReject !== undefined && stage.onReject !== stage.id) {
@@ -325,7 +335,7 @@ function feedbackAfter(core: Core, ticket: Ticket, run: StageRun, sentence: stri
     log(core, ticket.key, 'ask.deliver', String(ask.id));
     core.deps.repo.markAsk(ask.id, 'delivered');
   }
-  return [sentence, given, ask ? deliveryText(core, ticket, run, ask) : undefined];
+  return [sentence, given, ask ? deliveryText(core, ticket, run, ask, false) : undefined];
 }
 
 /**
@@ -345,7 +355,7 @@ async function startWithFeedback(
 
 async function nudge(core: Core, ticket: Ticket, run: StageRun, panes: PaneInfo[]): Promise<void> {
   try {
-    await promptRun(core, ticket, run, NUDGE, panes);
+    await promptRun(core, ticket, run, nudgeText(run), panes);
   } catch (e) {
     return core.failRun(ticket, run, e);
   }

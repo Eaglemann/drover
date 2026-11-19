@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { ticketDir } from '../paths';
+import { EngineError } from './errors';
 import type { Proof } from '../types';
 
 export function validKey(key: string): boolean {
@@ -92,19 +93,56 @@ export function writeResult(
   writeAtomic(join(dir, 'result.json'), `${JSON.stringify(result, null, 2)}\n`);
 }
 
+const REPOS_LIMIT = 64 * 1024;
+
+/** The JSON array of strings in `text`, else null. */
+function parseRepos(text: string | null): string[] | null {
+  try {
+    const v: unknown = text === null ? null : JSON.parse(text);
+    return Array.isArray(v) && v.every(r => typeof r === 'string') ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The repo list intake wrote in its run directory, null when there is none. The agent wrote it, so it
+ * is read only as a regular file (not through a link, never waiting on a FIFO) of at most 64 KiB, and
+ * anything else is refused (`bad_repos_file`) with a fixed text: the refusal goes back to the agent,
+ * and must not carry what the file holds or points at.
+ */
 export function readRepos(dir: string): string[] | null {
   const file = join(dir, 'repos.json');
-  if (!existsSync(file)) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(file, 'utf8'));
-  } catch (e) {
-    throw new Error(`${file} is not valid JSON: ${(e as Error).message}`);
-  }
-  if (!Array.isArray(parsed) || !parsed.every(r => typeof r === 'string')) {
-    throw new Error(`${file} must be a JSON array of strings`);
-  }
-  return parsed;
+  if (!lstatSync(file, { throwIfNoEntry: false })) return null;
+  const repos = parseRepos(readRegular(file, REPOS_LIMIT));
+  if (!repos) throw new EngineError('bad_repos_file', `${file} must be a regular file of at most 64 KiB holding a JSON array of strings`);
+  return repos;
+}
+
+/** Keeps the repos an intake pass kept in the ticket folder, where no agent can write (`readTicketRepos`). */
+export function writeRepos(key: string, repos: string[]): void {
+  writeAtomic(join(ticketDir(key), 'repos.json'), `${JSON.stringify(repos)}\n`);
+}
+
+/** The repos `writeRepos` kept for the ticket, or null when there are none. */
+export function readTicketRepos(key: string): string[] | null {
+  return parseRepos(readRegular(join(ticketDir(key), 'repos.json'), REPOS_LIMIT));
+}
+
+/**
+ * Writes `text` for an agent to read, as `<ticket>/notes/<run n>-<nn>-<name>.txt` (`nn` counts the
+ * run's notes from 01), and returns its path. The ticket folder outside the run directories is the
+ * daemon's to write, so no agent can redirect a note through a planted link.
+ */
+export function note(key: string, n: number, name: string, text: string): string {
+  if (!/^[a-z-]+$/.test(name)) throw new Error(`invalid note name: ${name}`);
+  const dir = join(ticketDir(key), 'notes');
+  mkdirSync(dir, { recursive: true });
+  const prefix = `${String(n).padStart(2, '0')}-`;
+  const nn = readdirSync(dir).filter(f => f.startsWith(prefix)).length + 1;
+  const file = join(dir, `${prefix}${String(nn).padStart(2, '0')}-${name}.txt`);
+  writeFileSync(file, text, { flag: 'wx' });
+  return file;
 }
 
 export function branchName(template: string, key: string, title: string): string {

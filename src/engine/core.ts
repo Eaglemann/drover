@@ -15,7 +15,8 @@ export interface Core {
   startTimer(runId: number, feedback?: string | null): void; // the round timer, from now
   dropTimers(runId: number): void; // round, quiet and pre-check timers, and the run's check in flight (killed)
   hasCheck(runId: number): boolean; // whether this engine has a check of the run in flight
-  startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void>; // never throws: a stage that cannot start fails the ticket
+  // A stage that cannot start fails the ticket instead of throwing; only an error in recording that is thrown (engine.ts).
+  startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void>;
   // `answered`: the gate or human-stage ask this carries out; its `ask.apply` is logged with the run's new state.
   passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask): Promise<void>;
   rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void>;

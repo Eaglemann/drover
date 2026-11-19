@@ -29,14 +29,23 @@ export function orderedWorktrees(repo: Repo, ticket: Ticket): Worktree[] {
 }
 
 /**
- * Keep only the worktrees of the repos intake named. Names outside the project are ignored, and a
- * list that names none of the project's repos keeps them all: a ticket needs at least one worktree.
- * A worktree that cannot be removed (dirty, or any other herdr failure) is kept, logged, and the
- * rest are still pruned; this never throws a herdr error.
+ * The repos to keep of those intake named (`named`, null when it named none): names outside the
+ * project are ignored, and a list that names none of the project's repos keeps them all (null): a
+ * ticket needs at least one worktree.
+ */
+export function keptRepos(ticket: Ticket, named: string[] | null): string[] | null {
+  const keep = (named ?? []).filter(name => Object.hasOwn(ticket.config!.repos, name));
+  return keep.length ? keep : null;
+}
+
+/**
+ * Keep only the worktrees of the repos intake named (see `keptRepos`). A worktree that cannot be
+ * removed (dirty, or any other herdr failure) is kept, logged, and the rest are still pruned; this
+ * never throws a herdr error.
  */
 export async function pruneWorktrees({ repo, herdr }: Deps, ticket: Ticket, named: string[], panes: PaneInfo[] | null): Promise<void> {
-  const keep = named.filter(name => Object.hasOwn(ticket.config!.repos, name));
-  if (!keep.length) return;
+  const keep = keptRepos(ticket, named);
+  if (!keep) return;
   for (const wt of repo.worktreesFor(ticket.key)) {
     if (!keep.includes(wt.repo)) await removeWorktree({ repo, herdr }, wt, 'not in the intake repo list', panes, 'worktree.prune_keep');
   }

@@ -1,8 +1,10 @@
+import { cliPath } from '../agents/channel';
 import type { Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
 import { cancel, closePane, findRun, move, pause, promptRun, restartStage } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
+import { note } from './folder';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { notReconciled } from './recovery';
 import { deferAnswer, keepFeedback, pendingFeedback, slotFree, undelivered } from './schedule';
@@ -102,9 +104,10 @@ export function rejectsSinceLastStop(repo: Repo, key: string, stageId: string): 
 }
 
 /**
- * Agents rejected `stage` `n` times in a row, `n` at its bound: the ticket waits on the human at the
- * reject target, the summary kept as that stage's pending feedback, with a reject-limit ask on the
- * rejected run (see `applyRejectLimit`).
+ * Agents rejected `stage` `n` times since its last reject-limit stop was answered (as
+ * `rejectsSinceLastStop` counts), `n` at its bound: the ticket waits on the human at the reject
+ * target, the summary kept as that stage's pending feedback, with a reject-limit ask on the rejected
+ * run (see `applyRejectLimit`).
  */
 export function stopRejects(core: Core, ticket: Ticket, run: StageRun, stage: Stage, target: Stage, summary: string, n: number): void {
   const { repo } = core.deps;
@@ -129,9 +132,10 @@ export async function applyRejectLimit(core: Core, ticket: Ticket, ask: Ask): Pr
   if (ask.answer === 'cancel') return cancel(core, ticket, ask);
   const { repo } = core.deps;
   const stage = core.stage(ticket, ticket.stageId!);
+  const feedback = pendingFeedback(ticket.key, stage.id); // before the state changes: should it throw, nothing has
   ticketTo(repo, ticket.key, 'active');
   logApplied(repo, ask);
-  await core.startStage(ticket, stage, pendingFeedback(ticket.key, stage.id));
+  await core.startStage(ticket, stage, feedback);
 }
 
 /**
@@ -230,12 +234,16 @@ export async function backToWork(core: Core, ticket: Ticket, run: StageRun, ask:
   deferAnswer(core.deps.repo, ticket, ask);
 }
 
-/** What delivering an answered ask types to the run's agent (see `deliver`). */
-export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask): string {
-  const last = ask.body === '' ? '' : `\nThe last output was:\n${ask.body}`;
-  return isStopAsk(ask)
-    ? `You have ${core.stage(ticket, run.stageId).maxAttempts} more rounds.${last}\nWhen you are finished, run drover done.`
-    : `Answer to "${ask.title}": ${ask.answer}${ask.note === null ? '' : `\nNote: ${ask.note}`}`;
+/**
+ * What delivering an answered ask types to the run's agent (see `deliver`): the human's answer as
+ * given, or for `more rounds` the stop's last output as a note. With `typed` false the text is the
+ * feedback of another run, which has its own command: the sentence naming the run's is left out.
+ */
+export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask, typed = true): string {
+  if (!isStopAsk(ask)) return `Your ask ${ask.id} was answered: ${ask.answer}${ask.note === null ? '' : `\nNote: ${ask.note}`}`;
+  const last = ask.body === '' ? '' : ` The last output is in ${note(ticket.key, run.n, 'check-output', ask.body)}.`;
+  const end = typed ? ` When you are finished, run ${cliPath(run.id)} done.` : '';
+  return `You have ${core.stage(ticket, run.stageId).maxAttempts} more rounds.${last}${end}`;
 }
 
 /**
@@ -262,7 +270,6 @@ export function undeliveredAnswer(repo: Repo, run: StageRun): Ask | null {
 export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
   const { repo } = core.deps;
   const stopped = isStopAsk(ask);
-  const text = deliveryText(core, ticket, run, ask);
   const delivered = () => {
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.deliver', reason: String(ask.id) });
     repo.markAsk(ask.id, 'delivered');
@@ -275,9 +282,11 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
     return;
   }
   if (!core.runPane(ticket, run, panes)) {
+    const text = deliveryText(core, ticket, run, ask, false);
     delivered();
     return restartStage(core, ticket, run, 'pane gone when the answer came', text);
   }
+  const text = deliveryText(core, ticket, run, ask);
   if (stopped) repo.updateRun(run.id, { round: 1, lastOutput: null });
   ticketTo(repo, ticket.key, 'active');
   core.startTimer(run.id, stopped ? ask.body : null);

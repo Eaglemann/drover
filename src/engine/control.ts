@@ -183,8 +183,9 @@ export function pause(core: Core, ticket: Ticket, answered?: Ask): void {
  * Back to the open run. A run with an open ask, or waiting at a gate, waits on the human again, and
  * so does a ticket stopped for its rejects (its open reject-limit ask is on an ended run); the
  * answer copes with a pane that is gone. Otherwise the agent works on in its pane with a fresh round
- * count (and any answer it was not given yet) once there is a slot, or, when the pane is gone, the
- * stage starts again. A ticket paused without an open run was waiting for a slot and waits again.
+ * count (and any answer it was not given yet) once there is a slot, or, when the pane is gone or the
+ * run never got an agent (paused during its setup), the stage starts again. A ticket paused without
+ * an open run was waiting for a slot and waits again.
  * An answer not delivered yet goes as it is: delivery copes with a gone pane by passing it on.
  */
 export async function resume(core: Core, ticket: Ticket): Promise<void> {
@@ -204,6 +205,7 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
     return;
   }
   if (!undelivered(repo, run)) {
+    if (run.state === 'starting') return restartStage(core, ticket, run, 'paused before its agent started');
     const panes = await core.snapshot();
     if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone at resume');
     repo.updateRun(run.id, { round: 1, lastOutput: null });

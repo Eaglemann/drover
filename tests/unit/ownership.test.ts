@@ -368,14 +368,13 @@ async function restarted(env: { repo: Repo; herdr: MockHerdr; clock: { now(): nu
 
 /** Reconciling again, on the same engine and on a fresh one, changes nothing: store, log and herdr calls other than reads. */
 async function secondChangesNothing(env: { repo: Repo; herdr: MockHerdr; clock: { now(): number }; engine: Engine }, engine: Engine) {
-  const NUDGE = 'The drover daemon was restarted. If you had already finished, run drover done again; otherwise carry on.';
   const state = () => ({
     tickets: env.repo.listTickets().map(t => `${t.key} ${t.state} ${t.stageId}`),
     runs: env.repo.runsFor('SHOP-1').map(r => `${r.n} ${r.stageId} ${r.state} ${r.paneId}`),
     asks: env.repo.openAsks().map(a => a.id),
     worktrees: env.repo.worktreesFor('SHOP-1'),
     log: env.repo.logFor('SHOP-1').filter(e => e.action !== 'recover.nudge').map(e => `${e.action} ${e.reason}`),
-    calls: env.herdr.calls.filter(c => c.method !== 'snapshot' && !(c.method === 'prompt' && c.args[1] === NUDGE)).length,
+    calls: env.herdr.calls.filter(c => c.method !== 'snapshot' && !(c.method === 'prompt' && String(c.args[1]).startsWith('The drover daemon was restarted.'))).length,
   });
   const before = state();
   await engine.reconcile();
@@ -419,7 +418,7 @@ test('an answer is not typed into a pane id that is no longer the ticket\'s: the
   await answer(engine, repo, 'SHOP-1', 'jobs');
   expect(herdr.prompts(run.paneId!)).toEqual([]);
   expect(repo.getRun(run.id)!.state).toBe('interrupted');
-  expect(feedbackOf(repo)).toBe('Answer to "Which queue?": jobs\n');
+  expect(feedbackOf(repo)).toBe(`Your ask ${repo.lastAnsweredAsk(run.id)!.id} was answered: jobs\n`);
 });
 
 test('resume does not go on in a pane id that is no longer the ticket\'s: the stage starts again', async () => {

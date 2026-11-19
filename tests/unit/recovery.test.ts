@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { existsSync, lstatSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STOP_OPTIONS } from '../../src/engine/asks';
-import { ctlDir } from '../../src/agents/channel';
+import { cliPath, ctlDir } from '../../src/agents/channel';
 import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
@@ -13,7 +13,7 @@ import { answer, atStage, checks, fakeGit, liveRun, openAsk, runDirOf, setup, te
 
 afterEach(teardown);
 
-const NUDGE = 'The drover daemon was restarted. If you had already finished, run drover done again; otherwise carry on.';
+const NUDGE = (id: number) => `The drover daemon was restarted. If you had already finished, run ${cliPath(id)} done again; otherwise carry on.`;
 const pass = { status: 'pass', summary: 'ok' } as const;
 
 interface Env { engine: Engine; herdr: MockHerdr; repo: Repo; clock: { now(): number } }
@@ -35,6 +35,7 @@ const actions = (repo: Repo, key = 'SHOP-1') => repo.logFor(key).map(e => e.acti
 const recoverEntries = (repo: Repo, key = 'SHOP-1') => repo.logFor(key).filter(e => e.action.startsWith('recover.'));
 const promptsTo = (herdr: MockHerdr, paneId: string) => herdr.calls.filter(c => c.method === 'prompt' && c.args[0] === paneId).map(c => c.args[1]);
 const feedbackOf = (run: StageRun) => readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8');
+const answered = (repo: Repo, run: StageRun, text: string) => `Your ask ${repo.lastAnsweredAsk(run.id)!.id} was answered: ${text}`;
 const nonSnapshotCalls = (herdr: MockHerdr) => herdr.calls.filter(c => c.method !== 'snapshot').length;
 /** The `ask.apply` entries of an ask: the record that its answer was carried out. */
 const applies = (repo: Repo, askId: number, key = 'SHOP-1') =>
@@ -58,7 +59,7 @@ async function unreconciled(env: Env): Promise<Engine> {
 function stateOf(env: Env, ignoreNudges = false) {
   const { repo, herdr } = env;
   const tickets = repo.listTickets();
-  const nudge = (c: { method: string; args: unknown[] }) => ignoreNudges && c.method === 'prompt' && c.args[1] === NUDGE;
+  const nudge = (c: { method: string; args: unknown[] }) => ignoreNudges && c.method === 'prompt' && String(c.args[1]).startsWith('The drover daemon was restarted.');
   return {
     tickets,
     runs: tickets.flatMap(t => repo.runsFor(t.key)),
@@ -80,13 +81,13 @@ test('agent still present: nothing restarts, the working agent is nudged once', 
   const launched = launches();
   const engine = await reconciled(env);
   expect(env.repo.runsFor('SHOP-1')).toEqual(runs);
-  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE]);
+  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE(run.id)]);
   expect(launches()).toBe(launched);
   expect(recoverEntries(env.repo)).toEqual([expect.objectContaining({ actor: 'daemon', action: 'recover.nudge' })]);
 
   await engine.reconcile();
   await engine.idle();
-  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE]); // once per engine
+  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE(run.id)]); // once per engine
   expect(recoverEntries(env.repo)).toHaveLength(1);
 });
 
@@ -331,7 +332,7 @@ test('a parked ticket with a deferred answer is continued after reconcile when a
   repo.setTicketState('SHOP-2', 'cancelled'); // the slot was freed just before the daemon died
   await reconciled(env);
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(promptsTo(env.herdr, run.paneId!)).toEqual(['Answer to "Which queue?": jobs']);
+  expect(promptsTo(env.herdr, run.paneId!)).toEqual([answered(repo, run, 'jobs')]);
   expect(actions(repo)).toContain('ask.deliver');
 });
 
@@ -597,7 +598,7 @@ test('probe C: an answer logged as delivered whose prompt may not have gone out:
   env.repo.markAsk(env.ask.id, 'delivered');
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual([NUDGE]);
+  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual([NUDGE(env.run.id)]);
   expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.resume', 'recover.nudge']);
   await secondChangesNothing(env, engine);
 });
@@ -606,7 +607,7 @@ test('an answer never delivered is delivered once on reconcile', async () => {
   const env = await answeredUndelivered();
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual(['Answer to "Which queue?": jobs']);
+  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual([answered(env.repo, env.run, 'jobs')]);
   expect(delivers(env.repo, env.ask.id)).toHaveLength(1);
   await secondChangesNothing(env, engine);
 });
@@ -625,7 +626,7 @@ test('an answer never delivered, with no slot, is deferred and delivered when a 
   await engine.cancelTicket('SHOP-2');
   await engine.idle();
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual(['Answer to "Which queue?": jobs']);
+  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual([answered(env.repo, env.run, 'jobs')]);
 });
 
 test('an ask never stored: the ticket goes back to work with a nudge, or is parked without one when there is no slot', async () => {
@@ -634,7 +635,7 @@ test('an ask never stored: the ticket goes back to work with a nudge, or is park
   env.repo.setTicketState('SHOP-1', 'waiting_human'); // raise died before storing its ask
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE]);
+  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE(run.id)]);
   await secondChangesNothing(env, engine);
   teardown();
 
@@ -773,7 +774,7 @@ test('an interrupted run passes on an answer it never got, now logged as deliver
   const engine = await reconciled(env);
   const fresh = liveRun(env.repo);
   expect(fresh.n).toBe(env.run.n + 1);
-  expect(feedbackOf(fresh)).toBe('The previous attempt was interrupted.\n\nAnswer to "Which queue?": jobs\n');
+  expect(feedbackOf(fresh)).toBe(`The previous attempt was interrupted.\n\n${answered(env.repo, env.run, 'jobs')}\n`);
   expect(delivers(env.repo, env.ask.id)).toHaveLength(1);
   await secondChangesNothing(env, engine);
 });
