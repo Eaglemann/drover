@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RealHerdr } from '../../src/herdr/real';
 import * as e2e from './helpers';
-import { clearSession, herdr, herdrConfig, type Server, SESSION, serversLeft, skip, waitFor } from './helpers';
+import { clearSession, exited, herdr, herdrConfig, noneLeft, type Server, SERVER_PATTERN, SESSION, skip, timed, waitFor } from './helpers';
 
 if (skip) console.log(`skipping the herdr driver e2e tests: ${skip}`);
 
@@ -40,25 +40,30 @@ function driver(): RealHerdr {
 describe.skipIf(Boolean(skip))('herdr driver', () => {
   let h: RealHerdr;
 
-  beforeAll(async () => {
+  // Hook budgets: each synchronous command is bounded at 10 s, the server start at 10 s, its stop at about 15 s.
+  beforeAll(() => timed('herdr-driver beforeAll', async () => {
     root = mkdtempSync(join(tmpdir(), 'drover-herdr-'));
     herdrConfig(root);
     clearSession(); // leftovers from an aborted run
     await startServer();
     repo = join(root, 'repo');
     for (const cmd of [['git', 'init', '-q', '-b', 'main', repo], [...git, '-C', repo, 'commit', '-q', '--allow-empty', '-m', 'init']]) {
-      expect(Bun.spawnSync(cmd).exitCode).toBe(0);
+      expect(Bun.spawnSync(cmd, { timeout: 10_000 }).exitCode).toBe(0);
     }
     h = driver();
-  }, 20000);
+  }), 60_000);
 
-  afterAll(async () => {
-    for (const d of drivers) d.close();
-    await stopServer();
-    herdr('session', 'delete', SESSION);
-    if (root) rmSync(root, { recursive: true, force: true });
-    expect(serversLeft()).toBe('');
-  }, 20000);
+  afterAll(() => timed('herdr-driver afterAll', async () => {
+    try {
+      for (const d of drivers) d.close();
+      await stopServer();
+    } finally {
+      herdr('session', 'delete', SESSION);
+      if (root) rmSync(root, { recursive: true, force: true });
+    }
+    if (server) expect(exited(server)).toBe(true);
+    await noneLeft(SERVER_PATTERN);
+  }), 60_000);
 
   test('ensureReady passes on a supported server', async () => {
     await h.ensureReady();

@@ -1,8 +1,8 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ticketDir } from '../paths';
-import type { Repo } from '../store/repo';
-import type { Ask, RunState, StageRun, Ticket } from '../types';
+import { LIVE_RUN_STATES, type Repo } from '../store/repo';
+import type { Ask, StageRun, Ticket } from '../types';
 import { deliver } from './asks';
 import { type Core, restartStage } from './control';
 import { message } from './errors';
@@ -15,8 +15,6 @@ import { createWorktrees } from './worktrees';
  * first come, first served (by their latest `ticket.queue`), from what the store alone says.
  * Pausing and resuming, or moving, a parked ticket parks it again, at the back of the line, by design.
  */
-
-const LIVE: RunState[] = ['starting', 'working', 'checking'];
 
 const pendingFile = (key: string): string => join(ticketDir(key), 'pending-feedback.md');
 
@@ -71,7 +69,7 @@ export function undelivered(repo: Repo, run: StageRun): Ask | null {
 export async function proceed(core: Core, ticket: Ticket): Promise<void> {
   const { repo } = core.deps;
   const runs = repo.runsFor(ticket.key);
-  const run = runs.filter(r => LIVE.includes(r.state)).at(-1);
+  const run = runs.filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
   if (!run) {
     if (!runs.length) await createWorktrees(core.deps, ticket);
     repo.updateTicket(ticket.key, { state: 'active' });

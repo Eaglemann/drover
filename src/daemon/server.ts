@@ -8,8 +8,8 @@ import { runDir } from '../engine/folder';
 import { orderedWorktrees } from '../engine/worktrees';
 import { HerdrError } from '../herdr/driver';
 import { ticketDir } from '../paths';
-import type { Repo } from '../store/repo';
-import type { ProjectConfig, RunState, Ticket } from '../types';
+import { LIVE_RUN_STATES, type Repo } from '../store/repo';
+import type { ProjectConfig, Ticket } from '../types';
 import { MAX_LINE, type Request, type Response } from './protocol';
 
 export interface ServerDeps { engine: Engine; repo: Repo; onStop?: () => void }
@@ -31,8 +31,6 @@ const optStrings = (p: Params, name: string): string[] | undefined => {
   if (v === undefined) return undefined;
   return Array.isArray(v) && v.every(x => typeof x === 'string') ? v as string[] : bad(name, 'a list of strings');
 };
-
-const LIVE: RunState[] = ['starting', 'working', 'checking'];
 
 /** Real agents need the policy layer, not built yet: a flow with a stage owned by a persona that is not fake runs only dry. */
 function refuseRealAgents(config: ProjectConfig): void {
@@ -102,7 +100,7 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     }),
     'agent.context': p => {
       const run = repo.getRun(int(p, 'runId'));
-      if (!run || !LIVE.includes(run.state)) throw new EngineError('no_active_run', 'no live stage run has this id');
+      if (!run || !LIVE_RUN_STATES.includes(run.state)) throw new EngineError('no_active_run', 'no live stage run has this id');
       return {
         ticket: run.ticket, stageId: run.stageId, runDir: runDir(run.ticket, run.n, run.stageId), ticketDir: ticketDir(run.ticket),
         worktrees: orderedWorktrees(repo, ticketOrThrow(run.ticket)).map(w => ({ repo: w.repo, path: w.path })),

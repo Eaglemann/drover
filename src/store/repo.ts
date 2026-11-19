@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { Actor, Ask, LogEntry, StageRun, Ticket, Worktree } from '../types';
+import type { Actor, Ask, LogEntry, RunState, StageRun, Ticket, Worktree } from '../types';
 
 type Row = Record<string, any>;
 
@@ -8,7 +8,9 @@ const RUN_COLS = {
   ticket: 'ticket', stageId: 'stage_id', n: 'n', round: 'round', persona: 'persona', paneId: 'pane_id', state: 'state',
   proof: 'proof', summary: 'summary', lastOutput: 'last_output', startedAt: 'started_at', endedAt: 'ended_at',
 };
-const LIVE = `state IN ('starting','working','checking')`;
+/** A run whose agent may still be at work: it has not ended and is not waiting at a gate. */
+export const LIVE_RUN_STATES: readonly RunState[] = ['starting', 'working', 'checking'];
+const LIVE = `state IN (${LIVE_RUN_STATES.map(s => `'${s}'`).join(',')})`;
 
 const toTicket = (r: Row): Ticket => ({
   key: r.key, project: r.project, title: r.title, state: r.state, stageId: r.stage_id,

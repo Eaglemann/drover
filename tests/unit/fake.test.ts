@@ -1,14 +1,16 @@
 import { afterEach, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { type FakeContext, nextStep, runFake } from '../../src/agents/fake';
+import { type FakeContext, peekStep, runFake, type Step, takeStep } from '../../src/agents/fake';
 import { call } from '../../src/daemon/client';
 import { fakeAgentCommand } from '../../src/daemon/main';
 import { RpcError } from '../../src/daemon/protocol';
+import { loadProject } from '../../src/config/project';
+import { Engine } from '../../src/engine/engine';
 import { runDir } from '../../src/engine/folder';
 import { ticketDir } from '../../src/paths';
-import { answer, liveRun, setup, teardown } from './helpers';
+import { answer, checks, clockAt, liveRun, setup, teardown } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const FAKE = resolve(import.meta.dir, '../../src/agents/fake.ts');
@@ -20,6 +22,13 @@ afterEach(async () => {
   teardown();
   for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true });
 });
+
+/** Takes the stage's next step, as performing it would. */
+function nextStep(ticketDir: string, stageId: string): Step {
+  const step = peekStep(ticketDir, stageId);
+  takeStep(ticketDir, stageId);
+  return step;
+}
 
 function temp(prefix = 'drover-fake-'): string {
   const d = mkdtempSync(join(tmpdir(), prefix));
@@ -60,8 +69,9 @@ async function drive(ctx: FakeContext, lines: string[], fail: string[] = []) {
   return { calls: calls.filter(c => c.method !== 'agent.context'), printed };
 }
 
-test('nextStep returns the stage steps in order, then pass; a missing file or stage means pass', () => {
+test('steps come in order, then pass; a missing file or stage means pass; peeking takes nothing', () => {
   const ctx = context({ build: ['reject', { ask: { type: 'question', title: 'Which queue?' } }, 'pass'], review: ['reject'] });
+  expect(peekStep(ctx.ticketDir, 'build')).toBe('reject');
   expect(nextStep(ctx.ticketDir, 'build')).toBe('reject');
   expect(nextStep(ctx.ticketDir, 'build')).toEqual({ ask: { type: 'question', title: 'Which queue?' } });
   expect(nextStep(ctx.ticketDir, 'review')).toBe('reject');
@@ -75,7 +85,8 @@ test('nextStep returns the stage steps in order, then pass; a missing file or st
 test('consumption is recorded beside the script and survives a new process', () => {
   const ctx = context({ build: ['reject', 'reject', 'pass'] });
   expect(nextStep(ctx.ticketDir, 'build')).toBe('reject');
-  const script = `import { nextStep } from ${JSON.stringify(FAKE)}; console.log(JSON.stringify(nextStep(${JSON.stringify(ctx.ticketDir)}, 'build')));`;
+  const dir = JSON.stringify(ctx.ticketDir);
+  const script = `import { peekStep, takeStep } from ${JSON.stringify(FAKE)}; console.log(JSON.stringify(peekStep(${dir}, 'build'))); takeStep(${dir}, 'build');`;
   const other = Bun.spawnSync([process.execPath, '-e', script]);
   expect(other.stdout.toString().trim()).toBe('"reject"');
   expect(nextStep(ctx.ticketDir, 'build')).toBe('pass');
@@ -101,8 +112,12 @@ test('each line on stdin takes the next step; an ask goes to agent.ask', async (
 });
 
 test('a write outside the worktree or the run directory is refused and reported as a reject', async () => {
-  for (const file of ['WORKTREE:api/../escape.txt', '../escape.txt', '/tmp/escape.txt', 'WORKTREE:nope/x.txt', 'WORKTREE:api']) {
+  const away = temp();
+  for (const file of ['WORKTREE:api/../escape.txt', '../escape.txt', '/tmp/escape.txt', 'WORKTREE:nope/x.txt', 'WORKTREE:api',
+    'WORKTREE:api/link/escape.txt', 'WORKTREE:api/link', 'dangling/escape.txt']) {
     const ctx = context({ build: [{ write: { file, text: 'x' } }, 'pass'] });
+    symlinkSync(away, join(ctx.worktrees[0]!.path, 'link')); // a symlink inside the worktree to a directory outside it
+    symlinkSync(join(away, 'gone'), join(ctx.runDir, 'dangling'));
     const { calls, printed } = await drive(ctx, []);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ method: 'agent.done', params: { runId: 7, status: 'reject' } });
@@ -110,14 +125,32 @@ test('a write outside the worktree or the run directory is refused and reported 
     expect(printed.some(l => l.startsWith('error:'))).toBe(true);
     expect(existsSync(join(ctx.worktrees[0]!.path, '..', 'escape.txt'))).toBe(false);
     expect(existsSync(join(ctx.ticketDir, 'escape.txt'))).toBe(false);
+    expect(existsSync(join(away, 'escape.txt'))).toBe(false);
+    expect(existsSync(join(away, 'gone'))).toBe(false);
+    expect(nextStep(ctx.ticketDir, 'build')).toBe('pass'); // the refused write was taken
   }
 });
 
-test('an RPC error is printed and the agent keeps waiting for the next line', async () => {
+test('a write that fails is reported as a reject with the error', async () => {
+  const ctx = context({ build: [{ write: { file: 'notes', text: 'x' } }, 'pass'] });
+  mkdirSync(join(ctx.runDir, 'notes'));
+  const { calls, printed } = await drive(ctx, []);
+  expect(calls).toEqual([{ method: 'agent.done', params: { runId: 7, status: 'reject', summary: expect.stringContaining('EISDIR') } }]);
+  expect(printed.some(l => l.startsWith('error:') && l.includes('EISDIR'))).toBe(true);
+});
+
+test('an RPC error is printed, the step stays, and the next line performs it again', async () => {
   const ctx = context({ build: ['pass', 'reject'] });
-  const { calls, printed } = await drive(ctx, ['drover-continue'], ['agent.done']);
-  expect(calls.map(c => c.params.status)).toEqual(['pass', 'reject']);
+  const { calls, printed } = await drive(ctx, ['drover-continue', 'drover-continue'], ['agent.done']);
+  expect(calls.map(c => c.params.status)).toEqual(['pass', 'pass', 'reject']);
   expect(printed).toContain('error: agent.done refused');
+});
+
+test('a failed ask is asked again on the next line', async () => {
+  const ctx = context({ build: [{ ask: { type: 'question', title: 'Q?' } }, 'reject'] });
+  const { calls } = await drive(ctx, ['drover-continue'], ['agent.ask']);
+  expect(calls.map(c => c.method)).toEqual(['agent.ask', 'agent.ask']);
+  expect(peekStep(ctx.ticketDir, 'build')).toBe('reject');
 });
 
 test('without its context the agent prints the error and asks again on the next line', async () => {
@@ -189,4 +222,18 @@ test('a dry ticket runs a claude persona as the fake agent and prompts it with f
     { method: 'prompt', args: [run.paneId, 'Answer to "Which queue?": jobs', { fake: true }] },
   ]);
   expect(herdr.calls.some(c => c.method === 'startAgent')).toBe(false);
+});
+
+test('with refuseRealAgents, a stored non-dry ticket with a claude persona fails instead of starting an agent', async () => {
+  const { engine, herdr, repo, projectRoot } = await setup();
+  writeFileSync(`${projectRoot}/personas/planner.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou plan.\n');
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  // As an older state directory might hold it: started without --dry, before the daemon checked.
+  repo.updateTicket('SHOP-1', { config: loadProject(projectRoot), dry: false, state: 'queued' });
+  const guarded = new Engine({ repo, herdr, clock: clockAt(), runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, refuseRealAgents: true });
+  await guarded.tick();
+  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
+  expect(repo.runsFor('SHOP-1')).toEqual([expect.objectContaining({ stageId: 'intake', state: 'failed' })]);
+  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', reason: 'real agents need the policy layer, which is not built yet' });
+  expect(herdr.calls.some(c => c.method === 'startAgent' || c.method === 'splitPane')).toBe(false);
 });

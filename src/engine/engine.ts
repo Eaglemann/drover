@@ -16,7 +16,10 @@ import { park, parkAtStage, schedule, slotFree } from './schedule';
 import { orderedWorktrees, pruneWorktrees } from './worktrees';
 
 export interface Clock { now(): number }
-export interface EngineDeps { repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runId: number) => string }
+export interface EngineDeps {
+  repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runId: number) => string;
+  refuseRealAgents?: boolean; // the daemon's guard behind its start check: a run that is not fake fails instead of starting an agent
+}
 
 export { EngineError };
 
@@ -214,10 +217,12 @@ export class Engine {
     const { repo, herdr } = this.deps;
     const config = ticket.config!;
     const persona = config.personas[stage.owner!]!;
+    const fake = fakeRun(ticket, stage.owner!);
+    if (!fake && this.deps.refuseRealAgents) throw new Error('real agents need the policy layer, which is not built yet');
     const worktrees = orderedWorktrees(repo, ticket);
     const paneId = await herdr.splitPane(worktrees[0]!.rootPaneId);
     repo.updateRun(run.id, { paneId });
-    if (fakeRun(ticket, stage.owner!)) {
+    if (fake) {
       await herdr.runInPane(paneId, this.deps.fakeAgentCommand(run.id));
     } else {
       await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, []);

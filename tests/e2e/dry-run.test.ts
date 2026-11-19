@@ -5,9 +5,11 @@ import { join, resolve } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { call } from '../../src/daemon/client';
 import { RealHerdr } from '../../src/herdr/real';
-import type { Ask, StageRun, Ticket, TicketState } from '../../src/types';
+import type { Ask, StageRun, Ticket, TicketState, Worktree } from '../../src/types';
 import { writeTempProject } from '../unit/helpers-config';
-import { clearSession, herdr, herdrConfig, type Server, SESSION, serversLeft, skip, startServer, stopServer, waitFor } from './helpers';
+import {
+  clearSession, exited, herdr, herdrConfig, noneLeft, type Server, SERVER_PATTERN, SESSION, skip, startServer, stopServer, timed, waitFor,
+} from './helpers';
 
 // The whole system on a real herdr server (session drover-test), with the fake agent in every stage.
 if (skip) console.log(`skipping the dry-run e2e tests: ${skip}`);
@@ -24,8 +26,9 @@ let server: Server | undefined;
 let daemon: ReturnType<typeof Bun.spawn> | undefined;
 const keys: string[] = [];
 
-const rpc = <T = any>(method: string, params: object = {}) => call<T>(method, params, { autoStart: false });
-const daemonPids = () => Bun.spawnSync(['pgrep', '-f', 'daemon/main.ts']).stdout.toString().trim().split('\n');
+const rpc = <T = any>(method: string, params: object = {}, timeoutMs?: number) => call<T>(method, params, { autoStart: false, timeoutMs });
+const HOOK_RPC_MS = 5000; // every call made in a hook
+const GIT_MS = 5000;
 
 /** Polls `fn` every 200 ms until it returns something other than undefined. */
 async function until<T>(what: string, fn: () => Promise<T | undefined>, ms: number): Promise<T> {
@@ -53,7 +56,7 @@ async function acceptWhenAsked(key: string, title: string | RegExp): Promise<voi
   await rpc('ask.answer', { id: ask.id, answer: ask.type === 'task' ? 'pass' : 'approve' });
 }
 
-const show = (key: string) => rpc<{ ticket: Ticket; runs: StageRun[] }>('ticket.show', { key });
+const show = (key: string) => rpc<{ ticket: Ticket; runs: StageRun[]; worktrees: Worktree[] }>('ticket.show', { key });
 
 async function waitForState(key: string, want: TicketState, ms: number): Promise<void> {
   await until(`${key} to be ${want}`, async () => {
@@ -96,22 +99,73 @@ function makeProject(): string {
   for (const name of ['api', 'web']) {
     const repo = join(dir, 'repos', name);
     for (const cmd of [['git', 'init', '-q', '-b', 'main', repo], [...git, '-C', repo, 'commit', '-q', '--allow-empty', '-m', 'init']]) {
-      if (Bun.spawnSync(cmd).exitCode !== 0) throw new Error(`${cmd.join(' ')} failed`);
+      if (Bun.spawnSync(cmd, { timeout: GIT_MS }).exitCode !== 0) throw new Error(`${cmd.join(' ')} failed`);
     }
   }
   return dir;
 }
 
+/** Asks the daemon to stop, kills it after 10 s; resolves once it has exited (at most about 15 s). */
 async function stopDaemon(): Promise<void> {
   if (!daemon) return;
-  await rpc('daemon.stop').catch(() => {});
+  await rpc('daemon.stop', {}, HOOK_RPC_MS).catch(() => {});
   await Promise.race([daemon.exited, Bun.sleep(10_000)]);
-  if (daemon.exitCode === null && daemon.signalCode === null) daemon.kill('SIGKILL');
+  if (!exited(daemon)) daemon.kill('SIGKILL');
   await daemon.exited;
 }
 
+/** Answers every approve and task ask of `keys` as a human would, until all are done. */
+async function finishAll(keys: string[], ms: number): Promise<void> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    for (const ask of await rpc<Ask[]>('inbox')) {
+      if (!keys.includes(ask.ticket)) continue;
+      if (ask.type !== 'approve' && ask.type !== 'task') throw new Error(`unexpected ask on ${ask.ticket}: ${ask.type} ${ask.title}`);
+      await rpc('ask.answer', { id: ask.id, answer: ask.type === 'task' ? 'pass' : 'approve' });
+    }
+    const mine = (await rpc<Ticket[]>('ticket.list')).filter(t => keys.includes(t.key));
+    const bad = mine.find(t => t.state === 'failed' || t.state === 'cancelled');
+    if (bad) throw new Error(`${bad.key} is ${bad.state}`);
+    if (mine.every(t => t.state === 'done')) return;
+    if (Date.now() > deadline) throw new Error(`not all done: ${mine.map(t => `${t.key} ${t.state} ${t.stageId}`).join(', ')}`);
+    await Bun.sleep(200);
+  }
+}
+
+/**
+ * Every pane a run of these finished tickets had is closed (polled: the ticket shows done before the
+ * last close has gone through). drover keeps a finished ticket's worktrees, so herdr keeps their
+ * workspaces: each ticket still has both worktrees and their root panes stay open.
+ */
+async function expectPanesClosed(keys: string[]): Promise<void> {
+  const h = new RealHerdr({ session: SESSION });
+  const runPanes = new Set<string>();
+  const roots = new Set<string>();
+  for (const key of keys) {
+    const { ticket, runs, worktrees } = await show(key);
+    expect(ticket.state).toBe('done');
+    expect(worktrees.map(w => w.repo).sort()).toEqual(['api', 'web']);
+    for (const r of runs) if (r.paneId) runPanes.add(r.paneId);
+    for (const w of worktrees) roots.add(w.rootPaneId);
+  }
+  expect(runPanes.size).toBeGreaterThan(0);
+  let open = new Set<string>();
+  const stillOpen = () => [...runPanes].filter(p => open.has(p));
+  try {
+    await waitFor(async () => {
+      open = new Set((await h.snapshot()).map(p => p.paneId));
+      return stillOpen().length === 0;
+    }, 5000, 'the run panes to close');
+  } catch (e) {
+    throw new Error(`${(e as Error).message}; still open: ${stillOpen().join(', ')}`);
+  }
+  expect([...roots].filter(p => !open.has(p))).toEqual([]);
+}
+
 describe.skipIf(Boolean(skip))('dry run', () => {
-  beforeAll(async () => {
+  // Budget: clearSession 2 x 10 s, server start 10 s (and up to 25 s to kill it on failure), git 4 x 5 s,
+  // daemon socket 10 s, ping 5 s, project.add 5 s: about 95 s at worst.
+  beforeAll(() => timed('dry-run beforeAll', async () => {
     root = mkdtempSync(join(tmpdir(), 'drover-dry-'));
     state = mkdtempSync(join(tmpdir(), 'drv-'));
     const config = herdrConfig(root);
@@ -122,25 +176,34 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     const log = openSync(join(state, 'daemon.log'), 'a');
     daemon = Bun.spawn([process.execPath, MAIN], { env: { ...process.env }, stdout: log, stderr: log });
     closeSync(log);
-    await waitFor(async () => rpc('ping').then(() => true, () => false), 10_000);
-    await rpc('project.add', { path: project });
-  }, 30_000);
+    // No connect before the socket exists: under `bun test` a failed connect to a missing socket can be
+    // reported as an unhandled error although the client handles it (seen in 2 runs of 12).
+    await waitFor(() => existsSync(join(state, 'drover.sock')), 10_000, 'the daemon socket');
+    await waitFor(async () => rpc('ping', {}, 1000).then(() => true, () => false), 5000, 'the daemon');
+    await rpc('project.add', { path: project }, HOOK_RPC_MS);
+  }), 120_000);
 
-  afterAll(async () => {
+  // Budget: daemon stop about 15 s, server stop about 15 s, session delete 10 s, leftover polls 2 x 5 s.
+  afterAll(() => timed('dry-run afterAll', async () => {
     try {
-      await stopDaemon();
-      await stopServer(server);
-      herdr('session', 'delete', SESSION);
+      try {
+        await stopDaemon();
+      } finally {
+        await stopServer(server);
+      }
     } finally {
+      herdr('session', 'delete', SESSION);
       for (const d of [root, state, project]) if (d) rmSync(d, { recursive: true, force: true });
       for (const k of ENV) {
         if (savedEnv[k] === undefined) delete process.env[k];
         else process.env[k] = savedEnv[k];
       }
     }
-    expect(serversLeft()).toBe('');
-    expect(daemonPids()).not.toContain(String(daemon?.pid)); // ours only: other drover tests may run daemons meanwhile
-  }, 30_000);
+    if (daemon) expect(exited(daemon)).toBe(true);
+    if (server) expect(exited(server)).toBe(true);
+    await noneLeft(SERVER_PATTERN);
+    await noneLeft('agents/fake.ts --run');
+  }), 90_000);
 
   test('one ticket, intake to done, with a failing check, a reject and a question', () => explained(async () => {
     await addTicket('SHOP-1', {
@@ -162,38 +225,19 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     expect(builds[0]).toMatchObject({ proof: 'verified', round: 2 }); // the failing check, then the passing one
     expect(builds[1]).toMatchObject({ proof: 'verified', round: 1 });
     expect(runs.find(r => r.stageId === 'intake')!.proof).toBe('reported');
+    await expectPanesClosed(['SHOP-1']);
   }), 180_000);
 
   test('five tickets at once all finish', () => explained(async () => {
     const five = ['S-1', 'S-2', 'S-3', 'S-4', 'S-5'];
     for (const key of five) await addTicket(key, { build: [{ write: { file: 'WORKTREE:api/fixed.txt', text: 'x' } }, 'pass'] });
-    const deadline = Date.now() + 240_000;
-    for (;;) {
-      for (const ask of await rpc<Ask[]>('inbox')) {
-        if (!five.includes(ask.ticket)) continue;
-        if (ask.type !== 'approve' && ask.type !== 'task') throw new Error(`unexpected ask on ${ask.ticket}: ${ask.type} ${ask.title}`);
-        await rpc('ask.answer', { id: ask.id, answer: ask.type === 'task' ? 'pass' : 'approve' });
-      }
-      const tickets = await rpc<Ticket[]>('ticket.list');
-      const mine = tickets.filter(t => five.includes(t.key));
-      const bad = mine.find(t => t.state === 'failed' || t.state === 'cancelled');
-      if (bad) throw new Error(`${bad.key} is ${bad.state}`);
-      if (mine.every(t => t.state === 'done')) break;
-      if (Date.now() > deadline) throw new Error(`not all done: ${mine.map(t => `${t.key} ${t.state} ${t.stageId}`).join(', ')}`);
-      await Bun.sleep(200);
-    }
+    await finishAll(five, 240_000);
+    await expectPanesClosed(five);
   }), 300_000);
 
   test('no pane of a finished ticket is left open', () => explained(async () => {
-    const panes = new Set<string>();
-    for (const key of keys) {
-      const { ticket, runs } = await show(key);
-      expect(ticket.state).toBe('done');
-      for (const r of runs) if (r.paneId) panes.add(r.paneId);
-    }
-    expect(panes.size).toBeGreaterThan(0);
-    const h = new RealHerdr({ session: SESSION });
-    const open = (await h.snapshot()).map(p => p.paneId).filter(id => panes.has(id));
-    expect(open).toEqual([]);
-  }), 30_000);
+    await addTicket('P-1', { build: [{ write: { file: 'WORKTREE:api/fixed.txt', text: 'x' } }, 'pass'] });
+    await finishAll(['P-1'], 120_000);
+    await expectPanesClosed(['P-1']);
+  }), 180_000);
 });

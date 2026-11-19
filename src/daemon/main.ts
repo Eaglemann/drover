@@ -43,7 +43,7 @@ async function main(): Promise<void> {
     const herdr = createHerdr();
     await herdr.ensureReady();
     const engine = new Engine({
-      repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: id => fakeAgentCommand(id),
+      repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: id => fakeAgentCommand(id), refuseRealAgents: true,
     });
     const timer = setInterval(() => engine.tick().catch(logError), TICK_MS);
     let stopping = false;

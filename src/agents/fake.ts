@@ -7,12 +7,14 @@
  * from drover: any line on stdin only means "continue with your next step".
  *
  * The script is `<ticket folder>/fake.json`, `Record<stageId, Step[]>`. Each turn (start, then each
- * line on stdin) takes the stage's next step; a missing file or an exhausted list means "pass". How
- * many steps each stage has taken is kept in `fake.state.json` beside it, so a later run of the same
- * stage carries on where the last stopped. A `write` step is followed at once by the next step.
+ * line on stdin) performs the stage's next step; a missing file or an exhausted list means "pass". A
+ * step counts as taken only once performed, so a step whose call to the daemon failed is tried again
+ * on the next line. How many steps each stage has taken is kept in `fake.state.json` beside it, so a
+ * later run of the same stage carries on where the last stopped. A `write` step is followed at once
+ * by the next step; a write that is refused or fails is reported as a reject.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { call } from '../daemon/client';
@@ -36,18 +38,38 @@ const WORKTREE = 'WORKTREE:';
 const readJson = (file: string): Record<string, any> => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {});
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-/** Takes the stage's next step and records that it was taken. */
-export function nextStep(ticketDir: string, stageId: string): Step {
+const taken = (state: Record<string, any>, stageId: string): number => (Object.hasOwn(state, stageId) ? state[stageId] : 0);
+
+/** The stage's next step, not yet taken. */
+export function peekStep(ticketDir: string, stageId: string): Step {
   const script = readJson(join(ticketDir, 'fake.json'));
-  const stateFile = join(ticketDir, 'fake.state.json');
-  const state = readJson(stateFile);
-  const n: number = Object.hasOwn(state, stageId) ? state[stageId] : 0;
-  writeFileSync(stateFile, JSON.stringify({ ...state, [stageId]: n + 1 }));
   const steps: Step[] = Object.hasOwn(script, stageId) ? script[stageId] : [];
-  return steps[n] ?? 'pass';
+  return steps[taken(readJson(join(ticketDir, 'fake.state.json')), stageId)] ?? 'pass';
 }
 
-/** `WORKTREE:<repo>/<path>` inside that repo's worktree, anything else inside the run directory. */
+/** Records that the stage's next step has been performed. */
+export function takeStep(ticketDir: string, stageId: string): void {
+  const file = join(ticketDir, 'fake.state.json');
+  const state = readJson(file);
+  writeFileSync(file, JSON.stringify({ ...state, [stageId]: taken(state, stageId) + 1 }));
+}
+
+/** The real path of `p`, through the nearest ancestor that exists; a dangling symlink on the way throws. */
+function realNearest(p: string): string {
+  const rest: string[] = [];
+  for (let cur = p; ; cur = dirname(cur)) {
+    try {
+      lstatSync(cur);
+    } catch (e) {
+      if (!['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '') || dirname(cur) === cur) throw e;
+      rest.unshift(basename(cur));
+      continue;
+    }
+    return join(realpathSync(cur), ...rest);
+  }
+}
+
+/** `WORKTREE:<repo>/<path>` inside that repo's worktree, anything else inside the run directory, symlinks followed. */
 function target(ctx: FakeContext, file: string): string {
   let base = ctx.runDir;
   let rel = file;
@@ -58,11 +80,19 @@ function target(ctx: FakeContext, file: string): string {
     base = wt.path;
     rel = rest.join('/');
   }
-  const inside = relative(base, resolve(base, rel));
-  if (isAbsolute(rel) || inside === '' || inside.split(sep)[0] === '..' || isAbsolute(inside)) {
+  const outside = (from: string, to: string) => {
+    const inside = relative(from, to);
+    return inside === '' || inside.split(sep)[0] === '..' || isAbsolute(inside);
+  };
+  const path = resolve(base, rel);
+  let real = '';
+  try {
+    real = realNearest(path);
+  } catch { /* a dangling symlink: refused below */ }
+  if (isAbsolute(rel) || outside(base, path) || !real || outside(realpathSync(base), real)) {
     throw new Error(`cannot write ${file}: it is not inside ${base}`);
   }
-  return resolve(base, rel);
+  return path;
 }
 
 /** Runs one turn; an error is printed and the agent waits for the next line. */
@@ -74,28 +104,33 @@ export async function runFake({ runId, call, lines, print }: FakeDeps): Promise<
   };
   const turn = async () => {
     ctx ??= await call('agent.context', { runId }) as FakeContext;
+    const { ticketDir, stageId } = ctx;
     for (;;) {
-      const step = nextStep(ctx.ticketDir, ctx.stageId);
-      if (step === 'pass' || step === 'reject') return done(step, `fake ${step}`);
-      if (typeof step === 'object' && step && 'ask' in step) {
+      const step = peekStep(ticketDir, stageId);
+      if (step === 'pass' || step === 'reject') {
+        await done(step, `fake ${step}`);
+      } else if (typeof step === 'object' && step && 'ask' in step) {
         await call('agent.ask', { runId, ...step.ask });
         print(`asked: ${step.ask.title}`);
-        return;
-      }
-      if (typeof step === 'object' && step && 'write' in step) {
-        let file: string;
+      } else if (typeof step === 'object' && step && 'write' in step) {
         try {
-          file = target(ctx, step.write.file);
+          const file = target(ctx, step.write.file);
+          mkdirSync(dirname(file), { recursive: true });
+          writeFileSync(file, step.write.text);
+          print(`wrote ${file}`);
         } catch (e) {
           print(`error: ${message(e)}`);
-          return done('reject', message(e));
+          await done('reject', message(e));
+          takeStep(ticketDir, stageId);
+          return;
         }
-        mkdirSync(dirname(file), { recursive: true });
-        writeFileSync(file, step.write.text);
-        print(`wrote ${file}`);
+        takeStep(ticketDir, stageId);
         continue;
+      } else {
+        throw new Error(`unknown step in fake.json: ${JSON.stringify(step)}`);
       }
-      throw new Error(`unknown step in fake.json: ${JSON.stringify(step)}`);
+      takeStep(ticketDir, stageId);
+      return;
     }
   };
   const safeTurn = () => turn().catch(e => print(`error: ${message(e)}`));
