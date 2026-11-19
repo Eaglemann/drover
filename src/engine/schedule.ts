@@ -32,9 +32,12 @@ export function park(repo: Repo, key: string, stageId?: string): void {
   repo.log({ ticket: key, actor: 'daemon', action: 'ticket.queue', reason: stageId });
 }
 
-/** A stage that needs an agent and has no slot: the ticket waits at it, its feedback kept in the ticket folder. */
+/**
+ * A stage that needs an agent and has no slot: the ticket waits at it, its feedback kept in the ticket
+ * folder. The file's first line, `stage: <id>`, names the stage the feedback is for.
+ */
 export function parkAtStage(repo: Repo, ticket: Ticket, stageId: string, feedback?: string): void {
-  if (feedback !== undefined) writeFileSync(pendingFile(ticket.key), feedback);
+  if (feedback !== undefined) writeFileSync(pendingFile(ticket.key), `stage: ${stageId}\n${feedback}`);
   park(repo, ticket.key, stageId);
 }
 
@@ -48,8 +51,14 @@ export function discardPendingFeedback(key: string): void {
   rmSync(pendingFile(key), { force: true });
 }
 
-function pendingFeedback(key: string): string | undefined {
-  return existsSync(pendingFile(key)) ? readFileSync(pendingFile(key), 'utf8') : undefined;
+/** The pending feedback written for `stageId`; a file written for another stage is stale and is deleted. */
+export function pendingFeedback(key: string, stageId: string): string | undefined {
+  if (!existsSync(pendingFile(key))) return undefined;
+  const text = readFileSync(pendingFile(key), 'utf8');
+  const nl = text.indexOf('\n');
+  if (nl >= 0 && text.slice(0, nl) === `stage: ${stageId}`) return text.slice(nl + 1);
+  discardPendingFeedback(key);
+  return undefined;
 }
 
 /** The run's latest answered ask, when it was deferred and not delivered since. */
@@ -74,7 +83,7 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
     if (!runs.length) await createWorktrees(core.deps, ticket);
     repo.updateTicket(ticket.key, { state: 'active' });
     const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
-    await core.startStage(ticket, stage, pendingFeedback(ticket.key));
+    await core.startStage(ticket, stage, pendingFeedback(ticket.key, stage.id));
     if (repo.runsFor(ticket.key).length > runs.length) discardPendingFeedback(ticket.key);
     return;
   }

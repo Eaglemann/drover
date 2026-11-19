@@ -253,7 +253,11 @@ test('same failure twice stops for no progress on round 2', async () => {
   expect(ask).toMatchObject({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', options: OPTIONS });
   expect(ask!.body).toContain('FAIL a.test (93ms)');
   expect(herdr.prompts(run.paneId!).length).toBe(1);
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.stop', actor: 'daemon', reason: 'no progress' });
+  // stage.stop comes before the ask it raises, so recovery can tell a stop whose ask was never stored
+  expect(repo.logFor('SHOP-1').slice(-2)).toEqual([
+    expect.objectContaining({ action: 'stage.stop', actor: 'daemon', reason: 'no progress' }),
+    expect.objectContaining({ action: 'ask.raise', actor: 'daemon' }),
+  ]);
 });
 
 test('the same output from another repo is progress', async () => {
@@ -370,7 +374,7 @@ test('round timeout nudges once, then stops', async () => {
   expect(repo.getTicket('SHOP-1')!.state).toBe('waiting_human');
   expect(repo.getRun(run.id)!.state).toBe('working');
   expect(repo.openAsks()).toEqual([expect.objectContaining({ runId: run.id, type: 'choice', title: 'build stopped: timed out', options: OPTIONS })]);
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.stop', reason: 'timed out' });
+  expect(repo.logFor('SHOP-1').slice(-2).map(e => `${e.action} ${e.reason}`)).toEqual(['stage.stop timed out', 'ask.raise choice: build stopped: timed out']);
 });
 
 test('a quiet nudge does not shorten the round', async () => {

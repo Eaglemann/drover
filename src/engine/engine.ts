@@ -329,16 +329,19 @@ export class Engine {
     }
   }
 
-  /** The run stays `working` with its pane open; the human chooses what follows (see asks.ts). */
+  /**
+   * The run stays `working` with its pane open; the human chooses what follows (see asks.ts). The
+   * `stage.stop` entry comes before the ask, so recovery can tell a stop whose ask was never stored.
+   */
   private stopStage(ticket: Ticket, run: StageRun, stage: Stage, cause: string, body: string): void {
     const { repo } = this.deps;
     this.timers.drop(run.id);
     repo.updateRun(run.id, { state: 'working' });
     repo.updateTicket(ticket.key, { state: 'waiting_human' });
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
     insertAsk(this.core, {
       ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body, options: [...STOP_OPTIONS],
     }, 'daemon');
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
   }
 
   /**

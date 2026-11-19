@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Engine } from '../../src/engine/engine';
 import { ticketDir } from '../../src/paths';
@@ -148,7 +148,21 @@ test('reject feedback survives parking', async () => {
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'build', state: 'working' });
   expect(stateOf(repo, 'A')).toBe('active');
-  expect(readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8')).toContain('checkout breaks on iPhone');
+  expect(readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8')).toBe('checkout breaks on iPhone\n');
+  expect(existsSync(pending('A'))).toBe(false);
+});
+
+test('pending feedback written for another stage is dropped, not given to the stage that starts', async () => {
+  const env = await atStage('A', 'test', undefined, limits(2));
+  const { repo } = env;
+  await start(env, 'B');
+  await start(env, 'C');
+  await reply(env, 'A', 'fail', 'checkout breaks on iPhone'); // parked at build
+  writeFileSync(pending('A'), 'stage: review\nstale');
+  await ask(env, 'B');
+  const run = liveOf(repo, 'A')!;
+  expect(run).toMatchObject({ stageId: 'build', state: 'working' });
+  expect(existsSync(join(runDirOf(run), 'feedback.md'))).toBe(false);
   expect(existsSync(pending('A'))).toBe(false);
 });
 
@@ -282,7 +296,7 @@ test('cancelling a parked ticket drops its pending feedback', async () => {
   await start(env, 'B');
   await start(env, 'C');
   await reply(env, 'A', 'fail', 'checkout breaks on iPhone');
-  expect(existsSync(pending('A'))).toBe(true);
+  expect(readFileSync(pending('A'), 'utf8')).toBe('stage: build\ncheckout breaks on iPhone'); // the stage it is for, first
   await engine.cancelTicket('A');
   expect(stateOf(repo, 'A')).toBe('cancelled');
   expect(existsSync(pending('A'))).toBe(false);
@@ -375,6 +389,6 @@ test('pending feedback survives a new Engine on the same store', async () => {
   await ask(fresh, 'B');
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'build', state: 'working' });
-  expect(readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8')).toContain('checkout breaks on iPhone');
+  expect(readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8')).toBe('checkout breaks on iPhone\n');
   expect(existsSync(pending('A'))).toBe(false);
 });

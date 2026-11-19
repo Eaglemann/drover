@@ -111,6 +111,9 @@ export class Repo {
   openAsks(): Ask[] {
     return this.all(`SELECT * FROM asks WHERE state = 'open' ORDER BY id`).map(toAsk);
   }
+  asksFor(runId: number): Ask[] {
+    return this.all('SELECT * FROM asks WHERE run_id = ? ORDER BY id', runId).map(toAsk);
+  }
   lastAnsweredAsk(runId: number): Ask | null {
     const r = this.one(`SELECT * FROM asks WHERE run_id = ? AND state = 'answered' ORDER BY id DESC LIMIT 1`, runId);
     return r && toAsk(r);
@@ -136,7 +139,9 @@ export class Repo {
 
   /**
    * `ticket.queue`, `ask.defer` and `ask.deliver` entries carry continuation state (schedule.ts), and
-   * `recover.ask` entries mark missing-worktree asks (recovery.ts): never prune or reword them.
+   * so do, for recovery (recovery.ts), `recover.ask` (marks a missing-worktree ask), `stage.start`,
+   * `stage.stop` and `recover.stop` (tell a stop whose ask was never stored) and `ask.supersede`, and
+   * `worktree.keep`: never prune or reword them.
    */
   log(e: { ticket: string | null; actor: Actor; action: string; reason?: string; source?: string }): void {
     this.db.query('INSERT INTO log (ts, ticket, actor, action, reason, source) VALUES (?, ?, ?, ?, ?, ?)')

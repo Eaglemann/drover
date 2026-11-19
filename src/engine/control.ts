@@ -1,6 +1,6 @@
 import { type AgentStatus, HerdrError } from '../herdr/driver';
 import type { Repo } from '../store/repo';
-import type { Actor, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
+import type { Actor, Ask, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
 import type { EngineDeps } from './engine';
 import { EngineError, message } from './errors';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
@@ -62,10 +62,25 @@ export async function closePane(core: Core, ticketKey: string, paneId: string): 
 /**
  * A ticket that ends (cancelled or done) closes every pane still recorded on its runs: a pass closes
  * its own pane, but rejected, failed and interrupted runs may have left theirs open for inspection.
+ * With `present`, only the panes in it are closed. Returns the panes it tried to close.
  */
-export async function closeLeftPanes(core: Core, ticketKey: string): Promise<void> {
+export async function closeLeftPanes(core: Core, ticketKey: string, present?: Set<string>): Promise<string[]> {
+  const closed: string[] = [];
   for (const run of core.deps.repo.runsFor(ticketKey)) {
-    if (run.paneId && run.state !== 'passed') await closePane(core, ticketKey, run.paneId);
+    if (!run.paneId || run.state === 'passed' || (present && !present.has(run.paneId))) continue;
+    await closePane(core, ticketKey, run.paneId);
+    closed.push(run.paneId);
+  }
+  return closed;
+}
+
+/** Open asks nobody can act on any more are answered `superseded`. */
+function supersede(core: Core, ticketKey: string, which: (ask: Ask) => boolean, why: string): void {
+  const { repo } = core.deps;
+  for (const ask of repo.openAsks()) {
+    if (ask.ticket !== ticketKey || !which(ask)) continue;
+    repo.answerAsk(ask.id, 'superseded', why);
+    repo.log({ ticket: ticketKey, actor: 'daemon', action: 'ask.supersede', reason: `ask ${ask.id}: ${why}` });
   }
 }
 
@@ -74,11 +89,7 @@ export function endRun(core: Core, run: StageRun, why: string): void {
   const { repo, clock } = core.deps;
   core.dropTimers(run.id);
   repo.updateRun(run.id, { state: 'interrupted', endedAt: clock.now() });
-  for (const ask of repo.openAsks()) {
-    if (ask.runId !== run.id) continue;
-    repo.answerAsk(ask.id, 'superseded', why);
-    repo.log({ ticket: run.ticket, actor: 'daemon', action: 'ask.supersede', reason: `ask ${ask.id}: ${why}` });
-  }
+  supersede(core, run.ticket, ask => ask.runId === run.id, why);
 }
 
 /** The run's pane is gone: the run ends and its stage starts again on a fresh run. */
@@ -134,6 +145,7 @@ export async function cancel(core: Core, ticket: Ticket): Promise<void> {
   discardPendingFeedback(ticket.key);
   const run = openRun(repo, ticket.key);
   if (run) endRun(core, run, 'ticket cancelled');
+  supersede(core, ticket.key, ask => ask.runId === null, 'ticket cancelled'); // a missing-worktree ask (recovery.ts)
   repo.updateTicket(ticket.key, { state: 'cancelled' });
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
   for (const wt of repo.worktreesFor(ticket.key)) await removeWorktree(core.deps, wt, 'ticket cancelled');
@@ -161,6 +173,7 @@ export async function move(core: Core, ticket: Ticket, stageId: string): Promise
   const run = openRun(repo, ticket.key);
   if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, `ticket moved to ${stageId}`);
+  supersede(core, ticket.key, ask => ask.runId === null, `ticket moved to ${stageId}`); // a missing-worktree ask (recovery.ts)
   discardPendingFeedback(ticket.key);
   repo.updateTicket(ticket.key, { state: 'active' });
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });

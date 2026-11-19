@@ -22,10 +22,17 @@ function kindOf(repo: Repo, ask: Ask, run: StageRun | null): AskKind {
   if (ask.type === 'approve' && run === null && missingWorktreeRepo(repo, ask) !== null) return 'missing_worktree';
   if (run?.state === 'waiting_gate' && ask.type === 'approve') return 'gate';
   if (run?.state === 'waiting_gate' && ask.type === 'task' && run.persona === null) return 'human_stage';
-  const stopOptions = ask.options.length === STOP_OPTIONS.length && ask.options.every((o, i) => o === STOP_OPTIONS[i]);
-  if (ask.type === 'choice' && run?.state === 'working' && stopOptions) return 'stopped_stage';
+  if (isStopAsk(ask) && run?.state === 'working') return 'stopped_stage';
   return 'agent';
 }
+
+/** A stopped-stage ask: a choice offering exactly STOP_OPTIONS, which agents may not offer (see `raise`). */
+export const isStopAsk = (ask: Ask): boolean =>
+  ask.type === 'choice' && ask.options.length === STOP_OPTIONS.length && ask.options.every((o, i) => o === STOP_OPTIONS[i]);
+
+/** Whether the ticket has an open missing-worktree ask: every other answer waits for it. */
+const missingWorktreeOpen = (repo: Repo, key: string): boolean =>
+  repo.openAsks().some(a => a.ticket === key && missingWorktreeRepo(repo, a) !== null);
 
 function validAnswer(ask: Ask, answer: string): boolean {
   switch (ask.type) {
@@ -82,7 +89,11 @@ export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage
   insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'task', title: `${stage.id} to do`, body, options: [] }, 'daemon');
 }
 
-/** Records the human's answer, then acts on it according to the kind of ask. */
+/**
+ * Records the human's answer, then acts on it according to the kind of ask. The ask is classified,
+ * and refused if it cannot be handled, before anything is written. While the ticket has an open
+ * missing-worktree ask, that one is answered first; it can also be answered on a paused ticket.
+ */
 export async function answer(core: Core, askId: number, a: { answer: string; note?: string }): Promise<void> {
   const { repo } = core.deps;
   const ask = repo.getAsk(askId);
@@ -90,33 +101,48 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   if (ask.state === 'answered') throw new EngineError('already_answered', `ask ${askId} is already answered`);
   if (!validAnswer(ask, a.answer)) throw new EngineError('bad_answer', `not an answer to this ${ask.type} ask: ${a.answer}`);
   const ticket = core.ticket(ask.ticket);
-  if (ticket.state !== 'waiting_human') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not waiting_human`);
   const run = ask.runId === null ? null : repo.getRun(ask.runId)!;
   const kind = kindOf(repo, ask, run);
+  const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused'] : ['waiting_human'];
+  if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not waiting_human`);
+  if (kind !== 'missing_worktree' && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);
+  if (kind !== 'missing_worktree' && missingWorktreeOpen(repo, ticket.key)) {
+    throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
+  }
   const stage = run && core.stage(ticket, run.stageId);
   const note = a.note ?? null;
   repo.answerAsk(ask.id, a.answer, note);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ask.answer', reason: a.answer, source: note ?? undefined });
-  if (kind === 'missing_worktree') return answerMissingWorktree(core, ticket, ask, a.answer);
-  if (!run || !stage) throw new Error(`ask ${ask.id} has no run`); // only a missing-worktree ask has none
+  const answered = repo.getAsk(ask.id)!;
+  if (!run || !stage) return answerMissingWorktree(core, ticket, answered);
 
   switch (kind) {
     case 'gate':
-      repo.updateTicket(ticket.key, { state: 'active' });
-      if (a.answer === 'approve') return passByHuman(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
-      await closePane(core, ticket.key, run.paneId!);
-      return core.rejectRun(ticket, run, stage, note ?? a.answer, 'human');
     case 'human_stage':
-      repo.updateTicket(ticket.key, { state: 'active' });
-      if (a.answer === 'pass') return passByHuman(core, ticket, run, stage, 'verified', note ?? a.answer);
-      return core.rejectRun(ticket, run, stage, note ?? a.answer, 'human');
+      return applyGateAnswer(core, ticket, run, stage, answered);
     case 'stopped_stage':
       if (a.answer === 'take over') return pause(core, ticket);
       if (a.answer === 'cancel') return cancel(core, ticket);
-      return backToWork(core, ticket, run, repo.getAsk(ask.id)!);
+      return backToWork(core, ticket, run, answered);
     case 'agent':
-      return backToWork(core, ticket, run, repo.getAsk(ask.id)!);
+      return backToWork(core, ticket, run, answered);
   }
+}
+
+/**
+ * The answered ask of a gate (`approve`) or of a human-owned stage (`task`) on its `waiting_gate`
+ * run: the ticket is active again and the run passes, or is rejected with the note as feedback.
+ */
+export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun, stage: Stage, ask: Ask): Promise<void> {
+  core.deps.repo.updateTicket(ticket.key, { state: 'active' });
+  const reason = ask.note ?? ask.answer!;
+  if (ask.type === 'task') {
+    if (ask.answer === 'pass') return passByHuman(core, ticket, run, stage, 'verified', reason);
+    return core.rejectRun(ticket, run, stage, reason, 'human');
+  }
+  if (ask.answer === 'approve') return passByHuman(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
+  if (run.paneId) await closePane(core, ticket.key, run.paneId);
+  return core.rejectRun(ticket, run, stage, reason, 'human');
 }
 
 /** passRun can refuse before it changes anything (a bad intake repos.json); the ticket then fails rather than stay active without a run. */
@@ -129,29 +155,50 @@ async function passByHuman(core: Core, ticket: Ticket, run: StageRun, stage: Sta
 }
 
 /** The same run works on once the ticket has a slot; until then the answer waits undelivered (see schedule.ts). */
-async function backToWork(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
+export async function backToWork(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
   if (slotFree(core.deps.repo, ticket)) return deliver(core, ticket, run, ask);
   deferAnswer(core.deps.repo, ticket, ask);
+}
+
+/** What delivering an answered ask types to the run's agent (see `deliver`). */
+export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask): string {
+  const last = ask.body === '' ? '' : `\nThe last output was:\n${ask.body}`;
+  return isStopAsk(ask)
+    ? `You have ${core.stage(ticket, run.stageId).maxAttempts} more rounds.${last}\nWhen you are finished, run drover done.`
+    : `Answer to "${ask.title}": ${ask.answer}${ask.note === null ? '' : `\nNote: ${ask.note}`}`;
+}
+
+/**
+ * The run's latest answered ask when its answer is for the agent (its own ask, or `more rounds` on a
+ * stopped stage) and was never delivered: no `ask.deliver` entry, not superseded. Else null.
+ */
+export function undeliveredAnswer(repo: Repo, run: StageRun): Ask | null {
+  const ask = repo.lastAnsweredAsk(run.id);
+  if (!ask || (isStopAsk(ask) && ask.answer !== 'more rounds')) return null;
+  if (repo.lastLogId(run.ticket, 'ask.deliver', String(ask.id)) !== null) return null;
+  return repo.logFor(run.ticket).some(e => e.action === 'ask.supersede' && e.reason?.startsWith(`ask ${ask.id}:`)) ? null : ask;
 }
 
 /**
  * Delivers an answered ask (an agent's own, or `more rounds` on a stopped stage, which also resets
  * its rounds) to the run's pane: the ticket is active and the round timer starts now. When the pane
  * is gone the stage starts again with the text as feedback. The caller has made sure of a slot.
+ * `ask.deliver` is logged just before the text goes out, so an answer is delivered at most once.
  */
 export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
   const { repo } = core.deps;
-  const stopped = kindOf(repo, ask, run) === 'stopped_stage';
-  const last = ask.body === '' ? '' : `\nThe last output was:\n${ask.body}`;
-  const text = stopped
-    ? `You have ${core.stage(ticket, run.stageId).maxAttempts} more rounds.${last}\nWhen you are finished, run drover done.`
-    : `Answer to "${ask.title}": ${ask.answer}${ask.note === null ? '' : `\nNote: ${ask.note}`}`;
-  repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.deliver', reason: String(ask.id) });
+  const stopped = isStopAsk(ask);
+  const text = deliveryText(core, ticket, run, ask);
+  const delivered = () => repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.deliver', reason: String(ask.id) });
   const panes = await core.panes(ticket.key);
-  if (panes && !panes.has(run.paneId!)) return restartStage(core, ticket, run, 'pane gone when the answer came', text);
+  if (panes && !panes.has(run.paneId!)) {
+    delivered();
+    return restartStage(core, ticket, run, 'pane gone when the answer came', text);
+  }
   if (stopped) repo.updateRun(run.id, { round: 1, lastOutput: null });
   repo.updateTicket(ticket.key, { state: 'active' });
   core.startTimer(run.id, stopped ? ask.body : null);
+  delivered();
   try {
     await promptRun(core, ticket, run, text);
   } catch (e) {
