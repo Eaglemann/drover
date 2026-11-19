@@ -1,0 +1,138 @@
+import type { Database } from 'bun:sqlite';
+import type { Actor, Ask, LogEntry, StageRun, Ticket, Worktree } from '../types';
+
+type Row = Record<string, any>;
+
+const TICKET_COLS = { project: 'project', title: 'title', state: 'state', stageId: 'stage_id', dry: 'dry', config: 'config_json' };
+const RUN_COLS = {
+  ticket: 'ticket', stageId: 'stage_id', n: 'n', round: 'round', persona: 'persona', paneId: 'pane_id', state: 'state',
+  proof: 'proof', summary: 'summary', lastOutput: 'last_output', startedAt: 'started_at', endedAt: 'ended_at',
+};
+const LIVE = `state IN ('starting','working','checking')`;
+
+const toTicket = (r: Row): Ticket => ({
+  key: r.key, project: r.project, title: r.title, state: r.state, stageId: r.stage_id,
+  dry: !!r.dry, config: r.config_json === null ? null : JSON.parse(r.config_json),
+});
+const toRun = (r: Row): StageRun => ({
+  id: r.id, ticket: r.ticket, stageId: r.stage_id, n: r.n, round: r.round, persona: r.persona, paneId: r.pane_id,
+  state: r.state, proof: r.proof, summary: r.summary, lastOutput: r.last_output, startedAt: r.started_at, endedAt: r.ended_at,
+});
+const toAsk = (r: Row): Ask => ({
+  id: r.id, ticket: r.ticket, runId: r.run_id, type: r.type, title: r.title, body: r.body,
+  options: JSON.parse(r.options_json), state: r.state, answer: r.answer, note: r.note,
+});
+const toWorktree = (r: Row): Worktree => ({
+  ticket: r.ticket, repo: r.repo, path: r.path, workspaceId: r.workspace_id, rootPaneId: r.root_pane_id,
+  branch: r.branch, setupDone: !!r.setup_done,
+});
+
+export class Repo {
+  constructor(private db: Database) {}
+
+  private one(sql: string, ...args: any[]): Row | null {
+    return this.db.query(sql).get(...args) as Row | null;
+  }
+  private all(sql: string, ...args: any[]): Row[] {
+    return this.db.query(sql).all(...args) as Row[];
+  }
+  private patch(table: string, idCol: string, id: string | number, cols: Record<string, string>, patch: Row): void {
+    const keys = Object.keys(patch).filter(k => k in cols);
+    if (!keys.length) return;
+    const sets = keys.map(k => `${cols[k]} = ?`).join(', ');
+    const vals = keys.map(k => k === 'config' ? (patch[k] === null ? null : JSON.stringify(patch[k])) : k === 'dry' ? +patch[k] : patch[k]);
+    this.db.query(`UPDATE ${table} SET ${sets} WHERE ${idCol} = ?`).run(...vals, id);
+  }
+
+  addProject(name: string, path: string): void {
+    this.db.query('INSERT INTO projects (name, path) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET path = excluded.path').run(name, path);
+  }
+  getProject(name: string): { name: string; path: string } | null {
+    return this.one('SELECT name, path FROM projects WHERE name = ?', name) as { name: string; path: string } | null;
+  }
+  listProjects(): { name: string; path: string }[] {
+    return this.all('SELECT name, path FROM projects ORDER BY name') as { name: string; path: string }[];
+  }
+
+  insertTicket(t: Ticket): void {
+    this.db.query('INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(t.key, t.project, t.title, t.state, t.stageId, +t.dry, t.config === null ? null : JSON.stringify(t.config), Date.now());
+  }
+  getTicket(key: string): Ticket | null {
+    const r = this.one('SELECT * FROM tickets WHERE key = ?', key);
+    return r && toTicket(r);
+  }
+  listTickets(project?: string): Ticket[] {
+    const rows = project === undefined
+      ? this.all('SELECT * FROM tickets ORDER BY created_at, key')
+      : this.all('SELECT * FROM tickets WHERE project = ? ORDER BY created_at, key', project);
+    return rows.map(toTicket);
+  }
+  updateTicket(key: string, patch: Partial<Ticket>): void {
+    this.patch('tickets', 'key', key, TICKET_COLS, patch);
+  }
+
+  insertRun(r: Omit<StageRun, 'id'>): StageRun {
+    const res = this.db.query(
+      'INSERT INTO stage_runs (ticket, stage_id, n, round, persona, pane_id, state, proof, summary, last_output, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(r.ticket, r.stageId, r.n, r.round, r.persona, r.paneId, r.state, r.proof, r.summary, r.lastOutput, r.startedAt, r.endedAt);
+    return { ...r, id: Number(res.lastInsertRowid) };
+  }
+  getRun(id: number): StageRun | null {
+    const r = this.one('SELECT * FROM stage_runs WHERE id = ?', id);
+    return r && toRun(r);
+  }
+  updateRun(id: number, patch: Partial<StageRun>): void {
+    this.patch('stage_runs', 'id', id, RUN_COLS, patch);
+  }
+  runsFor(ticket: string): StageRun[] {
+    return this.all('SELECT * FROM stage_runs WHERE ticket = ? ORDER BY id', ticket).map(toRun);
+  }
+  liveRuns(): StageRun[] {
+    return this.all(`SELECT * FROM stage_runs WHERE ${LIVE} ORDER BY id`).map(toRun);
+  }
+  runByPane(paneId: string): StageRun | null {
+    const r = this.one(`SELECT * FROM stage_runs WHERE pane_id = ? AND ${LIVE} ORDER BY id DESC LIMIT 1`, paneId);
+    return r && toRun(r);
+  }
+
+  insertAsk(a: Omit<Ask, 'id' | 'state' | 'answer' | 'note'>): Ask {
+    const res = this.db.query(
+      `INSERT INTO asks (ticket, run_id, type, title, body, options_json, state, created_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?)`,
+    ).run(a.ticket, a.runId, a.type, a.title, a.body, JSON.stringify(a.options), Date.now());
+    return { ...a, id: Number(res.lastInsertRowid), state: 'open', answer: null, note: null };
+  }
+  getAsk(id: number): Ask | null {
+    const r = this.one('SELECT * FROM asks WHERE id = ?', id);
+    return r && toAsk(r);
+  }
+  openAsks(): Ask[] {
+    return this.all(`SELECT * FROM asks WHERE state = 'open' ORDER BY id`).map(toAsk);
+  }
+  answerAsk(id: number, answer: string, note: string | null): void {
+    this.db.query(`UPDATE asks SET state = 'answered', answer = ?, note = ?, answered_at = ? WHERE id = ?`)
+      .run(answer, note, Date.now(), id);
+  }
+
+  upsertWorktree(w: Worktree): void {
+    this.db.query(
+      `INSERT INTO worktrees (ticket, repo, path, workspace_id, root_pane_id, branch, setup_done) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(ticket, repo) DO UPDATE SET path = excluded.path, workspace_id = excluded.workspace_id,
+         root_pane_id = excluded.root_pane_id, branch = excluded.branch, setup_done = excluded.setup_done`,
+    ).run(w.ticket, w.repo, w.path, w.workspaceId, w.rootPaneId, w.branch, +w.setupDone);
+  }
+  worktreesFor(ticket: string): Worktree[] {
+    return this.all('SELECT * FROM worktrees WHERE ticket = ? ORDER BY repo', ticket).map(toWorktree);
+  }
+  deleteWorktree(ticket: string, repo: string): void {
+    this.db.query('DELETE FROM worktrees WHERE ticket = ? AND repo = ?').run(ticket, repo);
+  }
+
+  log(e: { ticket: string | null; actor: Actor; action: string; reason?: string; source?: string }): void {
+    this.db.query('INSERT INTO log (ts, ticket, actor, action, reason, source) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(Date.now(), e.ticket, e.actor, e.action, e.reason ?? null, e.source ?? null);
+  }
+  logFor(ticket: string): LogEntry[] {
+    return this.all('SELECT * FROM log WHERE ticket = ? ORDER BY id', ticket) as LogEntry[];
+  }
+}
