@@ -1,0 +1,59 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import type { Action } from '../../src/policy/actions';
+import type { RunPolicy } from '../../src/policy/evaluate';
+
+const DEFAULT_ASK_FIRST: Record<string, string[]> = {
+  data_model: ['**/migrations/**', '**/schema.*', '**/models/**', '**/entities/**'],
+  dependencies: ['**/package.json', '**/Cargo.toml', '**/go.mod', '**/pyproject.toml'],
+  contracts: ['**/openapi.*', '**/*.proto', '**/contracts/**'],
+  infra: ['.github/**', '**/Dockerfile*', '**/infra/**', '**/auth/**'],
+  architecture: ['ARCHITECTURE.md', 'docs/decisions/**', '.dependency-cruiser.*', '.importlinter'],
+};
+
+/**
+ * A project on disk, all paths real: one worktree (repo `api`), a state directory with a ticket
+ * and its run directory, the project config folder, a folder that is none of these, and a second
+ * spelling of the whole place through a symlink.
+ */
+export function layout() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'drover-policy-')));
+  const alias = `${root}-alias`;
+  symlinkSync(root, alias);
+  const wt = join(root, 'wt');
+  const stateDir = join(root, 'state');
+  const ticketDir = join(stateDir, 'tickets', 'S-1');
+  const runDir = join(ticketDir, '01-build');
+  const projectRoot = join(root, 'project');
+  const outsideDir = join(root, 'outside');
+  const cli = join(stateDir, 'runs', '9', 'drover');
+  const file = (path: string, text = 'x') => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+  };
+  for (const f of ['src/a.ts', 'src/a.test.ts', 'package.json', '.env', '.env.example', 'CLAUDE.md', 'node_modules/x/index.js',
+    'config/dev.pem', 'docs/decisions/0001.md', 'tests/b.test.ts', '.git']) file(join(wt, f));
+  for (const f of ['human.key', 'drover.db', 'runs/9/drover', 'tickets/OTHER/ticket.md', 'tickets/S-1/ticket.md',
+    'tickets/S-1/scope.json', 'tickets/S-1/notes/feedback.md', 'tickets/S-1/01-build/notes.txt']) file(join(stateDir, f));
+  for (const f of ['drover.yaml', 'personas/minimalist.md', 'prompts/build.md', 'scripts/setup.sh']) file(join(projectRoot, f));
+  file(join(outsideDir, 'f.txt'));
+
+  /** The builder persona's policy for this run. */
+  const policy = (over: Partial<RunPolicy> = {}): RunPolicy => ({
+    agent: 'claude', can: ['read_code', 'edit_code', 'run_tests'], cli, cwd: wt, stateDir, ticketDir, runDir, projectRoot,
+    worktrees: [{ repo: 'api', path: wt }], fence: { api: ['src', 'package.json'] }, askFirst: DEFAULT_ASK_FIRST, approved: [],
+    neverAutoExtra: [], grants: [], overBudget: false, ...over,
+  });
+  return {
+    root, wt, stateDir, ticketDir, runDir, projectRoot, outsideDir, cli, policy, file,
+    ctx: { cwd: wt, worktrees: [wt], runDir, projectRoot, extra: [] as string[] },
+    /** The same place, spelled through the symlink. */
+    unreal: (path: string): string => alias + path.slice(root.length),
+    write: (rel: string, remove?: boolean): Action => (remove ? { kind: 'write', path: join(wt, rel), remove } : { kind: 'write', path: join(wt, rel) }),
+    remove: () => {
+      rmSync(alias, { force: true });
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}

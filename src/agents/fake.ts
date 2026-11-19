@@ -14,11 +14,12 @@
  * later run of the same stage carries on where the last stopped. A `write` step is followed at once
  * by the next step; a write that is refused or fails is reported as a reject.
  */
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { type AgentMethod, agentCall } from './channel';
+import { realNearest } from '../policy/actions';
 import type { AskType } from '../types';
 
 export type Step = 'pass' | 'reject'
@@ -55,21 +56,6 @@ export function takeStep(ticketDir: string, stageId: string): void {
   writeFileSync(file, JSON.stringify({ ...state, [stageId]: taken(state, stageId) + 1 }));
 }
 
-/** The real path of `p`, through the nearest ancestor that exists; a dangling symlink on the way throws. */
-function realNearest(p: string): string {
-  const rest: string[] = [];
-  for (let cur = p; ; cur = dirname(cur)) {
-    try {
-      lstatSync(cur);
-    } catch (e) {
-      if (!['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '') || dirname(cur) === cur) throw e;
-      rest.unshift(basename(cur));
-      continue;
-    }
-    return join(realpathSync(cur), ...rest);
-  }
-}
-
 /** `WORKTREE:<repo>/<path>` inside that repo's worktree, anything else inside the run directory, symlinks followed. */
 function target(ctx: FakeContext, file: string): string {
   let base = ctx.runDir;
@@ -89,7 +75,7 @@ function target(ctx: FakeContext, file: string): string {
   let real = '';
   try {
     real = realNearest(path);
-  } catch { /* a dangling symlink: refused below */ }
+  } catch { /* a loop of symlinks: refused below */ }
   if (isAbsolute(rel) || outside(base, path) || !real || outside(realpathSync(base), real)) {
     throw new Error(`cannot write ${file}: it is not inside ${base}`);
   }
