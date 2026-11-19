@@ -34,16 +34,23 @@ export async function pruneWorktrees({ repo, herdr }: Deps, ticket: Ticket, name
   const keep = named.filter(name => Object.hasOwn(ticket.config!.repos, name));
   if (!keep.length) return;
   for (const wt of repo.worktreesFor(ticket.key)) {
-    if (keep.includes(wt.repo)) continue;
-    try {
-      await herdr.removeWorktree(wt.workspaceId);
-    } catch (e) {
-      const dirty = e instanceof HerdrError && e.code === 'dirty';
-      const reason = `${wt.repo}: ${e instanceof Error ? e.message : String(e)}`;
-      repo.log({ ticket: ticket.key, actor: 'daemon', action: dirty ? 'worktree.keep' : 'herdr.error', reason });
-      continue;
-    }
-    repo.deleteWorktree(ticket.key, wt.repo);
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.remove', reason: `${wt.repo}: not in the intake repo list` });
+    if (!keep.includes(wt.repo)) await removeWorktree({ repo, herdr }, wt, 'not in the intake repo list');
   }
+}
+
+/**
+ * Removes one worktree and its record. One that herdr cannot remove (dirty, or any other failure)
+ * is kept and logged; this never throws a herdr error.
+ */
+export async function removeWorktree({ repo, herdr }: Deps, wt: Worktree, why: string): Promise<void> {
+  try {
+    await herdr.removeWorktree(wt.workspaceId);
+  } catch (e) {
+    const dirty = e instanceof HerdrError && e.code === 'dirty';
+    const reason = `${wt.repo}: ${e instanceof Error ? e.message : String(e)}`;
+    repo.log({ ticket: wt.ticket, actor: 'daemon', action: dirty ? 'worktree.keep' : 'herdr.error', reason });
+    return;
+  }
+  repo.deleteWorktree(wt.ticket, wt.repo);
+  repo.log({ ticket: wt.ticket, actor: 'daemon', action: 'worktree.remove', reason: `${wt.repo}: ${why}` });
 }

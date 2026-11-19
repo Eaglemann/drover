@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import type { Repo } from '../../src/store/repo';
-import { atStage, checks, liveRun, runDirOf, setup, started, teardown } from './helpers';
+import { answer, atStage, checks, liveRun, runDirOf, setup, started, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -56,7 +56,10 @@ async function twoAtBuild(runner?: CheckRunner) {
   }
   const runOf = (key: string) => repo.liveRuns().find(r => r.ticket === key)!;
   for (const key of ['SHOP-1', 'SHOP-2']) {
-    while (repo.getTicket(key)!.stageId !== 'build') await done(engine, runOf(key).id);
+    while (repo.getTicket(key)!.stageId !== 'build') {
+      if (repo.getTicket(key)!.state === 'waiting_human') await answer(engine, repo, key, 'approve'); // the spec gate
+      else await done(engine, runOf(key).id);
+    }
   }
   return { ...env, runOf };
 }
@@ -321,7 +324,10 @@ test('a repo pruned at intake is not checked', async () => {
   const runner = checks();
   const { engine, repo } = await started('SHOP-1', {}, runner);
   writeFileSync(`${runDirOf(liveRun(repo))}/repos.json`, '["web"]');
-  for (let i = 0; i < 3; i++) await done(engine, liveRun(repo).id);
+  await done(engine, liveRun(repo).id);
+  await done(engine, liveRun(repo).id);
+  await answer(engine, repo, 'SHOP-1', 'approve'); // the spec gate
+  await done(engine, liveRun(repo).id);
   expect(runner.calls).toEqual([{ command: 'true', cwd: worktree(repo, 'web').path }]);
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('review');
 });

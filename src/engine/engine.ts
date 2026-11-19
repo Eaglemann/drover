@@ -4,8 +4,11 @@ import { loadProject, unsupportedFields } from '../config/project';
 import type { AgentStatus, HerdrDriver } from '../herdr/driver';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
-import type { Actor, ProjectConfig, Proof, Stage, StageRun, Ticket } from '../types';
+import type { Actor, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket } from '../types';
+import { answer, holdAtGate, insertAsk, raise, STOP_OPTIONS, startHumanStage } from './asks';
 import { type CheckRunner, normalise } from './check';
+import { cancel, type Core, findRun, move, pause, resume } from './control';
+import { EngineError, message } from './errors';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
 import { buildPrompt } from './prompt';
@@ -14,25 +17,22 @@ import { createWorktrees, orderedWorktrees, pruneWorktrees } from './worktrees';
 export interface Clock { now(): number }
 export interface EngineDeps { repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runId: number) => string }
 
-export class EngineError extends Error {
-  constructor(public code: string, message: string) {
-    super(message);
-    this.name = 'EngineError';
-  }
-}
+export { EngineError };
 
 type Report = { status: 'pass' | 'reject'; summary: string; artifact?: string };
 
-const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const CHECK_WAIT_MS = 60_000;
 
 /**
  * The ticket state machine. Every public method is one operation on a single promise queue, so no
  * two state changes interleave; each operation ends with `schedule()`, even when it threw.
  *
- * Ticket: new -> queued -> active -> done | failed, or active -> waiting_human when a stage stops.
+ * Ticket: new -> queued -> active -> done | failed; active <-> waiting_human while an ask is open
+ * (a stopped stage, an agent's ask, a gate, a human-owned stage); paused and cancelled by the human.
  * Run: starting -> working -> passed | rejected; a stage with a check goes working -> checking ->
- * passed, or back to working for another round. A run fails when herdr cannot launch or prompt it.
+ * passed, or back to working for another round; a gate holds a passing run in waiting_gate. A run
+ * fails when herdr cannot launch or prompt it, and is interrupted when moved, cancelled or restarted.
+ * Asks and ticket commands live in asks.ts and control.ts, working on the engine through `core`.
  * Check commands run outside the queue; their outcome is applied by a queued operation.
  *
  * A herdr failure never rejects an operation that did not cause it and never leaves a ticket
@@ -43,8 +43,25 @@ export class Engine {
   private timers = new RoundTimers();
   private checks = new Map<number, { round: number; job: Promise<void> }>(); // run id -> its check in flight, settled once applied
   private checkWaits = new Map<number, number>(); // run id -> when it began waiting for its agent to stop working
+  private core: Core;
 
-  constructor(private deps: EngineDeps) {}
+  constructor(private deps: EngineDeps) {
+    this.core = {
+      deps,
+      ticket: key => this.ticket(key),
+      stage: (ticket, id) => this.stage(ticket, id),
+      panes: key => this.panes(key),
+      startTimer: (runId, feedback) => this.timers.start(runId, deps.clock.now(), feedback ?? null),
+      dropTimers: runId => {
+        this.timers.drop(runId);
+        this.checkWaits.delete(runId);
+      },
+      startStage: (...a) => this.startStage(...a),
+      passRun: (...a) => this.passRun(...a),
+      rejectRun: (...a) => this.rejectRun(...a),
+      failRun: (...a) => this.failRun(...a),
+    };
+  }
 
   // ---- public operations ----
 
@@ -91,16 +108,39 @@ export class Engine {
 
   agentDone(ref: { runId?: number; paneId?: string }, r: Report): Promise<void> {
     return this.enqueue(async () => {
-      const { repo } = this.deps;
-      const run = ref.runId !== undefined ? repo.getRun(ref.runId)
-        : ref.paneId !== undefined ? repo.runByPane(ref.paneId) : null;
+      const run = findRun(this.deps.repo, ref);
       if (run?.state !== 'working') throw new EngineError('no_active_run', 'no working stage run matches this done');
       const ticket = this.ticket(run.ticket);
+      if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
       const stage = this.stage(ticket, run.stageId);
       const actor: Actor = `persona:${run.persona}`;
       if (r.status === 'reject') await this.rejectRun(ticket, run, stage, r.summary, actor);
       else await this.afterReportedPass(ticket, run, stage, r.summary, actor);
     });
+  }
+
+  raiseAsk(ref: { runId?: number; paneId?: string }, a: { type: AskType; title: string; body?: string; options?: string[] }): Promise<Ask> {
+    return this.enqueue(() => raise(this.core, ref, a));
+  }
+
+  answerAsk(askId: number, a: { answer: string; note?: string }): Promise<void> {
+    return this.enqueue(() => answer(this.core, askId, a));
+  }
+
+  pauseTicket(key: string): Promise<void> {
+    return this.enqueue(() => pause(this.core, this.ticket(key)));
+  }
+
+  resumeTicket(key: string): Promise<void> {
+    return this.enqueue(() => resume(this.core, this.ticket(key)));
+  }
+
+  cancelTicket(key: string): Promise<void> {
+    return this.enqueue(() => cancel(this.core, this.ticket(key)));
+  }
+
+  moveTicket(key: string, stageId: string): Promise<void> {
+    return this.enqueue(() => move(this.core, this.ticket(key), stageId));
   }
 
   /** Evaluates round and quiet-agent timers against `clock.now()`, and runs checks that were waiting. */
@@ -171,7 +211,7 @@ export class Engine {
     });
     repo.updateTicket(ticket.key, { stageId: stage.id });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.start', reason: `${stage.id} run ${n}` });
-    if (human) return this.startHumanStage(ticket, run, stage);
+    if (human) return startHumanStage(this.core, ticket, run, stage);
     try {
       await this.launchAgent(ticket, run, stage, dir, feedback);
     } catch (e) {
@@ -199,17 +239,12 @@ export class Engine {
     this.timers.start(run.id, this.deps.clock.now());
   }
 
-  /** An `owner: human` stage. For now it passes at once; Task 7 raises a task ask here instead. */
-  private async startHumanStage(ticket: Ticket, run: StageRun, stage: Stage): Promise<void> {
-    await this.passRun(ticket, run, stage, 'reported', 'human stage passed without an ask (asks not built yet)', 'daemon');
-  }
-
   /**
    * The agent reported pass. Without a check the report passes the stage. With one the run waits
-   * in `checking` for its check (see `considerCheck`). Task 7 raises the `gate: human` ask here.
+   * in `checking` for its check (see `considerCheck`).
    */
   private async afterReportedPass(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor): Promise<void> {
-    if (!stage.check) return this.passRun(ticket, run, stage, 'reported', summary, actor);
+    if (!stage.check) return this.passOrGate(ticket, run, stage, 'reported', summary, actor);
     const { repo, clock } = this.deps;
     repo.updateRun(run.id, { state: 'checking', summary });
     this.checkWaits.set(run.id, clock.now());
@@ -230,7 +265,7 @@ export class Engine {
     if (!steps.length) {
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.skip', reason: 'no worktree for any checked repo' });
       this.checkWaits.delete(run.id);
-      return this.passRun(ticket, run, stage, 'reported', run.summary ?? '', `persona:${run.persona}`);
+      return this.passOrGate(ticket, run, stage, 'reported', run.summary ?? '', `persona:${run.persona}`);
     }
     const since = this.checkWaits.get(run.id) ?? clock.now();
     this.checkWaits.set(run.id, since);
@@ -278,7 +313,7 @@ export class Engine {
     for (const wt of repo.worktreesFor(ticket.key)) if (outcome.setUp.includes(wt.repo)) repo.upsertWorktree({ ...wt, setupDone: true });
     for (const name of outcome.passed) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.pass', reason: name });
     const { failure } = outcome;
-    if (!failure) return this.passRun(ticket, run, stage, 'verified', run.summary ?? '', `persona:${run.persona}`);
+    if (!failure) return this.passOrGate(ticket, run, stage, 'verified', run.summary ?? '', `persona:${run.persona}`);
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.fail', reason: failure.repo });
     const output = `${failure.repo}\n${normalise(failure.output)}`;
     repo.updateRun(run.id, { lastOutput: output });
@@ -293,16 +328,15 @@ export class Engine {
     }
   }
 
-  /** The run stays `working` with its pane open; the human chooses what follows (Task 7). */
+  /** The run stays `working` with its pane open; the human chooses what follows (see asks.ts). */
   private stopStage(ticket: Ticket, run: StageRun, stage: Stage, cause: string, body: string): void {
     const { repo } = this.deps;
     this.timers.drop(run.id);
     repo.updateRun(run.id, { state: 'working' });
     repo.updateTicket(ticket.key, { state: 'waiting_human' });
-    repo.insertAsk({
-      ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body,
-      options: ['more rounds', 'take over', 'cancel'],
-    });
+    insertAsk(this.core, {
+      ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body, options: STOP_OPTIONS,
+    }, 'daemon');
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
   }
 
@@ -360,6 +394,12 @@ export class Engine {
     repo.updateRun(run.id, { state: 'failed', endedAt: clock.now() });
     repo.updateTicket(ticket.key, { state: 'failed' });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.fail', reason: message(e) });
+  }
+
+  /** The stage's condition holds: a `gate: human` stage waits for the human's approval first. */
+  private async passOrGate(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor): Promise<void> {
+    if (stage.gate === 'human') return holdAtGate(this.core, ticket, run, stage, proof, summary);
+    return this.passRun(ticket, run, stage, proof, summary, actor);
   }
 
   /** Records the pass first; closing the pane and pruning are best-effort and never stop the advance. */

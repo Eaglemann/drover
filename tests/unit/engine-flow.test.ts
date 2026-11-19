@@ -5,7 +5,7 @@ import { loadProject } from '../../src/config/project';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
-import { atStage, liveRun, runDirOf, setup, started, teardown } from './helpers';
+import { answer, atStage, liveRun, runDirOf, setup, started, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -201,10 +201,11 @@ test('a flow with owners is refused at start', async () => {
 test('last stage passing ends the ticket', async () => {
   const { engine, repo } = await atStage('SHOP-1', 'pr');
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' });
+  await answer(engine, repo, 'SHOP-1', 'approve');
   expect(repo.getTicket('SHOP-1')!.state).toBe('done');
   expect(repo.liveRuns()).toEqual([]);
   expect(repo.runsFor('SHOP-1').map(r => r.stageId)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr']);
-  expect(repo.runsFor('SHOP-1').find(r => r.stageId === 'test')).toMatchObject({ state: 'passed', proof: 'reported', paneId: null, persona: null });
+  expect(repo.runsFor('SHOP-1').find(r => r.stageId === 'test')).toMatchObject({ state: 'passed', proof: 'verified', paneId: null, persona: null });
 });
 
 test('every transition is in the decision log', async () => {
@@ -226,6 +227,7 @@ test('every transition is in the decision log', async () => {
 test('the done ticket is logged', async () => {
   const { engine, repo } = await atStage('SHOP-1', 'pr');
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' });
+  await answer(engine, repo, 'SHOP-1', 'approve');
   expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'ticket.done', actor: 'daemon' });
 });
 

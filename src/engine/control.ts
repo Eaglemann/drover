@@ -1,0 +1,132 @@
+import type { AgentStatus } from '../herdr/driver';
+import type { Repo } from '../store/repo';
+import type { Actor, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
+import type { EngineDeps } from './engine';
+import { EngineError, message } from './errors';
+import { createWorktrees, removeWorktree } from './worktrees';
+
+/** What the ask and ticket-command operations use of the engine; all of it runs inside the engine's queue. */
+export interface Core {
+  deps: EngineDeps;
+  ticket(key: string): Ticket;
+  stage(ticket: Ticket, id: string): Stage;
+  panes(ticketKey: string | null): Promise<Map<string, AgentStatus> | null>;
+  startTimer(runId: number, feedback?: string | null): void; // the round timer, from now
+  dropTimers(runId: number): void; // round, quiet and pre-check timers
+  startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void>;
+  passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor): Promise<void>;
+  rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor): Promise<void>;
+  failRun(ticket: Ticket, run: StageRun, e: unknown): void;
+}
+
+const OPEN_RUN: RunState[] = ['starting', 'working', 'checking', 'waiting_gate'];
+
+export function findRun(repo: Repo, ref: { runId?: number; paneId?: string }): StageRun | null {
+  return ref.runId !== undefined ? repo.getRun(ref.runId) : ref.paneId !== undefined ? repo.runByPane(ref.paneId) : null;
+}
+
+/** The ticket's run that has not ended, waiting at a gate included; a ticket has at most one. */
+export const openRun = (repo: Repo, key: string): StageRun | undefined =>
+  repo.runsFor(key).filter(r => OPEN_RUN.includes(r.state)).at(-1);
+
+function requireState(ticket: Ticket, allowed: TicketState[], what: string): void {
+  if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `cannot ${what} ticket ${ticket.key}: it is ${ticket.state}`);
+}
+
+export async function closePane(core: Core, ticketKey: string, paneId: string): Promise<void> {
+  try {
+    await core.deps.herdr.closePane(paneId);
+  } catch (e) {
+    core.deps.repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `close pane ${paneId}: ${message(e)}` });
+  }
+}
+
+/** Ends a run that will not finish as `interrupted`; its open asks are superseded, since nobody can act on them. */
+function endRun(core: Core, run: StageRun, why: string): void {
+  const { repo, clock } = core.deps;
+  core.dropTimers(run.id);
+  repo.updateRun(run.id, { state: 'interrupted', endedAt: clock.now() });
+  for (const ask of repo.openAsks()) {
+    if (ask.runId !== run.id) continue;
+    repo.answerAsk(ask.id, 'superseded', why);
+    repo.log({ ticket: run.ticket, actor: 'daemon', action: 'ask.supersede', reason: `ask ${ask.id}: ${why}` });
+  }
+}
+
+/** The run's pane is gone: the run ends and its stage starts again on a fresh run. */
+export async function restartStage(core: Core, ticket: Ticket, run: StageRun, why: string, feedback?: string): Promise<void> {
+  const { repo } = core.deps;
+  endRun(core, run, why);
+  repo.updateTicket(ticket.key, { state: 'active' });
+  repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.restart', reason: why });
+  await core.startStage(ticket, core.stage(ticket, run.stageId), feedback);
+}
+
+/** Stops the ticket's timers; panes and open asks stay as they are. */
+export function pause(core: Core, ticket: Ticket): void {
+  const { repo } = core.deps;
+  requireState(ticket, ['active', 'waiting_human'], 'pause');
+  const run = openRun(repo, ticket.key);
+  if (run) core.dropTimers(run.id);
+  repo.updateTicket(ticket.key, { state: 'paused' });
+  repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.pause' });
+}
+
+/**
+ * Back to the open run. A run with an open ask, or waiting at a gate, waits on the human again; the
+ * answer copes with a pane that is gone. Otherwise the agent works on in its pane with a fresh round
+ * count, or, when the pane is gone, the stage starts again.
+ */
+export async function resume(core: Core, ticket: Ticket): Promise<void> {
+  const { repo } = core.deps;
+  requireState(ticket, ['paused'], 'resume');
+  const run = openRun(repo, ticket.key)!;
+  repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.resume' });
+  if (run.state === 'waiting_gate' || repo.openAsks().some(a => a.runId === run.id)) {
+    repo.updateTicket(ticket.key, { state: 'waiting_human' });
+    return;
+  }
+  const panes = await core.panes(ticket.key);
+  if (panes && !panes.has(run.paneId!)) return restartStage(core, ticket, run, 'pane gone at resume');
+  repo.updateRun(run.id, { round: 1, lastOutput: null });
+  repo.updateTicket(ticket.key, { state: 'active' });
+  core.startTimer(run.id);
+}
+
+/** Ends the open run, closes its pane, then removes the worktrees herdr reports clean. */
+export async function cancel(core: Core, ticket: Ticket): Promise<void> {
+  const { repo } = core.deps;
+  requireState(ticket, ['new', 'queued', 'active', 'waiting_human', 'paused', 'failed'], 'cancel');
+  const run = openRun(repo, ticket.key);
+  if (run?.paneId) await closePane(core, ticket.key, run.paneId);
+  if (run) endRun(core, run, 'ticket cancelled');
+  repo.updateTicket(ticket.key, { state: 'cancelled' });
+  repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
+  for (const wt of repo.worktreesFor(ticket.key)) await removeWorktree(core.deps, wt, 'ticket cancelled');
+}
+
+/**
+ * Ends the open run, closes its pane and starts `stageId`; also the way out of `failed`. A ticket
+ * that never got a run first gets the worktrees its failed activation did not create.
+ */
+export async function move(core: Core, ticket: Ticket, stageId: string): Promise<void> {
+  const { repo } = core.deps;
+  requireState(ticket, ['active', 'waiting_human', 'paused', 'failed'], 'move');
+  const stage = core.stage(ticket, stageId);
+  // A ticket without runs failed while its worktrees were being created; one with runs may have been pruned at intake.
+  if (!repo.runsFor(ticket.key).length) {
+    try {
+      await createWorktrees(core.deps, ticket);
+    } catch (e) {
+      repo.updateTicket(ticket.key, { state: 'failed' });
+      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
+      throw new EngineError('herdr_failed', `cannot create the worktrees of ticket ${ticket.key}: ${message(e)}`);
+    }
+  }
+  const run = openRun(repo, ticket.key);
+  if (run?.paneId) await closePane(core, ticket.key, run.paneId);
+  if (run) endRun(core, run, `ticket moved to ${stageId}`);
+  repo.updateTicket(ticket.key, { state: 'active' });
+  repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });
+  await core.startStage(ticket, stage);
+}

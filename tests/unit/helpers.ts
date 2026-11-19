@@ -7,7 +7,7 @@ import { runDir } from '../../src/engine/folder';
 import { MockHerdr } from '../../src/herdr/mock';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
-import type { StageRun } from '../../src/types';
+import type { Ask, StageRun } from '../../src/types';
 import { writeTempProject } from './helpers-config';
 
 const dirs: string[] = [];
@@ -54,18 +54,34 @@ export async function started(key: string, overrides: Record<string, unknown> = 
 }
 
 /**
- * Start a ticket and pass each earlier stage's run until the ticket is at `stageId`. Fake agents'
- * panes never show `working`, so a stage with a check is checked at once by `runCheck`; `idle()`
- * waits for that check to be applied.
+ * Start a ticket and pass each earlier stage's run until the ticket is at `stageId`, answering gates
+ * and human-owned stages as a human would. Fake agents' panes never show `working`, so a stage with a
+ * check is checked at once by `runCheck`; `idle()` waits for that check to be applied.
  */
 export async function atStage(key: string, stageId: string, runCheck?: CheckRunner, overrides: Record<string, unknown> = {}) {
   const env = await started(key, overrides, runCheck);
   for (let ticket = env.repo.getTicket(key)!; ticket.stageId !== stageId; ticket = env.repo.getTicket(key)!) {
+    if (ticket.state === 'waiting_human') {
+      await answer(env.engine, env.repo, key, openAsk(env.repo, key).type === 'task' ? 'pass' : 'approve');
+      continue;
+    }
     if (ticket.state !== 'active') throw new Error(`ticket ${key} is ${ticket.state} before reaching ${stageId}`);
     await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'ok' });
     await env.engine.idle();
   }
   return env;
+}
+
+export function openAsk(repo: Repo, ticket: string): Ask {
+  const ask = repo.openAsks().find(a => a.ticket === ticket);
+  if (!ask) throw new Error(`no open ask for ${ticket}`);
+  return ask;
+}
+
+/** Answers the ticket's open ask as a human and waits for what follows. */
+export async function answer(engine: Engine, repo: Repo, ticket: string, text: string, note?: string): Promise<void> {
+  await engine.answerAsk(openAsk(repo, ticket).id, { answer: text, note });
+  await engine.idle();
 }
 
 export const runDirOf = (run: StageRun): string => runDir(run.ticket, run.n, run.stageId);
