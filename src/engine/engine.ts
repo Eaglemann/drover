@@ -6,7 +6,7 @@ import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import {
-  answer, FAILED_OPTIONS, holdAtGate, insertAsk, logApplied, raise, rejectsInARow, STOP_OPTIONS, startHumanStage, stopRejects,
+  answer, FAILED_OPTIONS, holdAtGate, insertAsk, logApplied, raise, rejectsSinceLastStop, STOP_OPTIONS, startHumanStage, stopRejects,
 } from './asks';
 import { CHECK_PGID, type CheckRunner, normalise } from './check';
 import {
@@ -19,7 +19,7 @@ import type { GitReader } from './git';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
 import { buildPrompt } from './prompt';
 import { ours, panesOf, present } from './ownership';
-import { interrupt, notReconciled, reconcile, reconcileDue } from './recovery';
+import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
@@ -69,7 +69,8 @@ const CHECK_WAIT_MS = 60_000;
  * An engine whose `reconcile` could not read herdr has not finished starting (`notReconciled`): until
  * a reconcile succeeds, which every tick tries first, no agent is started. Starting, resuming and
  * moving a ticket are refused, the scheduler waits, and a stage that would start an agent parks its
- * ticket instead (`startStage`).
+ * ticket instead (`startStage`). A reconcile after a herdr reconnect that could not read herdr holds
+ * agents and the scheduler the same way until it succeeds (`reconcilePending`); commands are taken.
  */
 export class Engine {
   private queue: Promise<unknown> = Promise.resolve();
@@ -263,8 +264,8 @@ export class Engine {
       try {
         return await op();
       } finally {
-        // Nothing is continued before the engine has reconciled: that would start agents.
-        if (!notReconciled(this.core)) await schedule(this.core).catch(e => console.error('drover: scheduling failed:', e));
+        // Nothing is continued while a reconcile is still due: that would start agents.
+        if (!reconcilePending(this.core)) await schedule(this.core).catch(e => console.error('drover: scheduling failed:', e));
       }
     });
     this.queue = result.catch(() => {});
@@ -279,43 +280,48 @@ export class Engine {
 
   /**
    * Opens run n of the ticket for `stage`; `feedback` is the rejecter's summary when sent back. A stage
-   * that needs an agent while the project has no slot, or before the engine has reconciled, parks the
+   * that needs an agent while the project has no slot, or while a reconcile is still due, parks the
    * ticket at it instead, its feedback kept: the scheduler starts it once there is a slot and herdr
    * was read. While a worktree of the ticket is missing it starts nothing and the ticket waits on the
    * human (worktree-recovery.ts), who goes on from the store once it is recreated. Any pending feedback
    * was either passed in or is stale: it is dropped with the run recorded, before the launch is awaited.
+   *
+   * Never throws, and never leaves the ticket active without a live run: whatever fails (the run
+   * directory, the feedback file, the store, the launch) fails the ticket with its own reason
+   * (`failTicket`), the run too once it is recorded; the operation that led here goes on as done.
    */
   private async startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void> {
     const { repo, clock } = this.deps;
-    if (stage.owner !== 'human' && missingWorktreeOpen(repo, ticket.key)) return holdForWorktree(repo, ticket.key);
-    if (stage.owner !== 'human' && (notReconciled(this.core) || !slotFree(repo, ticket))) return parkAtStage(repo, ticket, stage.id, feedback);
-    const n = repo.runsFor(ticket.key).length + 1;
-    const dir = runDir(ticket.key, n, stage.id);
-    if (feedback !== undefined) writeFileSync(join(dir, 'feedback.md'), `${feedback}\n`);
-    const human = stage.owner === 'human';
-    const run = repo.insertRun({
-      ticket: ticket.key, stageId: stage.id, n, round: 1, persona: human ? null : stage.owner!, paneId: null,
-      state: 'starting', proof: null, summary: null, lastOutput: null, startedAt: clock.now(), endedAt: null,
-      terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null,
-    });
-    discardPendingFeedback(ticket.key);
-    repo.updateTicket(ticket.key, { stageId: stage.id });
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.start', reason: `${stage.id} run ${n}` });
-    if (human) return startHumanStage(this.core, ticket, run, stage);
+    let run: StageRun | undefined;
     try {
+      if (stage.owner !== 'human' && missingWorktreeOpen(repo, ticket.key)) return holdForWorktree(repo, ticket.key);
+      if (stage.owner !== 'human' && (reconcilePending(this.core) || !slotFree(repo, ticket))) return parkAtStage(repo, ticket, stage.id, feedback);
+      const n = repo.runsFor(ticket.key).length + 1;
+      const dir = runDir(ticket.key, n, stage.id);
+      if (feedback !== undefined) writeFileSync(join(dir, 'feedback.md'), `${feedback}\n`);
+      const human = stage.owner === 'human';
+      run = repo.insertRun({
+        ticket: ticket.key, stageId: stage.id, n, round: 1, persona: human ? null : stage.owner!, paneId: null,
+        state: 'starting', proof: null, summary: null, lastOutput: null, startedAt: clock.now(), endedAt: null,
+        terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null,
+      });
+      discardPendingFeedback(ticket.key);
+      repo.updateTicket(ticket.key, { stageId: stage.id });
+      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.start', reason: `${stage.id} run ${n}` });
+      if (human) return startHumanStage(this.core, ticket, run, stage);
       await this.launchAgent(ticket, run, stage, dir, feedback);
     } catch (e) {
-      // Not rethrown: the operation that led here (a done, or activation) has already succeeded.
       // A missing worktree ends this run as recovery would, and the ticket waits on the human, in one
       // step; then the human is asked. The stage starts again, with this run's feedback, once the
       // worktree is back.
-      if (e instanceof WorktreesMissing) {
+      if (run && e instanceof WorktreesMissing) {
         endRun(this.core, run, 'a worktree is missing');
         ticketTo(repo, ticket.key, 'waiting_human');
         repo.log({ ticket: ticket.key, actor: 'daemon', action: 'recover.interrupt', reason: `run ${run.id}: a worktree is missing` });
         return handleMissing(this.core, this.ticket(ticket.key), e.missing);
       }
-      this.failRun(ticket, run, e);
+      if (run) this.failRun(ticket, run, e);
+      else this.failTicket(ticket, message(e), undefined, 'stage.fail');
     }
   }
 
@@ -579,15 +585,16 @@ export class Engine {
    * Every move to `failed` comes here. The run, when given, fails while it is still open: one that
    * already ended (its pass or reject was recorded, or `interrupt` ended it, before what followed
    * threw) is kept as recorded. The ticket fails unless it has ended, and the human is asked what to
-   * do with it (`FAILED_OPTIONS`, see asks.ts), once while that ask is open.
+   * do with it (`FAILED_OPTIONS`, see asks.ts), once while that ask is open. Logged as `action`:
+   * `stage.fail` with a run or for a stage that could not start, else `ticket.fail`.
    */
-  private failTicket(ticket: Ticket, reason: string, run?: StageRun): void {
+  private failTicket(ticket: Ticket, reason: string, run?: StageRun, action: 'stage.fail' | 'ticket.fail' = run ? 'stage.fail' : 'ticket.fail'): void {
     const { repo, clock } = this.deps;
     if (run && RUN_TRANSITIONS[repo.getRun(run.id)!.state].includes('failed')) runTo(repo, run.id, 'failed', { endedAt: clock.now() });
     const now = repo.getTicket(ticket.key)!.state;
     const ended = now === 'done' || now === 'cancelled';
     if (!ended) ticketTo(repo, ticket.key, 'failed');
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: run ? 'stage.fail' : 'ticket.fail', reason });
+    repo.log({ ticket: ticket.key, actor: 'daemon', action, reason });
     if (ended || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'failed')) return;
     insertAsk(this.core, {
       ticket: ticket.key, runId: null, type: 'choice', title: `${ticket.key} failed`, body: reason, options: [...FAILED_OPTIONS],
@@ -619,8 +626,8 @@ export class Engine {
   /**
    * The pane stays open for inspection; the ticket goes to `onReject` (default: this stage). An agent's
    * reject that reaches the stage's bound stops there instead, the human choosing (`stopRejects`); a
-   * human's (`answered`) is never bounded. A stage that cannot start fails the ticket, the reject
-   * kept as recorded, as a pass would (`passByHuman`).
+   * human's (`answered`) is never bounded. A stop that cannot be written fails the ticket, the reject
+   * kept as recorded (`startStage` does the same for a stage that cannot start).
    */
   private async rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void> {
     const { repo, clock } = this.deps;
@@ -630,10 +637,10 @@ export class Engine {
     repo.log({ ticket: ticket.key, actor, action: 'stage.reject', reason: summary });
     if (answered) logApplied(repo, answered);
     const target = this.stage(ticket, stage.onReject ?? stage.id);
-    const n = answered ? 0 : rejectsInARow(repo, ticket.key, stage.id);
-    if (n >= stage.maxAttempts) return stopRejects(this.core, ticket, run, stage, target, summary, n);
+    const n = answered ? 0 : rejectsSinceLastStop(repo, ticket.key, stage.id);
+    if (n < stage.maxAttempts) return this.startStage(ticket, target, summary);
     try {
-      await this.startStage(ticket, target, summary);
+      stopRejects(this.core, ticket, run, stage, target, summary, n);
     } catch (e) {
       this.failRun(ticket, run, e);
     }

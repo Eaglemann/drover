@@ -1,22 +1,16 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CHECK_PGID, type CheckResult, type CheckRunner, runCheck } from '../../src/engine/check';
 import { HerdrError } from '../../src/herdr/driver';
-import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, checks, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, blockRunDir, checks, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 
 afterEach(teardown);
 
 const pass = { status: 'pass', summary: 'ok' } as const;
 const entries = (repo: Repo, action: string, key = 'S-1') => repo.logFor(key).filter(e => e.action === action);
 
-/** Makes the run directory `<n>-<stageId>` of the ticket impossible to create: a file is in its place. */
-function blockRunDir(key: string, n: number, stageId: string): void {
-  mkdirSync(ticketDir(key), { recursive: true });
-  writeFileSync(join(ticketDir(key), `${String(n).padStart(2, '0')}-${stageId}`), 'not a directory');
-}
 
 // ---- checks ----
 

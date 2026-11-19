@@ -58,6 +58,9 @@ const reconnects = new WeakSet<Core>();
 export const reconcileDue = (core: Core): 'start' | 'reconnect' | null =>
   notReconciled(core) ? 'start' : reconnects.has(core) ? 'reconnect' : null;
 
+/** Whether a reconcile is still due: until it succeeds no agent starts and the scheduler waits (engine.ts). */
+export const reconcilePending = (core: Core): boolean => reconcileDue(core) !== null;
+
 /**
  * What reconciliation knows: the snapshot's panes, whether this is the engine's first reconcile, and
  * whether the daemon started (`start`) or herdr's event connection came back (`reconnect`).

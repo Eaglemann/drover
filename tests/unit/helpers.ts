@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CheckRunner } from '../../src/engine/check';
@@ -6,6 +6,7 @@ import { Engine } from '../../src/engine/engine';
 import { runDir } from '../../src/engine/folder';
 import type { GitReader } from '../../src/engine/git';
 import { MockHerdr } from '../../src/herdr/mock';
+import { ticketDir } from '../../src/paths';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
 import type { Ask, StageRun } from '../../src/types';
@@ -103,6 +104,12 @@ export async function answer(engine: Engine, repo: Repo, ticket: string, text: s
 }
 
 export const runDirOf = (run: StageRun): string => runDir(run.ticket, run.n, run.stageId);
+
+/** Makes the run directory `<n>-<stageId>` of the ticket impossible to create: a file is in its place. */
+export function blockRunDir(key: string, n: number, stageId: string): void {
+  mkdirSync(ticketDir(key), { recursive: true });
+  writeFileSync(join(ticketDir(key), `${String(n).padStart(2, '0')}-${stageId}`), 'not a directory');
+}
 
 export function liveRun(repo: Repo): StageRun {
   const run = repo.liveRuns()[0];

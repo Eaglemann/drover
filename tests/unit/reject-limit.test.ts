@@ -1,10 +1,12 @@
 import { afterEach, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Engine } from '../../src/engine/engine';
+import { HerdrError } from '../../src/herdr/driver';
 import type { MockHerdr } from '../../src/herdr/mock';
+import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, checks, clockAt, fakeGit, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, blockRunDir, checks, clockAt, fakeGit, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -226,4 +228,124 @@ test.each(['reject_limit', 'failed'])('a %s answer stored but not applied before
   expect(applies(repo, ask.id)).toBe(1);
   expect(repo.logFor('S-1').filter(e => e.action === 'recover.apply')).toHaveLength(1);
   expect(repo.logFor('S-1').some(e => e.action === 'recover.nudge')).toBe(false);
+});
+
+// ---- fix round 1: a stage that cannot start fails the ticket, never leaves it active without a run ----
+
+const failEntries = (repo: Repo) => repo.logFor('S-1').filter(e => e.action === 'stage.fail' || e.action === 'ticket.fail');
+const illegal = (repo: Repo) => repo.logFor('S-1').filter(e => (e.reason ?? '').includes('illegal_transition'));
+const nn = (n: number, stageId: string) => `${String(n).padStart(2, '0')}-${stageId}`;
+
+test('more rounds whose stage cannot start fails the ticket with the cause; the answer is applied once', async () => {
+  const env = await stoppedReview();
+  const { repo, engine } = env;
+  const ask = openAsk(repo, 'S-1');
+  const n = repo.runsFor('S-1').length + 1;
+  blockRunDir('S-1', n, 'build');
+  await engine.answerAsk(ask.id, { answer: 'more rounds' }); // resolves
+  await engine.idle();
+  expect(repo.getTicket('S-1')!.state).toBe('failed');
+  expect(repo.runsFor('S-1')).toHaveLength(n - 1);
+  expect(failEntries(repo).map(e => e.action)).toEqual(['stage.fail']);
+  expect(failEntries(repo)[0]!.reason).toContain(nn(n, 'build'));
+  expect(openAsk(repo, 'S-1')).toMatchObject({ kind: 'failed', body: expect.stringContaining(nn(n, 'build')) });
+  expect(applies(repo, ask.id)).toBe(1);
+  expect(illegal(repo)).toEqual([]);
+});
+
+test('retry whose stage cannot start fails the ticket again with the cause and a new ask; the answer is applied once', async () => {
+  const env = await failedAtLaunch();
+  const { repo, engine } = env;
+  const first = openAsk(repo, 'S-1');
+  blockRunDir('S-1', 2, 'intake');
+  await engine.answerAsk(first.id, { answer: 'retry' }); // resolves
+  await engine.idle();
+  expect(repo.getTicket('S-1')!.state).toBe('failed');
+  expect(repo.runsFor('S-1')).toHaveLength(1);
+  expect(failEntries(repo).at(-1)).toMatchObject({ action: 'stage.fail', reason: expect.stringContaining(nn(2, 'intake')) });
+  const again = openAsk(repo, 'S-1');
+  expect(again).toMatchObject({ kind: 'failed', body: expect.stringContaining(nn(2, 'intake')) });
+  expect(again.id).not.toBe(first.id);
+  expect(applies(repo, first.id)).toBe(1);
+  expect(illegal(repo)).toEqual([]);
+});
+
+test('a reject-limit stop whose feedback cannot be kept fails the ticket, the reject kept as recorded', async () => {
+  const env = await atStage('S-1', 'review');
+  const { repo } = env;
+  await rejects(env, 2);
+  await done(env, 'pass'); // build, back to review
+  mkdirSync(join(ticketDir('S-1'), 'pending-feedback.md')); // the pending feedback file cannot be written
+  const run = liveRun(repo);
+  await env.engine.agentDone({ runId: run.id }, { status: 'reject', summary: 'reject 3' }); // resolves
+  await env.engine.idle();
+  expect(repo.getRun(run.id)!.state).toBe('rejected');
+  expect(repo.getTicket('S-1')!.state).toBe('failed');
+  expect(repo.liveRuns()).toEqual([]);
+  expect(failEntries(repo).map(e => e.action)).toEqual(['stage.fail']);
+  expect(failEntries(repo)[0]!.reason).toContain('pending-feedback.md');
+  expect(openAsk(repo, 'S-1').kind).toBe('failed');
+  expect(repo.asksForTicket('S-1').some(a => a.kind === 'reject_limit')).toBe(false);
+  expect(illegal(repo)).toEqual([]);
+});
+
+test('while a reconcile after a herdr reconnect is still due, a stage that needs an agent parks instead of starting', async () => {
+  const env = await atStage('S-1', 'review');
+  const { repo, engine, herdr } = env;
+  await engine.reconcile(); // the daemon's start
+  const snapshot = herdr.snapshot.bind(herdr);
+  let down = true;
+  herdr.snapshot = async () => {
+    if (down) throw new HerdrError('failed', 'herdr is down');
+    return snapshot();
+  };
+  await engine.reconcile('reconnect');
+  const splits = herdr.calls.filter(c => c.method === 'splitPane').length;
+  const runs = repo.runsFor('S-1').length;
+  await done(env, 'reject', 'not yet');
+  expect(repo.getTicket('S-1')).toMatchObject({ state: 'queued', stageId: 'build' });
+  expect(repo.runsFor('S-1')).toHaveLength(runs);
+  await engine.tick();
+  await engine.idle();
+  expect(repo.getTicket('S-1')!.state).toBe('queued'); // still due: the scheduler waits
+  expect(herdr.calls.filter(c => c.method === 'splitPane').length).toBe(splits);
+  down = false;
+  await engine.tick();
+  await engine.idle();
+  expect(repo.getTicket('S-1')!.state).toBe('active');
+  expect(liveRun(repo)).toMatchObject({ stageId: 'build', state: 'working' });
+  expect(feedbackOf(env)).toBe('not yet\n');
+});
+
+test('a take over stored but not applied before a crash pauses the ticket once at start', async () => {
+  const env = await stoppedReview();
+  const { repo } = env;
+  const ask = openAsk(repo, 'S-1');
+  repo.answerAsk(ask.id, 'take over', null);
+  const engine = restarted(env);
+  await engine.reconcile();
+  await engine.idle();
+  await engine.reconcile();
+  await engine.idle();
+  expect(repo.getTicket('S-1')!.state).toBe('paused');
+  expect(repo.liveRuns()).toEqual([]);
+  expect(applies(repo, ask.id)).toBe(1);
+  expect(repo.logFor('S-1').filter(e => e.action === 'recover.apply')).toHaveLength(1);
+});
+
+test('an answer stored for a ticket that ended before the restart is only marked applied', async () => {
+  const env = await failedAtLaunch();
+  const { repo } = env;
+  const ask = openAsk(repo, 'S-1');
+  repo.answerAsk(ask.id, 'retry', null);
+  repo.setTicketState('S-1', 'cancelled'); // ended by other means before the answer was carried out
+  const runs = repo.runsFor('S-1').length;
+  const engine = restarted(env);
+  await engine.reconcile();
+  await engine.idle();
+  expect(repo.getTicket('S-1')!.state).toBe('cancelled');
+  expect(repo.runsFor('S-1')).toHaveLength(runs);
+  expect(repo.getAsk(ask.id)!.appliedAt).not.toBeNull();
+  expect(applies(repo, ask.id)).toBe(1);
+  expect(repo.logFor('S-1').filter(e => e.action === 'recover.apply')).toEqual([]);
 });

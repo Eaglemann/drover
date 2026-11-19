@@ -89,11 +89,12 @@ export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage
 }
 
 /**
- * How many times in a row agents rejected `stageId` on the ticket: its runs an agent rejected (a
- * persona's run with no gate ask: a human's reject at the gate is not counted) since the latest of
- * its runs whose reject-limit ask was answered.
+ * How many times agents rejected `stageId` on the ticket since the last reject-limit stop was
+ * answered: its runs an agent rejected (a persona's run with no gate ask: a human's reject at the
+ * gate is not counted) newer than the latest of its runs whose reject-limit ask was answered. A pass
+ * of the stage in between does not reset the count.
  */
-export function rejectsInARow(repo: Repo, key: string, stageId: string): number {
+export function rejectsSinceLastStop(repo: Repo, key: string, stageId: string): number {
   const runs = repo.runsFor(key).filter(r => r.stageId === stageId);
   const has = (r: StageRun, which: (a: Ask) => boolean) => repo.asksFor(r.id).some(which);
   const since = runs.filter(r => has(r, a => a.kind === 'reject_limit' && a.state === 'answered')).at(-1)?.id ?? 0;
@@ -108,12 +109,14 @@ export function rejectsInARow(repo: Repo, key: string, stageId: string): number 
 export function stopRejects(core: Core, ticket: Ticket, run: StageRun, stage: Stage, target: Stage, summary: string, n: number): void {
   const { repo } = core.deps;
   keepFeedback(ticket.key, target.id, summary);
-  ticketTo(repo, ticket.key, 'waiting_human', { stageId: target.id });
-  repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: `${stage.id} rejected ${n} times` });
-  insertAsk(core, {
-    ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: rejected ${n} times`, body: summary,
-    options: [...STOP_OPTIONS], kind: 'reject_limit', subject: null,
-  }, 'daemon');
+  repo.atomically(() => {
+    ticketTo(repo, ticket.key, 'waiting_human', { stageId: target.id });
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: `${stage.id} rejected ${n} times` });
+    insertAsk(core, {
+      ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: rejected ${n} times`, body: summary,
+      options: [...STOP_OPTIONS], kind: 'reject_limit', subject: null,
+    }, 'daemon');
+  });
 }
 
 /**
@@ -208,8 +211,8 @@ export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun,
 
 /**
  * passRun can refuse before it changes anything (a bad intake repos.json), or throw after the pass is
- * recorded (the next stage could not start); the ticket then fails rather than stay active without a
- * run, and the answer is over all the same, recorded once.
+ * recorded; the ticket then fails rather than stay active without a run, and the answer is over all
+ * the same, recorded once. (A next stage that cannot start fails the ticket itself: `startStage`.)
  */
 async function passByHuman(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, ask: Ask): Promise<void> {
   const { repo } = core.deps;
