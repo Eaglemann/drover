@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { ticketDir } from '../paths';
 import { EngineError } from './errors';
 import type { Proof } from '../types';
@@ -27,11 +27,22 @@ export function runDir(key: string, n: number, stageId: string): string {
   return dir;
 }
 
+/** Whether `dir` is a directory itself, not a link to one, lying in its parent folder under its own name by real paths. */
+export function ownDir(dir: string): boolean {
+  try {
+    return lstatSync(dir).isDirectory() && realpathSync(dir) === join(realpathSync(dirname(dir)), basename(dir));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Writes `file` in a run directory, which its agent can write too: into a new file under a name
- * nobody can guess, then renamed over `file`. A link planted at `file` is replaced, never written through.
+ * nobody can guess, then renamed over `file`. A link planted at `file` is replaced, never written
+ * through, and nothing is written when the directory itself is a link to another (`ownDir`).
  */
 export function writeAtomic(file: string, text: string): void {
+  if (!ownDir(dirname(file))) throw new Error(`${dirname(file)} is not a directory of its own`);
   const tmp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
   try {
     writeFileSync(tmp, text, { flag: 'wx' });

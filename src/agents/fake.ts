@@ -100,7 +100,13 @@ function target(ctx: FakeContext, file: string): string {
 export async function runFake({ call, lines, print }: FakeDeps): Promise<void> {
   let ctx: FakeContext | undefined;
   const done = async (status: 'pass' | 'reject', summary: string) => {
-    await call('done', { status, summary });
+    try {
+      await call('done', { status, summary });
+    } catch (e) {
+      // Refused for good (a reject from a persona without `reject_stage`): trying again would never end.
+      if ((e as { code?: string }).code !== 'not_permitted') throw e;
+      return print(`error: ${message(e)}`);
+    }
     print(`done: ${status}`);
   };
   const turn = async () => {

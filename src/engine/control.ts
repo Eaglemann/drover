@@ -3,11 +3,11 @@ import { join } from 'node:path';
 import { ctlDir } from '../agents/channel';
 import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
-import type { Ask, ProjectConfig, RunState, StageRun, Ticket, TicketState } from '../types';
+import type { Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, TicketState } from '../types';
 import { logApplied } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
-import { realInside, runDir } from './folder';
+import { realInside, runDir, writeResult } from './folder';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
@@ -35,6 +35,19 @@ export function artifactOf(runId: number): string | undefined {
     return readFileSync(artifactFile(runId), 'utf8');
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Writes the run's `result.json`, with the artifact its last `done` named. The run directory is its
+ * agent's to write: a result that cannot be written there (something planted in its place, the
+ * directory itself replaced) is logged (`result.error`) and stops neither a pass nor a human's answer.
+ */
+export function recordResult(core: Core, ticket: Ticket, run: StageRun, r: { status: 'pass' | 'reject'; summary: string; proof: Proof | null }): void {
+  try {
+    writeResult(runDir(ticket.key, run.n, run.stageId), { ...r, rounds: run.round, artifact: artifactOf(run.id) });
+  } catch (e) {
+    core.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'result.error', reason: message(e) });
   }
 }
 

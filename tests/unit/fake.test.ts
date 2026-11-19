@@ -147,6 +147,26 @@ test('an RPC error is printed, the step stays, and the next line performs it aga
   expect(printed).toContain('error: done refused');
 });
 
+test('a reject the daemon refuses for good is not tried again: the step is taken', async () => {
+  const ctx = context({ build: ['reject', { write: { file: '/tmp/escape.txt', text: 'x' } }, 'pass'] });
+  const calls: Record<string, unknown>[] = [];
+  const printed: string[] = [];
+  await runFake({
+    lines: ['drover-continue', 'drover-continue', 'drover-continue'],
+    print: s => printed.push(s),
+    call: async (method, params) => {
+      if (method === 'context') return ctx;
+      calls.push(params as Record<string, unknown>);
+      if ((params as { status?: string }).status === 'reject') throw new RpcError('not_permitted', 'persona minimalist may not reject a stage; pass, or ask a human');
+      return { ok: true };
+    },
+  });
+  // The scripted reject, the refused write's reject, then the pass, then passes: no step repeated.
+  expect(calls.map(c => c.status)).toEqual(['reject', 'reject', 'pass', 'pass']);
+  expect(printed.filter(l => l.includes('may not reject'))).toHaveLength(2);
+  expect(peekStep(ctx.ticketDir, 'build')).toBe('pass');
+});
+
 test('a failed ask is asked again on the next line', async () => {
   const ctx = context({ build: [{ ask: { type: 'question', title: 'Q?' } }, 'reject'] });
   const { calls } = await drive(ctx, ['drover-continue'], ['ask']);

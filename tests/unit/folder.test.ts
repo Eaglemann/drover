@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import {
-  branchName, createTicketFolder, note, readRegular, readRepos, readTicketRepos, realInside, runDir, validKey, writeAtomic, writeRepos, writeResult,
+  branchName, createTicketFolder, note, ownDir, readRegular, readRepos, readTicketRepos, realInside, runDir, validKey, writeAtomic, writeRepos, writeResult,
 } from '../../src/engine/folder';
 import { buildPrompt } from '../../src/engine/prompt';
 import { ticketDir } from '../../src/paths';
@@ -74,6 +74,25 @@ test('writeAtomic replaces what is there, a link or a file, and leaves no tempor
   expect(lstatSync(join(dir, 'feedback.md')).isFile()).toBe(true);
   expect(readFileSync(join(dir, 'feedback.md'), 'utf8')).toBe('two\n');
   expect(readdirSync(dir)).toEqual(['feedback.md']);
+});
+
+test('ownDir: a directory itself, never a link to one', () => {
+  const dir = runDir('SHOP-1', 1, 'intake');
+  const other = runDir('SHOP-1', 2, 'spec');
+  expect(ownDir(dir)).toBe(true);
+  symlinkSync(other, join(state, 'tickets', 'SHOP-1', '03-link'));
+  symlinkSync(join(state, 'gone'), join(state, 'tickets', 'SHOP-1', '04-dangling'));
+  writeFileSync(join(dir, 'file'), 'x');
+  for (const p of ['03-link', '04-dangling', '05-missing', '01-intake/file']) expect(ownDir(join(state, 'tickets', 'SHOP-1', p))).toBe(false);
+});
+
+test('writeAtomic writes nothing into a directory that is a link to another', () => {
+  const other = runDir('SHOP-1', 2, 'spec');
+  const link = join(state, 'tickets', 'SHOP-1', '03-build');
+  symlinkSync(other, link);
+  expect(() => writeAtomic(join(link, 'feedback.md'), 'x')).toThrow(`${link} is not a directory of its own`);
+  expect(() => writeResult(link, { status: 'pass', summary: 'ok', proof: null, rounds: 1 })).toThrow('is not a directory of its own');
+  expect(readdirSync(other)).toEqual([]);
 });
 
 test('writeAtomic that cannot rename throws and leaves no temporary file', () => {

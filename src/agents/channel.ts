@@ -3,19 +3,22 @@
  * its own stage-run directory and reads the answer from the run's control directory, which only the
  * daemon writes. Who is calling is the directory the request lies in, never anything the request says.
  *
- * The run directory is the agent's to write, so the daemon side trusts nothing about its shape:
- * `.rpc` must be a real directory at its real place (`channelOk`), a request is read only from a
- * regular file with a request id for a name, and what is removed is only such a file, after its answer
- * was written. An answer is written once per id: a request seen again is not carried out again.
+ * The run directory is the agent's to write, so the daemon side trusts nothing about its shape and
+ * changes nothing in it: the run directory and `.rpc` must be real directories at their real places
+ * (`channelOk`), a request is read only from a regular file with a request id for a name, and the
+ * daemon never writes, renames or removes anything in `.rpc`. The answer in the control directory is
+ * the record that a request was handled: one that has an answer is not carried out again. The agent's
+ * command removes its own request once it has read the answer.
  */
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, opendirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, opendirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { RpcError } from '../daemon/protocol';
-import { readRegular } from '../engine/folder';
+import { ownDir, readRegular } from '../engine/folder';
 import { stateDir } from '../paths';
 
-export const ctlDir = (runId: number): string => resolve(stateDir(), 'runs', String(runId)); // daemon-only
+export const runsDir = (): string => resolve(stateDir(), 'runs'); // daemon-only: one control directory per run
+export const ctlDir = (runId: number): string => join(runsDir(), String(runId));
 export const requestDir = (runDir: string): string => join(runDir, '.rpc'); // the agent writes here
 export const cliPath = (runId: number): string => join(ctlDir(runId), 'drover');
 export const responseFile = (ctl: string, id: string): string => join(ctl, 'res', `${id}.json`);
@@ -38,8 +41,8 @@ export const quote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 
 /**
  * One request, and its answer. The request is written under a temporary name and renamed, so the
- * daemon never sees half of it; it stays where it is when no answer comes (`timeout`), and a daemon
- * that starts later still carries it out.
+ * daemon never sees half of it, and removed once its answer was read. It stays where it is when no
+ * answer comes (`timeout`), and a daemon that starts later still carries it out.
  */
 export async function agentCall<T>(runDir: string, ctl: string, method: AgentMethod, params: object, timeoutMs: number): Promise<T> {
   const id = randomBytes(8).toString('hex');
@@ -52,6 +55,7 @@ export async function agentCall<T>(runDir: string, ctl: string, method: AgentMet
       text = readFileSync(responseFile(ctl, id), 'utf8');
     } catch { /* not answered yet */ }
     if (text !== undefined) {
+      rmSync(`${request}.json`, { force: true }); // the daemon removes nothing here
       const res = JSON.parse(text) as AgentResponse;
       if ('error' in res) throw new RpcError(res.error.code, res.error.message);
       return res.result as T;
@@ -62,17 +66,13 @@ export async function agentCall<T>(runDir: string, ctl: string, method: AgentMet
 
 // ---- daemon side ----
 
-/** Whether `<runDir>/.rpc` is a directory, not a link, and lies where it should by real paths. */
+/**
+ * Whether the run directory and its `.rpc` are directories themselves, not links, each where it
+ * should be by real paths: the run directory in the ticket folder under its own name, `.rpc` in it.
+ */
 export function channelOk(runDir: string): boolean {
-  try {
-    const rpc = requestDir(runDir);
-    return lstatSync(rpc).isDirectory() && realpathSync(rpc) === join(realpathSync(runDir), '.rpc');
-  } catch {
-    return false;
-  }
+  return ownDir(runDir) && ownDir(requestDir(runDir));
 }
-
-const given = new Map<string, string>(); // request id -> the run directory `pending` gave it from, until `respond` answered it
 
 function parse(text: string | null): AgentRequest | null {
   if (text === null) return null;
@@ -89,9 +89,10 @@ function parse(text: string | null): AgentRequest | null {
  * The requests waiting in the run directory: files named `<16 hex digits>.json`, anything else is
  * left alone. `request` is null for what cannot be read as one (not a regular file, over 4 MiB, not
  * JSON, not `{method: string, params: object}`). Nothing at all unless `channelOk`, before and after.
- * A request is given once: its id is not given again, from any run, until `respond` was called for it.
+ * An id `skip` answers true for is neither read nor given: the caller's requests in flight and those
+ * already answered, which stay in the directory until the agent's command removes them.
  */
-export function pending(runDir: string): { id: string; request: AgentRequest | null }[] {
+export function pending(runDir: string, skip: (id: string) => boolean = () => false): { id: string; request: AgentRequest | null }[] {
   const out: { id: string; request: AgentRequest | null }[] = [];
   if (!channelOk(runDir)) return out;
   try {
@@ -103,7 +104,7 @@ export function pending(runDir: string): { id: string; request: AgentRequest | n
         if (!entry) break;
         const [id, ext, ...more] = entry.name.split('.');
         if (ext !== 'json' || more.length || !ID.test(id!)) continue;
-        if (given.has(id!)) continue; // given and not answered yet (were it by another run: after that one)
+        if (skip(id!)) continue;
         out.push({ id: id!, request: parse(readRegular(join(rpc, entry.name), MAX_REQUEST)) });
       }
     } finally {
@@ -113,30 +114,22 @@ export function pending(runDir: string): { id: string; request: AgentRequest | n
     return [];
   }
   // Read while `.rpc` was being swapped for something else: none of it is taken.
-  if (!channelOk(runDir)) return [];
-  for (const { id } of out) given.set(id, runDir);
-  return out;
+  return channelOk(runDir) ? out : [];
 }
 
+/** Whether request `id` of the run whose control directory is `ctl` has its answer: it was handled. */
+export const answered = (ctl: string, id: string): boolean => ID.test(id) && existsSync(responseFile(ctl, id));
+
 /**
- * Answers request `id` of the run whose control directory is `ctl`, then removes the request file:
- * only `<real runDir>/.rpc/<id>.json`, for an id `pending` gave, while `channelOk`. The first answer
- * to an id stands; a later one only removes the request.
+ * Answers request `id` of the run whose control directory is `ctl`: writes `<ctl>/res/<id>.json`,
+ * through a temporary file. The first answer to an id stands. Nothing in the run directory is touched.
  */
 export function respond(ctl: string, id: string, response: AgentResponse): void {
-  if (!ID.test(id)) return;
-  const file = responseFile(ctl, id);
-  if (!existsSync(file)) {
-    const tmp = join(ctl, 'res', `${id}.tmp`);
-    writeFileSync(tmp, JSON.stringify(response));
-    renameSync(tmp, file);
-  }
-  const runDir = given.get(id);
-  given.delete(id);
-  if (runDir === undefined || !channelOk(runDir)) return;
-  try {
-    unlinkSync(join(realpathSync(runDir), '.rpc', `${id}.json`));
-  } catch { /* gone, or not a file: its answer exists, so it is not carried out again */ }
+  if (!ID.test(id) || answered(ctl, id)) return;
+  const tmp = join(ctl, 'res', `${id}.tmp`);
+  mkdirSync(join(ctl, 'res'), { recursive: true, mode: 0o700 }); // also for a run started before control directories existed
+  writeFileSync(tmp, JSON.stringify(response));
+  renameSync(tmp, responseFile(ctl, id));
 }
 
 const CLI = resolve(import.meta.dir, '../cli/main.ts');

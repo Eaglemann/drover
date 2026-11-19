@@ -86,10 +86,10 @@ async function main(): Promise<void> {
       if (stopping) return;
       stopping = true;
       clearInterval(timer);
-      channel?.stop();
+      const answered = channel?.stop(); // no new request is taken; those in flight answer before the store closes
       await server.close(); // stops accepting, drops connections, removes the socket
       engine.killChecks(); // a check must not outlive the daemon: its run is checked again on the next start
-      await Promise.race([engine.idle().catch(logError), new Promise(r => setTimeout(r, 5000))]);
+      await Promise.race([Promise.all([engine.idle(), answered]).catch(logError), new Promise(r => setTimeout(r, 5000))]);
       (herdr as { close?: () => void }).close?.(); // the real driver's event connection
       db.close();
       lock.release();

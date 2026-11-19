@@ -10,11 +10,11 @@ import {
 } from './asks';
 import { CHECK_PGID, type CheckRunner, normalise } from './check';
 import {
-  artifactOf, cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, PaneGone, pause, promptRun, resume, vetReport,
+  cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, PaneGone, pause, promptRun, recordResult, resume, vetReport,
 } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
-import { createTicketFolder, note, readRepos, runDir, validKey, writeAtomic, writeRepos, writeResult } from './folder';
+import { createTicketFolder, note, readRepos, runDir, validKey, writeAtomic, writeRepos } from './folder';
 import type { GitReader } from './git';
 import { type CheckOutcome, type CheckStep, checkSteps, RoundTimers, runCheckSteps, setupSteps } from './loop';
 import { buildPrompt } from './prompt';
@@ -649,7 +649,7 @@ export class Engine {
     const dir = runDir(ticket.key, run.n, stage.id);
     const kept = stage.id === 'intake' ? keptRepos(ticket, readRepos(dir)) : null; // read first: a bad file changes nothing
     if (kept) writeRepos(ticket.key, kept);
-    writeResult(dir, { status: 'pass', summary, proof, rounds: run.round, artifact: artifactOf(run.id) });
+    recordResult(this.core, ticket, run, { status: 'pass', summary, proof });
     this.timers.drop(run.id);
     runTo(repo, run.id, 'passed', { proof, summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.pass', reason: summary });
@@ -667,7 +667,7 @@ export class Engine {
    */
   private async rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void> {
     const { repo, clock } = this.deps;
-    writeResult(runDir(ticket.key, run.n, stage.id), { status: 'reject', summary, proof: null, rounds: run.round, artifact: artifactOf(run.id) });
+    recordResult(this.core, ticket, run, { status: 'reject', summary, proof: null });
     this.timers.drop(run.id);
     runTo(repo, run.id, 'rejected', { summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.reject', reason: summary });

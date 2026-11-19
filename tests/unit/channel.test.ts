@@ -15,7 +15,7 @@ import { answer, atStage, checks, fakeGit, liveRun, openAsk, runDirOf, started, 
 
 type Env = Awaited<ReturnType<typeof started>>;
 
-const channels: { stop(): void }[] = [];
+const channels: { stop(): unknown }[] = [];
 const temps: string[] = [];
 const stderr = console.error;
 
@@ -40,8 +40,8 @@ function temp(): string {
 }
 
 /** The daemon's side with the daemon's own handlers. `every` is the poll interval; by default it never fires and the test calls `pass()`. */
-function channel(env: Pick<Env, 'engine' | 'repo'>, every = 3_600_000, handlers = agentHandlers(env.engine, env.repo)) {
-  const c = startAgentChannel(env.repo, handlers, every);
+function channel(env: Pick<Env, 'engine' | 'repo'>, every = 3_600_000, handlers = agentHandlers(env.engine, env.repo), keepMs?: number) {
+  const c = startAgentChannel(env.repo, handlers, every, keepMs);
   channels.push(c);
   return c;
 }
@@ -79,7 +79,27 @@ test('a request is answered and removed', async () => {
   channels.push(startAgentChannel(repo, { done: (r, p) => engine.agentDone({ runId: r.id }, p as any) }, 5));
   await agentCall(runDirOf(run), ctlDir(run.id), 'done', { status: 'pass', summary: 'ok' }, 2000);
   expect(repo.getRun(run.id)!.state).toBe('passed');
-  expect(readdirSync(requestDir(runDirOf(run)))).toEqual([]);
+  expect(readdirSync(requestDir(runDirOf(run)))).toEqual([]); // removed by the agent's own command, once it had its answer
+});
+
+test('the daemon changes nothing in .rpc: an answered request stays until the agent\'s command removes it', async () => {
+  const env = await atStage('S-1', 'build', () => ({ result: new Promise(() => {}), kill() {} }));
+  const run = liveRun(env.repo);
+  const c = channel(env);
+  write(run, { method: 'context', params: {} });
+  writeFileSync(join(rpc(run), 'notes.txt'), 'n');
+  const before = readFileSync(requestFile(run), 'utf8');
+  await c.pass();
+  await c.pass();
+  expect(answerTo(run).result.stageId).toBe('build');
+  expect(readdirSync(rpc(run)).sort()).toEqual([`${ID}.json`, 'notes.txt']);
+  expect(readFileSync(requestFile(run), 'utf8')).toBe(before);
+  // The command that reads an error removes its request as well.
+  await expect(call(run, 'done', { status: 'reject', summary: 'no' })).rejects.toMatchObject({ code: 'timeout' }); // nothing polls: it stays
+  expect(readdirSync(rpc(run))).toHaveLength(3);
+  channel(env, 5);
+  await expect(call(run, 'done', { status: 'reject', summary: 'no' })).rejects.toMatchObject({ code: 'not_permitted' });
+  expect(readdirSync(rpc(run))).toHaveLength(3);
 });
 
 test('ask and context answer what the socket methods did', async () => {
@@ -129,7 +149,7 @@ test('a done written while the daemon was down is carried out once when it start
   expect(env.repo.getRun(run.id)!.state).toBe('passed');
   expect(logged(env.repo, 'stage.pass')).toHaveLength(1);
   expect(answerTo(run)).toEqual({ result: { ok: true } });
-  expect(readdirSync(rpc(run))).toEqual([]);
+  expect(readdirSync(rpc(run))).toEqual([`${ID}.json`]); // the daemon removes nothing; the answer is the record
 });
 
 test('an engine error comes back with its code', async () => {
@@ -161,7 +181,6 @@ test('an unknown method is answered unknown_method, inherited names included', a
   methods.forEach((method, i) => write(run, { method, params: {} }, `000000000000000${i}`));
   await c.pass();
   for (const i of methods.keys()) expect(answerTo(run, `000000000000000${i}`)).toEqual({ error: { code: 'unknown_method', message: 'unknown method' } });
-  expect(readdirSync(rpc(run))).toEqual([]);
   expect(env.repo.getRun(run.id)!.state).toBe('working');
 });
 
@@ -241,7 +260,10 @@ test.each(BAD)('%s is answered bad_request', async (_name, plant) => {
   expect(answerTo(run)).toEqual({ error: { code: 'bad_request', message: 'a request must be a JSON object {method, params}' } });
   expect(env.repo.getRun(run.id)!.state).toBe('working');
   expect(env.repo.logFor('S-1')).toHaveLength(before);
-  expect(readdirSync(rpc(run))).toEqual([]); // the entry itself is removed, never what a link points at
+  const answeredAt = statSync(join(ctlDir(run.id), 'res', `${ID}.json`)).mtimeMs;
+  await c.pass();
+  expect(statSync(join(ctlDir(run.id), 'res', `${ID}.json`)).mtimeMs).toBe(answeredAt); // answered once
+  expect(readdirSync(rpc(run))).toEqual([`${ID}.json`]); // and left as it is
   if (existsSync(join(elsewhere, 'request.json'))) expect(readFileSync(join(elsewhere, 'request.json'), 'utf8')).toBe(JSON.stringify(PASS));
 });
 
@@ -353,41 +375,87 @@ test.each([
   expect(repo.getRun(two.id)!.state).toBe('passed');
 });
 
-test('.rpc swapped for a link after a request was read: the answer is written, nothing outside is removed', async () => {
-  const env = await started('S-1');
-  const run = liveRun(env.repo);
-  write(run, PASS);
-  expect(pending(runDirOf(run)).map(p => p.id)).toEqual([ID]);
-  const victim = temp();
-  writeFileSync(join(victim, `${ID}.json`), 'precious');
-  renameSync(rpc(run), join(runDirOf(run), 'moved'));
-  symlinkSync(victim, rpc(run));
-  respond(ctlDir(run.id), ID, { result: { ok: true } });
-  expect(readFileSync(join(victim, `${ID}.json`), 'utf8')).toBe('precious');
-  expect(answerTo(run)).toEqual({ result: { ok: true } });
+test.each(['the other run\'s .rpc', 'the other run\'s answers'])('.rpc swapped for a link to %s after the daemon\'s check: nothing there is removed or changed', async where => {
+  const env = await twoTickets();
+  const { repo, one, two } = env;
+  const real = agentHandlers(env.engine, repo);
+  write(two, { method: 'context', params: {} }, OTHER);
+  const c = channel(env);
+  await c.pass(); // run 2 has a request, with its answer not yet read by its command
+  const target = where.endsWith('.rpc') ? rpc(two) : join(ctlDir(two.id), 'res');
+  const before = readFileSync(join(target, `${OTHER}.json`), 'utf8');
+  // Run 1 asks under the same id; while its request is being handled (after every check), its `.rpc` becomes a link.
+  const swapping = channel(env, undefined, {
+    context: (run, p) => {
+      if (run.id === one.id) {
+        renameSync(rpc(one), join(runDirOf(one), 'moved'));
+        symlinkSync(target, rpc(one));
+      }
+      return real.context!(run, p);
+    },
+  });
+  write(one, { method: 'context', params: {} }, OTHER);
+  await swapping.pass();
+  await swapping.pass();
+  expect(answerTo(one, OTHER).result.ticket).toBe('S-1'); // its answer is written, in its own control directory
+  expect(readFileSync(join(target, `${OTHER}.json`), 'utf8')).toBe(before);
+  expect(existsSync(requestFile(two, OTHER))).toBe(true);
+  expect(answerTo(two, OTHER).result.ticket).toBe('S-2');
+  expect(readdirSync(join(runDirOf(one), 'moved'))).toEqual([`${OTHER}.json`]);
+  expect(logged(repo, 'channel.refused', 'S-1')).toHaveLength(1); // from the next pass on
 });
 
-test('respond removes nothing for an id pending did not give, and takes no path for an id', async () => {
+test('respond writes one answer in the control directory and takes no path for an id', async () => {
   const env = await started('S-1');
   const run = liveRun(env.repo);
   write(run, PASS);
-  respond(ctlDir(run.id), ID, { result: 1 }); // never listed
-  expect(existsSync(requestFile(run))).toBe(true);
+  const inRunDir = readdirSync(runDirOf(run)).sort();
+  respond(ctlDir(run.id), ID, { result: 1 });
+  respond(ctlDir(run.id), ID, { result: 2 }); // the first answer stands
+  expect(answerTo(run)).toEqual({ result: 1 });
   writeFileSync(join(ctlDir(run.id), 'keep.json'), 'keep');
   for (const id of ['../keep', '../../x', `${ID}/../../keep`, '', 'a'.repeat(15)]) respond(ctlDir(run.id), id, { result: 2 });
   expect(readFileSync(join(ctlDir(run.id), 'keep.json'), 'utf8')).toBe('keep');
   expect(readdirSync(ctlDir(run.id)).sort()).toEqual(['drover', 'keep.json', 'res']);
   expect(answers(run)).toEqual([`${ID}.json`]);
+  expect(readdirSync(runDirOf(run)).sort()).toEqual(inRunDir);
+  expect(readdirSync(rpc(run))).toEqual([`${ID}.json`]);
+});
+
+test('a run directory that is a link to another run\'s directory is refused, and nothing is written through it', async () => {
+  const env = await twoTickets();
+  const { repo, one, two } = env;
+  const dir = runDirOf(one);
+  renameSync(dir, `${dir}.moved`);
+  symlinkSync(runDirOf(two), dir); // run 1's agent would have run 2's requests, and run 2's directory, as its own
+  expect(channelOk(dir)).toBe(false);
+  expect(pending(dir)).toEqual([]);
+  write(two, { method: 'done', params: { status: 'pass', summary: 'two is done' } });
+  const c = channel(env);
+  await c.pass();
+  await c.pass();
+  expect(repo.getRun(one.id)).toMatchObject({ state: 'working', summary: null });
+  expect(answers(one)).toEqual([]);
+  expect(logged(repo, 'channel.refused', 'S-1')).toHaveLength(1);
+  expect(logged(repo, 'channel.refused', 'S-1')[0]!.reason).toContain(`run ${one.id}`);
+  expect(repo.getRun(two.id)).toMatchObject({ state: 'passed', summary: 'two is done' });
+  expect(logged(repo, 'stage.pass', 'S-2')).toHaveLength(1);
+  const result = readFileSync(join(runDirOf(two), 'result.json'), 'utf8');
+  // The daemon's own writes for run 1 do not go through the link either: its result is not written, and its pass is not held up.
+  await env.engine.agentDone({ runId: one.id }, { status: 'pass', summary: 'one says so' });
+  expect(repo.getRun(one.id)!.state).toBe('passed');
+  expect(readFileSync(join(runDirOf(two), 'result.json'), 'utf8')).toBe(result);
+  expect(readdirSync(runDirOf(two)).filter(n => n.endsWith('.tmp'))).toEqual([]);
+  expect(logged(repo, 'result.error', 'S-1')).toHaveLength(1);
+  expect(existsSync(join(`${dir}.moved`, 'result.json'))).toBe(false);
 });
 
 // ---- once ----
 
-test('a request that cannot be removed is carried out once', async () => {
+test('a request whose command died before reading its answer stays, and is carried out once, also by the next daemon', async () => {
   const env = await started('S-1');
   const run = liveRun(env.repo);
-  temps.push(rpc(run)); // made writable again at teardown
   write(run, { method: 'ask', params: { type: 'question', title: 'Which queue?' } });
-  chmodSync(rpc(run), 0o555); // the daemon cannot unlink the request
   const c = channel(env);
   await c.pass();
   expect(existsSync(requestFile(run))).toBe(true);
@@ -395,12 +463,23 @@ test('a request that cannot be removed is carried out once', async () => {
   await answer(env.engine, env.repo, 'S-1', 'jobs'); // the ticket is active again: the same ask could be raised again
   await c.pass();
   await c.pass();
+  await channel(env).pass(); // a daemon started later knows it by its answer, not by memory
   expect(env.repo.asksFor(run.id)).toHaveLength(1);
   expect(logged(env.repo, 'ask.raise')).toHaveLength(1);
-  chmodSync(rpc(run), 0o755);
-  await c.pass();
-  expect(readdirSync(rpc(run))).toEqual([]);
-  expect(env.repo.asksFor(run.id)).toHaveLength(1);
+  expect(existsSync(requestFile(run))).toBe(true);
+});
+
+test('a request whose answer cannot be written is not carried out again', async () => {
+  const env = await started('S-1');
+  const run = liveRun(env.repo);
+  let calls = 0;
+  console.error = () => {};
+  const c = channel(env, undefined, { context: () => ++calls });
+  rmSync(join(ctlDir(run.id), 'res'), { recursive: true });
+  writeFileSync(join(ctlDir(run.id), 'res'), 'in the way');
+  write(run, { method: 'context', params: {} });
+  for (let i = 0; i < 3; i++) await c.pass();
+  expect(calls).toBe(1);
 });
 
 test('an id that was answered is not carried out again when the agent writes it again', async () => {
@@ -415,7 +494,6 @@ test('an id that was answered is not carried out again when the agent writes it 
   await c.pass();
   expect(env.repo.getRun(run.id)!.state).toBe('working');
   expect(answerTo(run)).toEqual(first); // the first answer stands
-  expect(readdirSync(rpc(run))).toEqual([]);
 });
 
 test('a request still being handled is not started again, and delays no other run', async () => {
@@ -440,22 +518,36 @@ test('a request still being handled is not started again, and delays no other ru
   expect(answerTo(one)).toEqual({ result: { ok: 'late' } });
   await Bun.sleep(30);
   expect(calls).toBe(1);
-  expect(readdirSync(rpc(one))).toEqual([]);
 });
 
-test('two runs with the same request id are each answered once, in their own directories', async () => {
+test('a run that copies another run\'s request id neither delays nor suppresses that run\'s request', async () => {
   const env = await twoTickets();
   const { repo, one, two } = env;
-  write(one, { method: 'done', params: { status: 'pass', summary: 'one' } });
-  write(two, { method: 'done', params: { status: 'pass', summary: 'two' } }); // run 2's agent copied run 1's id
-  const c = channel(env);
-  for (let i = 0; i < 3; i++) await c.pass();
-  expect(repo.getRun(one.id)).toMatchObject({ state: 'passed', summary: 'one' });
+  let release = (_: unknown) => {};
+  let held = 0;
+  const real = agentHandlers(env.engine, repo);
+  const c = channel(env, undefined, {
+    ...real,
+    context: run => { // run 1's request under the copied id is never done being handled
+      held++;
+      return run.id === one.id ? new Promise(r => (release = r)) : 'two';
+    },
+  });
+  write(one, { method: 'context', params: {} }); // run 1 comes first in every pass
+  write(two, { method: 'done', params: { status: 'pass', summary: 'two' } }); // the same id
+  const first = c.pass();
+  for (let i = 0; i < 100 && answerTo(two) === null; i++) await Bun.sleep(5);
+  expect(answerTo(two)).toEqual({ result: { ok: true } }); // in the very pass that took run 1's
   expect(repo.getRun(two.id)).toMatchObject({ state: 'passed', summary: 'two' });
-  expect(logged(repo, 'stage.pass', 'S-1')).toHaveLength(1);
+  expect(answers(one)).toEqual([]);
+  void c.pass(); // run 1's is still being handled: not started again
+  await Bun.sleep(20);
+  expect(held).toBe(1);
+  release('one');
+  await first;
+  expect(answerTo(one)).toEqual({ result: 'one' });
   expect(logged(repo, 'stage.pass', 'S-2')).toHaveLength(1);
-  expect(readdirSync(rpc(one))).toEqual([]);
-  expect(readdirSync(rpc(two))).toEqual([]);
+  expect(repo.getRun(one.id)!.state).toBe('working');
 });
 
 test('a run directory stuffed with requests and other files is worked off in bounded passes', async () => {
@@ -469,8 +561,13 @@ test('a run directory stuffed with requests and other files is worked off in bou
   expect(answers(run).length).toBeLessThanOrEqual(16);
   for (let i = 0; i < 4; i++) await c.pass();
   expect(answers(run)).toHaveLength(40);
-  expect(readdirSync(rpc(run)).filter(n => n.endsWith('.json'))).toEqual([]);
-  expect(readdirSync(rpc(run))).toHaveLength(300);
+  expect(readdirSync(rpc(run))).toHaveLength(340); // nothing removed
+  // Answered requests left behind are skipped without being read, and a new one is still found.
+  write(run, { method: 'context', params: {} }, 'ffffffffffffffff');
+  const times = answers(run).map(n => statSync(join(ctlDir(run.id), 'res', n)).mtimeMs);
+  await c.pass();
+  expect(answers(run)).toHaveLength(41);
+  expect(answers(run).filter(n => n !== 'ffffffffffffffff.json').map(n => statSync(join(ctlDir(run.id), 'res', n)).mtimeMs)).toEqual(times);
 });
 
 test('only live runs with a persona are served', async () => {
@@ -483,6 +580,102 @@ test('only live runs with a persona are served', async () => {
   expect(answers(intake)).toEqual([]);
   expect(env.repo.openAsks()).toEqual([]);
   expect(existsSync(requestFile(intake))).toBe(true);
+});
+
+test('stop waits for the handlers in flight', async () => {
+  const env = await started('S-1');
+  const run = liveRun(env.repo);
+  let release = (_: unknown) => {};
+  const c = channel(env, undefined, { context: () => new Promise(r => (release = r)) });
+  write(run, { method: 'context', params: {} });
+  void c.pass();
+  await Bun.sleep(10);
+  let stopped = false;
+  const stopping = c.stop().then(() => { stopped = true; });
+  await Bun.sleep(30);
+  expect(stopped).toBe(false);
+  expect(answerTo(run)).toBeNull();
+  release('late');
+  await stopping;
+  expect(answerTo(run)).toEqual({ result: 'late' }); // answered before stop resolved: the store is still open then
+});
+
+// ---- control directories do not outlive their runs ----
+
+const ctlLeft = (): string[] => readdirSync(join(stateDir(), 'runs')).sort();
+
+test.each([
+  ['passed', async (env: Env, run: StageRun) => env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' })],
+  ['rejected', async (env: Env, run: StageRun) => env.engine.agentDone({ runId: run.id }, { status: 'reject', summary: 'no' })],
+  ['cancelled', async (env: Env) => env.engine.cancelTicket('S-1')],
+  ['moved away from', async (env: Env) => env.engine.moveTicket('S-1', 'spec')],
+  ['failed', async (env: Env, run: StageRun) => {
+    env.herdr.failNext('prompt', new Error('herdr said no'));
+    await env.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Q?' });
+    await answer(env.engine, env.repo, 'S-1', 'yes'); // the answer cannot be delivered: the run fails
+  }],
+  ['interrupted, its pane gone', async (env: Env, run: StageRun) => {
+    env.herdr.killPane(run.paneId!);
+    await env.engine.tick();
+  }],
+])('the control directory of a run that was %s is removed', async (_how, end) => {
+  const env = await started('S-1');
+  const run = liveRun(env.repo);
+  const c = channel(env, undefined, undefined, 0);
+  write(run, { method: 'context', params: {} });
+  await c.pass();
+  expect(ctlLeft()).toContain(String(run.id)); // kept while the run is live, with its answers
+  await end(env, run);
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)!.endedAt).not.toBeNull();
+  await c.pass();
+  expect(existsSync(ctlDir(run.id))).toBe(false);
+  expect(ctlLeft()).toEqual(env.repo.liveRuns().map(r => String(r.id)).sort()); // only what is live now
+  expect(existsSync(runDirOf(run))).toBe(true); // the run directory is the record: untouched
+});
+
+test('what a dead daemon left of ended runs is removed by the next one; a gated run keeps its artifact', async () => {
+  const env = await atStage('S-1', 'spec');
+  const spec = liveRun(env.repo);
+  writeFileSync(join(runDirOf(spec), 'spec.md'), '# spec');
+  await env.engine.agentDone({ runId: spec.id }, { status: 'pass', summary: 'ok', artifact: 'spec.md' });
+  expect(env.repo.getRun(spec.id)!.state).toBe('waiting_gate');
+  const intake = env.repo.runsFor('S-1')[0]!;
+  expect(ctlLeft()).toEqual([String(intake.id), String(spec.id)]); // no channel ran: the ended intake run's is still there
+  mkdirSync(join(stateDir(), 'runs', '999', 'res'), { recursive: true }); // of a run the store does not know
+  writeFileSync(join(stateDir(), 'runs', 'README'), 'not a run');
+  const c = channel(env, undefined, undefined, 0);
+  await c.pass();
+  await c.pass();
+  expect(ctlLeft()).toEqual([String(spec.id), 'README']);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(JSON.parse(readFileSync(join(runDirOf(spec), 'result.json'), 'utf8')).artifact).toEndWith('/spec.md');
+  await c.pass();
+  expect(existsSync(ctlDir(spec.id))).toBe(false);
+});
+
+test('an ended run\'s control directory stays for its command to read the last answer, and while a request is in flight', async () => {
+  const env = await started('S-1');
+  const run = liveRun(env.repo);
+  const kept = channel(env, 5); // the daemon's own keep time
+  await call(run, 'done', { status: 'pass', summary: 'ok' }); // the request that ended the run got its answer
+  await Bun.sleep(60);
+  expect(existsSync(ctlDir(run.id))).toBe(true);
+  await kept.stop();
+  // With no keep time: not while a handler of the run has not answered.
+  const build = env.repo.liveRuns()[0]!;
+  let release = (_: unknown) => {};
+  const c = channel(env, undefined, { context: () => new Promise(r => (release = r)) }, 0);
+  write(build, { method: 'context', params: {} });
+  const first = c.pass();
+  await env.engine.cancelTicket('S-1');
+  await c.pass();
+  expect(existsSync(ctlDir(build.id))).toBe(true);
+  release('late');
+  await first;
+  expect(answerTo(build)).toEqual({ result: 'late' });
+  await c.pass();
+  expect(existsSync(ctlDir(build.id))).toBe(false);
 });
 
 test('stop ends the polling', async () => {
@@ -563,6 +756,38 @@ test('result.json is not written through a planted link', async () => {
   expect(lstatSync(join(runDirOf(run), 'result.json')).isFile()).toBe(true);
   expect(JSON.parse(readFileSync(join(runDirOf(run), 'result.json'), 'utf8'))).toMatchObject({ status: 'pass', summary: 'ok' });
   expect(readdirSync(runDirOf(run)).filter(n => n.endsWith('.tmp'))).toEqual([]);
+});
+
+test('a result.json that cannot be written does not stop a human\'s gate answer', async () => {
+  const env = await atStage('S-1', 'spec');
+  const run = liveRun(env.repo);
+  mkdirSync(join(runDirOf(run), 'result.json', 'sub'), { recursive: true }); // planted: a rename over it fails
+  await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'spec ok' });
+  expect(env.repo.getRun(run.id)!.state).toBe('waiting_gate');
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' }); // does not throw
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'passed', summary: 'spec ok' });
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build' });
+  expect(logged(env.repo, 'result.error')).toHaveLength(1);
+  expect(logged(env.repo, 'result.error')[0]).toMatchObject({ actor: 'daemon' });
+  expect(readdirSync(join(runDirOf(run), 'result.json'))).toEqual(['sub']);
+  expect(readdirSync(runDirOf(run)).filter(n => n.endsWith('.tmp'))).toEqual([]);
+});
+
+test('a result.json that cannot be written does not stop a human\'s reject at the gate or an agent\'s own pass', async () => {
+  const env = await atStage('S-1', 'spec');
+  const spec = liveRun(env.repo);
+  await env.engine.agentDone({ runId: spec.id }, { status: 'pass', summary: 'spec ok' });
+  mkdirSync(join(runDirOf(spec), 'result.json', 'sub'), { recursive: true });
+  await answer(env.engine, env.repo, 'S-1', 'reject', 'again');
+  expect(env.repo.getRun(spec.id)!.state).toBe('rejected');
+  const again = liveRun(env.repo);
+  expect(again).toMatchObject({ stageId: 'spec', state: 'working' });
+  mkdirSync(join(runDirOf(again), 'result.json', 'sub'), { recursive: true });
+  channel(env, 5);
+  expect(await call(again, 'done', { status: 'pass', summary: 'ok' })).toEqual({ ok: true });
+  expect(env.repo.getRun(again.id)!.state).toBe('waiting_gate');
+  expect(logged(env.repo, 'result.error')).toHaveLength(1); // the reject; the gated pass has written nothing yet
 });
 
 test('a dangling link at result.json is replaced, and nothing is created where it pointed', async () => {
