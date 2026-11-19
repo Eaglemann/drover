@@ -13,7 +13,8 @@ import { createWorktrees } from './worktrees';
  * Per-project limits. A ticket uses a slot while it is `active`; an agent is live while its run has a
  * persona, is starting, working or checking, and its ticket is active. A ticket that needs a slot
  * and cannot have one is parked in `queued`, its stageId kept. `schedule` continues parked tickets
- * first come, first served (by their latest `ticket.queue`), from what the store alone says.
+ * first come, first served (by `queuedSeq`, set each time one is parked), from what the store alone
+ * says.
  * Pausing and resuming, or moving, a parked ticket parks it again, at the back of the line, by design.
  */
 
@@ -29,7 +30,8 @@ export function slotFree(repo: Repo, ticket: Ticket): boolean {
 
 /** The ticket waits for a slot, at `stageId` when given. */
 export function park(repo: Repo, key: string, stageId?: string): void {
-  repo.updateTicket(key, stageId === undefined ? { state: 'queued' } : { state: 'queued', stageId });
+  repo.updateTicket(key, { state: 'queued' });
+  repo.queueTicket(key, stageId);
   repo.log({ ticket: key, actor: 'daemon', action: 'ticket.queue', reason: stageId });
 }
 
@@ -45,6 +47,7 @@ export function parkAtStage(repo: Repo, ticket: Ticket, stageId: string, feedbac
 /** An answer whose run cannot work on yet: it is delivered when the ticket gets a slot. */
 export function deferAnswer(repo: Repo, ticket: Ticket, ask: Ask): void {
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.defer', reason: String(ask.id) });
+  repo.markAsk(ask.id, 'deferred');
   park(repo, ticket.key);
 }
 
@@ -65,9 +68,7 @@ export function pendingFeedback(key: string, stageId: string): string | undefine
 /** The run's latest answered ask, when it was deferred and not delivered since. */
 export function undelivered(repo: Repo, run: StageRun): Ask | null {
   const ask = repo.lastAnsweredAsk(run.id);
-  if (!ask) return null;
-  const deferred = repo.lastLogId(run.ticket, 'ask.defer', String(ask.id));
-  return deferred !== null && deferred > (repo.lastLogId(run.ticket, 'ask.deliver', String(ask.id)) ?? 0) ? ask : null;
+  return ask && ask.deferredAt !== null && ask.deliveredAt === null ? ask : null;
 }
 
 /**
@@ -97,17 +98,15 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
 }
 
 /**
- * Continues queued tickets while their project has room, oldest `ticket.queue` first; a project
+ * Continues queued tickets while their project has room, lowest `queuedSeq` first; a project
  * that is full stops taking tickets, the others go on. One that cannot be continued fails alone.
  */
 export async function schedule(core: Core): Promise<void> {
   const { repo } = core.deps;
   // Rows only: the config snapshot of a ticket is parsed just for the ones that are queued.
-  const queued = repo.ticketRows().filter(t => t.state === 'queued')
-    .map(t => ({ t, at: repo.lastLogId(t.key, 'ticket.queue') ?? 0 }))
-    .sort((a, b) => a.at - b.at);
+  const queued = repo.ticketRows().filter(t => t.state === 'queued').sort((a, b) => (a.queuedSeq ?? 0) - (b.queuedSeq ?? 0));
   const full = new Set<string>();
-  for (const { t } of queued) {
+  for (const t of queued) {
     if (full.has(t.project)) continue;
     const ticket = core.ticket(t.key);
     if (!slotFree(repo, ticket)) {

@@ -20,10 +20,7 @@ const log = (core: Core, key: string, action: string, reason: string): void =>
 
 /** The ticket's missing-worktree asks, oldest first, each with its repo. */
 export function worktreeAsks(repo: Repo, key: string): { ask: Ask; repo: string }[] {
-  return repo.logFor(key).filter(e => e.action === 'recover.ask').map(e => {
-    const colon = e.reason!.indexOf(':');
-    return { ask: repo.getAsk(Number(e.reason!.slice(0, colon)))!, repo: e.reason!.slice(colon + 1) };
-  });
+  return repo.asksForTicket(key).filter(a => a.kind === 'missing_worktree').map(ask => ({ ask, repo: ask.subject! }));
 }
 
 /**
@@ -40,7 +37,7 @@ export async function handleMissing(core: Core, ticket: Ticket, missing: Worktre
   for (const wt of missing) {
     const last = asks.filter(w => w.repo === wt.repo).at(-1)?.ask;
     if (last?.state === 'open') continue;
-    if (last?.answer === 'approve' && unapplied(repo, last)) approved.push(last);
+    if (last?.answer === 'approve' && unapplied(last)) approved.push(last);
     else fresh.push(wt);
   }
   if (fresh.length) askForWorktrees(core, ticket, fresh);
@@ -53,8 +50,8 @@ export async function handleMissing(core: Core, ticket: Ticket, missing: Worktre
 /**
  * Worktrees whose workspace is gone from herdr: a live agent run of the ticket ends (a run at a gate
  * keeps its ask) and the human is asked, once per repo, whether to recreate each. A paused or failed
- * ticket stays as it is; any other waits on the human. The `recover.ask` entry, `<askId>:<repo>`, is how such
- * an ask is recognised later (see `missingWorktreeRepo`).
+ * ticket stays as it is; any other waits on the human. Each ask is stored with kind `missing_worktree`
+ * and its repo as `subject` (see `missingWorktreeRepo`).
  */
 function askForWorktrees(core: Core, ticket: Ticket, fresh: Worktree[]): void {
   const { repo } = core.deps;
@@ -76,7 +73,7 @@ function askForWorktrees(core: Core, ticket: Ticket, fresh: Worktree[]): void {
 
 /** Whether the ticket has an open missing-worktree ask: no agent starts and no other answer is taken until it is answered. */
 export const missingWorktreeOpen = (repo: Repo, key: string): boolean =>
-  repo.openAsks().some(a => a.ticket === key && missingWorktreeRepo(repo, a) !== null);
+  repo.openAsks().some(a => a.ticket === key && missingWorktreeRepo(a) !== null);
 
 /** A stage that would start an agent while a worktree is missing: nothing starts, the ticket waits on the human. */
 export function holdForWorktree(repo: Repo, key: string): void {
@@ -85,12 +82,7 @@ export function holdForWorktree(repo: Repo, key: string): void {
 }
 
 /** The repo a missing-worktree ask is about, or null when the ask is of another kind. */
-export function missingWorktreeRepo(repo: Repo, ask: Ask): string | null {
-  if (ask.type !== 'approve' || ask.runId !== null) return null;
-  const prefix = `${ask.id}:`;
-  const entry = repo.logFor(ask.ticket).find(e => e.action === 'recover.ask' && e.reason?.startsWith(prefix));
-  return entry ? entry.reason!.slice(prefix.length) : null;
-}
+const missingWorktreeRepo = (ask: Ask): string | null => ask.kind === 'missing_worktree' ? ask.subject : null;
 
 /**
  * Reject cancels the ticket. Approve brings the worktree back: a checkout that is still on disk
@@ -100,13 +92,13 @@ export function missingWorktreeRepo(repo: Repo, ask: Ask): string | null {
  * worktree of the ticket is still asked about, the ticket goes on: a paused one stays paused, one
  * with an open ask (a gate) waits on it, and any other goes on from its runs as `settle` decides,
  * a restarted stage told the worktree was recreated. A herdr failure here fails the ticket and the
- * answer, since the human's answer caused it; the answer is then over, not pending (`ask.apply`),
+ * answer, since the human's answer caused it; the answer is then over, not pending (`logApplied`),
  * and the worktree, still missing, is asked about again, so no agent starts meanwhile.
  */
 export async function answerMissingWorktree(core: Core, ticket: Ticket, ask: Ask): Promise<void> {
   const { repo, herdr } = core.deps;
   if (ask.answer === 'reject') return cancel(core, ticket, ask);
-  const name = missingWorktreeRepo(repo, ask)!;
+  const name = missingWorktreeRepo(ask)!;
   const wt = repo.worktreesFor(ticket.key).find(w => w.repo === name)!;
   let created: WorktreeInfo;
   try {

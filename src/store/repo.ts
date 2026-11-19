@@ -90,12 +90,13 @@ export class Repo {
       : this.all('SELECT * FROM tickets WHERE project = ? ORDER BY created_at, key', project);
     return rows.map(toTicket);
   }
-  /** Every ticket's key, project and state, oldest first, without parsing its config snapshot: for the scheduler's frequent reads. */
-  ticketRows(project?: string): { key: string; project: string; state: TicketState }[] {
+  /** Every ticket's key, project, state and queue place, oldest first, without parsing its config snapshot: for the scheduler's frequent reads. */
+  ticketRows(project?: string): { key: string; project: string; state: TicketState; queuedSeq: number | null }[] {
+    const cols = 'key, project, state, queued_seq AS queuedSeq';
     const rows = project === undefined
-      ? this.all('SELECT key, project, state FROM tickets ORDER BY created_at, key')
-      : this.all('SELECT key, project, state FROM tickets WHERE project = ? ORDER BY created_at, key', project);
-    return rows as { key: string; project: string; state: TicketState }[];
+      ? this.all(`SELECT ${cols} FROM tickets ORDER BY created_at, key`)
+      : this.all(`SELECT ${cols} FROM tickets WHERE project = ? ORDER BY created_at, key`, project);
+    return rows as { key: string; project: string; state: TicketState; queuedSeq: number | null }[];
   }
   updateTicket(key: string, patch: Partial<Ticket>): void {
     this.patch('tickets', 'key', key, TICKET_COLS, patch);
@@ -149,6 +150,10 @@ export class Repo {
   asksFor(runId: number): Ask[] {
     return this.all('SELECT * FROM asks WHERE run_id = ? ORDER BY id', runId).map(toAsk);
   }
+  /** Every ask of the ticket, with or without a run, oldest first. */
+  asksForTicket(ticket: string): Ask[] {
+    return this.all('SELECT * FROM asks WHERE ticket = ? ORDER BY id', ticket).map(toAsk);
+  }
   lastAnsweredAsk(runId: number): Ask | null {
     const r = this.one(`SELECT * FROM asks WHERE run_id = ? AND state = 'answered' ORDER BY id DESC LIMIT 1`, runId);
     return r && toAsk(r);
@@ -192,14 +197,7 @@ export class Repo {
     this.patch('grants', 'id', id, GRANT_COLS, patch);
   }
 
-  /**
-   * `ticket.queue`, `ask.defer` and `ask.deliver` entries carry continuation state (schedule.ts), and
-   * so do, for recovery (recovery.ts), `ask.apply` (the answer to one of the daemon's asks was carried
-   * out), `recover.ask` (marks a missing-worktree ask), `stage.start`, `stage.stop` and `recover.stop`
-   * (tell a stop whose ask was never stored), `gate.wait` (with `stage.start`: whether a run reached
-   * its gate), `ask.supersede`, `worktree.keep` and `pane.foreign` (said once per pane): never prune
-   * or reword them.
-   */
+  /** The decision log: written for people, never read to make a decision (the store's columns are). */
   log(e: { ticket: string | null; actor: Actor; action: string; reason?: string; source?: string }): void {
     this.db.query('INSERT INTO log (ts, ticket, actor, action, reason, source) VALUES (?, ?, ?, ?, ?, ?)')
       .run(Date.now(), e.ticket, e.actor, e.action, e.reason ?? null, e.source ?? null);
@@ -207,12 +205,5 @@ export class Repo {
   /** The ticket's entries, oldest first; `null` gives the entries that belong to no ticket. */
   logFor(ticket: string | null): LogEntry[] {
     return this.all('SELECT * FROM log WHERE ticket IS ? ORDER BY id', ticket) as LogEntry[];
-  }
-  /** The id of the ticket's latest log entry with this action (and reason, when given); see `log` on continuation entries. */
-  lastLogId(ticket: string, action: string, reason?: string): number | null {
-    const r = reason === undefined
-      ? this.one('SELECT MAX(id) AS id FROM log WHERE ticket = ? AND action = ?', ticket, action)
-      : this.one('SELECT MAX(id) AS id FROM log WHERE ticket = ? AND action = ? AND reason = ?', ticket, action, reason);
-    return r?.id ?? null;
   }
 }

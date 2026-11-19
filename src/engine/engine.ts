@@ -73,7 +73,7 @@ export class Engine {
   private checkWaits = new Map<number, number>(); // run id -> when it began waiting for its agent to stop working
   private herdrDown = false; // whether the last snapshot failed
   private changed?: Promise<void>; // the review queued for herdr events, until it starts
-  private terminals = new Map<number, string>(); // live run id -> the terminal its pane was first seen on
+  private foreign = new Set<string>(); // `<ticket> <paneId>` already logged as `pane.foreign` (ownership.ts)
   private core: Core;
 
   constructor(private deps: EngineDeps) {
@@ -83,6 +83,7 @@ export class Engine {
       stage: (ticket, id) => this.stage(ticket, id),
       snapshot: () => this.snapshot(),
       runPane: (ticket, run, panes) => this.runPane(ticket, run, panes),
+      foreign: this.foreign,
       startTimer: (runId, feedback) => this.timers.start(runId, deps.clock.now(), feedback ?? null),
       dropTimers: runId => {
         this.timers.drop(runId);
@@ -328,13 +329,16 @@ export class Engine {
     const own = panesOf(first, panes);
     const root = (own.find(p => p.paneId === first.rootPaneId) ?? own[0]!).paneId;
     if (root !== first.rootPaneId) {
-      ours(repo, ticket.key, first.rootPaneId, panes); // says so once when the id now names something else
+      ours(repo, this.foreign, ticket.key, first.rootPaneId, panes); // says so once when the id now names something else
       repo.upsertWorktree({ ...first, rootPaneId: root });
       first.rootPaneId = root;
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.root', reason: `${first.repo}: its root pane was gone, ${root} is the root now` });
     }
     const paneId = await herdr.splitPane(root);
     repo.updateRun(run.id, { paneId });
+    // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
+    const split = await this.snapshot();
+    if (split) this.runPane(ticket, { ...run, paneId }, split);
     if (fake) {
       await herdr.runInPane(paneId, this.deps.fakeAgentCommand(run.id));
     } else {
@@ -444,13 +448,14 @@ export class Engine {
   }
 
   /**
-   * The run stays `working` with its pane open; the human chooses what follows (see asks.ts). The
-   * `stage.stop` entry comes before the ask, so recovery can tell a stop whose ask was never stored.
+   * The run stays `working` with its pane open; the human chooses what follows (see asks.ts). The stop
+   * is counted, with its cause, before the ask is stored, so recovery can tell a stop whose ask was
+   * never stored.
    */
   private stopStage(ticket: Ticket, run: StageRun, stage: Stage, cause: string, body: string): void {
     const { repo } = this.deps;
     this.timers.drop(run.id);
-    repo.updateRun(run.id, { state: 'working' });
+    repo.updateRun(run.id, { state: 'working', stops: run.stops + 1, stopCause: cause });
     repo.updateTicket(ticket.key, { state: 'waiting_human' });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
     insertAsk(this.core, {
@@ -470,7 +475,6 @@ export class Engine {
     const { repo, clock } = this.deps;
     const panes = await this.snapshot();
     const live = repo.liveRuns();
-    for (const id of this.terminals.keys()) if (!live.some(r => r.id === id)) this.terminals.delete(id);
     for (const run of live) {
       try {
         const ticket = this.ticket(run.ticket);
@@ -529,15 +533,17 @@ export class Engine {
 
   /**
    * The run's pane as `panes` shows it, while it is the ticket's own (ownership.ts) and on the
-   * terminal this engine first saw it on: herdr brings panes back under their ids after a restart,
-   * on new terminals, with whatever ran in them gone. Undefined when the pane is gone in that sense.
+   * terminal first seen for the run, stored as its `terminalId`: herdr brings panes back under their
+   * ids after a restart, on new terminals, with whatever ran in them gone, also while the daemon is
+   * down. Undefined when the pane is gone in that sense.
    */
   private runPane(ticket: Ticket, run: StageRun, panes: PaneInfo[]): PaneInfo | undefined {
-    const pane = ours(this.deps.repo, ticket.key, run.paneId, panes);
+    const { repo } = this.deps;
+    const pane = ours(repo, this.foreign, ticket.key, run.paneId, panes);
     if (!pane || pane.terminalId === undefined) return pane;
-    const first = this.terminals.get(run.id);
-    if (first === undefined) this.terminals.set(run.id, pane.terminalId);
-    return first === undefined || first === pane.terminalId ? pane : undefined;
+    const first = repo.getRun(run.id)!.terminalId; // the caller's copy of the run may predate the first sighting
+    if (first === null) repo.updateRun(run.id, { terminalId: pane.terminalId });
+    return first === null || first === pane.terminalId ? pane : undefined;
   }
 
   private failRun(ticket: Ticket, run: StageRun, e: unknown): void {

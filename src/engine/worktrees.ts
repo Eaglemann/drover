@@ -44,9 +44,9 @@ export async function pruneWorktrees({ repo, herdr }: Deps, ticket: Ticket, name
 
 /**
  * Removes one worktree and its record. One that herdr cannot remove (dirty, or any other failure)
- * is kept and logged; this never throws a herdr error. A dirty one is logged as `keepAction`:
- * `worktree.keep` tells recovery it was kept when the ticket ended (recovery.ts), so the intake
- * prune logs another action.
+ * is kept and logged; this never throws a herdr error. A dirty one is logged as `keepAction`; with
+ * `worktree.keep` it is also marked `kept`, which tells recovery it was kept when the ticket ended
+ * (recovery.ts), so the intake prune logs another action.
  *
  * herdr is asked only while `panes`, a snapshot, shows the worktree's workspace open for its path
  * (ownership.ts): the recorded workspace id may by now name another checkout. A worktree whose
@@ -70,6 +70,7 @@ export async function removeWorktree(
     const dirty = e instanceof HerdrError && e.code === 'dirty';
     const reason = `${wt.repo}: ${e instanceof Error ? e.message : String(e)}`;
     repo.log({ ticket: wt.ticket, actor: 'daemon', action: dirty ? keepAction : 'herdr.error', reason });
+    if (dirty && keepAction === 'worktree.keep') repo.upsertWorktree({ ...wt, kept: true });
     return dirty ? 'dirty' : 'failed';
   }
   repo.deleteWorktree(wt.ticket, wt.repo);

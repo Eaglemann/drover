@@ -59,7 +59,7 @@ test('the tables on hot paths are indexed', () => {
 test('ticket rows without their config snapshot, and daemon-level log entries', () => {
   const r = repo();
   r.insertTicket({ ...ticket, config: { name: 'shop' } as any });
-  expect(r.ticketRows()).toEqual([{ key: 'SHOP-1', project: 'shop', state: 'new' }]);
+  expect(r.ticketRows()).toEqual([{ key: 'SHOP-1', project: 'shop', state: 'new', queuedSeq: null }]);
   r.log({ ticket: null, actor: 'daemon', action: 'herdr.error' });
   r.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'x' });
   expect(r.logFor(null).map(e => e.action)).toEqual(['herdr.error']);

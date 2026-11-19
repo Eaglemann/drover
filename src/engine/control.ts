@@ -16,8 +16,9 @@ export interface Core {
   stage(ticket: Ticket, id: string): Stage;
   snapshot(): Promise<PaneInfo[] | null>; // every pane herdr has, or null when it cannot be read (logged on change)
   // The run's pane as the snapshot shows it, while it is the ticket's own (ownership.ts) and still on
-  // the terminal this engine first saw it on; undefined when it is gone.
+  // the terminal first seen for the run (`terminalId`); undefined when it is gone.
   runPane(ticket: Ticket, run: StageRun, panes: PaneInfo[]): PaneInfo | undefined;
+  foreign: Set<string>; // `<ticket> <paneId>` of panes already logged as `pane.foreign` by this engine (ownership.ts)
   startTimer(runId: number, feedback?: string | null): void; // the round timer, from now
   dropTimers(runId: number): void; // round, quiet and pre-check timers
   startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void>;
@@ -80,7 +81,7 @@ export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text:
 export async function closePane(core: Core, ticketKey: string, paneId: string, panes?: PaneInfo[] | null): Promise<boolean> {
   const { repo, herdr } = core.deps;
   const seen = panes === undefined ? await core.snapshot() : panes;
-  const pane = seen && ours(repo, ticketKey, paneId, seen);
+  const pane = seen && ours(repo, core.foreign, ticketKey, paneId, seen);
   if (!seen || !pane) return false;
   try {
     const wt = repo.worktreesFor(ticketKey).find(w => w.workspaceId === pane.workspaceId);

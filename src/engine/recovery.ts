@@ -23,11 +23,12 @@ import { removeWorktree } from './worktrees';
  * its `drover done` failed while the daemon was down; a second daemon restart nudges it again, by design.
  *
  * A ticket that has no open ask may have been cut short inside an operation; what it was doing is
- * read from the store and the log alone (`settle`), and finished as that operation would have.
+ * read from the store alone (`settle`), and finished as that operation would have. The log is
+ * written, never read.
  *
  * Whether the answer to one of the daemon's own asks was carried out is never inferred: carrying it
- * out logs `ask.apply`, and recovery carries out exactly the answers without one (`unapplied` in
- * asks.ts), each once. Missing worktrees are in worktree-recovery.ts.
+ * out sets the ask's `appliedAt`, and recovery carries out exactly the answers without one
+ * (`unapplied` in asks.ts), each once. Missing worktrees are in worktree-recovery.ts.
  */
 
 const NUDGE = 'The drover daemon was restarted. If you had already finished, run drover done again; otherwise carry on.';
@@ -103,9 +104,10 @@ async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<voi
  * A missing worktree's `reject` and a stop's `cancel` cancel the ticket and `take over` pauses it,
  * each logged `recover.apply`. Carrying out is idempotent: on a ticket that is already there (the
  * daemon died between the state write and its `ask.apply`, or the store is older than `ask.apply`)
- * only `ask.apply` is logged. The same goes for a worktree `approve` whose worktree is there and for
- * a gate's or human stage's answer whose run has ended; while those two are still due they are
- * `handleMissing`'s and `settleGate`'s. Returns whether the ticket was cancelled here.
+ * the ask is only marked applied (`logApplied`). The same goes for a worktree `approve` whose
+ * worktree is there and for a gate's or human stage's answer whose run has ended; while those two
+ * are still due they are `handleMissing`'s and `settleGate`'s. Returns whether the ticket was
+ * cancelled here.
  */
 async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promise<boolean> {
   const { repo } = core.deps;
@@ -117,7 +119,7 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
   else if (last && gateAsk(repo, run)?.id === last.id) due.push([last, openRun(repo, key)?.id === run.id ? null : 'over']);
   let cancelled = false;
   for (const [ask, word] of due) {
-    if (!word || !unapplied(repo, ask)) continue;
+    if (!word || !unapplied(ask)) continue;
     const ticket = core.ticket(key);
     const ended = ticket.state === 'done' || ticket.state === 'cancelled';
     // Already there: ended, or for `take over` paused (a failed ticket has stopped for the human as well).
@@ -170,10 +172,12 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
     log(core, ticket.key, 'recover.deliver', `ask ${answered.id}`);
     return backToWork(core, ticket, run, answered);
   }
-  const stop = unaskedStop(repo, run);
   // `recover.reask`, not `recover.stop`: the stop itself is already counted (see `unaskedStop`). The
   // ask copes with a gone pane: `more rounds` then starts the stage again.
-  if (stop) return raiseStop(core, ticket, run, stop.cause, run.lastOutput ?? '', 'recover.reask', stop.cause);
+  if (unaskedStop(repo, run)) {
+    const cause = run.stopCause ?? '';
+    return raiseStop(core, ticket, run, cause, run.lastOutput ?? '', 'recover.reask', cause);
+  }
   const there = core.runPane(ticket, run, panes) !== undefined;
   if (!there || run.state === 'starting') return interrupt(core, ticket, run, there, 'restarted', panes);
   if (answered) {
@@ -192,23 +196,20 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
 }
 
 /**
- * A stop of this run whose stopped-stage ask was never stored: more `stage.stop` (or `recover.stop`)
- * entries since the run started than stopped-stage asks on it. The cause is the latest entry's.
+ * Whether the run has a stop whose stopped-stage ask was never stored: more stops counted on it
+ * (`stops`) than stopped-stage asks. The cause is the latest stop's (`stopCause`).
  */
-function unaskedStop(repo: Repo, run: StageRun): { cause: string } | null {
-  const started = repo.lastLogId(run.ticket, 'stage.start', `${run.stageId} run ${run.n}`) ?? 0;
-  const stops = repo.logFor(run.ticket).filter(e => e.id > started && (e.action === 'stage.stop' || e.action === 'recover.stop'));
-  if (stops.length <= repo.asksFor(run.id).filter(isStopAsk).length) return null;
-  const last = stops.at(-1)!;
-  return { cause: last.action === 'recover.stop' ? 'interrupted' : last.reason ?? '' };
-}
+const unaskedStop = (repo: Repo, run: StageRun): boolean => run.stops > repo.asksFor(run.id).filter(isStopAsk).length;
 
-/** The stopped-stage ask, as `stopStage` raises it; the log entry comes first (see `unaskedStop`). */
+/**
+ * The stopped-stage ask, as `stopStage` raises it. A new stop (`recover.stop`) is counted, with its
+ * cause, before the ask is stored (see `unaskedStop`); one asked again (`recover.reask`) is not.
+ */
 function raiseStop(core: Core, ticket: Ticket, run: StageRun, cause: string, body: string, action: string, reason: string): void {
   const { repo } = core.deps;
   const stage = core.stage(ticket, run.stageId);
   core.dropTimers(run.id);
-  repo.updateRun(run.id, { state: 'working' });
+  repo.updateRun(run.id, action === 'recover.stop' ? { state: 'working', stops: run.stops + 1, stopCause: cause } : { state: 'working' });
   repo.updateTicket(ticket.key, { state: 'waiting_human' });
   log(core, ticket.key, action, reason);
   insertAsk(core, {
@@ -220,16 +221,13 @@ function raiseStop(core: Core, ticket: Ticket, run: StageRun, cause: string, bod
 /**
  * The run's gate or human-stage ask: its last ask (nothing is raised on a run after it), of the type
  * its stage raises, and never delivered, which only an agent's own ask is. An agent may raise an
- * `approve` of its own, so one counts as the gate's only on a run that reached its gate: a
- * `gate.wait` for its stage after the run started.
+ * `approve` of its own, so one counts as the gate's only on a run that reached its gate (`gateAt`).
  */
 function gateAsk(repo: Repo, run: StageRun): Ask | undefined {
   const ask = repo.asksFor(run.id).at(-1);
-  if (!ask || repo.lastLogId(run.ticket, 'ask.deliver', String(ask.id)) !== null) return undefined;
+  if (!ask || ask.deliveredAt !== null) return undefined;
   if (run.persona === null) return ask.type === 'task' ? ask : undefined;
-  const started = repo.lastLogId(run.ticket, 'stage.start', `${run.stageId} run ${run.n}`) ?? 0;
-  const reachedGate = (repo.lastLogId(run.ticket, 'gate.wait', run.stageId) ?? 0) > started;
-  return ask.type === 'approve' && reachedGate ? ask : undefined;
+  return ask.type === 'approve' && run.gateAt !== null ? ask : undefined;
 }
 
 /**
@@ -241,7 +239,7 @@ async function settleGate(core: Core, ticket: Ticket, run: StageRun): Promise<vo
   const { repo } = core.deps;
   const stage = core.stage(ticket, run.stageId);
   const ask = gateAsk(repo, run);
-  if (ask && unapplied(repo, ask)) {
+  if (ask && unapplied(ask)) {
     log(core, ticket.key, 'recover.apply', `ask ${ask.id}: ${ask.answer}`);
     return applyGateAnswer(core, ticket, run, stage, ask);
   }
@@ -286,13 +284,16 @@ async function continueTicket(core: Core, ticket: Ticket, sentence?: string): Pr
 
 /**
  * The feedback a stage restarted after interrupting `run` is given: `sentence`, then the feedback
- * `run` was started with, then an answer it was given but never delivered (now logged as delivered).
+ * `run` was started with, then an answer it was given but never delivered (now marked delivered).
  */
 function feedbackAfter(core: Core, ticket: Ticket, run: StageRun, sentence: string): (string | undefined)[] {
   const file = join(runDir(ticket.key, run.n, run.stageId), 'feedback.md');
   const given = existsSync(file) ? readFileSync(file, 'utf8').trimEnd() : undefined;
   const ask = undeliveredAnswer(core.deps.repo, run);
-  if (ask) log(core, ticket.key, 'ask.deliver', String(ask.id));
+  if (ask) {
+    log(core, ticket.key, 'ask.deliver', String(ask.id));
+    core.deps.repo.markAsk(ask.id, 'delivered');
+  }
   return [sentence, given, ask ? deliveryText(core, ticket, run, ask) : undefined];
 }
 
@@ -356,8 +357,7 @@ async function tidyEnded(core: Core, ticket: Ticket, panes: PaneInfo[]): Promise
   const closed = await closeLeftPanes(core, ticket.key, panes);
   for (const pane of closed) log(core, ticket.key, 'recover.close', pane);
   if (ticket.state !== 'cancelled') return;
-  const kept = (wt: Worktree) => repo.logFor(ticket.key).some(e => e.action === 'worktree.keep' && e.reason?.startsWith(`${wt.repo}:`));
-  const left = repo.worktreesFor(ticket.key).filter(wt => !kept(wt));
+  const left = repo.worktreesFor(ticket.key).filter(wt => !wt.kept);
   if (!left.length) return;
   const now = closed.length ? await core.snapshot() : panes; // a workspace may have closed with its last pane
   for (const wt of left) {

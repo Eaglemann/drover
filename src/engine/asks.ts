@@ -2,51 +2,32 @@ import type { Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
 import { cancel, closePane, type Core, findRun, pause, promptRun, restartStage } from './control';
 import { EngineError } from './errors';
-import { answerMissingWorktree, missingWorktreeOpen, missingWorktreeRepo } from './worktree-recovery';
+import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { notReconciled } from './recovery';
 import { deferAnswer, slotFree, undelivered } from './schedule';
 
 export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
 
-type AskKind = 'gate' | 'human_stage' | 'stopped_stage' | 'missing_worktree' | 'agent';
-
-/**
- * Which of the daemon's asks this is, or an agent's own, told apart by how each is created rather
- * than by anything stored: a gate is the only `approve` raised on a run already `waiting_gate`; a
- * human-owned stage is the only `task` on a `waiting_gate` run without a persona; a stopped stage
- * leaves its run `working` and offers exactly STOP_OPTIONS; a missing worktree is the only ask
- * without a run, an `approve` with its `recover.ask` log entry (see worktree-recovery.ts). Agents raise asks
- * only on `working` or `checking` runs and may not offer any of STOP_OPTIONS (see `raise`), so none
- * is taken for these.
- */
-function kindOf(repo: Repo, ask: Ask, run: StageRun | null): AskKind {
-  if (ask.type === 'approve' && run === null && missingWorktreeRepo(repo, ask) !== null) return 'missing_worktree';
-  if (run?.state === 'waiting_gate' && ask.type === 'approve') return 'gate';
-  if (run?.state === 'waiting_gate' && ask.type === 'task' && run.persona === null) return 'human_stage';
-  if (isStopAsk(ask) && run?.state === 'working') return 'stopped_stage';
-  return 'agent';
-}
-
-/** A stopped-stage ask: a choice offering exactly STOP_OPTIONS, which agents may not offer (see `raise`). */
-export const isStopAsk = (ask: Ask): boolean =>
-  ask.type === 'choice' && ask.options.length === STOP_OPTIONS.length && ask.options.every((o, i) => o === STOP_OPTIONS[i]);
+/** A stopped-stage ask: one of the daemon's, offering exactly STOP_OPTIONS. */
+export const isStopAsk = (ask: Ask): boolean => ask.kind === 'stopped_stage';
 
 /**
  * Records that the answer to one of the daemon's own asks (a gate, a human-owned stage, a stopped
- * stage, a missing worktree) has been carried out. It is written in the same synchronous step as the
- * store write that carries the answer out, and nothing else tells recovery so (see `unapplied`).
+ * stage, a missing worktree) has been carried out: `appliedAt`, set in the same synchronous step as
+ * the store write that carries the answer out, and nothing else tells recovery so (see `unapplied`).
  */
 export function logApplied(repo: Repo, ask: Ask): void {
   repo.log({ ticket: ask.ticket, actor: 'daemon', action: 'ask.apply', reason: String(ask.id) });
+  repo.markAsk(ask.id, 'applied');
 }
 
 /**
  * Whether one of the daemon's own asks has an answer that was recorded and not carried out: it is
- * answered, not `superseded`, and has no `ask.apply`. (`more rounds` on a stopped stage is for the
- * agent, and its record is `ask.deliver`: see `undeliveredAnswer`.)
+ * answered, not `superseded`, and has no `appliedAt`. (`more rounds` on a stopped stage is for the
+ * agent, and its record is `deliveredAt`: see `undeliveredAnswer`.)
  */
-export function unapplied(repo: Repo, ask: Ask): boolean {
-  return ask.state === 'answered' && ask.answer !== 'superseded' && repo.lastLogId(ask.ticket, 'ask.apply', String(ask.id)) === null;
+export function unapplied(ask: Ask): boolean {
+  return ask.state === 'answered' && ask.answer !== 'superseded' && ask.appliedAt === null;
 }
 
 function validAnswer(ask: Ask, answer: string): boolean {
@@ -74,7 +55,7 @@ export function raise(
   if (run?.state !== 'working' && run?.state !== 'checking') throw new EngineError('no_active_run', 'no working stage run matches this ask');
   const ticket = core.ticket(run.ticket);
   if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
-  // The stop options are the daemon's: an agent offering them would have its ask taken for a stopped stage.
+  // The stop options are the daemon's: an agent's ask may not look like a stopped stage's.
   if (a.options?.some(o => (STOP_OPTIONS as readonly string[]).includes(o.trim().toLowerCase()))) {
     throw new EngineError('bad_ask', `options ${STOP_OPTIONS.join(', ')} are reserved for stopped stages`);
   }
@@ -89,7 +70,7 @@ export function raise(
 export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string): void {
   const { repo } = core.deps;
   core.dropTimers(run.id);
-  repo.updateRun(run.id, { state: 'waiting_gate', proof, summary });
+  repo.updateRun(run.id, { state: 'waiting_gate', proof, summary, gateAt: core.deps.clock.now() });
   repo.updateTicket(ticket.key, { state: 'waiting_human' });
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'gate.wait', reason: stage.id });
   insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body: summary, options: [], kind: 'gate', subject: null }, 'daemon');
@@ -105,9 +86,10 @@ export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage
 }
 
 /**
- * Records the human's answer, then acts on it according to the kind of ask. The ask is classified,
- * and refused if it cannot be handled, before anything is written. While the ticket has an open
- * missing-worktree ask, that one is answered first; it can be answered in any state but an ended one.
+ * Records the human's answer, then acts on it according to the kind of ask, as stored when it was
+ * raised. The ask is refused, if it cannot be handled, before anything is written. While the ticket
+ * has an open missing-worktree ask, that one is answered first; it can be answered in any state but
+ * an ended one.
  */
 export async function answer(core: Core, askId: number, a: { answer: string; note?: string }): Promise<void> {
   const { repo } = core.deps;
@@ -117,7 +99,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   if (!validAnswer(ask, a.answer)) throw new EngineError('bad_answer', `not an answer to this ${ask.type} ask: ${a.answer}`);
   const ticket = core.ticket(ask.ticket);
   const run = ask.runId === null ? null : repo.getRun(ask.runId)!;
-  const kind = kindOf(repo, ask, run);
+  const { kind } = ask;
   // A missing-worktree ask must never become unanswerable: any state but the ended ones will do.
   const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed'] : ['waiting_human'];
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not waiting_human`);
@@ -191,20 +173,20 @@ export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask
 
 /**
  * The run's latest answered ask when its answer is for the agent (its own ask, or `more rounds` on a
- * stopped stage) and was never delivered: no `ask.deliver` entry, not superseded. Else null.
+ * stopped stage) and was never delivered: no `deliveredAt`, not superseded. Else null.
  */
 export function undeliveredAnswer(repo: Repo, run: StageRun): Ask | null {
   const ask = repo.lastAnsweredAsk(run.id);
   if (!ask || (isStopAsk(ask) && ask.answer !== 'more rounds')) return null;
-  if (repo.lastLogId(run.ticket, 'ask.deliver', String(ask.id)) !== null) return null;
-  return repo.logFor(run.ticket).some(e => e.action === 'ask.supersede' && e.reason?.startsWith(`ask ${ask.id}:`)) ? null : ask;
+  return ask.deliveredAt === null && ask.answer !== 'superseded' ? ask : null;
 }
 
 /**
  * Delivers an answered ask (an agent's own, or `more rounds` on a stopped stage, which also resets
  * its rounds) to the run's pane: the ticket is active and the round timer starts now. When the pane
  * is gone the stage starts again with the text as feedback. The caller has made sure of a slot.
- * `ask.deliver` is logged just before the text goes out, so an answer is delivered at most once.
+ * `ask.deliver` is logged, and `deliveredAt` set, just before the text goes out, so an answer is
+ * delivered at most once.
  *
  * While herdr cannot be read, or was never read by this engine, nothing is known about the pane and
  * nothing is typed: the answer is deferred (`ask.defer`), not spent, and the scheduler delivers it
@@ -214,7 +196,10 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
   const { repo } = core.deps;
   const stopped = isStopAsk(ask);
   const text = deliveryText(core, ticket, run, ask);
-  const delivered = () => repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.deliver', reason: String(ask.id) });
+  const delivered = () => {
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.deliver', reason: String(ask.id) });
+    repo.markAsk(ask.id, 'delivered');
+  };
   const panes = notReconciled(core) ? null : await core.snapshot();
   if (!panes) {
     // Deferred once: the scheduler comes back here on every pass while herdr stays unreadable.
