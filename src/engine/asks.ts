@@ -2,7 +2,7 @@ import type { Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
 import { cancel, closePane, type Core, findRun, pause, promptRun, restartStage } from './control';
 import { EngineError } from './errors';
-import { answerMissingWorktree, missingWorktreeRepo } from './recovery';
+import { answerMissingWorktree, missingWorktreeOpen, missingWorktreeRepo } from './recovery';
 import { deferAnswer, slotFree } from './schedule';
 
 export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
@@ -30,9 +30,6 @@ function kindOf(repo: Repo, ask: Ask, run: StageRun | null): AskKind {
 export const isStopAsk = (ask: Ask): boolean =>
   ask.type === 'choice' && ask.options.length === STOP_OPTIONS.length && ask.options.every((o, i) => o === STOP_OPTIONS[i]);
 
-/** Whether the ticket has an open missing-worktree ask: every other answer waits for it. */
-const missingWorktreeOpen = (repo: Repo, key: string): boolean =>
-  repo.openAsks().some(a => a.ticket === key && missingWorktreeRepo(repo, a) !== null);
 
 function validAnswer(ask: Ask, answer: string): boolean {
   switch (ask.type) {
@@ -92,7 +89,7 @@ export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage
 /**
  * Records the human's answer, then acts on it according to the kind of ask. The ask is classified,
  * and refused if it cannot be handled, before anything is written. While the ticket has an open
- * missing-worktree ask, that one is answered first; it can also be answered on a paused ticket.
+ * missing-worktree ask, that one is answered first; it can be answered in any state but an ended one.
  */
 export async function answer(core: Core, askId: number, a: { answer: string; note?: string }): Promise<void> {
   const { repo } = core.deps;
@@ -103,7 +100,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const ticket = core.ticket(ask.ticket);
   const run = ask.runId === null ? null : repo.getRun(ask.runId)!;
   const kind = kindOf(repo, ask, run);
-  const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused'] : ['waiting_human'];
+  // A missing-worktree ask must never become unanswerable: any state but the ended ones will do.
+  const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed'] : ['waiting_human'];
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not waiting_human`);
   if (kind !== 'missing_worktree' && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);
   if (kind !== 'missing_worktree' && missingWorktreeOpen(repo, ticket.key)) {

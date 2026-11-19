@@ -140,8 +140,9 @@ export class Repo {
   /**
    * `ticket.queue`, `ask.defer` and `ask.deliver` entries carry continuation state (schedule.ts), and
    * so do, for recovery (recovery.ts), `recover.ask` (marks a missing-worktree ask), `stage.start`,
-   * `stage.stop` and `recover.stop` (tell a stop whose ask was never stored) and `ask.supersede`, and
-   * `worktree.keep`: never prune or reword them.
+   * `stage.stop` and `recover.stop` (tell a stop whose ask was never stored, or whose answer was not
+   * carried out), `ticket.resume`, `worktree.create`, `ask.supersede` and `worktree.keep`: never prune
+   * or reword them.
    */
   log(e: { ticket: string | null; actor: Actor; action: string; reason?: string; source?: string }): void {
     this.db.query('INSERT INTO log (ts, ticket, actor, action, reason, source) VALUES (?, ?, ?, ?, ?, ?)')

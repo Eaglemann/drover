@@ -12,8 +12,8 @@ import { EngineError, message } from './errors';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
 import { buildPrompt } from './prompt';
-import { reconcile } from './recovery';
-import { park, parkAtStage, schedule, slotFree } from './schedule';
+import { holdForWorktree, missingWorktreeOpen, reconcile } from './recovery';
+import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
 import { orderedWorktrees, pruneWorktrees } from './worktrees';
 
 export interface Clock { now(): number }
@@ -195,10 +195,14 @@ export class Engine {
 
   /**
    * Opens run n of the ticket for `stage`; `feedback` is the rejecter's summary when sent back. A stage
-   * that needs an agent while the project has no slot parks the ticket at it instead.
+   * that needs an agent while the project has no slot parks the ticket at it instead; while a worktree
+   * of the ticket is missing it starts nothing and the ticket waits on the human (recovery.ts), who
+   * goes on from the store once it is recreated. Any pending feedback was either passed in or is
+   * stale: it is dropped with the run recorded, before the launch is awaited.
    */
   private async startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void> {
     const { repo, clock } = this.deps;
+    if (stage.owner !== 'human' && missingWorktreeOpen(repo, ticket.key)) return holdForWorktree(repo, ticket.key);
     if (stage.owner !== 'human' && !slotFree(repo, ticket)) return parkAtStage(repo, ticket, stage.id, feedback);
     const n = repo.runsFor(ticket.key).length + 1;
     const dir = runDir(ticket.key, n, stage.id);
@@ -208,6 +212,7 @@ export class Engine {
       ticket: ticket.key, stageId: stage.id, n, round: 1, persona: human ? null : stage.owner!, paneId: null,
       state: 'starting', proof: null, summary: null, lastOutput: null, startedAt: clock.now(), endedAt: null,
     });
+    discardPendingFeedback(ticket.key);
     repo.updateTicket(ticket.key, { stageId: stage.id });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.start', reason: `${stage.id} run ${n}` });
     if (human) return startHumanStage(this.core, ticket, run, stage);

@@ -6,7 +6,7 @@ import type { Ask, Stage, StageRun, Ticket, TicketState, Worktree } from '../typ
 import {
   applyGateAnswer, backToWork, deliver, deliveryText, holdAtGate, insertAsk, isStopAsk, STOP_OPTIONS, startHumanStage, undeliveredAnswer,
 } from './asks';
-import { cancel, closeLeftPanes, closePane, type Core, endRun, openRun, promptRun, restartStage } from './control';
+import { cancel, closeLeftPanes, closePane, type Core, endRun, openRun, pause, promptRun, restartStage } from './control';
 import { EngineError, message } from './errors';
 import { runDir } from './folder';
 import { discardPendingFeedback, park, pendingFeedback, slotFree, undelivered } from './schedule';
@@ -32,8 +32,8 @@ const CHECKED: TicketState[] = ['active', 'waiting_human', 'paused', 'queued'];
  */
 const reconciledOnce = new WeakSet<Core>();
 
-/** What reconciliation knows: the snapshot's panes, and whether this is the engine's first reconcile. */
-interface Seen { panes: Set<string>; first: boolean }
+/** What reconciliation knows: the snapshot's panes (pane id -> workspace id), and whether this is the engine's first reconcile. */
+interface Seen { panes: Map<string, string>; first: boolean }
 
 const liveRun = (repo: Repo, key: string): StageRun | undefined =>
   repo.runsFor(key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
@@ -54,7 +54,7 @@ export async function reconcile(core: Core): Promise<void> {
     return;
   }
   const workspaces = new Set(snapshot.map(p => p.workspaceId));
-  const seen: Seen = { panes: new Set(snapshot.map(p => p.paneId)), first: !reconciledOnce.has(core) };
+  const seen: Seen = { panes: new Map(snapshot.map(p => [p.paneId, p.workspaceId])), first: !reconciledOnce.has(core) };
   reconciledOnce.add(core);
   for (const ticket of repo.listTickets()) {
     try {
@@ -63,10 +63,17 @@ export async function reconcile(core: Core): Promise<void> {
         continue;
       }
       if (!CHECKED.includes(ticket.state)) continue;
+      const rejected = rejectedWorktreeAsk(repo, ticket.key);
+      if (rejected) {
+        // The human's reject was recorded and the daemon died before the ticket was cancelled.
+        log(core, ticket.key, 'recover.apply', `ask ${rejected.id}: reject`);
+        await cancel(core, ticket);
+        continue;
+      }
       // A ticket without runs may be part way through creating its worktrees: only one with runs is checked.
       const missing = !repo.runsFor(ticket.key).length ? []
         : repo.worktreesFor(ticket.key).filter(w => !seen.panes.has(w.rootPaneId) && !workspaces.has(w.workspaceId));
-      if (missing.length) askForWorktrees(core, ticket, missing);
+      if (missing.length) await handleMissing(core, ticket, missing);
       else if (ticket.state !== 'paused' && !hasOpenAsk(repo, ticket.key)) await settle(core, ticket, seen);
     } catch (e) {
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'recover.error', reason: message(e) });
@@ -109,11 +116,18 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
     log(core, ticket.key, 'recover.deliver', `ask ${answered.id}`);
     return backToWork(core, ticket, run, answered);
   }
+  // The human's own word comes first: a stop answered `cancel` or `take over` but not carried out.
+  const word = unappliedStopAnswer(repo, ticket, run);
+  if (word) {
+    log(core, ticket.key, 'recover.apply', `ask ${word.id}: ${word.answer}`);
+    return word.answer === 'cancel' ? cancel(core, ticket) : pause(core, ticket);
+  }
+  const stop = unaskedStop(repo, run);
+  // `recover.reask`, not `recover.stop`: the stop itself is already counted (see `unaskedStop`). The
+  // ask copes with a gone pane: `more rounds` then starts the stage again.
+  if (stop) return raiseStop(core, ticket, run, stop.cause, run.lastOutput ?? '', 'recover.reask', stop.cause);
   const present = run.paneId !== null && panes.has(run.paneId);
   if (!present || run.state === 'starting') return interrupt(core, ticket, run, present);
-  const stop = unaskedStop(repo, run);
-  // `recover.reask`, not `recover.stop`: the stop itself is already counted (see `unaskedStop`).
-  if (stop) return raiseStop(core, ticket, run, stop.cause, run.lastOutput ?? '', 'recover.reask', stop.cause);
   if (answered) {
     log(core, ticket.key, 'recover.deliver', `ask ${answered.id}`);
     return ticket.state === 'active' ? deliver(core, ticket, run, answered) : backToWork(core, ticket, run, answered);
@@ -129,13 +143,31 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
   if (run.state === 'working' && first) await nudge(core, ticket, run);
 }
 
+/** The stop entries (`stage.stop`, `recover.stop`) of this run, oldest first. */
+function stopsOf(repo: Repo, run: StageRun) {
+  const started = repo.lastLogId(run.ticket, 'stage.start', `${run.stageId} run ${run.n}`) ?? 0;
+  return repo.logFor(run.ticket).filter(e => e.id > started && (e.action === 'stage.stop' || e.action === 'recover.stop'));
+}
+
+/**
+ * The run's stopped-stage ask answered `cancel` or `take over` on a ticket still waiting on it: the
+ * answer was recorded and the daemon died before carrying it out. A `ticket.resume` after the run's
+ * latest stop means a `take over` was carried out and the human has resumed since.
+ */
+function unappliedStopAnswer(repo: Repo, ticket: Ticket, run: StageRun): Ask | null {
+  if (ticket.state !== 'waiting_human') return null;
+  const ask = repo.lastAnsweredAsk(run.id);
+  if (!ask || !isStopAsk(ask) || (ask.answer !== 'cancel' && ask.answer !== 'take over')) return null;
+  const lastStop = stopsOf(repo, run).at(-1)?.id ?? 0;
+  return (repo.lastLogId(ticket.key, 'ticket.resume') ?? 0) > lastStop ? null : ask;
+}
+
 /**
  * A stop of this run whose stopped-stage ask was never stored: more `stage.stop` (or `recover.stop`)
  * entries since the run started than stopped-stage asks on it. The cause is the latest entry's.
  */
 function unaskedStop(repo: Repo, run: StageRun): { cause: string } | null {
-  const started = repo.lastLogId(run.ticket, 'stage.start', `${run.stageId} run ${run.n}`) ?? 0;
-  const stops = repo.logFor(run.ticket).filter(e => e.id > started && (e.action === 'stage.stop' || e.action === 'recover.stop'));
+  const stops = stopsOf(repo, run);
   if (stops.length <= repo.asksFor(run.id).filter(isStopAsk).length) return null;
   const last = stops.at(-1)!;
   return { cause: last.action === 'recover.stop' ? 'interrupted' : last.reason ?? '' };
@@ -219,8 +251,8 @@ function feedbackAfter(core: Core, ticket: Ticket, run: StageRun, sentence: stri
 
 /**
  * Starts `stage` (or restarts `restart`'s) with the parts joined by blank lines, after any pending
- * feedback written for this stage; pending feedback for another stage is dropped. The pending file
- * is consumed once the new run is recorded (when the stage parks instead, it holds the joined text).
+ * feedback written for this stage; pending feedback for another stage is dropped. The engine drops
+ * the pending file as it records the new run; when the stage parks instead, it holds the joined text.
  */
 async function startWithFeedback(
   core: Core, ticket: Ticket, stage: Stage, parts: (string | undefined)[], restart?: { run: StageRun; why: string },
@@ -228,10 +260,8 @@ async function startWithFeedback(
   const { repo } = core.deps;
   const all = [...parts, pendingFeedback(ticket.key, stage.id)].filter((p): p is string => !!p);
   const feedback = all.length ? all.join('\n\n') : undefined;
-  const before = repo.runsFor(ticket.key).length;
   if (restart) await restartStage(core, ticket, restart.run, restart.why, feedback);
   else await core.startStage(ticket, stage, feedback);
-  if (repo.runsFor(ticket.key).length > before) discardPendingFeedback(ticket.key);
 }
 
 async function nudge(core: Core, ticket: Ticket, run: StageRun): Promise<void> {
@@ -266,10 +296,14 @@ async function interrupt(core: Core, ticket: Ticket, run: StageRun, present: boo
 /**
  * A finished ticket keeps nothing open in herdr: panes of its runs that are still there are closed,
  * and a cancelled ticket's worktrees are removed again, except those kept because they were dirty.
+ * A pane is closed only when the snapshot shows it in one of the ticket's own workspaces: after a
+ * herdr restart a pane id may belong to someone else.
  */
-async function tidyEnded(core: Core, ticket: Ticket, panes: Set<string>): Promise<void> {
+async function tidyEnded(core: Core, ticket: Ticket, panes: Map<string, string>): Promise<void> {
   const { repo } = core.deps;
-  for (const pane of await closeLeftPanes(core, ticket.key, panes)) log(core, ticket.key, 'recover.close', pane);
+  const own = new Set(repo.worktreesFor(ticket.key).map(w => w.workspaceId));
+  const ours = (pane: string) => own.has(panes.get(pane) ?? '');
+  for (const pane of await closeLeftPanes(core, ticket.key, ours)) log(core, ticket.key, 'recover.close', pane);
   if (ticket.state !== 'cancelled') return;
   const kept = (wt: Worktree) => repo.logFor(ticket.key).some(e => e.action === 'worktree.keep' && e.reason?.startsWith(`${wt.repo}:`));
   for (const wt of repo.worktreesFor(ticket.key)) {
@@ -279,17 +313,51 @@ async function tidyEnded(core: Core, ticket: Ticket, panes: Set<string>): Promis
   }
 }
 
+/** The ticket's missing-worktree asks, oldest first, each with its repo and the id of its `recover.ask` entry. */
+function worktreeAsks(repo: Repo, key: string): { ask: Ask; repo: string; logId: number }[] {
+  return repo.logFor(key).filter(e => e.action === 'recover.ask').map(e => {
+    const colon = e.reason!.indexOf(':');
+    return { ask: repo.getAsk(Number(e.reason!.slice(0, colon)))!, repo: e.reason!.slice(colon + 1), logId: e.id };
+  });
+}
+
+/** A missing-worktree ask answered `reject` on a ticket that is not cancelled: the reject was not carried out. */
+const rejectedWorktreeAsk = (repo: Repo, key: string): Ask | undefined =>
+  worktreeAsks(repo, key).find(w => w.ask.state === 'answered' && w.ask.answer === 'reject')?.ask;
+
+/**
+ * Missing worktrees, by the latest ask about each: one still open is left; one approved whose
+ * worktree was never recreated since (no `worktree.create` after its ask) is carried out now, as
+ * the answer would have been; for any other a new ask is raised. New asks come first, so a
+ * recreate never goes on while another worktree is still asked about.
+ */
+async function handleMissing(core: Core, ticket: Ticket, missing: Worktree[]): Promise<void> {
+  const { repo } = core.deps;
+  const asks = worktreeAsks(repo, ticket.key);
+  const approved: Ask[] = [];
+  const fresh: Worktree[] = [];
+  for (const wt of missing) {
+    const last = asks.filter(w => w.repo === wt.repo).at(-1);
+    if (last?.ask.state === 'open') continue;
+    const recreated = repo.logFor(ticket.key).some(e => e.id > (last?.logId ?? 0) && e.action === 'worktree.create' && e.reason?.startsWith(`${wt.repo} at `));
+    if (last?.ask.answer === 'approve' && !recreated) approved.push(last.ask);
+    else fresh.push(wt);
+  }
+  if (fresh.length) askForWorktrees(core, ticket, fresh);
+  for (const ask of approved) {
+    log(core, ticket.key, 'recover.apply', `ask ${ask.id}: approve`);
+    await answerMissingWorktree(core, core.ticket(ticket.key), ask);
+  }
+}
+
 /**
  * Worktrees whose workspace is gone from herdr: a live agent run of the ticket ends (a run at a gate
  * keeps its ask) and the human is asked, once per repo, whether to recreate each. A paused ticket
  * stays paused; any other waits on the human. The `recover.ask` entry, `<askId>:<repo>`, is how such
  * an ask is recognised later (see `missingWorktreeRepo`).
  */
-function askForWorktrees(core: Core, ticket: Ticket, missing: Worktree[]): void {
+function askForWorktrees(core: Core, ticket: Ticket, fresh: Worktree[]): void {
   const { repo } = core.deps;
-  const asked = new Set(repo.openAsks().filter(a => a.ticket === ticket.key).map(a => missingWorktreeRepo(repo, a)));
-  const fresh = missing.filter(wt => !asked.has(wt.repo));
-  if (!fresh.length) return;
   const run = liveRun(repo, ticket.key);
   if (run) {
     endRun(core, run, 'a worktree is missing');
@@ -304,6 +372,16 @@ function askForWorktrees(core: Core, ticket: Ticket, missing: Worktree[]): void 
     }, 'daemon');
     log(core, ticket.key, 'recover.ask', `${ask.id}:${wt.repo}`);
   }
+}
+
+/** Whether the ticket has an open missing-worktree ask: no agent starts and no other answer is taken until it is answered. */
+export const missingWorktreeOpen = (repo: Repo, key: string): boolean =>
+  repo.openAsks().some(a => a.ticket === key && missingWorktreeRepo(repo, a) !== null);
+
+/** A stage that would start an agent while a worktree is missing: nothing starts, the ticket waits on the human. */
+export function holdForWorktree(repo: Repo, key: string): void {
+  repo.updateTicket(key, { state: 'waiting_human' });
+  repo.log({ ticket: key, actor: 'daemon', action: 'ticket.hold', reason: 'a worktree is missing' });
 }
 
 /** The repo a missing-worktree ask is about, or null when the ask is of another kind. */
@@ -337,6 +415,7 @@ export async function answerMissingWorktree(core: Core, ticket: Ticket, ask: Ask
   }
   repo.upsertWorktree({ ...wt, ...created, setupDone: false });
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${created.path} on ${wt.branch}` });
-  if (ticket.state === 'paused' || hasOpenAsk(repo, ticket.key)) return;
+  // Paused stays paused (resume does the rest), failed stays failed (move is the way out), an open ask waits.
+  if (ticket.state === 'paused' || ticket.state === 'failed' || hasOpenAsk(repo, ticket.key)) return;
   await settle(core, ticket, null, `The worktree for ${name} was recreated.`);
 }

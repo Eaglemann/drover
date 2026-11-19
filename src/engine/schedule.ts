@@ -6,6 +6,7 @@ import type { Ask, StageRun, Ticket } from '../types';
 import { deliver } from './asks';
 import { type Core, restartStage } from './control';
 import { message } from './errors';
+import { holdForWorktree, missingWorktreeOpen } from './recovery';
 import { createWorktrees } from './worktrees';
 
 /*
@@ -72,19 +73,19 @@ export function undelivered(repo: Repo, run: StageRun): Ask | null {
 /**
  * Continues a ticket that has a slot, from the store: one never started is activated (worktrees,
  * then its stage); one without a live run starts its stage with any pending feedback, dropped only
- * once the new run is recorded; a live run gets its undelivered answer, or else just its round timer
+ * once the new run is recorded (see `startStage`); one with a missing worktree waits on the human; a live run gets its undelivered answer, or else just its round timer
  * back, its stage starting again when its pane is gone.
  */
 export async function proceed(core: Core, ticket: Ticket): Promise<void> {
   const { repo } = core.deps;
+  if (missingWorktreeOpen(repo, ticket.key)) return holdForWorktree(repo, ticket.key); // no agent while a worktree is missing
   const runs = repo.runsFor(ticket.key);
   const run = runs.filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
   if (!run) {
     if (!runs.length) await createWorktrees(core.deps, ticket);
     repo.updateTicket(ticket.key, { state: 'active' });
     const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
-    await core.startStage(ticket, stage, pendingFeedback(ticket.key, stage.id));
-    if (repo.runsFor(ticket.key).length > runs.length) discardPendingFeedback(ticket.key);
+    await core.startStage(ticket, stage, pendingFeedback(ticket.key, stage.id)); // which drops the file with the run recorded
     return;
   }
   const ask = undelivered(repo, run);

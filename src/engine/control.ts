@@ -3,6 +3,7 @@ import type { Repo } from '../store/repo';
 import type { Actor, Ask, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
 import type { EngineDeps } from './engine';
 import { EngineError, message } from './errors';
+import { missingWorktreeOpen } from './recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
 import { createWorktrees, removeWorktree } from './worktrees';
 
@@ -62,12 +63,12 @@ export async function closePane(core: Core, ticketKey: string, paneId: string): 
 /**
  * A ticket that ends (cancelled or done) closes every pane still recorded on its runs: a pass closes
  * its own pane, but rejected, failed and interrupted runs may have left theirs open for inspection.
- * With `present`, only the panes in it are closed. Returns the panes it tried to close.
+ * With `only`, just the panes it accepts are closed. Returns the panes it tried to close.
  */
-export async function closeLeftPanes(core: Core, ticketKey: string, present?: Set<string>): Promise<string[]> {
+export async function closeLeftPanes(core: Core, ticketKey: string, only?: (paneId: string) => boolean): Promise<string[]> {
   const closed: string[] = [];
   for (const run of core.deps.repo.runsFor(ticketKey)) {
-    if (!run.paneId || run.state === 'passed' || (present && !present.has(run.paneId))) continue;
+    if (!run.paneId || run.state === 'passed' || (only && !only(run.paneId))) continue;
     await closePane(core, ticketKey, run.paneId);
     closed.push(run.paneId);
   }
@@ -121,6 +122,8 @@ export function pause(core: Core, ticket: Ticket): void {
 export async function resume(core: Core, ticket: Ticket): Promise<void> {
   const { repo } = core.deps;
   requireState(ticket, ['paused'], 'resume');
+  // No agent starts while a worktree is missing (recovery.ts).
+  if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const run = openRun(repo, ticket.key);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.resume' });
   if (!run) return park(repo, ticket.key);
@@ -137,17 +140,22 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   else park(repo, ticket.key);
 }
 
-/** Closes the ticket's panes, ends the open run, then removes the worktrees herdr reports clean. */
+/**
+ * State first, cleanup after: the open run ends, open asks are superseded and the ticket is cancelled
+ * with nothing awaited in between; only then are its panes closed and the worktrees herdr reports
+ * clean removed, best-effort. A daemon that dies during the cleanup leaves a cancelled ticket, whose
+ * leftovers recovery tidies (recovery.ts).
+ */
 export async function cancel(core: Core, ticket: Ticket): Promise<void> {
   const { repo } = core.deps;
   requireState(ticket, ['new', 'queued', 'active', 'waiting_human', 'paused', 'failed'], 'cancel');
-  await closeLeftPanes(core, ticket.key);
-  discardPendingFeedback(ticket.key);
   const run = openRun(repo, ticket.key);
   if (run) endRun(core, run, 'ticket cancelled');
-  supersede(core, ticket.key, ask => ask.runId === null, 'ticket cancelled'); // a missing-worktree ask (recovery.ts)
+  supersede(core, ticket.key, () => true, 'ticket cancelled');
+  discardPendingFeedback(ticket.key);
   repo.updateTicket(ticket.key, { state: 'cancelled' });
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
+  await closeLeftPanes(core, ticket.key);
   for (const wt of repo.worktreesFor(ticket.key)) await removeWorktree(core.deps, wt, 'ticket cancelled');
 }
 
