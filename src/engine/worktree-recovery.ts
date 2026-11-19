@@ -8,7 +8,7 @@ import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { hasOpenAsk, settle } from './recovery';
 import { ticketTo } from './transitions';
-import { writeWorktreeList } from './worktrees';
+import { refreshWorktreeList } from './worktrees';
 
 /*
  * Worktrees whose workspace is gone from herdr, found by reconciliation (recovery.ts): the human is
@@ -121,7 +121,7 @@ export async function answerMissingWorktree(core: Core, ticket: Ticket, ask: Ask
   repo.upsertWorktree({ ...wt, ...created, setupDone: false });
   logApplied(repo, ask);
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${created.path} on ${wt.branch}` });
-  writeWorktreeList(repo, ticket);
+  refreshWorktreeList(repo, ticket);
   // Paused stays paused (resume does the rest), failed stays failed (move is the way out), an open ask waits.
   if (ticket.state === 'paused' || ticket.state === 'failed' || hasOpenAsk(repo, ticket.key)) return;
   await settle(core, ticket, null, `The worktree for ${name} was recreated.`);

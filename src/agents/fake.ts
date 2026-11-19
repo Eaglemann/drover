@@ -12,7 +12,8 @@
  * step counts as taken only once performed, so a step whose call to the daemon failed is tried again
  * on the next line. How many steps each stage has taken is kept in `fake.state.json` beside it, so a
  * later run of the same stage carries on where the last stopped. A `write` step is followed at once
- * by the next step; a write that is refused or fails is reported as a reject.
+ * by the next step; a write that is refused or fails is reported as a reject. Before a pass of stage
+ * `spec` it writes the stage's `scope.json` (`writeScope`).
  */
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -82,6 +83,13 @@ function target(ctx: FakeContext, file: string): string {
   return path;
 }
 
+/** The spec stage's scope, unless a `write` step made one: the whole of each worktree, no important change. */
+function writeScope(ctx: FakeContext): void {
+  const file = join(ctx.runDir, 'scope.json');
+  if (existsSync(file)) return;
+  writeFileSync(file, JSON.stringify({ fence: Object.fromEntries(ctx.worktrees.map(w => [w.repo, ['.']])), important: [] }));
+}
+
 /** Runs one turn; an error is printed and the agent waits for the next line. */
 export async function runFake({ call, lines, print }: FakeDeps): Promise<void> {
   let ctx: FakeContext | undefined;
@@ -101,6 +109,7 @@ export async function runFake({ call, lines, print }: FakeDeps): Promise<void> {
     for (;;) {
       const step = peekStep(ticketDir, stageId);
       if (step === 'pass' || step === 'reject') {
+        if (step === 'pass' && stageId === 'spec') writeScope(ctx);
         await done(step, `fake ${step}`);
       } else if (typeof step === 'object' && step && 'ask' in step) {
         await call('ask', step.ask);

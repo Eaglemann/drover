@@ -1,4 +1,3 @@
-import { join } from 'node:path';
 import { cliPath, ctlDir, prepareRun } from '../agents/channel';
 import { loadProject, unsupportedFields } from '../config/project';
 import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
@@ -16,6 +15,7 @@ import {
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { createTicketFolder, feedbackFile, keepFile, note, readRepos, runDir, runPath, validKey, writeRepos } from './folder';
+import { approveSpec, holdSpec, readSpecScope } from './gates';
 import type { GitReader } from './git';
 import { type CheckOutcome, checkSteps, RoundTimers } from './loop';
 import { buildPrompt } from './prompt';
@@ -168,7 +168,9 @@ export class Engine {
       const ticket = this.ticket(run.ticket);
       if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
       const stage = this.stage(ticket, run.stageId);
-      vetReport(this.core, ticket, run, r); // refused before anything changes
+      const scope = r.status === 'pass' && stage.id === 'spec' ? readSpecScope(ticket, run) : null; // refused before anything changes
+      vetReport(this.core, ticket, run, r); // so is this
+      if (scope) holdSpec(ticket, run, scope);
       const actor: Actor = `persona:${run.persona}`;
       if (r.status === 'reject') await this.rejectRun(ticket, run, stage, r.summary, actor);
       else await this.afterReportedPass(ticket, run, stage, r.summary, actor);
@@ -617,12 +619,13 @@ export class Engine {
     return this.passRun(ticket, run, stage, proof, summary, actor);
   }
 
-  /** Records the pass first (an intake pass its repo list before that); closing the pane and pruning are best-effort. */
+  /** Records the pass first (an intake pass its repo list, a spec pass its scope, before that); closing the pane and pruning are best-effort. */
   private async passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask): Promise<void> {
     const { repo, clock } = this.deps;
     // Read first: a bad file changes nothing. The run directory is only read, never created again.
     const kept = stage.id === 'intake' ? keptRepos(ticket, readRepos(runPath(ticket.key, run.n, stage.id))) : null;
     if (kept) writeRepos(ticket.key, kept);
+    if (stage.id === 'spec' && run.persona !== null) approveSpec(ticket, run, stage.gate === 'human'); // the scope it held at its pass
     recordResult(this.core, ticket, run, { status: 'pass', summary, proof });
     this.timers.drop(run.id);
     runTo(repo, run.id, 'passed', { proof, summary, endedAt: clock.now() });

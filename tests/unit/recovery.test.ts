@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, lstatSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STOP_OPTIONS } from '../../src/engine/asks';
 import { cliPath, ctlDir } from '../../src/agents/channel';
 import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
+import { holdSpec } from '../../src/engine/gates';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
@@ -260,6 +261,7 @@ test('a reject recorded before the ticket moved goes to the onReject stage with 
 
 test('a gate held without its ask has the ask raised again', async () => {
   const env = await endedAt('spec', { state: 'waiting_gate', proof: 'reported' });
+  holdSpec(env.repo.getTicket('SHOP-1')!, env.run, { fence: { api: ['.'] }, important: [] }); // kept at its pass, as `agentDone` does
   const runs = env.repo.runsFor('SHOP-1').length;
   const engine = await reconciled(env);
   expect(env.repo.runsFor('SHOP-1')).toHaveLength(runs);
@@ -524,6 +526,31 @@ test('probe B: approving a missing worktree after a pass that was not followed a
   expect(stagesRun(env.repo).slice(-2)).toEqual(['build passed', 'review working']);
   expect(env.repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'review' });
   await secondChangesNothing(env, engine);
+});
+
+test('a worktree list that cannot be written after a recreate is logged, and the ticket goes on', async () => { // Task 8 re-review, minor 2
+  const env = await endedAt('build', { state: 'passed', proof: 'verified' });
+  await removeWeb(env);
+  const engine = await reconciled(env);
+  const list = join(ticketDir('SHOP-1'), 'worktrees.txt');
+  const { herdr } = env;
+  const create = herdr.createWorktree.bind(herdr);
+  herdr.createWorktree = async (path, branch) => {
+    const made = await create(path, branch);
+    rmSync(list, { force: true });
+    mkdirSync(join(list, 'blocked'), { recursive: true }); // a directory in the list's place: it cannot be written now
+    return made;
+  };
+  const snapshot = herdr.snapshot.bind(herdr);
+  herdr.snapshot = async () => {
+    if (lstatSync(list, { throwIfNoEntry: false })?.isDirectory()) rmSync(list, { recursive: true }); // it can be written again by the next launch
+    return snapshot();
+  };
+  await engine.answerAsk(missingAsk(env.repo).id, { answer: 'approve' });
+  await engine.idle();
+  expect(env.repo.logFor('SHOP-1').filter(e => e.action === 'worktree.list_error')).toHaveLength(1);
+  expect(stagesRun(env.repo).slice(-2)).toEqual(['build passed', 'review working']);
+  expect(readFileSync(list, 'utf8')).toContain('web: ');
 });
 
 test('approving a missing worktree after an interrupted run restarts its stage with the recreate sentence and its feedback', async () => {

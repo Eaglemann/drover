@@ -214,14 +214,25 @@ test('readRepos refuses a link, a FIFO, a directory and a large file, with a fix
   const started = Date.now();
   refused(() => Bun.spawnSync(['mkfifo', file]));
   expect(Date.now() - started).toBeLessThan(1000);
-  rmSync(file, { force: true });
-  writeFileSync(file, '["api"]');
+});
+
+test('readRepos: a run directory that is not one of its own any more holds no list', () => {
+  const dir = runDir('SHOP-1', 1, 'intake');
+  writeFileSync(`${dir}/repos.json`, '["api"]');
   chmodSync(dir, 0o600); // not searchable: lstat fails with EACCES, not ENOENT
   try {
-    expect(() => readRepos(dir)).toThrow(expect.objectContaining({ code: 'bad_repos_file' }));
+    expect(readRepos(dir)).toBeNull();
   } finally {
     chmodSync(dir, 0o700);
   }
+  const other = runDir('SHOP-1', 2, 'spec');
+  writeFileSync(`${other}/repos.json`, '["web"]');
+  rmSync(dir, { recursive: true });
+  symlinkSync(other, dir); // a link to another directory with a list in it
+  expect(readRepos(dir)).toBeNull();
+  rmSync(dir);
+  writeFileSync(dir, 'not a directory');
+  expect(readRepos(dir)).toBeNull();
 });
 
 test('writeRepos keeps the list in the ticket folder; readTicketRepos reads it back, null when missing or bad', () => {

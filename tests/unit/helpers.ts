@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CheckRunner } from '../../src/engine/check';
@@ -73,9 +73,19 @@ export async function started(key: string, overrides: Record<string, unknown> = 
 }
 
 /**
+ * Writes what the fake agent writes before it passes stage `spec`: a scope fencing the whole of each
+ * worktree the run's agent was given, no important change.
+ */
+export function writeDefaultScope(run: StageRun): void {
+  const repos = readFileSync(join(ticketDir(run.ticket), 'worktrees.txt'), 'utf8').split('\n').filter(Boolean).map(l => l.split(':')[0]!);
+  writeFileSync(join(runDirOf(run), 'scope.json'), JSON.stringify({ fence: Object.fromEntries(repos.map(r => [r, ['.']])), important: [] }));
+}
+
+/**
  * Start a ticket and pass each earlier stage's run until the ticket is at `stageId`, answering gates
  * and human-owned stages as a human would. Fake agents' panes never show `working`, so a stage with a
- * check is checked at once by `runCheck`; `idle()` waits for that check to be applied.
+ * check is checked at once by `runCheck`; `idle()` waits for that check to be applied. A spec run, the
+ * one it stops at included, gets the fake agent's scope (`writeDefaultScope`).
  */
 export async function atStage(key: string, stageId: string, runCheck?: CheckRunner, overrides: Record<string, unknown> = {}) {
   const env = await started(key, overrides, runCheck);
@@ -85,9 +95,13 @@ export async function atStage(key: string, stageId: string, runCheck?: CheckRunn
       continue;
     }
     if (ticket.state !== 'active') throw new Error(`ticket ${key} is ${ticket.state} before reaching ${stageId}`);
-    await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'ok' });
+    const run = liveRun(env.repo);
+    if (run.stageId === 'spec') writeDefaultScope(run);
+    await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
     await env.engine.idle();
   }
+  const run = env.repo.liveRuns()[0];
+  if (run?.stageId === 'spec' && run.persona !== null) writeDefaultScope(run);
   return env;
 }
 

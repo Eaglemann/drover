@@ -224,7 +224,8 @@ test('spec gate holds the ticket until approved', async () => {
   await done(engine, run.id, { status: 'pass', summary: 'spec written' });
   expect(repo.getRun(run.id)).toMatchObject({ state: 'waiting_gate', summary: 'spec written', endedAt: null });
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'waiting_human', stageId: 'spec' });
-  expect(openAsk(repo, 'SHOP-1')).toMatchObject({ type: 'approve', title: 'spec ready', body: 'spec written', runId: run.id });
+  const body = 'Important changes:\n- none\n\nScope fence:\n- api: .\n- web: .\n\nspec written'; // the scope atStage wrote, then the summary
+  expect(openAsk(repo, 'SHOP-1')).toMatchObject({ type: 'approve', title: 'spec ready', body, runId: run.id });
   expect(closed(herdr, run.paneId!)).toBe(false);
   expect(repo.logFor('SHOP-1').find(e => e.action === 'gate.wait')).toMatchObject({ actor: 'daemon', reason: 'spec' });
   expect(repo.logFor('SHOP-1').find(e => e.action === 'ask.raise')).toMatchObject({ actor: 'daemon' });

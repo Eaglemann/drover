@@ -4,3 +4,4 @@ the files and repos you expect to change, and a list of open questions.
 If a question changes what gets built, ask it rather than assuming.
 A human reads this spec and approves it before any code is written.
 Do not change any code.
+Also write scope.json in the run directory: {"fence": {"<repo>": ["<file or folder>", ...]}, "important": [{"category": "<data_model|dependencies|contracts|infra|architecture>", "repo": "<repo>", "files": ["<file>"], "why": "<one line>"}]}. The fence lists every file and folder the ticket may touch, per repo; name any new top-level folder. List every change to the data model, dependencies, public contracts, infrastructure or architecture under important, or leave the list empty.

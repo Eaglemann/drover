@@ -156,15 +156,18 @@ function parseRepos(text: string | null): string[] | null {
  * The repo list intake wrote in its run directory, null when there is none. The agent wrote it, so it
  * is read only as a regular file (not through a link, never waiting on a FIFO) of at most 64 KiB, and
  * anything else is refused (`bad_repos_file`) with a fixed text: the refusal goes back to the agent,
- * and must not carry what the file holds or points at.
+ * and must not carry what the file holds or points at. A run directory that is not one of its own
+ * any more (replaced by a file or a link, made unsearchable) holds no list: what an agent did to its
+ * directory never fails a pass or a human's answer.
  */
 export function readRepos(dir: string): string[] | null {
   const file = join(dir, 'repos.json');
+  if (!ownDir(dir)) return null;
   let there: unknown;
   try {
     there = lstatSync(file, { throwIfNoEntry: false });
   } catch {
-    there = true; // anything but its absence (a directory the agent made unreadable, ...) is a bad file
+    return null; // the directory cannot be searched
   }
   if (!there) return null;
   const repos = parseRepos(readRegular(file, REPOS_LIMIT));

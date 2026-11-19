@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
 import type { CheckRunner } from '../../src/engine/check';
@@ -8,7 +8,7 @@ import { readTicketRepos, writeRepos } from '../../src/engine/folder';
 import { pruneWorktrees } from '../../src/engine/worktrees';
 import type { Repo } from '../../src/store/repo';
 import { ticketDir } from '../../src/paths';
-import { answer, atStage, checks, fakeGit, liveRun, resultPath, runDirOf, setup, started, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, liveRun, resultPath, runDirOf, setup, started, teardown, writeDefaultScope } from './helpers';
 
 afterEach(teardown);
 
@@ -71,7 +71,10 @@ async function twoAtBuild(runner?: CheckRunner) {
   for (const key of ['SHOP-1', 'SHOP-2']) {
     while (repo.getTicket(key)!.stageId !== 'build') {
       if (repo.getTicket(key)!.state === 'waiting_human') await answer(engine, repo, key, 'approve'); // the spec gate
-      else await done(engine, runOf(key).id);
+      else {
+        if (runOf(key).stageId === 'spec') writeDefaultScope(runOf(key));
+        await done(engine, runOf(key).id);
+      }
     }
   }
   return { ...env, runOf };
@@ -367,6 +370,7 @@ async function toBuild(runner: CheckRunner, wait = true) {
   await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
   await engine.startTicket('SHOP-1');
   await done(engine, liveRun(repo).id); // intake
+  writeDefaultScope(liveRun(repo));
   await done(engine, liveRun(repo).id); // spec, to its gate
   const gate = repo.openAsks()[0]!;
   if (wait) await answer(engine, repo, 'SHOP-1', 'approve');
@@ -391,6 +395,7 @@ test('setup runs before the builder starts, not before the planner', async () =>
   await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
   await engine.startTicket('SHOP-1');
   await done(engine, liveRun(repo).id); // intake
+  writeDefaultScope(liveRun(repo));
   await done(engine, liveRun(repo).id); // spec, to its gate
   expect(order).toEqual([]);
   await answer(engine, repo, 'SHOP-1', 'approve');
@@ -524,11 +529,33 @@ test('a repo pruned at intake is not checked', async () => {
   const { engine, repo } = await started('SHOP-1', {}, runner);
   writeFileSync(`${runDirOf(liveRun(repo))}/repos.json`, '["web"]');
   await done(engine, liveRun(repo).id);
+  writeDefaultScope(liveRun(repo));
   await done(engine, liveRun(repo).id);
   await answer(engine, repo, 'SHOP-1', 'approve'); // the spec gate
   await done(engine, liveRun(repo).id);
   expect(runner.calls).toEqual([{ command: 'true', cwd: worktree(repo, 'web').path }]);
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('review');
+});
+
+test('a worktree list that cannot be written at the intake prune is logged, and the next stage starts', async () => { // Task 8 re-review, minor 2
+  const { engine, herdr, repo } = await started('SHOP-1');
+  writeFileSync(`${runDirOf(liveRun(repo))}/repos.json`, '["web"]');
+  const list = join(ticketDir('SHOP-1'), 'worktrees.txt');
+  const remove = herdr.removeWorktree.bind(herdr);
+  herdr.removeWorktree = async id => {
+    await remove(id);
+    rmSync(list, { force: true });
+    mkdirSync(join(list, 'blocked'), { recursive: true }); // a directory in the list's place: it cannot be written now
+  };
+  const snapshot = herdr.snapshot.bind(herdr);
+  herdr.snapshot = async () => {
+    if (lstatSync(list, { throwIfNoEntry: false })?.isDirectory()) rmSync(list, { recursive: true }); // it can be written again by the next launch
+    return snapshot();
+  };
+  await done(engine, liveRun(repo).id); // intake: does not throw
+  expect(repo.logFor('SHOP-1').filter(e => e.action === 'worktree.list_error')).toHaveLength(1);
+  expect(liveRun(repo)).toMatchObject({ stageId: 'spec', state: 'working' });
+  expect(readFileSync(list, 'utf8')).toBe(`web: ${worktree(repo, 'web').path}\n`);
 });
 
 test('a runner that throws counts as a failed check', async () => {

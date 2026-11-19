@@ -5,6 +5,7 @@ import { cancel, closePane, findRun, move, pause, promptRun, restartStage } from
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { note } from './folder';
+import { gateBody } from './gates';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { notReconciled } from './recovery';
 import { deferAnswer, keepFeedback, pendingFeedback, slotFree, undelivered } from './schedule';
@@ -71,14 +72,18 @@ export function raise(
   return insertAsk(core, { ticket: ticket.key, runId: run.id, type: a.type, title: a.title, body: a.body ?? '', options, kind: 'agent', subject: null }, `persona:${run.persona}`);
 }
 
-/** A stage that passed its check (or its report, without one) and has `gate: human`: the human approves. */
+/**
+ * A stage that passed its check (or its report, without one) and has `gate: human`: the human approves.
+ * The spec and PR gates show the scope or the important changes first (`gateBody`).
+ */
 export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string): void {
   const { repo } = core.deps;
+  const body = gateBody(ticket, run, stage, summary); // read before anything changes
   core.dropTimers(run.id);
   runTo(repo, run.id, 'waiting_gate', { proof, summary, gateAt: core.deps.clock.now() });
   ticketTo(repo, ticket.key, 'waiting_human');
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'gate.wait', reason: stage.id });
-  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body: summary, options: [], kind: 'gate', subject: null }, 'daemon');
+  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body, options: [], kind: 'gate', subject: null }, 'daemon');
 }
 
 /** An `owner: human` stage: no pane, a task ask with the stage's instructions; its gate, if any, is moot. */

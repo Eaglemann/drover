@@ -44,6 +44,19 @@ export function writeWorktreeList(repo: Repo, ticket: Ticket): string {
 }
 
 /**
+ * `writeWorktreeList` where the list is only brought up to date and the ticket must go on whatever
+ * happens: a failure is logged (`worktree.list_error`), and the list is written again before the next
+ * agent starts.
+ */
+export function refreshWorktreeList(repo: Repo, ticket: Ticket): void {
+  try {
+    writeWorktreeList(repo, ticket);
+  } catch (e) {
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.list_error', reason: e instanceof Error ? e.message : String(e) });
+  }
+}
+
+/**
  * The repos to keep of those intake named (`named`, null when it named none): names outside the
  * project are ignored, and a list that names none of the project's repos keeps them all (null): a
  * ticket needs at least one worktree.
@@ -64,7 +77,7 @@ export async function pruneWorktrees({ repo, herdr }: Deps, ticket: Ticket, name
   for (const wt of repo.worktreesFor(ticket.key)) {
     if (!keep.includes(wt.repo)) await removeWorktree({ repo, herdr }, wt, 'not in the intake repo list', panes, 'worktree.prune_keep');
   }
-  writeWorktreeList(repo, ticket);
+  refreshWorktreeList(repo, ticket);
 }
 
 /**

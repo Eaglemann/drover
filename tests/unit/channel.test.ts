@@ -11,7 +11,7 @@ import { Engine } from '../../src/engine/engine';
 import { stateDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
-import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, started, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, started, teardown, writeDefaultScope } from './helpers';
 
 type Env = Awaited<ReturnType<typeof started>>;
 
@@ -781,6 +781,7 @@ test.each(replaceRunDir)('a run directory replaced by %s stops no gate answer, p
   await env.engine.idle();
   expect(env.repo.getRun(spec.id)!.state).toBe('rejected');
   const again = liveRun(env.repo);
+  writeDefaultScope(again);
   await env.engine.agentDone({ runId: again.id }, { status: 'pass', summary: 'spec ok' });
   replace(runDirOf(again));
   await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
@@ -795,6 +796,37 @@ test.each(replaceRunDir)('a run directory replaced by %s stops no gate answer, p
   expect(env.repo.getRun(review.id)!.state).toBe('rejected');
   for (const r of [spec, again, review]) expect(existsSync(resultPath(r))).toBe(true);
   expect(logged(env.repo, 'result.error')).toEqual([]);
+});
+
+// Task 8 re-review, item 3: intake reads its run directory at the pass; one the agent broke holds no list.
+const breakIntakeDir: [string, (dir: string) => void][] = [
+  ...replaceRunDir,
+  ['an unsearchable directory', dir => {
+    writeFileSync(join(dir, 'repos.json'), '["web"]');
+    chmodSync(dir, 0o600);
+  }],
+];
+const GATED_INTAKE = { stages: [{ id: 'intake', owner: 'planner', prompt: 'prompts/intake.md', gate: 'human' }, { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] };
+
+test.each(breakIntakeDir)('an intake run directory replaced by %s: its own pass and a gate approve go through, with no list', async (_, replace) => {
+  for (const [key, overrides] of [['S-1', {}], ['S-2', GATED_INTAKE]] as const) {
+    const env = await started(key, overrides);
+    const intake = liveRun(env.repo);
+    try {
+      if (key === 'S-2') await env.engine.agentDone({ runId: intake.id }, { status: 'pass', summary: 'ok' });
+      replace(runDirOf(intake));
+      if (key === 'S-2') await env.engine.answerAsk(openAsk(env.repo, key).id, { answer: 'approve' }); // does not throw
+      else await env.engine.agentDone({ runId: intake.id }, { status: 'pass', summary: 'ok' });
+      await env.engine.idle();
+    } finally {
+      try { chmodSync(runDirOf(intake), 0o700); } catch { /* replaced: not a directory */ }
+    }
+    expect(env.repo.getRun(intake.id)!.state).toBe('passed');
+    expect(env.repo.getTicket(key)!.state).toBe('active');
+    expect(env.repo.worktreesFor(key).map(w => w.repo).sort()).toEqual(['api', 'web']); // no list: every repo kept
+    expect(logged(env.repo, 'result.error', key)).toEqual([]);
+    teardown();
+  }
 });
 
 test('a run directory swapped for a link to another run\'s, right before a pass, a reject, a gate answer and a feedback write, gets nothing written through it', async () => {
@@ -815,10 +847,12 @@ test('a run directory swapped for a link to another run\'s, right before a pass,
   await env.engine.agentDone({ runId: spec.id }, { status: 'reject', summary: 'redo' }); // a reject, and the feedback of the next run
   const spec2 = s1();
   expect(readFileSync(feedbackPath(spec2), 'utf8')).toBe('redo\n');
+  writeDefaultScope(spec2);
   await env.engine.agentDone({ runId: spec2.id }, { status: 'pass', summary: 'spec' });
   swap(spec2);
   await answer(env.engine, repo, 'S-1', 'reject', 'once more'); // a gate answer, and feedback again
   const spec3 = s1();
+  writeDefaultScope(spec3);
   await env.engine.agentDone({ runId: spec3.id }, { status: 'pass', summary: 'spec' });
   swap(spec3);
   await answer(env.engine, repo, 'S-1', 'approve');
@@ -827,18 +861,97 @@ test('a run directory swapped for a link to another run\'s, right before a pass,
   for (const r of [env.one, spec, spec2, spec3]) expect(existsSync(resultPath(r))).toBe(true);
 });
 
+// ---- the source scan: what in src/ writes where a path built from a run directory points ----
+
+const WRITE = /\b(writeFileSync|writeAtomic|keepFile|writeResult|mkdirSync|renameSync|rmSync|unlinkSync|appendFileSync|copyFileSync|cpSync|symlinkSync|linkSync|chmodSync|truncateSync|openSync)\(/;
+const RUN_DIR = /\b(runPath|runDir|requestDir)\(/;
+// Where a function or method starts: names bound in one do not reach another.
+const DECL = /^(?:export )?(?:async )?function\b|^(?:export )?(?:const|let) \w+ = |^ {2}(?!(?:if|for|while|switch|catch|return)\b)(?:private |public |static |async )*\w+(?:<[^>]*>)?\(.*\{\s*$/;
+
+/** The top-level arguments of a call, from the text after its '('. */
+function callArgs(rest: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest[i]!;
+    if ('([{'.includes(c)) depth++;
+    else if (')]}'.includes(c) && depth-- === 0) return [...out, rest.slice(from, i)];
+    else if (c === ',' && depth === 0) {
+      out.push(rest.slice(from, i));
+      from = i + 1;
+    }
+  }
+  return [...out, rest.slice(from)];
+}
+
+/**
+ * Each call in `text` that writes, creates, renames, links or removes at a path built from a run
+ * directory: from `runPath(`, `runDir(` or `requestDir(`, from a name bound to one in the same
+ * function (followed through further bindings), or from anything named `runDir`.
+ */
+function runDirWrites(text: string): string[] {
+  const chunks: string[][] = [[]];
+  for (const line of text.split('\n')) {
+    if (DECL.test(line)) chunks.push([]);
+    chunks.at(-1)!.push(line);
+  }
+  const sites: string[] = [];
+  for (const lines of chunks) {
+    const bound = new Set(['runDir']);
+    const named = (t: string) => RUN_DIR.test(t) || [...bound].some(b => new RegExp(`\\b${b}\\b(?!\\()`).test(t));
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const line of lines) {
+        const m = /\b(?:const|let|var)\s+(\w+)\s*=\s*(.*)/.exec(line);
+        if (m && !bound.has(m[1]!) && named(m[2]!)) grew = !!bound.add(m[1]!);
+      }
+    }
+    for (const line of lines) {
+      const m = WRITE.exec(line);
+      if (!m) continue;
+      const args = callArgs(line.slice(m.index + m[0].length));
+      const targets = /^(renameSync|copyFileSync|cpSync|symlinkSync|linkSync)$/.test(m[1]!) ? args.slice(0, 2) : args.slice(0, 1);
+      if (targets.some(named)) sites.push(line.trim());
+    }
+  }
+  return sites;
+}
+
+test('the source scan finds a write at a path built from a run directory, directly or through names', () => {
+  expect(runDirWrites("  writeFileSync(join(runPath(key, n, id), 'x'), text);")).toHaveLength(1);
+  expect(runDirWrites("function f() {\n  const d = runPath(key, n, id);\n  const file = join(d, 'x');\n  keepFile(file, text);\n}")).toHaveLength(1);
+  expect(runDirWrites("function f(runDir: string) {\n  renameSync(tmp, join(runDir, 'x'));\n}")).toHaveLength(1);
+  expect(runDirWrites("  rmSync(requestDir(dir), { recursive: true });")).toHaveLength(1);
+  // A name bound in another function, or a run directory only in what is written, is not a target.
+  expect(runDirWrites("function f() {\n  const d = runPath(key, n, id);\n}\nfunction g(d: string) {\n  writeFileSync(other, d);\n}")).toEqual([]);
+});
+
 test('no daemon code creates or writes in a run directory once its agent may exist', () => {
-  const calls: string[] = [];
+  const sites: string[] = [];
   for (const f of new Bun.Glob('**/*.ts').scanSync('src')) {
     const text = readFileSync(`src/${f}`, 'utf8');
     expect(text).not.toMatch(/'(result\.json|feedback\.md)'/); // the daemon's own files are in the ticket folder
-    for (const line of text.split('\n')) if (/\brunDir\(/.test(line) && !/function runDir\(/.test(line)) calls.push(`${f}: ${line.trim()}`);
+    sites.push(...runDirWrites(text).map(line => `${f}: ${line}`));
   }
+  expect(sites.sort()).toEqual([
+    // The agent's side: its request files, and the fake agent's scope.
+    'agents/channel.ts: renameSync(`${request}.tmp`, `${request}.json`);',
+    'agents/channel.ts: rmSync(`${request}.json`, { force: true }); // the daemon removes nothing here',
+    'agents/channel.ts: writeFileSync(`${request}.tmp`, JSON.stringify({ method, params }));',
+    "agents/fake.ts: writeFileSync(file, JSON.stringify({ fence: Object.fromEntries(ctx.worktrees.map(w => [w.repo, ['.']])), important: [] }));",
+    // The daemon's, both before the run's agent exists: `.rpc` in `prepareRun`, the directory in `runDir`.
+    'agents/channel.ts: mkdirSync(requestDir(runDir), { recursive: true });',
+    'engine/folder.ts: mkdirSync(dir, { recursive: true });',
+  ].sort());
   // `runDir` (which creates) is called once, by `startStage`, before the run's agent exists; everything else takes `runPath`.
+  const calls: string[] = [];
+  for (const f of new Bun.Glob('**/*.ts').scanSync('src')) {
+    for (const line of readFileSync(`src/${f}`, 'utf8').split('\n')) if (/\brunDir\(/.test(line) && !/function runDir\(/.test(line)) calls.push(`${f}: ${line.trim()}`);
+  }
   expect(calls).toEqual(['engine/engine.ts: const dir = runDir(ticket.key, n, stage.id);']);
-  // The channel creates `.rpc` in `prepareRun` only, also before the agent starts, and writes nothing else there.
-  const channel = readFileSync('src/agents/channel.ts', 'utf8');
-  expect(channel.match(/mkdirSync\(requestDir\(/g)).toHaveLength(1);
+  expect(readFileSync('src/agents/channel.ts', 'utf8').match(/prepareRun\(/g)).toHaveLength(1); // its one definition
+  expect(readFileSync('src/engine/engine.ts', 'utf8').match(/prepareRun\(run\.id, dir\);/g)).toHaveLength(1); // called once, by `startStage`
 });
 
 test('a run directory replaced by a file is refused once by the channel, not an error on every pass', async () => {

@@ -8,7 +8,7 @@ import { plain, ticketLine } from '../../src/cli/format';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { acquireLock } from '../../src/daemon/lock';
 import type { Repo } from '../../src/store/repo';
-import { liveRun, openAsk, runDirOf, teardown } from './helpers';
+import { liveRun, openAsk, runDirOf, teardown, writeDefaultScope } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const AGENT_ENV = ['DROVER_RUN_DIR', 'DROVER_CTL_DIR', 'DROVER_TEST', 'DROVER_AGENT_TIMEOUT_MS'] as const;
@@ -218,6 +218,7 @@ test('answer answers an ask', async () => {
 test('accept approves an approve ask', async () => {
   const { repo, engine } = await withStartedTicket();
   for (let i = 0; i < 2; i++) { // intake, then spec, which ends at a human gate
+    if (i === 1) writeDefaultScope(liveRun(repo)); // what the spec agent writes
     await agent(repo, 'done', '--status', 'pass', '--summary', 'ok');
     await engine.idle();
   }

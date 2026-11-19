@@ -266,3 +266,16 @@ test('with refuseRealAgents, a stored non-dry ticket with a claude persona fails
   expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail', reason: 'real agents need the policy layer, which is not built yet' });
   expect(herdr.calls.some(c => c.method === 'startAgent' || c.method === 'splitPane')).toBe(false);
 });
+
+test('before a pass of stage spec it writes the scope of every worktree, unless a write step already made one', async () => {
+  const ctx = { ...context(), stageId: 'spec' };
+  await drive(ctx, []);
+  expect(JSON.parse(readFileSync(join(ctx.runDir, 'scope.json'), 'utf8'))).toEqual({ fence: { api: ['.'], web: ['.'] }, important: [] });
+  const own = { ...context({ spec: [{ write: { file: 'scope.json', text: '{"mine": true}' } }, 'pass'] }), stageId: 'spec' };
+  const { calls } = await drive(own, []);
+  expect(readFileSync(join(own.runDir, 'scope.json'), 'utf8')).toBe('{"mine": true}');
+  expect(calls).toEqual([{ method: 'done', params: { status: 'pass', summary: 'fake pass' } }]);
+  const build = context();
+  await drive(build, []);
+  expect(existsSync(join(build.runDir, 'scope.json'))).toBe(false);
+});

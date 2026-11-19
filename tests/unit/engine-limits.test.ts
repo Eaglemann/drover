@@ -6,7 +6,7 @@ import { Engine } from '../../src/engine/engine';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
-import { atStage, checks, fakeGit, feedbackPath, openAsk, runDirOf, setup, teardown, tempProject } from './helpers';
+import { atStage, checks, fakeGit, feedbackPath, openAsk, runDirOf, setup, teardown, tempProject, writeDefaultScope } from './helpers';
 
 afterEach(teardown);
 
@@ -37,7 +37,9 @@ async function start({ engine }: Env, key: string, project = 'shop') {
   await engine.startTicket(key);
 }
 async function done({ engine, repo }: Env, key: string) {
-  await engine.agentDone({ runId: liveOf(repo, key)!.id }, pass);
+  const run = liveOf(repo, key)!;
+  if (run.stageId === 'spec') writeDefaultScope(run);
+  await engine.agentDone({ runId: run.id }, pass);
   await engine.idle();
 }
 function ask({ engine, repo }: Env, key: string) {

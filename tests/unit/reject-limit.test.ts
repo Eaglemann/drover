@@ -6,7 +6,7 @@ import { HerdrError } from '../../src/herdr/driver';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, blockRunDir, checks, clockAt, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, blockRunDir, checks, clockAt, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown, writeDefaultScope } from './helpers';
 
 afterEach(teardown);
 
@@ -15,7 +15,9 @@ interface Env { engine: Engine; repo: Repo; herdr: MockHerdr; clock: ReturnType<
 const feedbackOf = (env: Env) => readFileSync(feedbackPath(liveRun(env.repo)), 'utf8');
 
 async function done(env: Env, status: 'pass' | 'reject', summary = 'ok') {
-  await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status, summary });
+  const run = liveRun(env.repo);
+  if (run.stageId === 'spec') writeDefaultScope(run);
+  await env.engine.agentDone({ runId: run.id }, { status, summary });
   await env.engine.idle();
 }
 
