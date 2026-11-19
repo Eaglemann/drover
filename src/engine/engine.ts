@@ -5,15 +5,16 @@ import type { AgentStatus, HerdrDriver } from '../herdr/driver';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket } from '../types';
-import { answer, holdAtGate, insertAsk, raise, STOP_OPTIONS, startHumanStage } from './asks';
+import { answer, holdAtGate, insertAsk, logApplied, raise, STOP_OPTIONS, startHumanStage } from './asks';
 import { type CheckRunner, normalise } from './check';
 import { cancel, closeLeftPanes, closePane, type Core, fakeRun, findRun, move, pause, promptRun, resume } from './control';
 import { EngineError, message } from './errors';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
 import { buildPrompt } from './prompt';
-import { holdForWorktree, missingWorktreeOpen, reconcile } from './recovery';
+import { notReconciled, reconcile } from './recovery';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
+import { holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { orderedWorktrees, pruneWorktrees } from './worktrees';
 
 export interface Clock { now(): number }
@@ -43,6 +44,11 @@ const CHECK_WAIT_MS = 60_000;
  *
  * A herdr failure never rejects an operation that did not cause it and never leaves a ticket
  * active without a live run: the affected ticket is marked failed instead.
+ *
+ * An engine whose `reconcile` could not read herdr has not finished starting (`notReconciled`): until
+ * a reconcile succeeds, which every tick tries first, no agent is started. Starting, resuming and
+ * moving a ticket are refused, the scheduler waits, and a stage that would start an agent parks its
+ * ticket instead (`startStage`).
  */
 export class Engine {
   private queue: Promise<unknown> = Promise.resolve();
@@ -99,6 +105,7 @@ export class Engine {
   /** `vet` may refuse the project's config, by throwing, before anything changes. */
   startTicket(key: string, opts: { dry?: boolean; vet?: (config: ProjectConfig) => void } = {}): Promise<void> {
     return this.enqueue(() => {
+      this.requireStarted();
       const { repo } = this.deps;
       const ticket = this.ticket(key);
       if (ticket.state !== 'new') throw new EngineError('bad_state', `ticket ${key} is ${ticket.state}, not new`);
@@ -142,7 +149,10 @@ export class Engine {
   }
 
   resumeTicket(key: string): Promise<void> {
-    return this.enqueue(() => resume(this.core, this.ticket(key)));
+    return this.enqueue(() => {
+      this.requireStarted();
+      return resume(this.core, this.ticket(key));
+    });
   }
 
   cancelTicket(key: string): Promise<void> {
@@ -150,17 +160,26 @@ export class Engine {
   }
 
   moveTicket(key: string, stageId: string): Promise<void> {
-    return this.enqueue(() => move(this.core, this.ticket(key), stageId));
+    return this.enqueue(() => {
+      this.requireStarted();
+      return move(this.core, this.ticket(key), stageId);
+    });
   }
 
-  /** Brings the store in line with what herdr has, once, when the daemon starts (see recovery.ts). */
+  /** Brings the store in line with what herdr has, when the daemon starts (see recovery.ts). */
   reconcile(): Promise<void> {
     return this.enqueue(() => reconcile(this.core));
   }
 
-  /** Evaluates round and quiet-agent timers against `clock.now()`, and runs checks that were waiting. */
+  /**
+   * Evaluates round and quiet-agent timers against `clock.now()`, and runs checks that were waiting.
+   * While the engine has not reconciled, each tick first tries that again.
+   */
   tick(): Promise<void> {
-    return this.enqueue(() => this.review());
+    return this.enqueue(async () => {
+      if (notReconciled(this.core)) await reconcile(this.core);
+      await this.review();
+    });
   }
 
   /** herdr reported a change: re-reads its panes, the same evaluation as `tick`. */
@@ -184,26 +203,32 @@ export class Engine {
       try {
         return await op();
       } finally {
-        await schedule(this.core).catch(e => console.error('drover: scheduling failed:', e));
+        // Nothing is continued before the engine has reconciled: that would start agents.
+        if (!notReconciled(this.core)) await schedule(this.core).catch(e => console.error('drover: scheduling failed:', e));
       }
     });
     this.queue = result.catch(() => {});
     return result;
   }
 
+  private requireStarted(): void {
+    if (notReconciled(this.core)) throw new EngineError('bad_state', 'drover has not finished starting; herdr could not be read yet');
+  }
+
   // ---- stages ----
 
   /**
    * Opens run n of the ticket for `stage`; `feedback` is the rejecter's summary when sent back. A stage
-   * that needs an agent while the project has no slot parks the ticket at it instead; while a worktree
-   * of the ticket is missing it starts nothing and the ticket waits on the human (recovery.ts), who
-   * goes on from the store once it is recreated. Any pending feedback was either passed in or is
-   * stale: it is dropped with the run recorded, before the launch is awaited.
+   * that needs an agent while the project has no slot, or before the engine has reconciled, parks the
+   * ticket at it instead, its feedback kept: the scheduler starts it once there is a slot and herdr
+   * was read. While a worktree of the ticket is missing it starts nothing and the ticket waits on the
+   * human (worktree-recovery.ts), who goes on from the store once it is recreated. Any pending feedback
+   * was either passed in or is stale: it is dropped with the run recorded, before the launch is awaited.
    */
   private async startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void> {
     const { repo, clock } = this.deps;
     if (stage.owner !== 'human' && missingWorktreeOpen(repo, ticket.key)) return holdForWorktree(repo, ticket.key);
-    if (stage.owner !== 'human' && !slotFree(repo, ticket)) return parkAtStage(repo, ticket, stage.id, feedback);
+    if (stage.owner !== 'human' && (notReconciled(this.core) || !slotFree(repo, ticket))) return parkAtStage(repo, ticket, stage.id, feedback);
     const n = repo.runsFor(ticket.key).length + 1;
     const dir = runDir(ticket.key, n, stage.id);
     if (feedback !== undefined) writeFileSync(join(dir, 'feedback.md'), `${feedback}\n`);
@@ -412,7 +437,7 @@ export class Engine {
   }
 
   /** Records the pass first; closing the pane and pruning are best-effort and never stop the advance. */
-  private async passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor): Promise<void> {
+  private async passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask): Promise<void> {
     const { repo, clock } = this.deps;
     const dir = runDir(ticket.key, run.n, stage.id);
     const intakeRepos = stage.id === 'intake' ? this.intakeRepos(dir) : null; // read first: a bad file changes nothing
@@ -420,18 +445,20 @@ export class Engine {
     this.timers.drop(run.id);
     repo.updateRun(run.id, { state: 'passed', proof, summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.pass', reason: summary });
+    if (answered) logApplied(repo, answered);
     if (run.paneId) await closePane(this.core, ticket.key, run.paneId);
     if (intakeRepos) await pruneWorktrees(this.deps, ticket, intakeRepos);
     await this.advance(ticket, stage);
   }
 
   /** The pane stays open for inspection; the ticket goes to `onReject` (default: this stage). */
-  private async rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor): Promise<void> {
+  private async rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void> {
     const { repo, clock } = this.deps;
     writeResult(runDir(ticket.key, run.n, stage.id), { status: 'reject', summary, proof: null, rounds: run.round });
     this.timers.drop(run.id);
     repo.updateRun(run.id, { state: 'rejected', summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.reject', reason: summary });
+    if (answered) logApplied(repo, answered);
     await this.startStage(ticket, this.stage(ticket, stage.onReject ?? stage.id), summary);
   }
 

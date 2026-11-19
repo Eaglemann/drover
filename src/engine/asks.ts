@@ -2,7 +2,7 @@ import type { Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
 import { cancel, closePane, type Core, findRun, pause, promptRun, restartStage } from './control';
 import { EngineError } from './errors';
-import { answerMissingWorktree, missingWorktreeOpen, missingWorktreeRepo } from './recovery';
+import { answerMissingWorktree, missingWorktreeOpen, missingWorktreeRepo } from './worktree-recovery';
 import { deferAnswer, slotFree } from './schedule';
 
 export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
@@ -14,7 +14,7 @@ type AskKind = 'gate' | 'human_stage' | 'stopped_stage' | 'missing_worktree' | '
  * than by anything stored: a gate is the only `approve` raised on a run already `waiting_gate`; a
  * human-owned stage is the only `task` on a `waiting_gate` run without a persona; a stopped stage
  * leaves its run `working` and offers exactly STOP_OPTIONS; a missing worktree is the only ask
- * without a run, an `approve` with its `recover.ask` log entry (see recovery.ts). Agents raise asks
+ * without a run, an `approve` with its `recover.ask` log entry (see worktree-recovery.ts). Agents raise asks
  * only on `working` or `checking` runs and may not offer any of STOP_OPTIONS (see `raise`), so none
  * is taken for these.
  */
@@ -30,6 +30,23 @@ function kindOf(repo: Repo, ask: Ask, run: StageRun | null): AskKind {
 export const isStopAsk = (ask: Ask): boolean =>
   ask.type === 'choice' && ask.options.length === STOP_OPTIONS.length && ask.options.every((o, i) => o === STOP_OPTIONS[i]);
 
+/**
+ * Records that the answer to one of the daemon's own asks (a gate, a human-owned stage, a stopped
+ * stage, a missing worktree) has been carried out. It is written in the same synchronous step as the
+ * store write that carries the answer out, and nothing else tells recovery so (see `unapplied`).
+ */
+export function logApplied(repo: Repo, ask: Ask): void {
+  repo.log({ ticket: ask.ticket, actor: 'daemon', action: 'ask.apply', reason: String(ask.id) });
+}
+
+/**
+ * Whether one of the daemon's own asks has an answer that was recorded and not carried out: it is
+ * answered, not `superseded`, and has no `ask.apply`. (`more rounds` on a stopped stage is for the
+ * agent, and its record is `ask.deliver`: see `undeliveredAnswer`.)
+ */
+export function unapplied(repo: Repo, ask: Ask): boolean {
+  return ask.state === 'answered' && ask.answer !== 'superseded' && repo.lastLogId(ask.ticket, 'ask.apply', String(ask.id)) === null;
+}
 
 function validAnswer(ask: Ask, answer: string): boolean {
   switch (ask.type) {
@@ -119,8 +136,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
     case 'human_stage':
       return applyGateAnswer(core, ticket, run, stage, answered);
     case 'stopped_stage':
-      if (a.answer === 'take over') return pause(core, ticket);
-      if (a.answer === 'cancel') return cancel(core, ticket);
+      if (a.answer === 'take over') return pause(core, ticket, answered);
+      if (a.answer === 'cancel') return cancel(core, ticket, answered);
       return backToWork(core, ticket, run, answered);
     case 'agent':
       return backToWork(core, ticket, run, answered);
@@ -130,25 +147,30 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
 /**
  * The answered ask of a gate (`approve`) or of a human-owned stage (`task`) on its `waiting_gate`
  * run: the ticket is active again and the run passes, or is rejected with the note as feedback.
+ * `ask.apply` is logged with the run's new state (see `logApplied`).
  */
 export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun, stage: Stage, ask: Ask): Promise<void> {
   core.deps.repo.updateTicket(ticket.key, { state: 'active' });
   const reason = ask.note ?? ask.answer!;
   if (ask.type === 'task') {
-    if (ask.answer === 'pass') return passByHuman(core, ticket, run, stage, 'verified', reason);
-    return core.rejectRun(ticket, run, stage, reason, 'human');
+    if (ask.answer === 'pass') return passByHuman(core, ticket, run, stage, 'verified', reason, ask);
+    return core.rejectRun(ticket, run, stage, reason, 'human', ask);
   }
-  if (ask.answer === 'approve') return passByHuman(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
+  if (ask.answer === 'approve') return passByHuman(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '', ask);
   if (run.paneId) await closePane(core, ticket.key, run.paneId);
-  return core.rejectRun(ticket, run, stage, reason, 'human');
+  return core.rejectRun(ticket, run, stage, reason, 'human', ask);
 }
 
-/** passRun can refuse before it changes anything (a bad intake repos.json); the ticket then fails rather than stay active without a run. */
-async function passByHuman(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string): Promise<void> {
+/**
+ * passRun can refuse before it changes anything (a bad intake repos.json); the ticket then fails rather
+ * than stay active without a run, and the answer is over all the same.
+ */
+async function passByHuman(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, ask: Ask): Promise<void> {
   try {
-    await core.passRun(ticket, run, stage, proof, summary, 'human');
+    await core.passRun(ticket, run, stage, proof, summary, 'human', ask);
   } catch (e) {
     core.failRun(ticket, run, e);
+    logApplied(core.deps.repo, ask);
   }
 }
 

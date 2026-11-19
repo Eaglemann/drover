@@ -336,7 +336,7 @@ test('take over pauses; resume continues the same run', async () => {
   expect(repo.getTicket('SHOP-1')!.state).toBe('paused');
   expect(repo.getRun(run.id)!.state).toBe('working');
   expect(closed(herdr, run.paneId!)).toBe(false);
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'ticket.pause', actor: 'human' });
+  expect(repo.logFor('SHOP-1').slice(-2)).toMatchObject([{ action: 'ticket.pause', actor: 'human' }, { action: 'ask.apply', actor: 'daemon' }]);
   const prompts = herdr.prompts(run.paneId!).length;
   const panes = splits(herdr);
   clock.t += 300 * MIN;

@@ -2,8 +2,9 @@ import { type AgentStatus, HerdrError } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Actor, Ask, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
 import type { EngineDeps } from './engine';
+import { logApplied } from './asks';
 import { EngineError, message } from './errors';
-import { missingWorktreeOpen } from './recovery';
+import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
 import { createWorktrees, removeWorktree } from './worktrees';
 
@@ -16,8 +17,9 @@ export interface Core {
   startTimer(runId: number, feedback?: string | null): void; // the round timer, from now
   dropTimers(runId: number): void; // round, quiet and pre-check timers
   startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void>;
-  passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor): Promise<void>;
-  rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor): Promise<void>;
+  // `answered`: the gate or human-stage ask this carries out; its `ask.apply` is logged with the run's new state.
+  passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask): Promise<void>;
+  rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void>;
   failRun(ticket: Ticket, run: StageRun, e: unknown): void;
   advance(ticket: Ticket, stage: Stage): Promise<void>; // after `stage` passed: the next stage, or done
 }
@@ -102,14 +104,18 @@ export async function restartStage(core: Core, ticket: Ticket, run: StageRun, wh
   await core.startStage(ticket, core.stage(ticket, run.stageId), feedback);
 }
 
-/** Stops the ticket's timers; panes and open asks stay as they are. */
-export function pause(core: Core, ticket: Ticket): void {
+/**
+ * Stops the ticket's timers; panes and open asks stay as they are. `answered` is the stopped-stage
+ * ask whose `take over` this carries out (see `logApplied`).
+ */
+export function pause(core: Core, ticket: Ticket, answered?: Ask): void {
   const { repo } = core.deps;
   requireState(ticket, ['queued', 'active', 'waiting_human'], 'pause');
   const run = openRun(repo, ticket.key);
   if (run) core.dropTimers(run.id);
   repo.updateTicket(ticket.key, { state: 'paused' });
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.pause' });
+  if (answered) logApplied(repo, answered);
 }
 
 /**
@@ -122,7 +128,7 @@ export function pause(core: Core, ticket: Ticket): void {
 export async function resume(core: Core, ticket: Ticket): Promise<void> {
   const { repo } = core.deps;
   requireState(ticket, ['paused'], 'resume');
-  // No agent starts while a worktree is missing (recovery.ts).
+  // No agent starts while a worktree is missing (worktree-recovery.ts).
   if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const run = openRun(repo, ticket.key);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.resume' });
@@ -144,9 +150,10 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
  * State first, cleanup after: the open run ends, open asks are superseded and the ticket is cancelled
  * with nothing awaited in between; only then are its panes closed and the worktrees herdr reports
  * clean removed, best-effort. A daemon that dies during the cleanup leaves a cancelled ticket, whose
- * leftovers recovery tidies (recovery.ts).
+ * leftovers recovery tidies (recovery.ts). `answered` is the ask whose answer this carries out (a
+ * stop's `cancel`, a missing worktree's `reject`; see `logApplied`).
  */
-export async function cancel(core: Core, ticket: Ticket): Promise<void> {
+export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promise<void> {
   const { repo } = core.deps;
   requireState(ticket, ['new', 'queued', 'active', 'waiting_human', 'paused', 'failed'], 'cancel');
   const run = openRun(repo, ticket.key);
@@ -155,6 +162,7 @@ export async function cancel(core: Core, ticket: Ticket): Promise<void> {
   discardPendingFeedback(ticket.key);
   repo.updateTicket(ticket.key, { state: 'cancelled' });
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
+  if (answered) logApplied(repo, answered);
   await closeLeftPanes(core, ticket.key);
   for (const wt of repo.worktreesFor(ticket.key)) await removeWorktree(core.deps, wt, 'ticket cancelled');
 }
@@ -166,7 +174,7 @@ export async function cancel(core: Core, ticket: Ticket): Promise<void> {
 export async function move(core: Core, ticket: Ticket, stageId: string): Promise<void> {
   const { repo } = core.deps;
   requireState(ticket, ['queued', 'active', 'waiting_human', 'paused', 'failed'], 'move');
-  // No agent starts while a worktree is missing (recovery.ts); only cancel supersedes that ask.
+  // No agent starts while a worktree is missing (worktree-recovery.ts); only cancel supersedes that ask.
   if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const stage = core.stage(ticket, stageId);
   // A ticket without runs failed while its worktrees were being created; one with runs may have been pruned at intake.

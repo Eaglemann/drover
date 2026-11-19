@@ -6,7 +6,7 @@ import type { Ask, StageRun, Ticket } from '../types';
 import { deliver } from './asks';
 import { type Core, restartStage } from './control';
 import { message } from './errors';
-import { holdForWorktree, missingWorktreeOpen } from './recovery';
+import { holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { createWorktrees } from './worktrees';
 
 /*
