@@ -1,0 +1,31 @@
+name: shop
+repos:
+  api: repos/api
+  web: repos/web
+branch: "feat/{key}-{slug}"
+supervisor: planner
+stages:
+  - id: intake
+    owner: planner
+    prompt: prompts/intake.md
+  - id: spec
+    owner: planner
+    prompt: prompts/spec.md
+    gate: human
+  - id: build
+    owner: minimalist
+    prompt: prompts/build.md
+    check: {api: "true", web: "true"}
+    max_attempts: 3
+  - id: review
+    owner: skeptic
+    prompt: prompts/review.md
+    on_reject: build
+  - id: test
+    owner: human
+    instructions: prompts/manual-test.md
+    on_reject: build
+  - id: pr
+    owner: planner
+    prompt: prompts/pr.md
+    gate: human
