@@ -175,6 +175,12 @@ test('prompt with fake sends only the fixed continue line and Enter, never the t
   expect(f.calls()).toEqual([`pane send-text w1:p1 ${FAKE_CONTINUE}`, 'pane send-keys w1:p1 enter']);
 });
 
+test('sendKeys presses each key in the agent through herdr agent send-keys', async () => {
+  const f = await fakeHerdr(['w1:p1']);
+  await f.h.sendKeys('w1:p1', ['1', 'enter']);
+  expect(f.calls()).toEqual(['agent send-keys w1:p1 1 enter']);
+});
+
 test('an error on stdout, a missing result and non-JSON output are failures', async () => {
   const f = await fakeHerdr(['w1:p1'], { cases: [
     `  "pane run"*) echo '{"error":{"code":"boom","message":"it broke"}}' ;;`,

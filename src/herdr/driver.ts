@@ -32,6 +32,8 @@ export interface HerdrDriver {
   // To a recognised agent only. With `fake` (the pane runs drover's fake agent) `text` is ignored and
   // FAKE_CONTINUE plus Enter is sent instead: untrusted text is never typed into a plain program.
   prompt(paneId: string, text: string, opts?: { fake?: boolean }): Promise<void>;
+  // To a recognised agent only: herdr's key names (`enter`, `esc`, `y`, ...), each pressed in turn; never text.
+  sendKeys(paneId: string, keys: string[]): Promise<void>;
   read(paneId: string, lines: number): Promise<string>;
   snapshot(): Promise<PaneInfo[]>; // every pane herdr has
   onChange(cb: () => void): void; // fired on any event and after events_lost

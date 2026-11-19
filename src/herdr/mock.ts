@@ -115,6 +115,11 @@ export class MockHerdr implements HerdrDriver {
     h.lines.push(text);
   }
 
+  async sendKeys(paneId: string, keys: string[]): Promise<void> {
+    this.record('sendKeys', [paneId, keys]);
+    this.pane(paneId);
+  }
+
   async read(paneId: string, lines: number): Promise<string> {
     this.record('read', [paneId, lines]);
     return this.history(paneId).lines.slice(-lines).join('\n');
@@ -142,6 +147,10 @@ export class MockHerdr implements HerdrDriver {
   // test controls
   setStatus(paneId: string, status: AgentStatus) {
     this.pane(paneId).status = status;
+  }
+  /** What the program in the pane printed: `read` returns it after what was typed into the pane before. */
+  show(paneId: string, text: string) {
+    this.history(paneId).lines.push(text);
   }
   killPane(paneId: string) {
     this.panes.delete(paneId);

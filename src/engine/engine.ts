@@ -5,7 +5,7 @@ import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import {
-  answer, FAILED_OPTIONS, holdAtGate, insertAsk, logApplied, raise, rejectsSinceLastStop, STOP_OPTIONS, startHumanStage, stopRejects,
+  answer, FAILED_OPTIONS, holdAtGate, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, STOP_OPTIONS, startHumanStage, stopRejects,
 } from './asks';
 import { type CheckRunner, normalise } from './check';
 import { applySetup, InFlight, setupBefore } from './commands';
@@ -503,8 +503,9 @@ export class Engine {
 
   /**
    * One herdr snapshot against every live run of an active ticket: waiting checks may start, working
-   * runs' timers fire. A run whose pane is gone from the snapshot (closed, or no longer the ticket's
-   * own, or back on a new terminal after herdr restarted) will not finish: it is interrupted at once,
+   * runs' timers fire, a real agent seen blocked long enough is asked about (`raiseBlock`). A run
+   * whose pane is gone from the snapshot (closed, or no longer the ticket's own, or back on a new
+   * terminal after herdr restarted) will not finish: it is interrupted at once,
    * as recovery does, and its stage starts again within its rounds. Without a snapshot nothing is
    * concluded about panes: only the forced start of a waiting check can happen.
    */
@@ -523,6 +524,7 @@ export class Engine {
         } else if (run.state === 'checking') {
           await this.considerCheck(ticket, run, stage, pane ? pane.status : 'working');
         } else if (run.state === 'working' && panes) {
+          if (this.timers.blocked(run.id, pane!.status, clock.now()) && await raiseBlock(this.core, ticket, run, stage)) continue;
           const verdict = this.timers.observe(run.id, pane!.status, clock.now(), stage.timeoutMin * 60_000);
           if (verdict === 'nudge') await this.nudge(ticket, run, panes);
           if (verdict === 'stop') this.stopStage(ticket, run, stage, 'timed out', this.timers.feedback(run.id) ?? run.lastOutput ?? '');

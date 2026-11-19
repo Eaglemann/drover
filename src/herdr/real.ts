@@ -51,6 +51,9 @@
  *   drover's fake agent, a plain program reading stdin: `text` is ignored and the fixed line
  *   FAKE_CONTINUE goes in with `pane send-text <pane> drover-continue` then `pane send-keys <pane> enter`
  *   (no canonical-limit check; a shell that reads it just reports command not found).
+ * - `agent send-keys <target> <key>...` presses herdr's named keys (`esc` is the canonical Escape) in an
+ *   agent's pane; `sendKeys` uses it, so like `agent prompt` it addresses an agent, not a plain pane. Seen
+ *   by hand: a key that starts with `-` (`--help`, `-x`) is passed on as a key, not parsed as a flag.
  * - `agent read <target> [--source --lines --format --ansi]` addresses agents; `read()` uses
  *   `pane read <pane> --source recent --lines <n>` instead, which works for any pane and prints plain text
  *   (ANSI stripped) plus a trailing newline; a missing pane is `pane_not_found`.
@@ -240,6 +243,10 @@ export class RealHerdr implements HerdrDriver {
     // drover's fake agent is a plain program: it never gets `text`, only the fixed continue line.
     await this.herdr(['pane', 'send-text', paneId, FAKE_CONTINUE], 'none');
     await this.herdr(['pane', 'send-keys', paneId, 'enter'], 'none');
+  }
+
+  async sendKeys(paneId: string, keys: string[]): Promise<void> {
+    await this.herdr(['agent', 'send-keys', paneId, ...keys], 'none');
   }
 
   async read(paneId: string, lines: number): Promise<string> {

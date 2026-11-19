@@ -9,6 +9,7 @@ import { orderedWorktrees } from './worktrees';
 
 const QUIET_NUDGE_MS = 60_000;
 const QUIET_STOP_MS = 5 * 60_000;
+const BLOCKED_MS = 10_000;
 
 const shellQuote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 
@@ -100,6 +101,7 @@ export function runCheckSteps(
 interface Timer {
   roundStart: number; roundNudged: boolean;
   quietSince: number | null; quietNudgedAt: number | null;
+  blockedSince: number | null; // first of the snapshots in a row that showed the pane blocked
   feedback: string | null; // the raw check output this round was started with
 }
 
@@ -111,7 +113,7 @@ export class RoundTimers {
   private timers = new Map<number, Timer>();
 
   start(runId: number, now: number, feedback: string | null = null): void {
-    this.timers.set(runId, { roundStart: now, roundNudged: false, quietSince: null, quietNudgedAt: null, feedback });
+    this.timers.set(runId, { roundStart: now, roundNudged: false, quietSince: null, quietNudgedAt: null, blockedSince: null, feedback });
   }
 
   drop(runId: number): void {
@@ -150,5 +152,17 @@ export class RoundTimers {
       return 'nudge';
     }
     return null;
+  }
+
+  /**
+   * One snapshot of a working run's pane (`status` undefined when the pane is gone): true once the
+   * pane has shown `blocked` on two snapshots at least 10 s apart with no other status between.
+   * herdr's state is a hint, so one sighting is not enough.
+   */
+  blocked(runId: number, status: AgentStatus | undefined, now: number): boolean {
+    if (!this.timers.has(runId)) this.start(runId, now);
+    const t = this.timers.get(runId)!;
+    t.blockedSince = status === 'blocked' ? (t.blockedSince ?? now) : null;
+    return t.blockedSince !== null && now - t.blockedSince >= BLOCKED_MS;
   }
 }

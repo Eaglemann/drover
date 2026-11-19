@@ -1,13 +1,13 @@
 import { cliPath } from '../agents/channel';
 import type { Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
-import { cancel, closePane, findRun, move, pause, promptRun, restartStage } from './control';
+import { cancel, closePane, fakeRun, findRun, move, pause, promptRun, restartStage } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { note } from './folder';
 import { gateBody } from './gates';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
-import { notReconciled } from './recovery';
+import { hasOpenAsk, notReconciled } from './recovery';
 import { deferAnswer, keepFeedback, pendingFeedback, slotFree, undelivered } from './schedule';
 import { runTo, ticketTo } from './transitions';
 
@@ -36,12 +36,21 @@ export function unapplied(ask: Ask): boolean {
   return ask.state === 'answered' && ask.answer !== 'superseded' && ask.appliedAt === null;
 }
 
+const KEY = /^[A-Za-z0-9_+-]{1,16}$/;
+const SCREEN_LINES = 40;
+
+/** The keys an answer to a block ask names: 1 to 8 key names separated by spaces, or null when it is not one. */
+export function keysOf(answer: string): string[] | null {
+  const keys = answer.trim().split(/\s+/);
+  return keys.length <= 8 && keys.every(k => KEY.test(k)) ? keys : null;
+}
+
 function validAnswer(ask: Ask, answer: string): boolean {
   switch (ask.type) {
     case 'approve': return answer === 'approve' || answer === 'reject';
     case 'task': return answer === 'pass' || answer === 'fail';
     case 'choice': return ask.options.includes(answer);
-    case 'question': return answer.trim() !== '';
+    case 'question': return ask.kind === 'block' ? keysOf(answer) !== null : answer.trim() !== '';
   }
 }
 
@@ -70,6 +79,29 @@ export function raise(
   core.dropTimers(run.id);
   ticketTo(repo, ticket.key, 'waiting_human');
   return insertAsk(core, { ticket: ticket.key, runId: run.id, type: a.type, title: a.title, body: a.body ?? '', options, kind: 'agent', subject: null }, `persona:${run.persona}`);
+}
+
+/**
+ * A real agent's working run whose pane herdr has shown `blocked` long enough (`RoundTimers.blocked`):
+ * it waits on a dialog, perhaps one shown in spite of its hook. Unless the ticket has an open ask, the
+ * last 40 lines of the pane go to the human in a block ask, the ticket waits on the human and the
+ * run's timers stop; the answer is a few key names (`keysOf`), pressed in the pane when it is
+ * delivered. The screen text goes into the ask only, never to a pane. Returns whether it was raised.
+ */
+export async function raiseBlock(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Promise<boolean> {
+  const { repo, herdr } = core.deps;
+  if (fakeRun(ticket, run.persona!) || hasOpenAsk(repo, ticket.key)) return false;
+  const screen = await herdr.read(run.paneId!, SCREEN_LINES);
+  core.dropTimers(run.id);
+  repo.atomically(() => {
+    ticketTo(repo, ticket.key, 'waiting_human');
+    insertAsk(core, {
+      ticket: ticket.key, runId: run.id, type: 'question', title: `${run.persona} is blocked in ${stage.id}`,
+      body: `The agent's screen:\n${screen}\n\nAnswer with the keys to press, separated by spaces, for example: 1 enter`,
+      options: [], kind: 'block', subject: null,
+    }, 'daemon');
+  });
+  return true;
 }
 
 /**
@@ -195,6 +227,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
       if (a.answer === 'cancel') return cancel(core, ticket, answered);
       return backToWork(core, ticket, run, answered);
     case 'agent':
+    case 'block':
       return backToWork(core, ticket, run, answered);
     case 'reject_limit':
       return applyRejectLimit(core, ticket, answered);
@@ -252,8 +285,8 @@ export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask
 }
 
 /**
- * The run's latest answered ask when its answer is for the agent (its own ask, or `more rounds` on a
- * stopped stage) and was never delivered: no `deliveredAt`, not superseded. Else null.
+ * The run's latest answered ask when its answer is for the agent (its own ask, a block's keys, or
+ * `more rounds` on a stopped stage) and was never delivered: no `deliveredAt`, not superseded. Else null.
  */
 export function undeliveredAnswer(repo: Repo, run: StageRun): Ask | null {
   const ask = repo.lastAnsweredAsk(run.id);
@@ -262,9 +295,10 @@ export function undeliveredAnswer(repo: Repo, run: StageRun): Ask | null {
 }
 
 /**
- * Delivers an answered ask (an agent's own, or `more rounds` on a stopped stage, which also resets
- * its rounds) to the run's pane: the ticket is active and the round timer starts now. When the pane
- * is gone the stage starts again with the text as feedback. The caller has made sure of a slot.
+ * Delivers an answered ask (an agent's own, a block's keys, which are pressed in the pane instead of
+ * typing any text, or `more rounds` on a stopped stage, which also resets its rounds) to the run's
+ * pane: the ticket is active and the round timer starts now. When the pane is gone the stage starts
+ * again with the text as feedback. The caller has made sure of a slot.
  * `ask.deliver` is logged, and `deliveredAt` set, just before the text goes out, so an answer is
  * delivered at most once.
  *
@@ -297,7 +331,8 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
   core.startTimer(run.id, stopped ? ask.body : null);
   delivered();
   try {
-    await promptRun(core, ticket, run, text, panes);
+    if (ask.kind === 'block') await core.deps.herdr.sendKeys(run.paneId!, keysOf(ask.answer!)!); // the pane is the run's own (above)
+    else await promptRun(core, ticket, run, text, panes);
   } catch (e) {
     core.failRun(ticket, run, e);
   }
