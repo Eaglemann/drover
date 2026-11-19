@@ -3,7 +3,7 @@ import type { Repo } from '../store/repo';
 import type { Actor, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
 import type { EngineDeps } from './engine';
 import { EngineError, message } from './errors';
-import { discardPendingFeedback, park, proceed, slotFree } from './schedule';
+import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
 import { createWorktrees, removeWorktree } from './worktrees';
 
 /** What the ask and ticket-command operations use of the engine; all of it runs inside the engine's queue. */
@@ -88,6 +88,7 @@ export function pause(core: Core, ticket: Ticket): void {
  * answer copes with a pane that is gone. Otherwise the agent works on in its pane with a fresh round
  * count (and any answer it was not given yet) once there is a slot, or, when the pane is gone, the
  * stage starts again. A ticket paused without an open run was waiting for a slot and waits again.
+ * An answer not delivered yet goes as it is: delivery copes with a gone pane by passing it on.
  */
 export async function resume(core: Core, ticket: Ticket): Promise<void> {
   const { repo } = core.deps;
@@ -99,9 +100,11 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
     repo.updateTicket(ticket.key, { state: 'waiting_human' });
     return;
   }
-  const panes = await core.panes(ticket.key);
-  if (panes && !panes.has(run.paneId!)) return restartStage(core, ticket, run, 'pane gone at resume');
-  repo.updateRun(run.id, { round: 1, lastOutput: null });
+  if (!undelivered(repo, run)) {
+    const panes = await core.panes(ticket.key);
+    if (panes && !panes.has(run.paneId!)) return restartStage(core, ticket, run, 'pane gone at resume');
+    repo.updateRun(run.id, { round: 1, lastOutput: null });
+  }
   if (slotFree(repo, ticket)) await proceed(core, ticket);
   else park(repo, ticket.key);
 }

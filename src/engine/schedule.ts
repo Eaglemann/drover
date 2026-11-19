@@ -4,7 +4,7 @@ import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Ask, RunState, StageRun, Ticket } from '../types';
 import { deliver } from './asks';
-import type { Core } from './control';
+import { type Core, restartStage } from './control';
 import { message } from './errors';
 import { createWorktrees } from './worktrees';
 
@@ -13,6 +13,7 @@ import { createWorktrees } from './worktrees';
  * persona, is starting, working or checking, and its ticket is active. A ticket that needs a slot
  * and cannot have one is parked in `queued`, its stageId kept. `schedule` continues parked tickets
  * first come, first served (by their latest `ticket.queue`), from what the store alone says.
+ * Pausing and resuming, or moving, a parked ticket parks it again, at the back of the line, by design.
  */
 
 const LIVE: RunState[] = ['starting', 'working', 'checking'];
@@ -49,15 +50,12 @@ export function discardPendingFeedback(key: string): void {
   rmSync(pendingFile(key), { force: true });
 }
 
-function takePendingFeedback(key: string): string | undefined {
-  if (!existsSync(pendingFile(key))) return undefined;
-  const feedback = readFileSync(pendingFile(key), 'utf8');
-  discardPendingFeedback(key);
-  return feedback;
+function pendingFeedback(key: string): string | undefined {
+  return existsSync(pendingFile(key)) ? readFileSync(pendingFile(key), 'utf8') : undefined;
 }
 
 /** The run's latest answered ask, when it was deferred and not delivered since. */
-function undelivered(repo: Repo, run: StageRun): Ask | null {
+export function undelivered(repo: Repo, run: StageRun): Ask | null {
   const ask = repo.lastAnsweredAsk(run.id);
   if (!ask) return null;
   const deferred = repo.lastLogId(run.ticket, 'ask.defer', String(ask.id));
@@ -66,8 +64,9 @@ function undelivered(repo: Repo, run: StageRun): Ask | null {
 
 /**
  * Continues a ticket that has a slot, from the store: one never started is activated (worktrees,
- * then its stage); one without a live run starts its stage with any pending feedback; a live run gets
- * its undelivered answer, or else just its round timer back.
+ * then its stage); one without a live run starts its stage with any pending feedback, dropped only
+ * once the new run is recorded; a live run gets its undelivered answer, or else just its round timer
+ * back, its stage starting again when its pane is gone.
  */
 export async function proceed(core: Core, ticket: Ticket): Promise<void> {
   const { repo } = core.deps;
@@ -77,10 +76,14 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
     if (!runs.length) await createWorktrees(core.deps, ticket);
     repo.updateTicket(ticket.key, { state: 'active' });
     const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
-    return core.startStage(ticket, stage, takePendingFeedback(ticket.key));
+    await core.startStage(ticket, stage, pendingFeedback(ticket.key));
+    if (repo.runsFor(ticket.key).length > runs.length) discardPendingFeedback(ticket.key);
+    return;
   }
   const ask = undelivered(repo, run);
   if (ask) return deliver(core, ticket, run, ask);
+  const panes = await core.panes(ticket.key);
+  if (panes && !panes.has(run.paneId!)) return restartStage(core, ticket, run, 'pane gone while waiting for a slot');
   repo.updateTicket(ticket.key, { state: 'active' });
   core.startTimer(run.id);
 }

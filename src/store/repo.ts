@@ -132,6 +132,7 @@ export class Repo {
     this.db.query('DELETE FROM worktrees WHERE ticket = ? AND repo = ?').run(ticket, repo);
   }
 
+  /** `ticket.queue`, `ask.defer` and `ask.deliver` entries carry continuation state (schedule.ts): never prune or reword them. */
   log(e: { ticket: string | null; actor: Actor; action: string; reason?: string; source?: string }): void {
     this.db.query('INSERT INTO log (ts, ticket, actor, action, reason, source) VALUES (?, ?, ?, ?, ?, ?)')
       .run(Date.now(), e.ticket, e.actor, e.action, e.reason ?? null, e.source ?? null);
@@ -139,7 +140,7 @@ export class Repo {
   logFor(ticket: string): LogEntry[] {
     return this.all('SELECT * FROM log WHERE ticket = ? ORDER BY id', ticket) as LogEntry[];
   }
-  /** The id of the ticket's latest log entry with this action (and reason, when given). */
+  /** The id of the ticket's latest log entry with this action (and reason, when given); see `log` on continuation entries. */
   lastLogId(ticket: string, action: string, reason?: string): number | null {
     const r = reason === undefined
       ? this.one('SELECT MAX(id) AS id FROM log WHERE ticket = ? AND action = ?', ticket, action)
