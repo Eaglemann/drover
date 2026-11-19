@@ -2,7 +2,7 @@ import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../typ
 import { cancel, closePane, type Core, findRun, pause, restartStage } from './control';
 import { EngineError } from './errors';
 
-export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'];
+export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
 
 type AskKind = 'gate' | 'human_stage' | 'stopped_stage' | 'agent';
 
@@ -47,7 +47,7 @@ export function raise(
   const ticket = core.ticket(run.ticket);
   if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
   // The stop options are the daemon's: an agent offering them would have its ask taken for a stopped stage.
-  if (a.options?.some(o => STOP_OPTIONS.includes(o.trim().toLowerCase()))) {
+  if (a.options?.some(o => (STOP_OPTIONS as readonly string[]).includes(o.trim().toLowerCase()))) {
     throw new EngineError('bad_ask', `options ${STOP_OPTIONS.join(', ')} are reserved for stopped stages`);
   }
   const options = a.type === 'choice' ? a.options ?? [] : [];

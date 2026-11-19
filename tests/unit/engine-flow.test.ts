@@ -224,6 +224,20 @@ test('every transition is in the decision log', async () => {
   expect(log.find(e => e.action === 'stage.pass')!.actor).toBe('persona:planner');
 });
 
+test('a ticket that ends closes the pane a reject left open', async () => {
+  const { engine, herdr, repo } = await atStage('SHOP-1', 'review');
+  const rejected = liveRun(repo);
+  await engine.agentDone({ runId: rejected.id }, { status: 'reject', summary: 'no' });
+  expect(herdr.calls.some(c => c.method === 'closePane' && c.args[0] === rejected.paneId)).toBe(false);
+  while (repo.getTicket('SHOP-1')!.state !== 'done') {
+    if (repo.getTicket('SHOP-1')!.state === 'waiting_human') await answer(engine, repo, 'SHOP-1', repo.openAsks()[0]!.type === 'task' ? 'pass' : 'approve');
+    else await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' });
+    await engine.idle();
+  }
+  expect(herdr.calls.some(c => c.method === 'closePane' && c.args[0] === rejected.paneId)).toBe(true);
+  expect((await herdr.snapshot()).some(p => p.paneId === rejected.paneId)).toBe(false);
+});
+
 test('the done ticket is logged', async () => {
   const { engine, repo } = await atStage('SHOP-1', 'pr');
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' });

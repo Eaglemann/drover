@@ -1,4 +1,4 @@
-import type { AgentStatus } from '../herdr/driver';
+import { type AgentStatus, HerdrError } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Actor, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
 import type { EngineDeps } from './engine';
@@ -38,6 +38,16 @@ export async function closePane(core: Core, ticketKey: string, paneId: string): 
     await core.deps.herdr.closePane(paneId);
   } catch (e) {
     core.deps.repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `close pane ${paneId}: ${message(e)}` });
+  }
+}
+
+/**
+ * A ticket that ends (cancelled or done) closes every pane still recorded on its runs: a pass closes
+ * its own pane, but rejected, failed and interrupted runs may have left theirs open for inspection.
+ */
+export async function closeLeftPanes(core: Core, ticketKey: string): Promise<void> {
+  for (const run of core.deps.repo.runsFor(ticketKey)) {
+    if (run.paneId && run.state !== 'passed') await closePane(core, ticketKey, run.paneId);
   }
 }
 
@@ -93,12 +103,12 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   core.startTimer(run.id);
 }
 
-/** Ends the open run, closes its pane, then removes the worktrees herdr reports clean. */
+/** Closes the ticket's panes, ends the open run, then removes the worktrees herdr reports clean. */
 export async function cancel(core: Core, ticket: Ticket): Promise<void> {
   const { repo } = core.deps;
   requireState(ticket, ['new', 'queued', 'active', 'waiting_human', 'paused', 'failed'], 'cancel');
+  await closeLeftPanes(core, ticket.key);
   const run = openRun(repo, ticket.key);
-  if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, 'ticket cancelled');
   repo.updateTicket(ticket.key, { state: 'cancelled' });
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
@@ -120,6 +130,7 @@ export async function move(core: Core, ticket: Ticket, stageId: string): Promise
     } catch (e) {
       repo.updateTicket(ticket.key, { state: 'failed' });
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
+      if (!(e instanceof HerdrError)) throw e;
       throw new EngineError('herdr_failed', `cannot create the worktrees of ticket ${ticket.key}: ${message(e)}`);
     }
   }

@@ -7,7 +7,7 @@ import type { Repo } from '../store/repo';
 import type { Actor, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket } from '../types';
 import { answer, holdAtGate, insertAsk, raise, STOP_OPTIONS, startHumanStage } from './asks';
 import { type CheckRunner, normalise } from './check';
-import { cancel, type Core, findRun, move, pause, resume } from './control';
+import { cancel, closeLeftPanes, closePane, type Core, findRun, move, pause, resume } from './control';
 import { EngineError, message } from './errors';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
@@ -335,7 +335,7 @@ export class Engine {
     repo.updateRun(run.id, { state: 'working' });
     repo.updateTicket(ticket.key, { state: 'waiting_human' });
     insertAsk(this.core, {
-      ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body, options: STOP_OPTIONS,
+      ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body, options: [...STOP_OPTIONS],
     }, 'daemon');
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
   }
@@ -404,20 +404,14 @@ export class Engine {
 
   /** Records the pass first; closing the pane and pruning are best-effort and never stop the advance. */
   private async passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor): Promise<void> {
-    const { repo, herdr, clock } = this.deps;
+    const { repo, clock } = this.deps;
     const dir = runDir(ticket.key, run.n, stage.id);
     const intakeRepos = stage.id === 'intake' ? this.intakeRepos(dir) : null; // read first: a bad file changes nothing
     writeResult(dir, { status: 'pass', summary, proof, rounds: run.round });
     this.timers.drop(run.id);
     repo.updateRun(run.id, { state: 'passed', proof, summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.pass', reason: summary });
-    if (run.paneId) {
-      try {
-        await herdr.closePane(run.paneId);
-      } catch (e) {
-        repo.log({ ticket: ticket.key, actor: 'daemon', action: 'herdr.error', reason: `close pane ${run.paneId}: ${message(e)}` });
-      }
-    }
+    if (run.paneId) await closePane(this.core, ticket.key, run.paneId);
     if (intakeRepos) await pruneWorktrees(this.deps, ticket, intakeRepos);
     await this.advance(ticket, stage);
   }
@@ -438,6 +432,7 @@ export class Engine {
     if (next) return this.startStage(ticket, next);
     this.deps.repo.updateTicket(ticket.key, { state: 'done' });
     this.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.done' });
+    await closeLeftPanes(this.core, ticket.key);
   }
 
   // ---- lookups ----

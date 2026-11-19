@@ -364,6 +364,25 @@ test('pause while a check is in flight discards its result', async () => {
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'review' });
 });
 
+test('an ask raised while checking discards the check, which runs again after the answer', async () => {
+  const { runner, calls, release } = blockedFirst();
+  const { engine, herdr, repo } = await atStage('SHOP-1', 'build', runner);
+  const run = liveRun(repo);
+  await engine.agentDone({ runId: run.id }, pass);
+  await until(() => calls.length === 1);
+  await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
+  expect(repo.getRun(run.id)!.state).toBe('checking');
+  release();
+  await engine.idle();
+  expect(repo.getRun(run.id)).toMatchObject({ state: 'checking', proof: null });
+  expect(actions(repo)).toContain('check.discard');
+  await answer(engine, repo, 'SHOP-1', 'jobs');
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe('Answer to "Which queue?": jobs');
+  await tick(engine);
+  expect(repo.getRun(run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
+  expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'review' });
+});
+
 test('pause while waiting on a human keeps the ask; resume returns to it', async () => {
   const { engine, herdr, repo } = await atStage('SHOP-1', 'build');
   const run = liveRun(repo);
@@ -413,6 +432,31 @@ test('a worktree herdr fails to remove at cancel is kept and logged', async () =
   expect(repo.getTicket('SHOP-1')!.state).toBe('cancelled');
   expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api']);
   expect(repo.logFor('SHOP-1').find(e => e.action === 'herdr.error')).toMatchObject({ reason: expect.stringContaining('api') });
+});
+
+test('cancel after a reject closes the rejected run\'s pane', async () => {
+  const { engine, herdr, repo } = await atStage('SHOP-1', 'review');
+  const rejected = liveRun(repo);
+  await done(engine, rejected.id, { status: 'reject', summary: 'null check missing' });
+  expect(closed(herdr, rejected.paneId!)).toBe(false);
+  expect((await herdr.snapshot()).some(p => p.paneId === rejected.paneId)).toBe(true);
+  const rebuild = liveRun(repo);
+  await engine.cancelTicket('SHOP-1');
+  expect(closed(herdr, rejected.paneId!)).toBe(true);
+  expect(closed(herdr, rebuild.paneId!)).toBe(true);
+  expect(repo.getTicket('SHOP-1')!.state).toBe('cancelled');
+});
+
+test('cancel while waiting at a gate', async () => {
+  const { engine, herdr, repo } = await atStage('SHOP-1', 'spec');
+  const run = liveRun(repo);
+  await done(engine, run.id);
+  const ask = openAsk(repo, 'SHOP-1');
+  await engine.cancelTicket('SHOP-1');
+  expect(repo.getRun(run.id)).toMatchObject({ state: 'interrupted', endedAt: expect.any(Number) });
+  expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
+  expect(closed(herdr, run.paneId!)).toBe(true);
+  expect(repo.getTicket('SHOP-1')!.state).toBe('cancelled');
 });
 
 test('cancel supersedes open asks', async () => {
