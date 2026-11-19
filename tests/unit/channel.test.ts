@@ -11,7 +11,7 @@ import { Engine } from '../../src/engine/engine';
 import { stateDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
-import { answer, atStage, checks, fakeGit, liveRun, openAsk, runDirOf, started, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, started, teardown } from './helpers';
 
 type Env = Awaited<ReturnType<typeof started>>;
 
@@ -207,7 +207,7 @@ test.each([
   await expect(call(run, 'done', params)).rejects.toMatchObject({ code: 'bad_params' });
   expect(env.repo.getRun(run.id)!.state).toBe('working');
   expect(env.repo.logFor('S-1')).toHaveLength(before);
-  expect(existsSync(join(runDirOf(run), 'result.json'))).toBe(false);
+  expect(existsSync(resultPath(run))).toBe(false);
 });
 
 test.each([
@@ -440,13 +440,15 @@ test('a run directory that is a link to another run\'s directory is refused, and
   expect(logged(repo, 'channel.refused', 'S-1')[0]!.reason).toContain(`run ${one.id}`);
   expect(repo.getRun(two.id)).toMatchObject({ state: 'passed', summary: 'two is done' });
   expect(logged(repo, 'stage.pass', 'S-2')).toHaveLength(1);
-  const result = readFileSync(join(runDirOf(two), 'result.json'), 'utf8');
-  // The daemon's own writes for run 1 do not go through the link either: its result is not written, and its pass is not held up.
+  const result = readFileSync(resultPath(two), 'utf8');
+  const inTwo = readdirSync(runDirOf(two), { recursive: true });
+  // The daemon writes nothing for run 1 in a run directory: its result is kept in the ticket folder.
   await env.engine.agentDone({ runId: one.id }, { status: 'pass', summary: 'one says so' });
   expect(repo.getRun(one.id)!.state).toBe('passed');
-  expect(readFileSync(join(runDirOf(two), 'result.json'), 'utf8')).toBe(result);
-  expect(readdirSync(runDirOf(two)).filter(n => n.endsWith('.tmp'))).toEqual([]);
-  expect(logged(repo, 'result.error', 'S-1')).toHaveLength(1);
+  expect(JSON.parse(readFileSync(resultPath(one), 'utf8'))).toMatchObject({ summary: 'one says so' });
+  expect(readFileSync(resultPath(two), 'utf8')).toBe(result);
+  expect(readdirSync(runDirOf(two), { recursive: true })).toEqual(inTwo);
+  expect(logged(repo, 'result.error', 'S-1')).toEqual([]);
   expect(existsSync(join(`${dir}.moved`, 'result.json'))).toBe(false);
 });
 
@@ -649,7 +651,7 @@ test('what a dead daemon left of ended runs is removed by the next one; a gated 
   await c.pass();
   expect(ctlLeft()).toEqual([String(spec.id), 'README']);
   await answer(env.engine, env.repo, 'S-1', 'approve');
-  expect(JSON.parse(readFileSync(join(runDirOf(spec), 'result.json'), 'utf8')).artifact).toEndWith('/spec.md');
+  expect(JSON.parse(readFileSync(resultPath(spec), 'utf8')).artifact).toEndWith('/spec.md');
   await c.pass();
   expect(existsSync(ctlDir(spec.id))).toBe(false);
 });
@@ -745,59 +747,110 @@ test('a process group an agent names in its run directory is not killed by the n
   }
 });
 
-test('result.json is not written through a planted link', async () => {
+test('what an agent plants at result.json in its run directory is left alone: the result is kept in the ticket folder', async () => {
   const env = await started('S-1');
   const run = liveRun(env.repo);
   const victim = join(temp(), 'victim');
   writeFileSync(victim, 'precious');
-  symlinkSync(victim, join(runDirOf(run), 'result.json'));
+  const planted = join(runDirOf(run), 'result.json');
+  symlinkSync(victim, planted);
   await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
   expect(readFileSync(victim, 'utf8')).toBe('precious');
-  expect(lstatSync(join(runDirOf(run), 'result.json')).isFile()).toBe(true);
-  expect(JSON.parse(readFileSync(join(runDirOf(run), 'result.json'), 'utf8'))).toMatchObject({ status: 'pass', summary: 'ok' });
-  expect(readdirSync(runDirOf(run)).filter(n => n.endsWith('.tmp'))).toEqual([]);
+  expect(lstatSync(planted).isSymbolicLink()).toBe(true);
+  expect(JSON.parse(readFileSync(resultPath(run), 'utf8'))).toMatchObject({ status: 'pass', summary: 'ok' });
+  expect(readdirSync(runDirOf(run)).sort()).toEqual(['.rpc', 'result.json']);
 });
 
-test('a result.json that cannot be written does not stop a human\'s gate answer', async () => {
-  const env = await atStage('S-1', 'spec');
-  const run = liveRun(env.repo);
-  mkdirSync(join(runDirOf(run), 'result.json', 'sub'), { recursive: true }); // planted: a rename over it fails
-  await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'spec ok' });
-  expect(env.repo.getRun(run.id)!.state).toBe('waiting_gate');
-  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' }); // does not throw
-  await env.engine.idle();
-  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'passed', summary: 'spec ok' });
-  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build' });
-  expect(logged(env.repo, 'result.error')).toHaveLength(1);
-  expect(logged(env.repo, 'result.error')[0]).toMatchObject({ actor: 'daemon' });
-  expect(readdirSync(join(runDirOf(run), 'result.json'))).toEqual(['sub']);
-  expect(readdirSync(runDirOf(run)).filter(n => n.endsWith('.tmp'))).toEqual([]);
-});
+const replaceRunDir: [string, (dir: string) => void][] = [
+  ['a regular file', dir => {
+    renameSync(dir, `${dir}.moved`);
+    writeFileSync(dir, 'not a directory');
+  }],
+  ['a dangling link', dir => {
+    renameSync(dir, `${dir}.moved`);
+    symlinkSync(join(dir, '..', 'nowhere'), dir);
+  }],
+];
 
-test('a result.json that cannot be written does not stop a human\'s reject at the gate or an agent\'s own pass', async () => {
+test.each(replaceRunDir)('a run directory replaced by %s stops no gate answer, pass or reject', async (_, replace) => {
   const env = await atStage('S-1', 'spec');
   const spec = liveRun(env.repo);
   await env.engine.agentDone({ runId: spec.id }, { status: 'pass', summary: 'spec ok' });
-  mkdirSync(join(runDirOf(spec), 'result.json', 'sub'), { recursive: true });
-  await answer(env.engine, env.repo, 'S-1', 'reject', 'again');
+  replace(runDirOf(spec));
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'reject', note: 'again' }); // does not throw
+  await env.engine.idle();
   expect(env.repo.getRun(spec.id)!.state).toBe('rejected');
   const again = liveRun(env.repo);
-  expect(again).toMatchObject({ stageId: 'spec', state: 'working' });
-  mkdirSync(join(runDirOf(again), 'result.json', 'sub'), { recursive: true });
-  channel(env, 5);
-  expect(await call(again, 'done', { status: 'pass', summary: 'ok' })).toEqual({ ok: true });
-  expect(env.repo.getRun(again.id)!.state).toBe('waiting_gate');
-  expect(logged(env.repo, 'result.error')).toHaveLength(1); // the reject; the gated pass has written nothing yet
+  await env.engine.agentDone({ runId: again.id }, { status: 'pass', summary: 'spec ok' });
+  replace(runDirOf(again));
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
+  await env.engine.idle();
+  expect(env.repo.getRun(again.id)!.state).toBe('passed');
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build' });
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'built' }); // build: check, then review
+  await env.engine.idle();
+  const review = liveRun(env.repo);
+  replace(runDirOf(review));
+  await env.engine.agentDone({ runId: review.id }, { status: 'reject', summary: 'no' });
+  expect(env.repo.getRun(review.id)!.state).toBe('rejected');
+  for (const r of [spec, again, review]) expect(existsSync(resultPath(r))).toBe(true);
+  expect(logged(env.repo, 'result.error')).toEqual([]);
 });
 
-test('a dangling link at result.json is replaced, and nothing is created where it pointed', async () => {
+test('a run directory swapped for a link to another run\'s, right before a pass, a reject, a gate answer and a feedback write, gets nothing written through it', async () => {
+  const env = await twoTickets();
+  const { repo } = env;
+  const victim = runDirOf(env.two);
+  const before = readdirSync(victim, { recursive: true }).sort();
+  const swap = (run: StageRun) => {
+    const dir = runDirOf(run);
+    renameSync(dir, `${dir}.moved`);
+    symlinkSync(victim, dir);
+  };
+  const s1 = () => repo.liveRuns().find(r => r.ticket === 'S-1')!;
+  swap(env.one);
+  await env.engine.agentDone({ runId: env.one.id }, { status: 'pass', summary: 'intake' }); // a pass
+  const spec = s1();
+  swap(spec);
+  await env.engine.agentDone({ runId: spec.id }, { status: 'reject', summary: 'redo' }); // a reject, and the feedback of the next run
+  const spec2 = s1();
+  expect(readFileSync(feedbackPath(spec2), 'utf8')).toBe('redo\n');
+  await env.engine.agentDone({ runId: spec2.id }, { status: 'pass', summary: 'spec' });
+  swap(spec2);
+  await answer(env.engine, repo, 'S-1', 'reject', 'once more'); // a gate answer, and feedback again
+  const spec3 = s1();
+  await env.engine.agentDone({ runId: spec3.id }, { status: 'pass', summary: 'spec' });
+  swap(spec3);
+  await answer(env.engine, repo, 'S-1', 'approve');
+  expect(repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build' });
+  expect(readdirSync(victim, { recursive: true }).sort()).toEqual(before);
+  for (const r of [env.one, spec, spec2, spec3]) expect(existsSync(resultPath(r))).toBe(true);
+});
+
+test('no daemon code creates or writes in a run directory once its agent may exist', () => {
+  const calls: string[] = [];
+  for (const f of new Bun.Glob('**/*.ts').scanSync('src')) {
+    const text = readFileSync(`src/${f}`, 'utf8');
+    expect(text).not.toMatch(/'(result\.json|feedback\.md)'/); // the daemon's own files are in the ticket folder
+    for (const line of text.split('\n')) if (/\brunDir\(/.test(line) && !/function runDir\(/.test(line)) calls.push(`${f}: ${line.trim()}`);
+  }
+  // `runDir` (which creates) is called once, by `startStage`, before the run's agent exists; everything else takes `runPath`.
+  expect(calls).toEqual(['engine/engine.ts: const dir = runDir(ticket.key, n, stage.id);']);
+  // The channel creates `.rpc` in `prepareRun` only, also before the agent starts, and writes nothing else there.
+  const channel = readFileSync('src/agents/channel.ts', 'utf8');
+  expect(channel.match(/mkdirSync\(requestDir\(/g)).toHaveLength(1);
+});
+
+test('a run directory replaced by a file is refused once by the channel, not an error on every pass', async () => {
   const env = await started('S-1');
   const run = liveRun(env.repo);
-  const target = join(temp(), 'created-by-daemon');
-  symlinkSync(target, join(runDirOf(run), 'result.json'));
-  await env.engine.agentDone({ runId: run.id }, { status: 'reject', summary: 'no' });
-  expect(existsSync(target)).toBe(false);
-  expect(lstatSync(join(runDirOf(run), 'result.json')).isFile()).toBe(true);
+  const errors: string[] = [];
+  console.error = (...a: unknown[]) => void errors.push(a.join(' '));
+  replaceRunDir[0]![1](runDirOf(run));
+  const c = channel(env);
+  for (let i = 0; i < 5; i++) await c.pass();
+  expect(logged(env.repo, 'channel.refused')).toHaveLength(1);
+  expect(errors).toEqual([]);
 });
 
 // ---- done: what a persona may report ----
@@ -809,7 +862,7 @@ test('reject needs reject_stage', async () => {
   });
   expect(liveRun(repo).state).toBe('working');
   expect(logged(repo, 'stage.reject')).toEqual([]);
-  expect(existsSync(join(runDirOf(liveRun(repo)), 'result.json'))).toBe(false);
+  expect(existsSync(resultPath(liveRun(repo)))).toBe(false);
 });
 
 test('a reject without reject_stage is refused over the channel too, and a pass still works', async () => {
@@ -829,7 +882,7 @@ test.each(['/etc/passwd', '../../../x', '../ticket.md', 'missing.md', 'link-out'
   symlinkSync('/etc', join(runDirOf(run), 'link-out')); // inside the run directory by name, outside it by real path
   await expect(engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok', artifact })).rejects.toMatchObject({ code: 'bad_artifact' });
   expect(liveRun(repo)).toMatchObject({ id: run.id, state: 'working' });
-  expect(existsSync(join(runDirOf(run), 'result.json'))).toBe(false);
+  expect(existsSync(resultPath(run))).toBe(false);
 });
 
 test('an artifact in the run directory or a worktree is stored in result.json by its real path', async () => {
@@ -842,7 +895,7 @@ test('an artifact in the run directory or a worktree is stored in result.json by
   const resumed = new Engine({ repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) });
   await resumed.reconcile(); // the artifact outlives the daemon that took the done
   await answer(resumed, repo, 'S-1', 'approve');
-  const result = (r: StageRun) => JSON.parse(readFileSync(join(runDirOf(r), 'result.json'), 'utf8'));
+  const result = (r: StageRun) => JSON.parse(readFileSync(resultPath(r), 'utf8'));
   expect(result(run)).toMatchObject({ status: 'pass', artifact: join(runDirOf(run), 'spec.md').replace(/^\/var\//, '/private/var/') });
   // In a worktree, by an absolute path; a later done without one names none.
   const build = liveRun(repo);
@@ -933,4 +986,22 @@ test.each(plantRepos)('repos.json as %s when a human approves the intake gate: t
   expect(env.repo.getTicket('S-1')!.state).toBe('failed');
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: BAD_REPOS(run).message });
   expect(leaks(env.repo)).toBe(false);
+});
+
+test('a control directory that cannot be removed holds up no other, and is said once', async () => {
+  const env = await atStage('S-1', 'build'); // intake and spec have ended
+  const [intake, spec] = env.repo.runsFor('S-1');
+  const stuck = join(ctlDir(intake!.id), 'res', 'stuck');
+  mkdirSync(stuck, { recursive: true });
+  writeFileSync(join(stuck, 'f'), 'x');
+  chmodSync(stuck, 0o500); // its file cannot be removed
+  temps.push(stuck);
+  const errors: string[] = [];
+  console.error = (...a: unknown[]) => void errors.push(a.join(' '));
+  const c = channel(env, undefined, undefined, 0);
+  for (let i = 0; i < 4; i++) await c.pass();
+  expect(existsSync(ctlDir(spec!.id))).toBe(false);
+  expect(existsSync(ctlDir(intake!.id))).toBe(true);
+  expect(existsSync(ctlDir(liveRun(env.repo).id))).toBe(true);
+  expect(errors.filter(e => e.includes(ctlDir(intake!.id)))).toHaveLength(1);
 });

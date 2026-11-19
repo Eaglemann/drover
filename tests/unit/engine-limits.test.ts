@@ -6,7 +6,7 @@ import { Engine } from '../../src/engine/engine';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
-import { atStage, checks, fakeGit, openAsk, runDirOf, setup, teardown, tempProject } from './helpers';
+import { atStage, checks, fakeGit, feedbackPath, openAsk, runDirOf, setup, teardown, tempProject } from './helpers';
 
 afterEach(teardown);
 
@@ -156,7 +156,7 @@ test('reject feedback survives parking', async () => {
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'build', state: 'working' });
   expect(stateOf(repo, 'A')).toBe('active');
-  expect(readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8')).toBe('checkout breaks on iPhone\n');
+  expect(readFileSync(feedbackPath(run), 'utf8')).toBe('checkout breaks on iPhone\n');
   expect(existsSync(pending('A'))).toBe(false);
 });
 
@@ -170,7 +170,7 @@ test('pending feedback written for another stage is dropped, not given to the st
   await ask(env, 'B');
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'build', state: 'working' });
-  expect(existsSync(join(runDirOf(run), 'feedback.md'))).toBe(false);
+  expect(existsSync(feedbackPath(run))).toBe(false);
   expect(existsSync(pending('A'))).toBe(false);
 });
 
@@ -262,7 +262,7 @@ test('a parked ticket can be paused, resumed and moved; the move drops its pendi
   await ask(env, 'B');
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'review', state: 'working' });
-  expect(existsSync(join(runDirOf(run), 'feedback.md'))).toBe(false);
+  expect(existsSync(feedbackPath(run))).toBe(false);
 });
 
 test('a paused parked ticket resumed with a free slot goes on at once', async () => {
@@ -340,7 +340,7 @@ function restartedWith(repo: Repo, run: StageRun, text: (repo: Repo, run: StageR
   const again = liveOf(repo, 'A')!;
   expect(again).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
   expect(stateOf(repo, 'A')).toBe('active');
-  expect(readFileSync(join(runDirOf(again), 'feedback.md'), 'utf8')).toContain(text(repo, run));
+  expect(readFileSync(feedbackPath(again), 'utf8')).toContain(text(repo, run));
   expect(indexOf(repo, 'A', 'ask.deliver')).toBeGreaterThan(indexOf(repo, 'A', 'ask.defer'));
 }
 
@@ -395,6 +395,6 @@ test('pending feedback survives a new Engine on the same store', async () => {
   await ask(fresh, 'B');
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'build', state: 'working' });
-  expect(readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8')).toBe('checkout breaks on iPhone\n');
+  expect(readFileSync(feedbackPath(run), 'utf8')).toBe('checkout breaks on iPhone\n');
   expect(existsSync(pending('A'))).toBe(false);
 });

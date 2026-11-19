@@ -1,4 +1,4 @@
-import { rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ticketDir } from '../paths';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
@@ -69,10 +69,14 @@ export function discardPendingFeedback(key: string): void {
 
 /**
  * The pending feedback written for `stageId`; a file written for another stage is stale and is
- * deleted, and so is anything there that is not a regular file of at most 8 MiB.
+ * deleted, and so is anything there that is not a regular file of at most 8 MiB, which is logged
+ * (`feedback.drop`).
  */
-export function pendingFeedback(key: string, stageId: string): string | undefined {
+export function pendingFeedback(repo: Repo, key: string, stageId: string): string | undefined {
   const text = readRegular(pendingFile(key), PENDING_LIMIT);
+  if (text === null && lstatSync(pendingFile(key), { throwIfNoEntry: false })) {
+    repo.log({ ticket: key, actor: 'daemon', action: 'feedback.drop', reason: `${pendingFile(key)} is not a regular file of at most 8 MiB` });
+  }
   const nl = text?.indexOf('\n') ?? -1;
   if (nl >= 0 && text!.slice(0, nl) === `stage: ${stageId}`) return text!.slice(nl + 1);
   discardPendingFeedback(key);
@@ -100,7 +104,7 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
     if (!runs.length) await createWorktrees(core.deps, ticket);
     ticketTo(repo, ticket.key, 'active');
     const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
-    await core.startStage(ticket, stage, pendingFeedback(ticket.key, stage.id)); // which drops the file with the run recorded
+    await core.startStage(ticket, stage, pendingFeedback(repo, ticket.key, stage.id)); // which drops the file with the run recorded
     return;
   }
   const ask = undelivered(repo, run);

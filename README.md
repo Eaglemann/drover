@@ -216,7 +216,7 @@ All commands also accept `--json`. `done` and `ask` find their run from the herd
 
 One daemon per state directory holds the store, runs the flow and talks to herdr. The CLI connects to it over a Unix socket and starts it if needed.
 
-The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock, `daemon.log` (look here when the daemon will not start) and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs.
+The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock, `daemon.log` (look here when the daemon will not start) and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs. Next to those, the daemon keeps what it writes for agents and about runs, which no agent can change: `results/<run>.json` and `feedback/<run>.md` for each stage run, `notes/` (check and setup output an agent is pointed to), `worktrees.txt` (the ticket's worktrees) and `repos.json` (the repos intake kept).
 
 The daemon takes a snapshot of the project's flow, personas, prompts and `setup` script when a ticket starts. Editing `drover.yaml`, a persona, a prompt or the setup script later does not change tickets already started; the setup script a ticket runs is the copy in its ticket folder (`setup.sh`).
 

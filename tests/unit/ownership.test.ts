@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, checks, fakeGit, liveRun, openAsk, runDirOf, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -17,7 +17,7 @@ const actions = (repo: Repo, key = 'SHOP-1') => repo.logFor(key).map(e => e.acti
 const calls = (herdr: MockHerdr, method: string) => herdr.calls.filter(c => c.method === method).map(c => c.args[0]);
 const worktree = (repo: Repo, name: string) => repo.worktreesFor('SHOP-1').find(w => w.repo === name)!;
 const foreign = (repo: Repo) => repo.logFor('SHOP-1').filter(e => e.action === 'pane.foreign').map(e => e.reason);
-const feedbackOf = (repo: Repo) => readFileSync(join(runDirOf(liveRun(repo)), 'feedback.md'), 'utf8');
+const feedbackOf = (repo: Repo) => readFileSync(feedbackPath(liveRun(repo)), 'utf8');
 
 async function tick(engine: Engine) {
   await engine.tick();

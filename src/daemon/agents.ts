@@ -2,7 +2,7 @@ import { readdirSync, rmSync } from 'node:fs';
 import { type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, respond, runsDir } from '../agents/channel';
 import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
-import { runDir } from '../engine/folder';
+import { runPath } from '../engine/folder';
 import { orderedWorktrees } from '../engine/worktrees';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
@@ -34,7 +34,7 @@ export function agentHandlers(engine: Engine, repo: Repo): Partial<Record<AgentM
       body: optStr(p, 'body'), options: optStrings(p, 'options'),
     }),
     context: run => ({
-      ticket: run.ticket, stageId: run.stageId, runDir: runDir(run.ticket, run.n, run.stageId), ticketDir: ticketDir(run.ticket),
+      ticket: run.ticket, stageId: run.stageId, runDir: runPath(run.ticket, run.n, run.stageId), ticketDir: ticketDir(run.ticket),
       worktrees: orderedWorktrees(repo, repo.getTicket(run.ticket)!).map(w => ({ repo: w.repo, path: w.path })),
     }),
   };
@@ -62,6 +62,7 @@ export function startAgentChannel(
   const refused = new Set<number>(); // runs already logged as `channel.refused`
   const busy = new Map<string, Promise<void>>(); // `<run id>/<request id>` being handled
   const ended = new Map<number, number>(); // run id -> when its control directory was first seen without a live run
+  const unremoved = new Set<number>(); // control directories whose removal failed, logged once
 
   async function answer(run: StageRun, id: string, request: AgentRequest | null): Promise<void> {
     const fail = (code: string, text: string): AgentResponse => ({ error: { code, message: text } });
@@ -98,8 +99,14 @@ export function startAgentChannel(
       const since = ended.get(id) ?? now;
       ended.set(id, since);
       if (now - since < keepMs) continue;
-      rmSync(ctlDir(id), { recursive: true, force: true });
-      ended.delete(id);
+      try {
+        rmSync(ctlDir(id), { recursive: true, force: true });
+        ended.delete(id);
+      } catch (e) {
+        // One that cannot be removed holds up none of the others, and is said once.
+        if (!unremoved.has(id)) console.error(`drover: removing ${ctlDir(id)} failed: ${message(e)}`);
+        unremoved.add(id);
+      }
     }
   }
 
@@ -109,7 +116,7 @@ export function startAgentChannel(
     for (const run of runs) {
       if (run.persona === null) continue;
       try {
-        const dir = runDir(run.ticket, run.n, run.stageId);
+        const dir = runPath(run.ticket, run.n, run.stageId); // never created here: a directory replaced by a file is refused, not an error
         if (!channelOk(dir)) {
           if (!refused.has(run.id)) repo.log({ ticket: run.ticket, actor: 'daemon', action: 'channel.refused', reason: `run ${run.id}: ${dir} or its .rpc is not a directory of its own` });
           refused.add(run.id);

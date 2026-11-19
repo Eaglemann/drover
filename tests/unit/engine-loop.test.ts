@@ -5,9 +5,10 @@ import { cliPath } from '../../src/agents/channel';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { readTicketRepos, writeRepos } from '../../src/engine/folder';
+import { pruneWorktrees } from '../../src/engine/worktrees';
 import type { Repo } from '../../src/store/repo';
 import { ticketDir } from '../../src/paths';
-import { answer, atStage, checks, fakeGit, liveRun, runDirOf, setup, started, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, liveRun, resultPath, runDirOf, setup, started, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -306,7 +307,7 @@ test('pass after a failure is verified', async () => {
   await done(engine, run.id, { status: 'pass', summary: 'fixed' });
   expect(runner.calls.map(c => c.command)).toEqual(['true', 'true', 'true']);
   expect(repo.getRun(run.id)).toMatchObject({ state: 'passed', proof: 'verified', round: 2, summary: 'fixed' });
-  expect(JSON.parse(readFileSync(join(runDirOf(run), 'result.json'), 'utf8'))).toEqual({ status: 'pass', summary: 'fixed', proof: 'verified', rounds: 2 });
+  expect(JSON.parse(readFileSync(resultPath(run), 'utf8'))).toEqual({ status: 'pass', summary: 'fixed', proof: 'verified', rounds: 2 });
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('review');
   expect(actions(repo).filter(a => a === 'check.pass').length).toBe(2);
 });
@@ -737,4 +738,12 @@ test('a stage without check passes as reported', async () => {
   expect(runner.calls).toEqual([]);
   expect(repo.getRun(run.id)).toMatchObject({ state: 'passed', proof: 'reported' });
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
+});
+
+test('an intake prune rewrites the worktree list', async () => {
+  const { herdr, repo } = await started('SHOP-1');
+  const list = join(ticketDir('SHOP-1'), 'worktrees.txt');
+  expect(readFileSync(list, 'utf8')).toBe(repo.worktreesFor('SHOP-1').map(w => `${w.repo}: ${w.path}\n`).join('')); // written at launch
+  await pruneWorktrees({ repo, herdr }, repo.getTicket('SHOP-1')!, ['api'], await herdr.snapshot());
+  expect(readFileSync(list, 'utf8')).toBe(`api: ${worktree(repo, 'api').path}\n`);
 });

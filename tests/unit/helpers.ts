@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
-import { runDir } from '../../src/engine/folder';
+import { feedbackFile, resultFile, runDir } from '../../src/engine/folder';
 import type { GitReader } from '../../src/engine/git';
 import { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
@@ -104,6 +104,9 @@ export async function answer(engine: Engine, repo: Repo, ticket: string, text: s
 }
 
 export const runDirOf = (run: StageRun): string => runDir(run.ticket, run.n, run.stageId);
+/** Where the daemon keeps the run's feedback and its result: in the ticket folder, not in the run directory. */
+export const feedbackPath = (run: StageRun): string => feedbackFile(run.ticket, run.n, run.stageId);
+export const resultPath = (run: StageRun): string => resultFile(run.ticket, run.n, run.stageId);
 
 /** Makes the run directory `<n>-<stageId>` of the ticket impossible to create: a file is in its place. */
 export function blockRunDir(key: string, n: number, stageId: string): void {

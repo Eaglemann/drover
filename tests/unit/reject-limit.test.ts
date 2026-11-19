@@ -6,13 +6,13 @@ import { HerdrError } from '../../src/herdr/driver';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, blockRunDir, checks, clockAt, fakeGit, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, blockRunDir, checks, clockAt, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 
 afterEach(teardown);
 
 interface Env { engine: Engine; repo: Repo; herdr: MockHerdr; clock: ReturnType<typeof clockAt> }
 
-const feedbackOf = (env: Env) => readFileSync(join(runDirOf(liveRun(env.repo)), 'feedback.md'), 'utf8');
+const feedbackOf = (env: Env) => readFileSync(feedbackPath(liveRun(env.repo)), 'utf8');
 
 async function done(env: Env, status: 'pass' | 'reject', summary = 'ok') {
   await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status, summary });
@@ -386,7 +386,7 @@ test('a directory in place of the pending feedback is no feedback: more rounds s
   await answer(env.engine, env.repo, 'S-1', 'more rounds');
   expect(env.repo.getTicket('S-1')!.state).toBe('active');
   expect(liveRun(env.repo).stageId).toBe('build');
-  expect(existsSync(join(runDirOf(liveRun(env.repo)), 'feedback.md'))).toBe(false);
+  expect(existsSync(feedbackPath(liveRun(env.repo)))).toBe(false);
   expect(existsSync(pendingFile())).toBe(false);
 });
 
@@ -394,15 +394,13 @@ test('recovery that cannot continue a ticket fails it instead of leaving it acti
   const env = await atStage('S-1', 'build');
   const run = liveRun(env.repo);
   env.repo.setRunState(run.id, 'interrupted', { endedAt: 0 });
-  const dir = runDirOf(run);
-  rmSync(dir, { recursive: true });
-  writeFileSync(dir, 'not a directory'); // its feedback cannot be read back: continuing throws
+  mkdirSync(feedbackPath(run), { recursive: true }); // its feedback cannot be read back: continuing throws
   const next = restarted(env);
   await next.reconcile();
   await next.idle();
   expect(env.repo.getTicket('S-1')!.state).toBe('failed');
   expect(env.repo.liveRuns()).toEqual([]);
-  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: expect.stringContaining('EEXIST') });
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: expect.stringContaining('EISDIR') });
 });
 
 test('retry on a failed ticket is applied even with a directory in place of the pending feedback', async () => {
@@ -416,4 +414,29 @@ test('retry on a failed ticket is applied even with a directory in place of the 
   expect(liveRun(repo)).toMatchObject({ stageId: 'intake', state: 'working' });
   expect(existsSync(pendingFile())).toBe(false);
   expect(repo.openAsks()).toEqual([]);
+});
+
+test('a move whose pending feedback cannot be removed changes nothing: the run still works', async () => {
+  const env = await atStage('S-1', 'build');
+  const run = liveRun(env.repo);
+  mkdirSync(join(pendingFile(), 'x'), { recursive: true });
+  chmodSync(ticketDir('S-1'), 0o500);
+  try {
+    await expect(env.engine.moveTicket('S-1', 'spec')).rejects.toThrow();
+  } finally {
+    chmodSync(ticketDir('S-1'), 0o700);
+  }
+  expect(env.repo.getRun(run.id)!.state).toBe('working');
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build' });
+});
+
+test('pending feedback too large to read, or not a file, is dropped and logged', async () => {
+  const env = await stoppedReview();
+  writeFileSync(pendingFile(), `stage: build\n${'x'.repeat(8 * 1024 * 1024)}`);
+  await answer(env.engine, env.repo, 'S-1', 'more rounds');
+  expect(liveRun(env.repo).stageId).toBe('build');
+  expect(existsSync(feedbackPath(liveRun(env.repo)))).toBe(false);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'feedback.drop')).toEqual([
+    expect.objectContaining({ actor: 'daemon', reason: `${pendingFile()} is not a regular file of at most 8 MiB` }),
+  ]);
 });

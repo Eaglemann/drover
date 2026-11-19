@@ -7,7 +7,7 @@ import type { Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, TicketState
 import { logApplied } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
-import { realInside, runDir, writeResult } from './folder';
+import { realInside, resultFile, runPath, writeResult } from './folder';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
@@ -39,13 +39,13 @@ export function artifactOf(runId: number): string | undefined {
 }
 
 /**
- * Writes the run's `result.json`, with the artifact its last `done` named. The run directory is its
- * agent's to write: a result that cannot be written there (something planted in its place, the
- * directory itself replaced) is logged (`result.error`) and stops neither a pass nor a human's answer.
+ * Writes the run's result (`resultFile`, in the ticket folder, not in the run directory), with the
+ * artifact its last `done` named. A result that cannot be written is logged (`result.error`) and
+ * stops neither a pass nor a human's answer.
  */
 export function recordResult(core: Core, ticket: Ticket, run: StageRun, r: { status: 'pass' | 'reject'; summary: string; proof: Proof | null }): void {
   try {
-    writeResult(runDir(ticket.key, run.n, run.stageId), { ...r, rounds: run.round, artifact: artifactOf(run.id) });
+    writeResult(resultFile(ticket.key, run.n, run.stageId), { ...r, rounds: run.round, artifact: artifactOf(run.id) });
   } catch (e) {
     core.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'result.error', reason: message(e) });
   }
@@ -55,13 +55,13 @@ export function recordResult(core: Core, ticket: Ticket, run: StageRun, r: { sta
  * Refuses a `done` the run's persona may not send, before anything changes: a reject without
  * `reject_stage`, or an artifact whose real path is not inside the run directory or one of the
  * ticket's worktrees (a relative path is taken from the run directory). The artifact is then kept
- * for `result.json`, in place of the one an earlier `done` of the run named.
+ * for its result, in place of the one an earlier `done` of the run named.
  */
 export function vetReport(core: Core, ticket: Ticket, run: StageRun, r: { status: 'pass' | 'reject'; artifact?: string }): void {
   if (r.status === 'reject' && !ticket.config!.personas[run.persona!]?.can.includes('reject_stage')) {
     throw new EngineError('not_permitted', `persona ${run.persona} may not reject a stage; pass, or ask a human`);
   }
-  const dir = runDir(ticket.key, run.n, run.stageId);
+  const dir = runPath(ticket.key, run.n, run.stageId);
   const roots = [dir, ...core.deps.repo.worktreesFor(ticket.key).map(w => w.path)];
   const artifact = r.artifact === undefined ? undefined : realInside(r.artifact, dir, roots);
   if (artifact === null) throw new EngineError('bad_artifact', 'the artifact is not inside the run directory or one of the ticket\'s worktrees');
@@ -283,6 +283,7 @@ export async function move(core: Core, ticket: Ticket, stageId: string, answered
   // No agent starts while a worktree is missing (worktree-recovery.ts); only cancel supersedes that ask.
   if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const stage = core.stage(ticket, stageId);
+  discardPendingFeedback(ticket.key); // first: should it throw, nothing has changed
   // A ticket without runs failed while its worktrees were being created; one with runs may have been pruned at intake.
   if (!repo.runsFor(ticket.key).length) {
     try {
@@ -298,7 +299,6 @@ export async function move(core: Core, ticket: Ticket, stageId: string, answered
   if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, `ticket moved to ${stageId}`);
   supersede(core, ticket.key, a => a.kind === 'failed' || a.kind === 'reject_limit', `ticket moved to ${stageId}`);
-  discardPendingFeedback(ticket.key);
   ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });
   if (answered) logApplied(repo, answered);

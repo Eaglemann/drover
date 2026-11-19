@@ -1,7 +1,9 @@
+import { join } from 'node:path';
 import { type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
+import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Ticket, Worktree } from '../types';
-import { branchName } from './folder';
+import { branchName, writeAtomic } from './folder';
 import { present } from './ownership';
 
 interface Deps { repo: Repo; herdr: HerdrDriver }
@@ -29,6 +31,19 @@ export function orderedWorktrees(repo: Repo, ticket: Ticket): Worktree[] {
 }
 
 /**
+ * Writes the ticket's worktrees, one `<repo>: <path>` line each in config order, to `worktrees.txt` in
+ * the ticket folder, which only the daemon writes, and returns its path. A worktree's path is herdr's
+ * and may hold the branch name, made from the ticket's title: an agent is told only this file's path.
+ * Rewritten whenever the ticket's worktrees change (intake prune, a missing worktree brought back) and
+ * before each agent starts.
+ */
+export function writeWorktreeList(repo: Repo, ticket: Ticket): string {
+  const file = join(ticketDir(ticket.key), 'worktrees.txt');
+  writeAtomic(file, orderedWorktrees(repo, ticket).map(w => `${w.repo}: ${w.path}\n`).join(''));
+  return file;
+}
+
+/**
  * The repos to keep of those intake named (`named`, null when it named none): names outside the
  * project are ignored, and a list that names none of the project's repos keeps them all (null): a
  * ticket needs at least one worktree.
@@ -49,6 +64,7 @@ export async function pruneWorktrees({ repo, herdr }: Deps, ticket: Ticket, name
   for (const wt of repo.worktreesFor(ticket.key)) {
     if (!keep.includes(wt.repo)) await removeWorktree({ repo, herdr }, wt, 'not in the intake repo list', panes, 'worktree.prune_keep');
   }
+  writeWorktreeList(repo, ticket);
 }
 
 /**

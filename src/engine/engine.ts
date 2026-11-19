@@ -8,22 +8,23 @@ import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, Stage
 import {
   answer, FAILED_OPTIONS, holdAtGate, insertAsk, logApplied, raise, rejectsSinceLastStop, STOP_OPTIONS, startHumanStage, stopRejects,
 } from './asks';
-import { CHECK_PGID, type CheckRunner, normalise } from './check';
+import { type CheckRunner, normalise } from './check';
+import { applySetup, InFlight, setupBefore } from './commands';
 import {
   cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, PaneGone, pause, promptRun, recordResult, resume, vetReport,
 } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
-import { createTicketFolder, note, readRepos, runDir, validKey, writeAtomic, writeRepos } from './folder';
+import { createTicketFolder, feedbackFile, keepFile, note, readRepos, runDir, runPath, validKey, writeRepos } from './folder';
 import type { GitReader } from './git';
-import { type CheckOutcome, type CheckStep, checkSteps, RoundTimers, runCheckSteps, setupSteps } from './loop';
+import { type CheckOutcome, checkSteps, RoundTimers } from './loop';
 import { buildPrompt } from './prompt';
 import { ours, panesOf, present } from './ownership';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
-import { keptRepos, orderedWorktrees, pruneWorktrees } from './worktrees';
+import { keptRepos, orderedWorktrees, pruneWorktrees, writeWorktreeList } from './worktrees';
 
 export interface Clock { now(): number }
 export interface EngineDeps {
@@ -75,7 +76,7 @@ const CHECK_WAIT_MS = 60_000;
 export class Engine {
   private queue: Promise<unknown> = Promise.resolve();
   private timers = new RoundTimers();
-  private checks = new Map<number, { round: number; job: Promise<void>; kill(): void }>(); // run id -> its check in flight, settled once applied
+  private inFlight: InFlight; // each run's setup or check in flight (commands.ts)
   private checkWaits = new Map<number, number>(); // run id -> when it began waiting for its agent to stop working
   private herdrDown = false; // whether the last snapshot failed
   private changed?: Promise<void>; // the review queued for herdr events, until it starts
@@ -83,6 +84,7 @@ export class Engine {
   private core: Core;
 
   constructor(private deps: EngineDeps) {
+    this.inFlight = new InFlight(deps.runCheck, op => this.enqueue(op));
     this.core = {
       deps,
       ticket: key => this.ticket(key),
@@ -94,9 +96,9 @@ export class Engine {
       dropTimers: runId => {
         this.timers.drop(runId);
         this.checkWaits.delete(runId);
-        this.checks.get(runId)?.kill(); // its result would be discarded: it does not go on running in the worktree
+        this.inFlight.kill(runId); // its result would be discarded: it does not go on running in the worktree
       },
-      hasCheck: runId => this.checks.has(runId),
+      hasCheck: runId => this.inFlight.has(runId),
       startStage: (...a) => this.startStage(...a),
       passRun: (...a) => this.passRun(...a),
       rejectRun: (...a) => this.rejectRun(...a),
@@ -246,14 +248,15 @@ export class Engine {
    * `checking` and are checked again by the next daemon.
    */
   killChecks(): void {
-    for (const check of this.checks.values()) check.kill();
+    this.inFlight.killAll();
   }
 
   /** Resolves once every queued operation, including ones queued meanwhile, has finished and no check is in flight. */
   async idle(): Promise<void> {
     for (let q = this.queue; ; q = this.queue) {
       await q;
-      if (this.checks.size) await Promise.all([...this.checks.values()].map(c => c.job));
+      const jobs = this.inFlight.jobs();
+      if (jobs.length) await Promise.all(jobs);
       else if (q === this.queue) return;
     }
   }
@@ -299,7 +302,7 @@ export class Engine {
       if (stage.owner !== 'human' && (reconcilePending(this.core) || !slotFree(repo, ticket))) return parkAtStage(repo, ticket, stage.id, feedback);
       const n = repo.runsFor(ticket.key).length + 1;
       const dir = runDir(ticket.key, n, stage.id);
-      if (feedback !== undefined) writeAtomic(join(dir, 'feedback.md'), `${feedback}\n`);
+      if (feedback !== undefined) keepFile(feedbackFile(ticket.key, n, stage.id), `${feedback}\n`);
       const human = stage.owner === 'human';
       run = repo.insertRun({
         ticket: ticket.key, stageId: stage.id, n, round: 1, persona: human ? null : stage.owner!, paneId: null,
@@ -336,7 +339,8 @@ export class Engine {
    * is split is checked against a snapshot first (ownership.ts): every worktree of the ticket must
    * be there, or nothing starts (`WorktreesMissing`); and when the recorded root pane is gone, or
    * its id now names something else, another pane of that workspace is split and recorded as root.
-   * Before an agent that edits code, or in a stage with a check, `setup` runs first (`applySetup`).
+   * Before an agent that edits code, or in a stage with a check, `setup` runs first (commands.ts),
+   * and this is called again once it is applied. The worktree list is written for the agent to read.
    */
   private async launchAgent(ticket: Ticket, run: StageRun, stage: Stage, dir: string, feedback?: string): Promise<void> {
     const { repo, herdr } = this.deps;
@@ -359,8 +363,13 @@ export class Engine {
       first.rootPaneId = root;
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.root', reason: `${first.repo}: its root pane was gone, ${root} is the root now` });
     }
-    const steps = stage.check || persona.can.includes('edit_code') ? setupSteps(repo, ticket) : [];
-    if (steps.length) return this.runSteps(run, steps, stage.timeoutMin * 60_000, out => this.applySetup(run.id, stage, dir, feedback, out));
+    const steps = setupBefore(repo, ticket, stage, persona);
+    if (steps.length) {
+      const launch = (t: Ticket, r: StageRun) => this.launchAgent(t, r, stage, dir, feedback);
+      const failed = (t: Ticket, r: StageRun, e: unknown) => this.launchFailed(t, r, e);
+      return this.inFlight.start(run.id, steps, stage.timeoutMin * 60_000, outcome => applySetup(this.core, run.id, outcome, launch, failed));
+    }
+    const worktreesFile = writeWorktreeList(repo, ticket);
     const paneId = await herdr.splitPane(root);
     repo.updateRun(run.id, { paneId });
     // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
@@ -371,34 +380,11 @@ export class Engine {
     } else {
       await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, []);
       const stagePrompt = stage.prompt === undefined ? '' : config.prompts[stage.prompt]!;
-      const feedbackFile = feedback === undefined ? undefined : join(dir, 'feedback.md'); // written by `startStage`
-      await herdr.prompt(paneId, buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: dir, worktrees, cli: cliPath(run.id), feedbackFile }));
+      const fed = feedback === undefined ? undefined : feedbackFile(ticket.key, run.n, stage.id); // written by `startStage`
+      await herdr.prompt(paneId, buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: dir, worktreesFile, cli: cliPath(run.id), feedbackFile: fed }));
     }
     runTo(repo, run.id, 'working');
     this.timers.start(run.id, this.deps.clock.now());
-  }
-
-  /**
-   * A setup run outside the queue like a check, its run `starting` meanwhile, applied here: discarded
-   * when killed (`outcome` null) or its run or ticket moved on; else the agent starts, or the ticket fails.
-   */
-  private async applySetup(runId: number, stage: Stage, dir: string, feedback: string | undefined, outcome: CheckOutcome | null): Promise<void> {
-    const { repo } = this.deps;
-    this.checks.delete(runId);
-    const run = repo.getRun(runId)!;
-    const ticket = this.ticket(run.ticket);
-    if (!outcome || run.state !== 'starting' || ticket.state !== 'active') {
-      const reason = `setup of run ${run.id}${outcome ? '' : ' (killed)'}: run is ${run.state}, ticket is ${ticket.state}`;
-      return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'setup.discard', reason });
-    }
-    try {
-      for (const wt of repo.worktreesFor(ticket.key)) if (outcome.passed.includes(wt.repo)) repo.upsertWorktree({ ...wt, setupDone: true });
-      const { failure: f } = outcome;
-      if (!f) return await this.launchAgent(ticket, run, stage, dir, feedback);
-      this.failTicket(ticket, `setup failed in ${f.repo}; its output is in ${note(ticket.key, run.n, 'setup-output', f.output)}`, run);
-    } catch (e) {
-      await this.launchFailed(ticket, run, e);
-    }
   }
 
   /**
@@ -422,7 +408,7 @@ export class Engine {
    */
   private async considerCheck(ticket: Ticket, run: StageRun, stage: Stage, status: AgentStatus | undefined): Promise<void> {
     const { repo, clock } = this.deps;
-    if (this.checks.has(run.id)) return;
+    if (this.inFlight.has(run.id)) return;
     const steps = checkSteps(repo, ticket, stage);
     if (!steps.length) {
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.skip', reason: 'no worktree for any checked repo' });
@@ -435,18 +421,7 @@ export class Engine {
       if (clock.now() - since < CHECK_WAIT_MS) return;
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.forced', reason: `agent still shown working after ${CHECK_WAIT_MS / 1000} s` });
     }
-    this.runSteps(run, steps, stage.timeoutMin * 60_000, outcome => this.applyCheck(run.id, run.round, outcome));
-  }
-
-  /** Runs `steps` outside the queue as the run's one check in flight; `apply` gets the outcome in the queue, null when it was killed. */
-  private runSteps(run: StageRun, steps: CheckStep[], timeoutMs: number, apply: (outcome: CheckOutcome | null) => Promise<void>): void {
-    const pgidFile = join(ctlDir(run.id), CHECK_PGID); // where no agent can name a process group to kill
-    const running = runCheckSteps(this.deps.runCheck, steps, timeoutMs, pgidFile);
-    let killed = false;
-    const job = running.outcome
-      .then(outcome => this.enqueue(() => apply(killed ? null : outcome)))
-      .catch(e => console.error('drover: applying a check failed:', e));
-    this.checks.set(run.id, { round: run.round, job, kill: () => void (killed = true, running.kill()) });
+    this.inFlight.start(run.id, steps, stage.timeoutMin * 60_000, outcome => this.applyCheck(run.id, run.round, outcome));
   }
 
   /**
@@ -457,7 +432,6 @@ export class Engine {
    */
   private async applyCheck(runId: number, round: number, outcome: CheckOutcome | null): Promise<void> {
     const { repo } = this.deps;
-    this.checks.delete(runId);
     this.checkWaits.delete(runId);
     const run = repo.getRun(runId)!;
     const ticket = this.ticket(run.ticket);
@@ -646,8 +620,8 @@ export class Engine {
   /** Records the pass first (an intake pass its repo list before that); closing the pane and pruning are best-effort. */
   private async passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask): Promise<void> {
     const { repo, clock } = this.deps;
-    const dir = runDir(ticket.key, run.n, stage.id);
-    const kept = stage.id === 'intake' ? keptRepos(ticket, readRepos(dir)) : null; // read first: a bad file changes nothing
+    // Read first: a bad file changes nothing. The run directory is only read, never created again.
+    const kept = stage.id === 'intake' ? keptRepos(ticket, readRepos(runPath(ticket.key, run.n, stage.id))) : null;
     if (kept) writeRepos(ticket.key, kept);
     recordResult(this.core, ticket, run, { status: 'pass', summary, proof });
     this.timers.drop(run.id);

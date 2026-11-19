@@ -11,7 +11,7 @@ import { CHECK_PGID, killRecordedCheck } from './check';
 import { cancel, closeLeftPanes, closePane, openRun, pause, promptRun, restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
-import { readRegular, readTicketRepos, runDir } from './folder';
+import { feedbackFile, readKept, readTicketRepos } from './folder';
 import { present } from './ownership';
 import { discardPendingFeedback, park, pendingFeedback, slotFree, undelivered } from './schedule';
 import { runTo, ticketTo } from './transitions';
@@ -36,7 +36,6 @@ import { pruneWorktrees, removeWorktree } from './worktrees';
 const nudgeText = (run: StageRun): string =>
   `The drover daemon was restarted. If you had already finished, run ${cliPath(run.id)} done again; otherwise carry on.`;
 const INTERRUPTED = 'The previous attempt was interrupted.';
-const FEEDBACK_LIMIT = 1024 * 1024;
 const CHECKED: TicketState[] = ['active', 'waiting_human', 'paused', 'queued'];
 
 /**
@@ -317,7 +316,7 @@ async function continueTicket(core: Core, ticket: Ticket, sentence?: string): Pr
   }
   const interrupted = last?.stageId === stage.id && last.state === 'interrupted' ? last : undefined;
   // Rejected back to itself: the summary is the feedback, unless it was already kept as pending feedback.
-  const rejected = last?.stageId === stage.id && last.state === 'rejected' && pendingFeedback(ticket.key, stage.id) === undefined ? last : undefined;
+  const rejected = last?.stageId === stage.id && last.state === 'rejected' && pendingFeedback(repo, ticket.key, stage.id) === undefined ? last : undefined;
   log(core, ticket.key, 'recover.start', stage.id);
   const parts = interrupted ? feedbackAfter(core, ticket, interrupted, sentence ?? INTERRUPTED) : [sentence, rejected?.summary ?? undefined];
   await startWithFeedback(core, ticket, stage, parts);
@@ -328,14 +327,14 @@ async function continueTicket(core: Core, ticket: Ticket, sentence?: string): Pr
  * `run` was started with, then an answer it was given but never delivered (now marked delivered).
  */
 function feedbackAfter(core: Core, ticket: Ticket, run: StageRun, sentence: string): (string | undefined)[] {
-  const file = join(runDir(ticket.key, run.n, run.stageId), 'feedback.md');
-  const given = readRegular(file, FEEDBACK_LIMIT)?.trimEnd(); // the run's agent could write there: never through a link
+  const given = readKept(feedbackFile(ticket.key, run.n, run.stageId))?.trimEnd(); // the daemon's own copy, not the run directory's
   const ask = undeliveredAnswer(core.deps.repo, run);
+  const text = ask ? deliveryText(core, ticket, run, ask, false) : undefined; // first: it may write a note, which may throw
   if (ask) {
     log(core, ticket.key, 'ask.deliver', String(ask.id));
     core.deps.repo.markAsk(ask.id, 'delivered');
   }
-  return [sentence, given, ask ? deliveryText(core, ticket, run, ask, false) : undefined];
+  return [sentence, given, text];
 }
 
 /**
@@ -347,7 +346,7 @@ async function startWithFeedback(
   core: Core, ticket: Ticket, stage: Stage, parts: (string | undefined)[], restart?: { run: StageRun; why: string },
 ): Promise<void> {
   const { repo } = core.deps;
-  const all = [...parts, pendingFeedback(ticket.key, stage.id)].filter((p): p is string => !!p);
+  const all = [...parts, pendingFeedback(core.deps.repo, ticket.key, stage.id)].filter((p): p is string => !!p);
   const feedback = all.length ? all.join('\n\n') : undefined;
   if (restart) await restartStage(core, ticket, restart.run, restart.why, feedback);
   else await core.startStage(ticket, stage, feedback);

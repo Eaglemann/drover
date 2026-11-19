@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { ticketDir } from '../paths';
 import { EngineError } from './errors';
@@ -18,13 +18,47 @@ export function createTicketFolder(key: string, title: string, body: string): st
   return dir;
 }
 
-/** The directory of run `n`, created if needed; it is always directly inside the ticket folder. */
-export function runDir(key: string, n: number, stageId: string): string {
+/**
+ * The path of run `n`'s directory, always directly inside the ticket folder. Nothing is created: once
+ * its agent may exist the directory is the agent's, and the daemon only reads there.
+ */
+export function runPath(key: string, n: number, stageId: string): string {
   const root = resolve(ticketDir(key));
   const dir = resolve(root, `${String(n).padStart(2, '0')}-${stageId}`);
   if (!validKey(key) || dirname(dir) !== root) throw new Error(`run directory for stage ${stageId} would be outside the ticket folder of ${key}`);
+  return dir;
+}
+
+/** `runPath`, created: only before the run's agent exists (`startStage`). */
+export function runDir(key: string, n: number, stageId: string): string {
+  const dir = runPath(key, n, stageId);
   mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+/*
+ * What the daemon writes about a run is kept in the ticket folder under the run directory's name,
+ * never in the run directory, which its agent can change (a link put in its place, say).
+ */
+export const resultFile = (key: string, n: number, stageId: string): string =>
+  join(ticketDir(key), 'results', `${basename(runPath(key, n, stageId))}.json`);
+export const feedbackFile = (key: string, n: number, stageId: string): string =>
+  join(ticketDir(key), 'feedback', `${basename(runPath(key, n, stageId))}.md`);
+
+/** One of the daemon's files in the ticket folder (`keepFile`), or undefined when there is none. */
+export function readKept(file: string): string | undefined {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw e;
+  }
+}
+
+/** Writes one of the daemon's files in the ticket folder (`resultFile`, `feedbackFile`), its directory created. */
+export function keepFile(file: string, text: string): void {
+  mkdirSync(dirname(file), { recursive: true });
+  writeAtomic(file, text);
 }
 
 /** Whether `dir` is a directory itself, not a link to one, lying in its parent folder under its own name by real paths. */
@@ -37,9 +71,10 @@ export function ownDir(dir: string): boolean {
 }
 
 /**
- * Writes `file` in a run directory, which its agent can write too: into a new file under a name
- * nobody can guess, then renamed over `file`. A link planted at `file` is replaced, never written
- * through, and nothing is written when the directory itself is a link to another (`ownDir`).
+ * Writes `file` whole: into a new file under a name nobody can guess, then renamed over `file`. A
+ * link at `file` is replaced, never written through, and nothing is written when the directory itself
+ * is a link to another (`ownDir`). The daemon writes only in the ticket folder outside the run
+ * directories (`resultFile`, `feedbackFile`, the repo and worktree lists).
  */
 export function writeAtomic(file: string, text: string): void {
   if (!ownDir(dirname(file))) throw new Error(`${dirname(file)} is not a directory of its own`);
@@ -98,10 +133,11 @@ export function realInside(path: string, from: string, roots: string[]): string 
   return target !== null && roots.some(r => inside(real(r))) ? target : null;
 }
 
+/** Writes a run's result to its `resultFile`. */
 export function writeResult(
-  dir: string, result: { status: 'pass' | 'reject'; summary: string; proof: Proof | null; rounds: number; artifact?: string },
+  file: string, result: { status: 'pass' | 'reject'; summary: string; proof: Proof | null; rounds: number; artifact?: string },
 ): void {
-  writeAtomic(join(dir, 'result.json'), `${JSON.stringify(result, null, 2)}\n`);
+  keepFile(file, `${JSON.stringify(result, null, 2)}\n`);
 }
 
 const REPOS_LIMIT = 64 * 1024;
@@ -124,7 +160,13 @@ function parseRepos(text: string | null): string[] | null {
  */
 export function readRepos(dir: string): string[] | null {
   const file = join(dir, 'repos.json');
-  if (!lstatSync(file, { throwIfNoEntry: false })) return null;
+  let there: unknown;
+  try {
+    there = lstatSync(file, { throwIfNoEntry: false });
+  } catch {
+    there = true; // anything but its absence (a directory the agent made unreadable, ...) is a bad file
+  }
+  if (!there) return null;
   const repos = parseRepos(readRegular(file, REPOS_LIMIT));
   if (!repos) throw new EngineError('bad_repos_file', `${file} must be a regular file of at most 64 KiB holding a JSON array of strings`);
   return repos;
@@ -141,8 +183,8 @@ export function readTicketRepos(key: string): string[] | null {
 }
 
 /**
- * Writes `text` for an agent to read, as `<ticket>/notes/<run n>-<nn>-<name>.txt` (`nn` counts the
- * run's notes from 01), and returns its path. The ticket folder outside the run directories is the
+ * Writes `text` for an agent to read, as `<ticket>/notes/<run n>-<nn>-<name>.txt` (`nn` numbers the
+ * run's notes from 01: one more than the highest there), and returns its path. The ticket folder outside the run directories is the
  * daemon's to write, so no agent can redirect a note through a planted link.
  */
 export function note(key: string, n: number, name: string, text: string): string {
@@ -150,7 +192,7 @@ export function note(key: string, n: number, name: string, text: string): string
   const dir = join(ticketDir(key), 'notes');
   mkdirSync(dir, { recursive: true });
   const prefix = `${String(n).padStart(2, '0')}-`;
-  const nn = readdirSync(dir).filter(f => f.startsWith(prefix)).length + 1;
+  const nn = Math.max(0, ...readdirSync(dir).filter(f => f.startsWith(prefix)).map(f => Number(f.slice(prefix.length).split('-')[0]) || 0)) + 1;
   const file = join(dir, `${prefix}${String(nn).padStart(2, '0')}-${name}.txt`);
   writeFileSync(file, text, { flag: 'wx' });
   return file;

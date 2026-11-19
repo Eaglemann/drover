@@ -7,7 +7,7 @@ import { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
-import { answer, atStage, checks, fakeGit, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, setup, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -19,7 +19,7 @@ const closed = (herdr: MockHerdr, paneId: string) => herdr.calls.some(c => c.met
 const splits = (herdr: MockHerdr) => herdr.calls.filter(c => c.method === 'splitPane').length;
 /** What an answer to the run's latest answered ask is delivered as. */
 const answered = (repo: Repo, runId: number, text: string) => `Your ask ${repo.lastAnsweredAsk(runId)!.id} was answered: ${text}`;
-const feedbackOf = (run: StageRun) => readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8');
+const feedbackOf = (run: StageRun) => readFileSync(feedbackPath(run), 'utf8');
 
 async function done(engine: Engine, runId: number, r: { status: 'pass' | 'reject'; summary: string } = pass) {
   await engine.agentDone({ runId }, r);
@@ -267,7 +267,7 @@ test('gate comes after check', async () => {
   expect(openAsk(repo, 'SHOP-1')).toMatchObject({ type: 'approve', title: 'build ready', body: 'fixed' });
   await answer(engine, repo, 'SHOP-1', 'approve');
   expect(repo.getRun(run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
-  expect(JSON.parse(readFileSync(join(runDirOf(run), 'result.json'), 'utf8'))).toEqual({ status: 'pass', summary: 'fixed', proof: 'verified', rounds: 2 });
+  expect(JSON.parse(readFileSync(resultPath(run), 'utf8'))).toEqual({ status: 'pass', summary: 'fixed', proof: 'verified', rounds: 2 });
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'pr' });
 });
 

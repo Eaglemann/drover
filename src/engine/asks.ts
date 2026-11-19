@@ -132,7 +132,7 @@ export async function applyRejectLimit(core: Core, ticket: Ticket, ask: Ask): Pr
   if (ask.answer === 'cancel') return cancel(core, ticket, ask);
   const { repo } = core.deps;
   const stage = core.stage(ticket, ticket.stageId!);
-  const feedback = pendingFeedback(ticket.key, stage.id); // before the state changes: should it throw, nothing has
+  const feedback = pendingFeedback(repo, ticket.key, stage.id); // before the state changes: should it throw, nothing has
   ticketTo(repo, ticket.key, 'active');
   logApplied(repo, ask);
   await core.startStage(ticket, stage, feedback);

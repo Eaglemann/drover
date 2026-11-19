@@ -9,7 +9,7 @@ import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun, TicketState } from '../../src/types';
-import { answer, atStage, checks, fakeGit, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -34,7 +34,7 @@ async function reconciled(env: Env, runCheck?: CheckRunner): Promise<Engine> {
 const actions = (repo: Repo, key = 'SHOP-1') => repo.logFor(key).map(e => e.action);
 const recoverEntries = (repo: Repo, key = 'SHOP-1') => repo.logFor(key).filter(e => e.action.startsWith('recover.'));
 const promptsTo = (herdr: MockHerdr, paneId: string) => herdr.calls.filter(c => c.method === 'prompt' && c.args[0] === paneId).map(c => c.args[1]);
-const feedbackOf = (run: StageRun) => readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8');
+const feedbackOf = (run: StageRun) => readFileSync(feedbackPath(run), 'utf8');
 const answered = (repo: Repo, run: StageRun, text: string) => `Your ask ${repo.lastAnsweredAsk(run.id)!.id} was answered: ${text}`;
 const nonSnapshotCalls = (herdr: MockHerdr) => herdr.calls.filter(c => c.method !== 'snapshot').length;
 /** The `ask.apply` entries of an ask: the record that its answer was carried out. */
@@ -545,7 +545,7 @@ test('approving a missing worktree after an interrupted run restarts its stage w
 test('a paused ticket with a missing worktree stays paused, its ask answerable, and paused after the recreate', async () => {
   const env = await atStage('SHOP-1', 'build');
   await env.engine.pauseTicket('SHOP-1');
-  await removeWeb(env);
+  const gone = await removeWeb(env);
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('paused');
   await secondChangesNothing(env, engine);
@@ -554,6 +554,10 @@ test('a paused ticket with a missing worktree stays paused, its ask answerable, 
   await engine.idle();
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('paused');
   expect(env.repo.runsFor('SHOP-1')).toHaveLength(runs);
+  // No agent started, yet the worktree list names the recreated checkout, not the one that was gone.
+  const web = env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'web')!;
+  expect(web.path).not.toBe(gone.path);
+  expect(readFileSync(join(ticketDir('SHOP-1'), 'worktrees.txt'), 'utf8')).toBe(env.repo.worktreesFor('SHOP-1').map(w => `${w.repo}: ${w.path}\n`).join(''));
   await engine.resumeTicket('SHOP-1'); // resume does the rest
   await engine.idle();
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
@@ -739,21 +743,20 @@ test('a human-stage fail cut short is applied: rejected to its onReject stage wi
 
 // ---- review round 1: feedback carried over (finding 4, ruling D) ----
 
-test('feedback.md its agent replaced by a link is not read into the next run\'s feedback', async () => {
+test('a feedback.md its agent plants in its run directory is not read into the next run\'s feedback: the daemon reads its own copy', async () => {
   const env = await atStage('SHOP-1', 'review');
   await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'reject', summary: 'needs tests' });
   await env.engine.idle();
   const build = liveRun(env.repo);
   const secret = join(ticketDir('SHOP-1'), '..', '..', 'human.key'); // a file the daemon can read and no agent may
   writeFileSync(secret, 'the-human-key');
-  rmSync(join(runDirOf(build), 'feedback.md'));
   symlinkSync(secret, join(runDirOf(build), 'feedback.md'));
   env.herdr.killPane(build.paneId!);
   await reconciled(env);
   const fresh = liveRun(env.repo);
   expect(fresh.n).toBe(build.n + 1);
-  expect(feedbackOf(fresh)).toBe('The previous attempt was interrupted.\n');
-  expect(lstatSync(join(runDirOf(fresh), 'feedback.md')).isFile()).toBe(true);
+  expect(feedbackOf(fresh)).toBe('The previous attempt was interrupted.\n\nneeds tests\n');
+  expect(existsSync(join(runDirOf(fresh), 'feedback.md'))).toBe(false);
   expect(readFileSync(secret, 'utf8')).toBe('the-human-key');
 });
 
@@ -1625,4 +1628,29 @@ test('until herdr was read, an answer that would start an agent parks the ticket
   expect(feedbackOf(liveRun(gone.repo))).toContain('You have 3 more rounds.');
   expect(delivers(gone.repo, gone.ask.id)).toHaveLength(1);
   await secondChangesNothing(gone, next);
+});
+
+test('a more-rounds answer whose note cannot be written while restarting is not spent: it is delivered once the note can be', async () => {
+  const env = await atStage('SHOP-1', 'build', checks(['fail:same', 'fail:same']));
+  const run = liveRun(env.repo);
+  for (let i = 0; i < 2; i++) {
+    await env.engine.agentDone({ runId: run.id }, pass);
+    await env.engine.idle();
+  }
+  const stop = openAsk(env.repo, 'SHOP-1');
+  expect(stop).toMatchObject({ kind: 'stopped_stage', title: 'build stopped: no progress' });
+  env.repo.answerAsk(stop.id, 'more rounds', null); // recorded; the daemon died before it was delivered
+  env.herdr.killPane(run.paneId!);
+  const notes = join(ticketDir('SHOP-1'), 'notes');
+  rmSync(notes, { recursive: true });
+  writeFileSync(notes, 'in the way'); // `note` cannot write
+  await reconciled(env);
+  expect(env.repo.getAsk(stop.id)!.deliveredAt).toBeNull();
+  expect(delivers(env.repo, stop.id)).toHaveLength(0);
+  rmSync(notes);
+  await reconciled(env);
+  const fresh = liveRun(env.repo);
+  expect(fresh).toMatchObject({ stageId: 'build', n: run.n + 1 });
+  expect(feedbackOf(fresh)).toContain(`You have 3 more rounds. The last output is in ${join(notes, `0${run.n}-01-check-output.txt`)}.`);
+  expect(delivers(env.repo, stop.id)).toHaveLength(1);
 });
