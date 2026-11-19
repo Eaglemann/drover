@@ -13,9 +13,15 @@ export class MockHerdr implements HerdrDriver {
   private dirty = new Set<string>();
   private dirs: string[] = [];
   private listeners: (() => void)[] = [];
+  private failures = new Map<string, Error>();
 
   private record(method: string, args: unknown[]) {
     this.calls.push({ method, args });
+    const failure = this.failures.get(method);
+    if (failure) {
+      this.failures.delete(method);
+      throw failure;
+    }
   }
 
   private history(paneId: string) {
@@ -108,6 +114,10 @@ export class MockHerdr implements HerdrDriver {
   }
   killPane(paneId: string) {
     this.panes.delete(paneId);
+  }
+  /** The next call of `method` is recorded, then rejects once with `error`. */
+  failNext(method: string, error: Error = new HerdrError('failed', `${method} failed (injected)`)) {
+    this.failures.set(method, error);
   }
   markDirty(workspaceId: string) {
     this.dirty.add(workspaceId);

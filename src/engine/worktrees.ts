@@ -5,11 +5,13 @@ import { branchName } from './folder';
 
 interface Deps { repo: Repo; herdr: HerdrDriver }
 
-/** One worktree per project repo, in config order, all on the ticket's branch. */
+/** One worktree per project repo, in config order, all on the ticket's branch. Repos that already have one are skipped. */
 export async function createWorktrees({ repo, herdr }: Deps, ticket: Ticket): Promise<void> {
   const config = ticket.config!;
   const branch = branchName(config.branch, ticket.key, ticket.title);
+  const existing = new Set(repo.worktreesFor(ticket.key).map(w => w.repo));
   for (const [name, path] of Object.entries(config.repos)) {
+    if (existing.has(name)) continue;
     const wt = await herdr.createWorktree(path, branch);
     repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${wt.path} on ${branch}` });
@@ -25,7 +27,8 @@ export function orderedWorktrees(repo: Repo, ticket: Ticket): Worktree[] {
 /**
  * Keep only the worktrees of the repos intake named. Names outside the project are ignored, and a
  * list that names none of the project's repos keeps them all: a ticket needs at least one worktree.
- * A worktree git refuses to remove because it is dirty is kept.
+ * A worktree that cannot be removed (dirty, or any other herdr failure) is kept, logged, and the
+ * rest are still pruned; this never throws a herdr error.
  */
 export async function pruneWorktrees({ repo, herdr }: Deps, ticket: Ticket, named: string[]): Promise<void> {
   const keep = named.filter(name => Object.hasOwn(ticket.config!.repos, name));
@@ -35,8 +38,9 @@ export async function pruneWorktrees({ repo, herdr }: Deps, ticket: Ticket, name
     try {
       await herdr.removeWorktree(wt.workspaceId);
     } catch (e) {
-      if (!(e instanceof HerdrError && e.code === 'dirty')) throw e;
-      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.keep', reason: `${wt.repo}: ${e.message}` });
+      const dirty = e instanceof HerdrError && e.code === 'dirty';
+      const reason = `${wt.repo}: ${e instanceof Error ? e.message : String(e)}`;
+      repo.log({ ticket: ticket.key, actor: 'daemon', action: dirty ? 'worktree.keep' : 'herdr.error', reason });
       continue;
     }
     repo.deleteWorktree(ticket.key, wt.repo);

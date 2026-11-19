@@ -1,7 +1,10 @@
 import { afterEach, expect, test } from 'bun:test';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { loadProject } from '../../src/config/project';
+import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
+import type { Repo } from '../../src/store/repo';
 import { atStage, liveRun, runDirOf, setup, started, teardown } from './helpers';
 
 afterEach(teardown);
@@ -159,10 +162,10 @@ test('the next stage splits the first remaining worktree', async () => {
   expect(herdr.calls.filter(c => c.method === 'splitPane').at(-1)!.args).toEqual([web!.rootPaneId]);
 });
 
-test('an empty or unknown repo list keeps every worktree', async () => {
+test.each(['[]', '["nope"]'])('repo list %s keeps every worktree', async list => {
   const { engine, herdr, repo } = await started('SHOP-1');
   const run = liveRun(repo);
-  writeFileSync(`${runDirOf(run)}/repos.json`, '["nope"]');
+  writeFileSync(`${runDirOf(run)}/repos.json`, list);
   await engine.agentDone({ runId: run.id }, { status: 'pass', summary: '' });
   expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api', 'web']);
   expect(herdr.calls.some(c => c.method === 'removeWorktree')).toBe(false);
@@ -224,4 +227,140 @@ test('the done ticket is logged', async () => {
   const { engine, repo } = await atStage('SHOP-1', 'pr');
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' });
   expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'ticket.done', actor: 'daemon' });
+});
+
+// ---- herdr failures ----
+
+const pass = { status: 'pass', summary: 'ok' } as const;
+const actionsOf = (repo: Repo, key: string) => repo.logFor(key).map(e => e.action);
+
+/** Let the first call of `method` succeed and make the second one fail. */
+function failSecond(herdr: MockHerdr, method: 'createWorktree') {
+  const original = herdr[method].bind(herdr);
+  herdr[method] = async (...args: Parameters<typeof original>) => {
+    const result = await original(...args);
+    herdr.failNext(method);
+    herdr[method] = original;
+    return result;
+  };
+}
+
+test('a failed activation fails that ticket only', async () => {
+  const { engine, herdr, repo } = await setup();
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  await engine.addTicket({ project: 'shop', key: 'SHOP-2', title: 'T', body: 'B' });
+  failSecond(herdr, 'createWorktree');
+  await engine.startTicket('SHOP-1');
+  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
+  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'ticket.fail', actor: 'daemon' });
+  expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api']);
+  await engine.startTicket('SHOP-2');
+  expect(repo.getTicket('SHOP-2')!.state).toBe('active');
+  await engine.agentDone({ runId: liveRun(repo).id }, pass);
+  expect(repo.getTicket('SHOP-2')!.stageId).toBe('spec');
+});
+
+test('scheduling goes on past a ticket whose activation fails', async () => {
+  const { engine, herdr, repo, projectRoot } = await setup();
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  await engine.addTicket({ project: 'shop', key: 'SHOP-2', title: 'T', body: 'B' });
+  repo.updateTicket('SHOP-1', { state: 'queued', config: loadProject(projectRoot) });
+  herdr.failNext('createWorktree');
+  await engine.startTicket('SHOP-2');
+  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
+  expect(repo.getTicket('SHOP-2')!.state).toBe('active');
+});
+
+test('activation does not create a worktree twice for a repo', async () => {
+  const { engine, herdr, repo, projectRoot } = await setup();
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  failSecond(herdr, 'createWorktree');
+  await engine.startTicket('SHOP-1');
+  repo.updateTicket('SHOP-1', { state: 'queued' });
+  await engine.addProject(projectRoot);
+  const created = herdr.calls.filter(c => c.method === 'createWorktree').map(c => c.args[0] as string);
+  expect(created.filter(p => p.endsWith('/api')).length).toBe(1);
+  expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api', 'web']);
+  expect(repo.getTicket('SHOP-1')!.state).toBe('active');
+});
+
+test('a launch failure at activation fails the ticket and the run', async () => {
+  const { engine, herdr, repo } = await setup();
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  herdr.failNext('splitPane');
+  await engine.startTicket('SHOP-1');
+  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
+  expect(repo.runsFor('SHOP-1')[0]).toMatchObject({ stageId: 'intake', state: 'failed' });
+  expect(repo.liveRuns()).toEqual([]);
+});
+
+test('closePane failing on pass is logged and the ticket moves on', async () => {
+  const { engine, herdr, repo } = await started('SHOP-1');
+  const run = liveRun(repo);
+  herdr.failNext('closePane');
+  await engine.agentDone({ runId: run.id }, pass);
+  expect(repo.getRun(run.id)!.state).toBe('passed');
+  expect(actionsOf(repo, 'SHOP-1')).toContain('stage.pass');
+  expect(repo.logFor('SHOP-1').find(e => e.action === 'herdr.error')).toMatchObject({ actor: 'daemon' });
+  expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'spec' });
+  expect(liveRun(repo).stageId).toBe('spec');
+});
+
+test('removeWorktree failing while pruning is logged and the ticket moves on', async () => {
+  const { engine, herdr, repo } = await started('SHOP-1');
+  const run = liveRun(repo);
+  writeFileSync(`${runDirOf(run)}/repos.json`, '["api"]');
+  herdr.failNext('removeWorktree');
+  await engine.agentDone({ runId: run.id }, pass);
+  expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api', 'web']);
+  expect(actionsOf(repo, 'SHOP-1')).toContain('herdr.error');
+  expect(liveRun(repo).stageId).toBe('spec');
+});
+
+test('a malformed repos.json rejects the done and changes nothing', async () => {
+  const { engine, repo } = await started('SHOP-1');
+  const run = liveRun(repo);
+  writeFileSync(`${runDirOf(run)}/repos.json`, '{oops');
+  await expect(engine.agentDone({ runId: run.id }, pass)).rejects.toMatchObject({ code: 'bad_repos_file' });
+  expect(repo.getRun(run.id)!.state).toBe('working');
+  expect(actionsOf(repo, 'SHOP-1')).not.toContain('stage.pass');
+});
+
+test('a launch failure after a pass fails the new run, and the done still resolves', async () => {
+  const { engine, herdr, repo } = await started('SHOP-1');
+  const run = liveRun(repo);
+  herdr.failNext('splitPane');
+  await engine.agentDone({ runId: run.id }, pass);
+  expect(repo.getRun(run.id)!.state).toBe('passed');
+  const next = repo.runsFor('SHOP-1').at(-1)!;
+  expect(next.stageId).toBe('spec');
+  expect(next.state).toBe('failed');
+  expect(next.endedAt).not.toBeNull();
+  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
+  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
+  expect(repo.liveRuns()).toEqual([]);
+});
+
+test('a launch failure after a reject has the same shape', async () => {
+  const { engine, herdr, repo } = await atStage('SHOP-1', 'review');
+  const run = liveRun(repo);
+  herdr.failNext('runInPane');
+  await engine.agentDone({ runId: run.id }, { status: 'reject', summary: 'no' });
+  expect(repo.getRun(run.id)!.state).toBe('rejected');
+  expect(repo.runsFor('SHOP-1').at(-1)).toMatchObject({ stageId: 'build', state: 'failed' });
+  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
+  expect(actionsOf(repo, 'SHOP-1').at(-1)).toBe('stage.fail');
+  expect(repo.liveRuns()).toEqual([]);
+});
+
+test('a non-fake agent sent back is prompted with the rejecter summary', async () => {
+  const { engine, herdr, repo, projectRoot } = await setup();
+  writeFileSync(`${projectRoot}/personas/planner.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou plan carefully.\n');
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  await engine.startTicket('SHOP-1');
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'reject', summary: 'acceptance criteria missing' });
+  const again = liveRun(repo);
+  expect(again).toMatchObject({ stageId: 'intake', n: 2 });
+  expect(herdr.prompts(again.paneId!)[0]).toContain('acceptance criteria missing');
+  expect(repo.logFor('SHOP-1').find(e => e.action === 'stage.reject')).toMatchObject({ actor: 'persona:planner' });
 });

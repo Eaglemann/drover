@@ -145,3 +145,14 @@ test('cleanup deletes the temp dirs it created', async () => {
   h.cleanup();
   expect(() => statSync(w.path)).toThrow();
 });
+
+test('failNext rejects the next call of that method once, and still records it', async () => {
+  const wt = await worktree();
+  h.failNext('splitPane');
+  expect(await code(h.splitPane(wt.rootPaneId))).toBe('failed');
+  expect(h.calls.filter(c => c.method === 'splitPane').length).toBe(1);
+  expect(await h.splitPane(wt.rootPaneId)).toBe(`${wt.workspaceId}:p2`);
+  const custom = new HerdrError('dirty', 'custom');
+  h.failNext('closePane', custom);
+  await expect(h.closePane('x')).rejects.toBe(custom);
+});

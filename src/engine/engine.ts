@@ -22,11 +22,17 @@ export class EngineError extends Error {
 
 type Report = { status: 'pass' | 'reject'; summary: string; artifact?: string };
 
+const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
 /**
  * The ticket state machine. Every public method is one operation on a single promise queue, so no
- * two state changes interleave; each operation ends with `schedule()`.
+ * two state changes interleave; each operation ends with `schedule()`, even when it threw.
  *
- * Ticket: new -> queued -> active -> done.  Run: starting -> working -> passed | rejected.
+ * Ticket: new -> queued -> active -> done | failed.  Run: starting -> working -> passed | rejected,
+ * or starting -> failed when herdr cannot launch the agent.
+ *
+ * A herdr failure never rejects an operation that did not cause it and never leaves a ticket
+ * active without a live run: the affected ticket is marked failed instead.
  */
 export class Engine {
   private queue: Promise<unknown> = Promise.resolve();
@@ -102,18 +108,27 @@ export class Engine {
 
   private enqueue<T>(op: () => T | Promise<T>): Promise<T> {
     const result = this.queue.then(async () => {
-      const value = await op();
-      await this.schedule();
-      return value;
+      try {
+        return await op();
+      } finally {
+        await this.schedule().catch(e => console.error('drover: scheduling failed:', e));
+      }
     });
     this.queue = result.catch(() => {});
     return result;
   }
 
-  /** Activates queued tickets. Task 8 adds the limits here. */
+  /** Activates queued tickets; one that cannot be activated fails alone. Task 8 adds the limits here. */
   private async schedule(): Promise<void> {
-    for (const ticket of this.deps.repo.listTickets()) {
-      if (ticket.state === 'queued') await this.activate(ticket);
+    const { repo } = this.deps;
+    for (const ticket of repo.listTickets()) {
+      if (ticket.state !== 'queued') continue;
+      try {
+        await this.activate(ticket);
+      } catch (e) {
+        repo.updateTicket(ticket.key, { state: 'failed' });
+        repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
+      }
     }
   }
 
@@ -138,8 +153,15 @@ export class Engine {
     });
     repo.updateTicket(ticket.key, { stageId: stage.id });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.start', reason: `${stage.id} run ${n}` });
-    if (human) await this.startHumanStage(ticket, run, stage);
-    else await this.launchAgent(ticket, run, stage, dir, feedback);
+    if (human) return this.startHumanStage(ticket, run, stage);
+    try {
+      await this.launchAgent(ticket, run, stage, dir, feedback);
+    } catch (e) {
+      // Not rethrown: the operation that led here (a done, or activation) has already succeeded.
+      repo.updateRun(run.id, { state: 'failed', endedAt: clock.now() });
+      repo.updateTicket(ticket.key, { state: 'failed' });
+      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.fail', reason: message(e) });
+    }
   }
 
   /** A fresh agent for the stage's persona, in a pane split from the first worktree's root pane. */
@@ -173,14 +195,21 @@ export class Engine {
     await this.passRun(ticket, run, stage, 'reported', summary, actor);
   }
 
+  /** Records the pass first; closing the pane and pruning are best-effort and never stop the advance. */
   private async passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor): Promise<void> {
     const { repo, herdr, clock } = this.deps;
     const dir = runDir(ticket.key, run.n, stage.id);
-    const intakeRepos = stage.id === 'intake' ? readRepos(dir) : null; // read first: a bad file changes nothing
+    const intakeRepos = stage.id === 'intake' ? this.intakeRepos(dir) : null; // read first: a bad file changes nothing
     writeResult(dir, { status: 'pass', summary, proof, rounds: run.round });
     repo.updateRun(run.id, { state: 'passed', proof, summary, endedAt: clock.now() });
-    if (run.paneId) await herdr.closePane(run.paneId);
     repo.log({ ticket: ticket.key, actor, action: 'stage.pass', reason: summary });
+    if (run.paneId) {
+      try {
+        await herdr.closePane(run.paneId);
+      } catch (e) {
+        repo.log({ ticket: ticket.key, actor: 'daemon', action: 'herdr.error', reason: `close pane ${run.paneId}: ${message(e)}` });
+      }
+    }
     if (intakeRepos) await pruneWorktrees(this.deps, ticket, intakeRepos);
     await this.advance(ticket, stage);
   }
@@ -212,7 +241,15 @@ export class Engine {
 
   private stage(ticket: Ticket, id: string): Stage {
     const stage = ticket.config!.stages.find(s => s.id === id);
-    if (!stage) throw new Error(`ticket ${ticket.key} has no stage ${id}`);
+    if (!stage) throw new EngineError('unknown_stage', `ticket ${ticket.key} has no stage ${id}`);
     return stage;
+  }
+
+  private intakeRepos(dir: string): string[] | null {
+    try {
+      return readRepos(dir);
+    } catch (e) {
+      throw new EngineError('bad_repos_file', message(e));
+    }
   }
 }
