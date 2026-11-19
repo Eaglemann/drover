@@ -1,5 +1,5 @@
 import { chmodSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { runCheck } from '../engine/check';
 import { Engine } from '../engine/engine';
 import { HerdrError } from '../herdr/driver';
@@ -11,7 +11,19 @@ import { acquireLock, LockHeldError } from './lock';
 import { startServer } from './server';
 
 const TICK_MS = 5000;
+const FAKE_AGENT = resolve(import.meta.dir, '../agents/fake.ts');
 const logError = (e: unknown) => console.error(e instanceof Error ? e.stack : e);
+const quote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
+
+/**
+ * The line typed into a plain pane to start the fake agent. It holds only the run id and absolute
+ * paths the daemon knows, each single-quoted: nothing from tickets, stages, personas or repos.
+ */
+export function fakeAgentCommand(
+  runId: number, paths = { bun: process.execPath, script: FAKE_AGENT, stateDir: resolve(stateDir()) },
+): string {
+  return `DROVER_STATE_DIR=${quote(paths.stateDir)} ${quote(paths.bun)} ${quote(paths.script)} --run ${runId}`;
+}
 
 async function main(): Promise<void> {
   const dir = stateDir();
@@ -31,8 +43,7 @@ async function main(): Promise<void> {
     const herdr = createHerdr();
     await herdr.ensureReady();
     const engine = new Engine({
-      repo, herdr, clock: { now: Date.now }, runCheck,
-      fakeAgentCommand: id => `echo "drover fake agent is not built yet (run ${id})"`,
+      repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: id => fakeAgentCommand(id),
     });
     const timer = setInterval(() => engine.tick().catch(logError), TICK_MS);
     let stopping = false;

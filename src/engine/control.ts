@@ -35,12 +35,19 @@ function requireState(ticket: Ticket, allowed: TicketState[], what: string): voi
 }
 
 /**
+ * Whether the persona's runs on this ticket are drover's fake agent: its own `agent: fake`, or any
+ * persona on a dry ticket. The one place that decides, for launching and for prompting.
+ */
+export function fakeRun(ticket: Ticket, persona: string): boolean {
+  return ticket.config!.personas[persona]?.agent === 'fake' || ticket.dry;
+}
+
+/**
  * Prompts a run's pane. drover's fake agent is a plain program, so it gets the driver's fixed
- * continue line (`fake: true`) instead of the text; a real agent gets the text. The one place that decides.
+ * continue line (`fake: true`) instead of the text; a real agent gets the text.
  */
 export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text: string): Promise<void> {
-  const fake = ticket.config!.personas[run.persona!]?.agent === 'fake';
-  await core.deps.herdr.prompt(run.paneId!, text, fake ? { fake: true } : undefined);
+  await core.deps.herdr.prompt(run.paneId!, text, fakeRun(ticket, run.persona!) ? { fake: true } : undefined);
 }
 
 export async function closePane(core: Core, ticketKey: string, paneId: string): Promise<void> {

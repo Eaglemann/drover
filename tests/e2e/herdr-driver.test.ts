@@ -3,36 +3,16 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RealHerdr } from '../../src/herdr/real';
+import * as e2e from './helpers';
+import { clearSession, herdr, herdrConfig, type Server, SESSION, serversLeft, skip, waitFor } from './helpers';
 
-// Runs against a headless herdr server for the named session `drover-test`, never the default session.
-// The server gets its own config file so worktrees land under the temp dir, not in ~/.herdr/worktrees.
-const SESSION = 'drover-test';
-const bin = Bun.which('herdr');
-const version = bin ? /(\d+)\.(\d+)\.\d+/.exec(Bun.spawnSync([bin, '--version']).stdout.toString()) : null;
-const skip = !bin ? 'herdr is not installed'
-  : !version ? 'cannot read the herdr version'
-  : Number(version[1]) === 0 && Number(version[2]) < 9 ? `herdr ${version[0]} is older than 0.9`
-  : '';
 if (skip) console.log(`skipping the herdr driver e2e tests: ${skip}`);
 
 const git = ['git', '-c', 'user.name=test', '-c', 'user.email=test@example.com'];
 let root = '';
 let repo = '';
-let server: ReturnType<typeof Bun.spawn> | undefined;
+let server: Server | undefined;
 const drivers: RealHerdr[] = [];
-
-/** Runs `herdr --session drover-test <args>` and returns stdout. */
-function herdr(...args: string[]): string {
-  return Bun.spawnSync([bin!, '--session', SESSION, ...args]).stdout.toString();
-}
-
-async function waitFor(cond: () => boolean | Promise<boolean>, ms = 5000): Promise<void> {
-  const until = Date.now() + ms;
-  while (!(await cond())) {
-    if (Date.now() > until) throw new Error('timed out waiting for condition');
-    await Bun.sleep(50);
-  }
-}
 
 /** Waits until the pane shows `text`; a fresh pane's shell can take a few seconds to start and run typed-ahead input. */
 async function waitForText(h: RealHerdr, pane: string, text: string): Promise<void> {
@@ -43,21 +23,12 @@ async function waitForText(h: RealHerdr, pane: string, text: string): Promise<vo
   }
 }
 
-const running = () => JSON.parse(herdr('status', '--json')).server.running === true;
-
 async function startServer(): Promise<void> {
-  server = Bun.spawn([bin!, '--session', SESSION, 'server'], {
-    env: { ...process.env, HERDR_CONFIG_PATH: join(root, 'config.toml') }, stdout: 'ignore', stderr: 'ignore',
-  });
-  await waitFor(running, 10000);
+  server = await e2e.startServer(join(root, 'config.toml'));
 }
 
 async function stopServer(): Promise<void> {
-  herdr('server', 'stop');
-  if (!server) return;
-  await Promise.race([server.exited, Bun.sleep(5000)]);
-  if (server.exitCode === null && server.signalCode === null) server.kill('SIGKILL');
-  await server.exited;
+  await e2e.stopServer(server);
 }
 
 function driver(): RealHerdr {
@@ -71,9 +42,8 @@ describe.skipIf(Boolean(skip))('herdr driver', () => {
 
   beforeAll(async () => {
     root = mkdtempSync(join(tmpdir(), 'drover-herdr-'));
-    writeFileSync(join(root, 'config.toml'), `[worktrees]\ndirectory = ${JSON.stringify(join(root, 'wt'))}\n`);
-    herdr('server', 'stop'); // leftovers from an aborted run
-    herdr('session', 'delete', SESSION);
+    herdrConfig(root);
+    clearSession(); // leftovers from an aborted run
     await startServer();
     repo = join(root, 'repo');
     for (const cmd of [['git', 'init', '-q', '-b', 'main', repo], [...git, '-C', repo, 'commit', '-q', '--allow-empty', '-m', 'init']]) {
@@ -87,8 +57,7 @@ describe.skipIf(Boolean(skip))('herdr driver', () => {
     await stopServer();
     herdr('session', 'delete', SESSION);
     if (root) rmSync(root, { recursive: true, force: true });
-    const left = Bun.spawnSync(['pgrep', '-f', `herdr --session ${SESSION} server`]).stdout.toString().trim();
-    expect(left).toBe('');
+    expect(serversLeft()).toBe('');
   }, 20000);
 
   test('ensureReady passes on a supported server', async () => {

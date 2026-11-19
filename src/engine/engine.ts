@@ -4,10 +4,10 @@ import { loadProject, unsupportedFields } from '../config/project';
 import type { AgentStatus, HerdrDriver } from '../herdr/driver';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
-import type { Actor, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket } from '../types';
+import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket } from '../types';
 import { answer, holdAtGate, insertAsk, raise, STOP_OPTIONS, startHumanStage } from './asks';
 import { type CheckRunner, normalise } from './check';
-import { cancel, closeLeftPanes, closePane, type Core, findRun, move, pause, promptRun, resume } from './control';
+import { cancel, closeLeftPanes, closePane, type Core, fakeRun, findRun, move, pause, promptRun, resume } from './control';
 import { EngineError, message } from './errors';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
@@ -91,7 +91,8 @@ export class Engine {
     });
   }
 
-  startTicket(key: string, opts: { dry?: boolean } = {}): Promise<void> {
+  /** `vet` may refuse the project's config, by throwing, before anything changes. */
+  startTicket(key: string, opts: { dry?: boolean; vet?: (config: ProjectConfig) => void } = {}): Promise<void> {
     return this.enqueue(() => {
       const { repo } = this.deps;
       const ticket = this.ticket(key);
@@ -103,6 +104,7 @@ export class Engine {
       if (unsupported.length) {
         throw new EngineError('unsupported_flow', `ticket ${key} uses what this version cannot run: ${unsupported.join(', ')}`);
       }
+      opts.vet?.(config);
       repo.updateTicket(key, { config, dry: opts.dry ?? false });
       repo.log({ ticket: key, actor: 'human', action: 'ticket.start' });
       park(repo, key);
@@ -215,10 +217,10 @@ export class Engine {
     const worktrees = orderedWorktrees(repo, ticket);
     const paneId = await herdr.splitPane(worktrees[0]!.rootPaneId);
     repo.updateRun(run.id, { paneId });
-    if (persona.agent === 'fake') {
+    if (fakeRun(ticket, stage.owner!)) {
       await herdr.runInPane(paneId, this.deps.fakeAgentCommand(run.id));
     } else {
-      await herdr.startAgent(paneId, persona.agent, []);
+      await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, []);
       const stagePrompt = stage.prompt === undefined ? '' : config.prompts[stage.prompt]!;
       await herdr.prompt(paneId, buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: dir, worktrees, feedback }));
     }

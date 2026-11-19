@@ -4,9 +4,12 @@ import { dirname } from 'node:path';
 import { ConfigError } from '../config/project';
 import { EngineError } from '../engine/errors';
 import type { Engine } from '../engine/engine';
+import { runDir } from '../engine/folder';
+import { orderedWorktrees } from '../engine/worktrees';
 import { HerdrError } from '../herdr/driver';
+import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
-import type { Ticket } from '../types';
+import type { ProjectConfig, RunState, Ticket } from '../types';
 import { MAX_LINE, type Request, type Response } from './protocol';
 
 export interface ServerDeps { engine: Engine; repo: Repo; onStop?: () => void }
@@ -28,6 +31,14 @@ const optStrings = (p: Params, name: string): string[] | undefined => {
   if (v === undefined) return undefined;
   return Array.isArray(v) && v.every(x => typeof x === 'string') ? v as string[] : bad(name, 'a list of strings');
 };
+
+const LIVE: RunState[] = ['starting', 'working', 'checking'];
+
+/** Real agents need the policy layer, not built yet: a flow with a stage owned by a persona that is not fake runs only dry. */
+function refuseRealAgents(config: ProjectConfig): void {
+  const real = config.stages.some(s => s.owner !== undefined && s.owner !== 'human' && config.personas[s.owner]?.agent !== 'fake');
+  if (real) throw new EngineError('unsupported_flow', 'real agents need the policy layer, which is not built yet; start this ticket with --dry');
+}
 
 /** The ticket without its config snapshot (large) unless the caller asked for it. */
 const view = (t: Ticket, p: Params): Partial<Ticket> => {
@@ -59,7 +70,8 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       project: str(p, 'project'), key: str(p, 'key'), title: str(p, 'title'), body: optStr(p, 'body') ?? '',
     }), p),
     'ticket.start': async p => {
-      await engine.startTicket(str(p, 'key'), { dry: p.dry === true });
+      const dry = p.dry === true;
+      await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : refuseRealAgents });
       return ok;
     },
     'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length })),
@@ -88,6 +100,14 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       type: oneOf(p, 'type', ['approve', 'question', 'task', 'choice']), title: str(p, 'title'),
       body: optStr(p, 'body'), options: optStrings(p, 'options'),
     }),
+    'agent.context': p => {
+      const run = repo.getRun(int(p, 'runId'));
+      if (!run || !LIVE.includes(run.state)) throw new EngineError('no_active_run', 'no live stage run has this id');
+      return {
+        ticket: run.ticket, stageId: run.stageId, runDir: runDir(run.ticket, run.n, run.stageId), ticketDir: ticketDir(run.ticket),
+        worktrees: orderedWorktrees(repo, ticketOrThrow(run.ticket)).map(w => ({ repo: w.repo, path: w.path })),
+      };
+    },
     log: p => repo.logFor(str(p, 'ticket')),
   };
 
