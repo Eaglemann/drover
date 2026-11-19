@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { runCheck } from '../engine/check';
 import { Engine } from '../engine/engine';
@@ -16,6 +16,7 @@ const logError = (e: unknown) => console.error(e instanceof Error ? e.stack : e)
 async function main(): Promise<void> {
   const dir = stateDir();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
   let lock: ReturnType<typeof acquireLock>;
   try {
     lock = acquireLock(dir);
@@ -25,7 +26,8 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   try {
-    const repo = new Repo(openDb(join(dir, 'drover.db')));
+    const db = openDb(join(dir, 'drover.db'));
+    const repo = new Repo(db);
     const herdr = createHerdr();
     await herdr.ensureReady();
     const engine = new Engine({
@@ -42,7 +44,9 @@ async function main(): Promise<void> {
       if (stopping) return;
       stopping = true;
       clearInterval(timer);
-      await server.close();
+      await server.close(); // stops accepting, drops connections, removes the socket
+      await Promise.race([engine.idle().catch(logError), new Promise(r => setTimeout(r, 5000))]);
+      db.close();
       lock.release();
       process.exit(0);
     }

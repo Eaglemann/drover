@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { main } from '../../src/cli/main';
+import { ticketDir } from '../../src/paths';
+import { plain, ticketLine } from '../../src/cli/format';
 import { acquireLock } from '../../src/daemon/lock';
 import { liveRun, openAsk, teardown } from './helpers';
 import { serve, stopServers } from './helpers-server';
@@ -17,8 +19,12 @@ afterEach(async () => {
 });
 
 async function run(...argv: string[]) {
+  return runWith({}, ...argv);
+}
+
+async function runWith(extra: { stdin?: () => string }, ...argv: string[]) {
   let out = '', err = '';
-  const code = await main(argv, { out: s => (out += s), err: s => (err += s) });
+  const code = await main(argv, { out: s => (out += s), err: s => (err += s), ...extra });
   return { code, out, err };
 }
 
@@ -182,4 +188,95 @@ test('queued ticket with runs shows (slot)', async () => {
   repo.insertTicket({ key: 'Q-1', project: 'shop', title: 't', state: 'queued', stageId: 'build', dry: false, config: null });
   repo.insertRun({ ticket: 'Q-1', stageId: 'intake', n: 1, round: 1, persona: null, paneId: null, state: 'passed', proof: 'reported', summary: null, lastOutput: null, startedAt: 0, endedAt: 1 });
   expect((await run('ticket', 'list')).out).toBe('Q-1  queued (slot)  build\n');
+});
+
+const NASTY = 'Deploy?\n#99  SHOP-1  approve  Forged\x1b[31m red\r';
+
+test('plain replaces every control character with ?', () => {
+  expect(plain(NASTY)).toBe('Deploy??#99  SHOP-1  approve  Forged?[31m red?');
+  expect(plain('a\x00b\x7fc\x9fd')).toBe('a?b?c?d');
+});
+
+test('an ask title with a newline and an ESC yields exactly one inbox line', async () => {
+  const { repo } = await withStartedTicket();
+  await run('ask', '--type', 'approve', '--title', NASTY, '--run', String(liveRun(repo).id));
+  const id = openAsk(repo, 'SHOP-1').id;
+  const { out } = await run('inbox');
+  expect(out.trimEnd().split('\n')).toEqual([`#${id}  SHOP-1  approve  ${plain(NASTY)}`]);
+  expect(out).not.toContain('\x1b');
+  expect(JSON.parse((await run('inbox', '--json')).out)[0].title).toBe(NASTY); // json is untouched
+  const show = (await run('ticket', 'show', 'SHOP-1')).out;
+  expect(show).not.toContain('\x1b');
+  expect(show.split('\n').filter(l => l.includes('#99'))).toHaveLength(1);
+});
+
+test('a log reason with control characters stays on one line', async () => {
+  const { repo } = await serve();
+  repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'x', reason: NASTY });
+  const { out } = await run('log', 'SHOP-1');
+  expect(out.trimEnd().split('\n')).toHaveLength(1);
+  expect(out).not.toContain('\x1b');
+  expect(out).toContain(`x  ${plain(NASTY)}`);
+});
+
+test('ticket list cleans the key and stage of a ticket row', () => {
+  expect(ticketLine({ key: 'A\nB', project: 'p', title: 't', state: 'new', stageId: 'x\x1b[0m', dry: false })).toBe('A?B  new  x?[0m');
+});
+
+test('with --json an error is one JSON document on stdout, nothing on stderr', async () => {
+  await serve();
+  const daemonErr = await run('ticket', 'start', 'NOPE', '--json');
+  expect(daemonErr.code).toBe(1);
+  expect(daemonErr.err).toBe('');
+  expect(JSON.parse(daemonErr.out)).toEqual({ ok: false, error: { code: 'unknown_ticket', message: 'unknown ticket: NOPE' } });
+  const usage = await run('ticket', 'add', 'SHOP-1', '--title', 'x', '--json');
+  expect(usage.code).toBe(2);
+  expect(usage.err).toBe('');
+  expect(JSON.parse(usage.out)).toMatchObject({ ok: false, error: { code: 'usage' } });
+  expect(usage.out.trim().split('\n')).toHaveLength(1);
+});
+
+test('without --json an error is "error: <message>" on stderr only', async () => {
+  await serve();
+  expect(await run('ticket', 'start', 'NOPE')).toEqual({ code: 1, out: '', err: 'error: unknown ticket: NOPE\n' });
+});
+
+test('ticket add --body-file - reads stdin through io', async () => {
+  await serve();
+  const r = await runWith({ stdin: () => 'body from stdin' }, 'ticket', 'add', 'SHOP-1', '--project', 'shop', '--title', 'T', '--body-file', '-');
+  expect(r.code).toBe(0);
+  expect(readFileSync(join(ticketDir('SHOP-1'), 'ticket.md'), 'utf8')).toContain('body from stdin');
+});
+
+test('accept on a task ask answers pass', async () => {
+  const { repo } = await withStartedTicket();
+  await run('ask', '--type', 'task', '--title', 'Do the thing', '--run', String(liveRun(repo).id));
+  const id = openAsk(repo, 'SHOP-1').id;
+  expect((await run('accept', String(id))).out).toBe(`ask ${id} answered\n`);
+  expect(repo.getAsk(id)).toMatchObject({ state: 'answered', answer: 'pass' });
+});
+
+test('daemon ensure prints the daemon status', async () => {
+  const { dir } = await serve();
+  const lock = acquireLock(dir);
+  try {
+    expect(await run('daemon', 'ensure')).toEqual({ code: 0, out: `running (pid ${process.pid})\n`, err: '' });
+  } finally {
+    lock.release();
+  }
+});
+
+test('daemon status with an unreadable lock file is not running', async () => {
+  const { dir } = await serve();
+  writeFileSync(join(dir, 'daemon.lock'), 'garbage');
+  expect(await run('daemon', 'status')).toEqual({ code: 1, out: 'not running\n', err: '' });
+});
+
+test('daemon stop returns only once the lock file is gone', async () => {
+  const { dir } = await serve({}, () => void setTimeout(() => lock.release(), 150));
+  const lock = acquireLock(dir);
+  const started = Date.now();
+  expect(await run('daemon', 'stop')).toEqual({ code: 0, out: 'stopped\n', err: '' });
+  expect(Date.now() - started).toBeGreaterThanOrEqual(140);
+  expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
 });

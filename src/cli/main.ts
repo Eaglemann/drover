@@ -1,15 +1,15 @@
 #!/usr/bin/env bun
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { call } from '../daemon/client';
-import { readLockPid } from '../daemon/lock';
+import { lockPath, readLockPid } from '../daemon/lock';
 import { RpcError } from '../daemon/protocol';
 import { stateDir } from '../paths';
 import type { Ask } from '../types';
-import { askLine, logLine, showText, type TicketRow, ticketLine } from './format';
+import { askLine, logLine, plain, projectLine, showText, type TicketRow, ticketLine } from './format';
 
-export interface IO { out(s: string): unknown; err(s: string): unknown }
+export interface IO { out(s: string): unknown; err(s: string): unknown; stdin?(): string | Promise<string> }
 
 class Usage extends Error {}
 
@@ -19,16 +19,16 @@ interface Cmd {
   usage: string;
   args: number;
   options?: Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>;
-  run(pos: string[], v: Values): Promise<Result>;
+  run(pos: string[], v: Values, io: IO): Promise<Result>;
 }
 
 const need = (v: Values, flag: string): string => v[flag] ?? (() => { throw new Usage(`missing --${flag}`); })();
 const num = (s: string, what: string): number => (/^\d+$/.test(s) ? Number(s) : (() => { throw new Usage(`${what} must be a number`); })());
 
-function readBody(file: string | undefined): string {
+async function readBody(file: string | undefined, io: IO): Promise<string> {
   if (file === undefined) return '';
   try {
-    return readFileSync(file === '-' ? 0 : file, 'utf8');
+    return file === '-' ? await (io.stdin ?? (() => readFileSync(0, 'utf8')))() : readFileSync(file, 'utf8');
   } catch {
     throw new Usage(`cannot read ${file}`);
   }
@@ -54,6 +54,7 @@ async function status(): Promise<Result> {
     throw e;
   }
   const pid = readLockPid(stateDir());
+  if (Number.isNaN(pid)) return { data: { running: false }, text: 'not running', code: 1 };
   return { data: { running: true, pid }, text: `running (pid ${pid})` };
 }
 
@@ -62,14 +63,14 @@ const commands: Record<string, Cmd> = {
     usage: 'project add <path>', args: 1,
     run: async ([path]) => {
       const p = await call<{ name: string }>('project.add', { path: resolve(path!) });
-      return { data: p, text: `project ${p.name} added` };
+      return { data: p, text: plain(`project ${p.name} added`) };
     },
   },
   'project list': {
     usage: 'project list', args: 0,
     run: async () => {
       const ps = await call<{ name: string; path: string }[]>('project.list', {});
-      return { data: ps, text: ps.map(p => `${p.name}  ${p.path}`).join('\n') };
+      return { data: ps, text: ps.map(projectLine).join('\n') };
     },
   },
   'daemon ensure': {
@@ -89,16 +90,17 @@ const commands: Record<string, Cmd> = {
         if (e instanceof RpcError && e.code === 'daemon_unavailable') return { data: { running: false }, text: 'not running' };
         throw e;
       }
+      for (const deadline = Date.now() + 5000; existsSync(lockPath(stateDir())) && Date.now() < deadline;) await new Promise(r => setTimeout(r, 25));
       return { data: { ok: true }, text: 'stopped' };
     },
   },
   'ticket add': {
     usage: 'ticket add <key> --project <p> --title <t> [--body-file <f>]', args: 1,
     options: { project: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' } },
-    run: async ([key], v) => {
+    run: async ([key], v, io) => {
       const project = need(v, 'project'), title = need(v, 'title');
-      const t = await call('ticket.add', { project, key, title, body: readBody(v['body-file']) });
-      return { data: t, text: `${key} added` };
+      const t = await call('ticket.add', { project, key, title, body: await readBody(v['body-file'], io) });
+      return { data: t, text: plain(`${key} added`) };
     },
   },
   'ticket start': {
@@ -175,11 +177,11 @@ const commands: Record<string, Cmd> = {
       type: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' },
       option: { type: 'string', multiple: true }, run: { type: 'string' },
     },
-    run: async (_, v) => {
+    run: async (_, v, io) => {
       const type = need(v, 'type'), title = need(v, 'title');
       if (!['approve', 'question', 'task', 'choice'].includes(type)) throw new Usage('--type must be approve, question, task or choice');
       const who = caller(v);
-      const a = await call<Ask>('agent.ask', { ...who, type, title, body: readBody(v['body-file']), options: v.option });
+      const a = await call<Ask>('agent.ask', { ...who, type, title, body: await readBody(v['body-file'], io), options: v.option });
       return { data: a, text: `ask ${a.id} raised. Stop here and wait; the answer will arrive as a prompt.` };
     },
   },
@@ -188,8 +190,14 @@ const commands: Record<string, Cmd> = {
 const defaultIO: IO = { out: s => process.stdout.write(s), err: s => process.stderr.write(s) };
 
 export async function main(argv: string[], io: IO = defaultIO): Promise<number> {
+  const json = argv.includes('--json');
   const name = Object.hasOwn(commands, `${argv[0]} ${argv[1]}`) ? `${argv[0]} ${argv[1]}` : argv[0];
   const cmd = name !== undefined && Object.hasOwn(commands, name) ? commands[name] : undefined;
+  const fail = (code: number, errCode: string, message: string): number => {
+    if (json) io.out(`${JSON.stringify({ ok: false, error: { code: errCode, message } })}\n`);
+    else io.err(`error: ${plain(message)}\n`);
+    return code;
+  };
   try {
     if (!cmd) throw new Usage(`unknown command${argv.length ? `: ${argv.slice(0, 2).join(' ')}` : ''}; commands: ${Object.values(commands).map(c => c.usage).join(' | ')}`);
     let parsed;
@@ -202,17 +210,13 @@ export async function main(argv: string[], io: IO = defaultIO): Promise<number> 
       throw new Usage(`${(e as Error).message}\nusage: drover ${cmd.usage}`);
     }
     if (parsed.positionals.length !== cmd.args) throw new Usage(`usage: drover ${cmd.usage}`);
-    const r = await cmd.run(parsed.positionals, parsed.values);
+    const r = await cmd.run(parsed.positionals, parsed.values, io);
     if (parsed.values.json) io.out(`${JSON.stringify(r.data)}\n`);
     else if (r.text) io.out(`${r.text}\n`);
     return r.code ?? 0;
   } catch (e) {
-    if (e instanceof Usage) {
-      io.err(`error: ${e.message}\n`);
-      return 2;
-    }
-    io.err(`error: ${e instanceof Error ? e.message : String(e)}\n`);
-    return 1;
+    if (e instanceof Usage) return fail(2, 'usage', e.message);
+    return fail(1, e instanceof RpcError ? e.code : 'error', e instanceof Error ? e.message : String(e));
   }
 }
 

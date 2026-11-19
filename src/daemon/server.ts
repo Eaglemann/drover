@@ -148,9 +148,15 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
   mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
   rmSync(socket, { force: true });
   return new Promise((resolve, reject) => {
-    server.once('error', reject);
+    const umask = process.umask(0o177); // the socket is never world-accessible, not even briefly
+    const onError = (e: Error) => {
+      process.umask(umask);
+      reject(e);
+    };
+    server.once('error', onError);
     server.listen(socket, () => {
-      server.off('error', reject);
+      process.umask(umask);
+      server.off('error', onError);
       chmodSync(socket, 0o600);
       resolve({
         close: () => new Promise<void>(done => {

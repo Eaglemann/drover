@@ -13,11 +13,21 @@ import { serve, stopServers } from './helpers-server';
 
 const MAIN = resolve(import.meta.dir, '../../src/daemon/main.ts');
 const noAuto = { autoStart: false };
-const spawned: number[] = [];
 const savedHerdr = process.env.DROVER_HERDR;
 
+const daemonPids = (): number[] =>
+  Bun.spawnSync(['pgrep', '-f', 'daemon/main.ts']).stdout.toString().split('\n').filter(Boolean).map(Number);
+const before = new Set(daemonPids()); // daemons that were not started by these tests
+
+/** Kills every daemon process these tests started, and returns how many were running. */
+function sweep(): number {
+  const mine = daemonPids().filter(p => !before.has(p));
+  for (const pid of mine) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+  return mine.length;
+}
+
 afterEach(async () => {
-  for (const pid of spawned.splice(0)) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+  sweep();
   await stopServers();
   teardown();
   if (savedHerdr === undefined) delete process.env.DROVER_HERDR;
@@ -25,11 +35,16 @@ afterEach(async () => {
 });
 
 /** Sends raw text on one connection and collects `n` response lines. */
-function raw(socket: string, text: string, n: number): Promise<string[]> {
+function raw(socket: string, text: string | string[], n: number): Promise<string[]> {
   return new Promise((resolve, reject) => {
     const conn = createConnection(socket);
     let buf = '';
-    conn.on('connect', () => conn.write(text));
+    conn.on('connect', async () => {
+      for (const part of [text].flat()) {
+        conn.write(part);
+        await Bun.sleep(30); // let each write travel as its own chunk
+      }
+    });
     conn.on('data', d => {
       buf += d;
       const lines = buf.split('\n').filter(Boolean);
@@ -79,6 +94,26 @@ test('malformed line gets an error with empty id and the connection stays usable
   expect(good).toEqual({ id: '7', result: { type: 'pong' } });
 });
 
+test('a request split across two writes and two requests in one write are all answered', async () => {
+  const { socket } = await serve();
+  const split = await raw(socket, ['{"id":"s","meth', 'od":"ping","params":{}}\n'], 1);
+  expect(JSON.parse(split[0]!)).toEqual({ id: 's', result: { type: 'pong' } });
+  const both = await raw(socket, '{"id":"1","method":"ping","params":{}}\n{"id":"2","method":"ping","params":{}}\n', 2);
+  expect(both.map(l => JSON.parse(l).id)).toEqual(['1', '2']);
+});
+
+test('a handler that throws a non-Error value maps to internal', async () => {
+  const { engine } = await serve();
+  engine.pauseTicket = async () => { throw 'just a string'; };
+  const stderr = console.error;
+  console.error = () => {};
+  try {
+    await expect(call('ticket.pause', { key: 'x' }, noAuto)).rejects.toMatchObject({ code: 'internal', message: 'internal error (see daemon.log)' });
+  } finally {
+    console.error = stderr;
+  }
+});
+
 test('unknown method', async () => {
   await serve();
   await expect(call('nope', {}, noAuto)).rejects.toMatchObject({ code: 'unknown_method' });
@@ -104,15 +139,20 @@ test('a line over 1 MiB closes that connection', async () => {
 });
 
 test('the socket is mode 0600 and a missing state directory is created 0700', async () => {
-  const { socket } = await serve();
+  const { socket, engine, repo } = await serve();
   expect(statSync(socket).mode & 0o777).toBe(0o600);
   const parent = mkdtempSync('/tmp/drv-');
-  const nested = join(parent, 'sub');
-  const { engine, repo } = await serve();
-  const server = await startServer({ engine, repo }, join(nested, 's.sock'));
-  expect(statSync(nested).mode & 0o777).toBe(0o700);
-  await server.close();
-  rmSync(parent, { recursive: true, force: true });
+  try {
+    const nested = join(parent, 'sub');
+    const server = await startServer({ engine, repo }, join(nested, 's.sock'));
+    try {
+      expect(statSync(nested).mode & 0o777).toBe(0o700);
+    } finally {
+      await server.close();
+    }
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
 });
 
 test('a socket path that is too long fails clearly', async () => {
@@ -183,12 +223,31 @@ test('lock: second holder refused, dead pid replaced, release only removes our o
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('lock: an unreadable (garbage) lock file is replaced', async () => {
+test('lock: an empty or garbage lock file counts as held, never as dead', async () => {
   const dir = mkdtempSync('/tmp/drv-');
-  await Bun.write(join(dir, 'daemon.lock'), 'garbage');
-  acquireLock(dir).release();
-  expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
-  rmSync(dir, { recursive: true, force: true });
+  try {
+    for (const content of ['', 'garbage']) {
+      writeFileSync(join(dir, 'daemon.lock'), content);
+      expect(() => acquireLock(dir)).toThrow(LockHeldError);
+      expect(readFileSync(join(dir, 'daemon.lock'), 'utf8')).toBe(content);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('lock: only one of many simultaneous acquirers wins and no temp files are left', async () => {
+  const dir = mkdtempSync('/tmp/drv-');
+  try {
+    const procs = Array.from({ length: 6 }, () => Bun.spawn(['bun', '-e',
+      `import {acquireLock} from ${JSON.stringify(resolve(import.meta.dir, '../../src/daemon/lock.ts'))};
+       try { acquireLock(${JSON.stringify(dir)}); await Bun.sleep(300); process.exit(0) } catch (e) { process.exit(e.name === 'LockHeldError' ? 1 : 9) }`]));
+    const codes = await Promise.all(procs.map(p => p.exited));
+    expect(codes.filter(c => c === 0)).toHaveLength(1);
+    expect(codes.filter(c => c === 1)).toHaveLength(5);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('createHerdr picks the mock only when asked', async () => {
@@ -214,30 +273,91 @@ test('second daemon on the same state dir exits 1 with one line', async () => {
 
 test('a daemon whose herdr is not available prints one error line, frees the lock and exits 1', async () => {
   const dir = mkdtempSync('/tmp/drv-');
-  const env: Record<string, string | undefined> = { ...process.env, DROVER_STATE_DIR: dir };
-  delete env.DROVER_HERDR;
-  const p = Bun.spawn(['bun', MAIN], { env, stderr: 'pipe' });
-  expect(await p.exited).toBe(1);
-  expect((await new Response(p.stderr).text()).trim()).toBe('error: the real herdr driver is not built yet');
-  expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test('auto-start: call starts a daemon, reuses it, and daemon.stop removes socket and lock', async () => {
-  const dir = mkdtempSync('/tmp/drv-');
-  process.env.DROVER_STATE_DIR = dir;
-  process.env.DROVER_HERDR = 'mock';
   try {
-    expect(await call('ping', {})).toEqual({ type: 'pong' });
-    const pid = Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'));
-    spawned.push(pid);
-    expect(await call('ping', {})).toEqual({ type: 'pong' });
-    expect(Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'))).toBe(pid);
-    expect(await call('daemon.stop', {})).toEqual({ ok: true });
-    for (let i = 0; i < 100 && (existsSync(join(dir, 'drover.sock')) || existsSync(join(dir, 'daemon.lock'))); i++) await Bun.sleep(50);
-    expect(existsSync(join(dir, 'drover.sock'))).toBe(false);
+    const env: Record<string, string | undefined> = { ...process.env, DROVER_STATE_DIR: dir };
+    delete env.DROVER_HERDR;
+    const p = Bun.spawn(['bun', MAIN], { env, stderr: 'pipe' });
+    expect(await p.exited).toBe(1);
+    expect((await new Response(p.stderr).text()).trim()).toBe('error: the real herdr driver is not built yet');
     expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}, 15000);
+});
+
+/** A fresh state dir with a mock-herdr daemon wanted; the daemon the test starts is killed whatever happens. */
+async function withFreshDir(body: (dir: string) => Promise<void>, mock = true): Promise<void> {
+  const dir = mkdtempSync('/tmp/drv-');
+  process.env.DROVER_STATE_DIR = dir;
+  if (mock) process.env.DROVER_HERDR = 'mock';
+  else delete process.env.DROVER_HERDR;
+  try {
+    await body(dir);
+  } finally {
+    const pid = Number.parseInt(existsSync(join(dir, 'daemon.lock')) ? readFileSync(join(dir, 'daemon.lock'), 'utf8') : '', 10);
+    if (pid > 0) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+    sweep(); // last resort: any daemon these tests started
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('auto-start: call starts a daemon, reuses it, and daemon.stop removes socket and lock', () => withFreshDir(async dir => {
+  expect(await call('ping', {})).toEqual({ type: 'pong' });
+  const pid = Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'));
+  expect(await call('ping', {})).toEqual({ type: 'pong' });
+  expect(Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'))).toBe(pid);
+  expect(await call('daemon.stop', {})).toEqual({ ok: true });
+  for (let i = 0; i < 100 && (existsSync(join(dir, 'drover.sock')) || existsSync(join(dir, 'daemon.lock'))); i++) await Bun.sleep(50);
+  expect(existsSync(join(dir, 'drover.sock'))).toBe(false);
+  expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
+}), 15000);
+
+test('two concurrent calls on a fresh state dir end with exactly one daemon and both succeed', () => withFreshDir(async dir => {
+  const answers = await Promise.all([call('ping', {}), call('ping', {})]);
+  expect(answers).toEqual([{ type: 'pong' }, { type: 'pong' }]);
+  await Bun.sleep(300); // the loser exits on its own
+  const pid = Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'));
+  expect(daemonPids().filter(p => !before.has(p))).toEqual([pid]);
+}), 15000);
+
+test('a stale socket file and a lock holding a dead pid do not stop auto-start', () => withFreshDir(async dir => {
+  const made = Bun.spawnSync(['python3', '-c', 'import socket,sys;socket.socket(socket.AF_UNIX).bind(sys.argv[1])', join(dir, 'drover.sock')]);
+  expect(made.exitCode).toBe(0);
+  writeFileSync(join(dir, 'daemon.lock'), '999999999');
+  expect(await call('ping', {})).toEqual({ type: 'pong' });
+  expect(Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'))).not.toBe(999999999);
+}), 15000);
+
+test('a failed auto-start reports daemon_unavailable promptly and leaves no process', () => withFreshDir(async dir => {
+  const started = Date.now();
+  await expect(call('ping', {})).rejects.toMatchObject({ code: 'daemon_unavailable', message: expect.stringContaining('daemon.log') });
+  expect(Date.now() - started).toBeLessThan(4000);
+  expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
+  expect(readFileSync(join(dir, 'daemon.log'), 'utf8')).toContain('error: the real herdr driver is not built yet');
+  await Bun.sleep(100);
+  expect(daemonPids().filter(p => !before.has(p))).toEqual([]);
+}, false), 15000);
+
+test('a daemon that never answers makes the call time out', async () => {
+  const { socket } = await serve();
+  rmSync(socket);
+  const { createServer } = await import('node:net');
+  const mute = createServer(() => {}).listen(socket);
+  try {
+    await expect(call('ping', {}, { autoStart: false, timeoutMs: 100 })).rejects.toMatchObject({ code: 'timeout' });
+  } finally {
+    mute.close();
+  }
+});
+
+test('a response that is not JSON is a bad_response', async () => {
+  const { socket } = await serve();
+  rmSync(socket);
+  const { createServer } = await import('node:net');
+  const odd = createServer(c => c.write('not json\n')).listen(socket);
+  try {
+    await expect(call('ping', {}, { autoStart: false })).rejects.toMatchObject({ code: 'bad_response' });
+  } finally {
+    odd.close();
+  }
+});
