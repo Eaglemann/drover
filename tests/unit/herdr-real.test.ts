@@ -64,13 +64,16 @@ esac
     rmSync(dir, { recursive: true, force: true });
   });
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
-  return { h, requests, calls, setPanes, push: (msg: object) => conns.at(-1)!.write(`${JSON.stringify(msg)}\n`), drop: () => conns.at(-1)!.destroy() };
+  const setSnapshot = (snapshot: object) => writeFileSync(snap, JSON.stringify({ result: { snapshot } }));
+  return { h, requests, calls, setPanes, setSnapshot, push: (msg: object) => conns.at(-1)!.write(`${JSON.stringify(msg)}\n`), drop: () => conns.at(-1)!.destroy() };
 }
 
 test('onChange subscribes to lifecycle events and to the agent status of every pane, and resubscribes when a pane appears', async () => {
   const f = await fakeHerdr(['w1:p1']);
   let n = 0;
+  let reconnects = 0;
   f.h.onChange(() => n++);
+  f.h.onReconnect(() => reconnects++);
   await waitFor(() => n === 1); // fired once the subscription started
   const subs = f.requests[0]!.params.subscriptions;
   expect(subs).toContainEqual({ type: 'pane.closed' });
@@ -84,19 +87,68 @@ test('onChange subscribes to lifecycle events and to the agent status of every p
   await waitFor(() => f.requests.length === 2);
   expect(f.requests[1]!.params.subscriptions).toContainEqual({ type: 'pane.agent_status_changed', pane_id: 'w1:p2' });
   await waitFor(() => n === 4); // the event, then the new subscription
+  expect(reconnects).toBe(0); // replacing its own subscription is not a reconnect
+});
+
+test('a burst of new panes resubscribes once, and again no sooner than 250 ms later', async () => {
+  const f = await fakeHerdr(['w1:p1']);
+  f.h.onChange(() => {});
+  await waitFor(() => f.requests.length === 1);
+  await Bun.sleep(300);
+  const snapshots = () => f.calls().filter(c => c.includes('snapshot')).length;
+  const before = snapshots();
+  for (let i = 0; i < 5; i++) f.push({ event: 'pane_created', data: {} });
+  await waitFor(() => f.requests.length === 2);
+  const second = Date.now();
+  for (let i = 0; i < 5; i++) f.push({ event: 'pane_created', data: {} });
+  await waitFor(() => f.requests.length === 3);
+  expect(Date.now() - second).toBeGreaterThanOrEqual(200);
+  await Bun.sleep(400);
+  expect(f.requests.length).toBe(3); // ten events, two resubscriptions
+  expect(snapshots() - before).toBe(2);
+});
+
+test('snapshot gives each pane its workspace checkout path and terminal id', async () => {
+  const f = await fakeHerdr([]);
+  f.setSnapshot({
+    panes: [
+      { pane_id: 'w1:p1', workspace_id: 'w1', terminal_id: 'term_a', agent_status: 'unknown' },
+      { pane_id: 'w2:p1', workspace_id: 'w2', agent: 'claude', agent_status: 'working' },
+    ],
+    workspaces: [{ workspace_id: 'w1', worktree: { checkout_path: '/var/x//wt/api' } }, { workspace_id: 'w2' }],
+  });
+  expect(await f.h.snapshot()).toEqual([
+    { paneId: 'w1:p1', workspaceId: 'w1', status: 'none', workspacePath: '/var/x//wt/api', terminalId: 'term_a' },
+    { paneId: 'w2:p1', workspaceId: 'w2', status: 'working', workspacePath: '' }, // a workspace not opened for a checkout
+  ]);
+  f.setPanes(['w1:p1']); // a snapshot that lists no workspaces: the driver cannot tell
+  expect(await f.h.snapshot()).toEqual([{ paneId: 'w1:p1', workspaceId: 'w1', status: 'none' }]);
+});
+
+test('openWorktree opens by path and reads the same answer as create; socketPath is the one status reports', async () => {
+  const answer = { result: { worktree: { path: '/wt/api' }, workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' }, already_open: true } };
+  const f = await fakeHerdr(['w1:p1'], { cases: `  "worktree open"*) echo '${JSON.stringify(answer)}' ;;`, socketPath: '/s/herdr.sock' });
+  expect(await f.h.openWorktree('/wt/api')).toEqual({ path: '/wt/api', workspaceId: 'w7', rootPaneId: 'w7:p1' });
+  expect(f.calls()).toEqual(['worktree open --path /wt/api --no-focus']);
+  expect(await f.h.socketPath()).toBe('/s/herdr.sock');
 });
 
 test('events_lost and a dropped connection reconnect with backoff and fire after resubscribing; close() stops it', async () => {
   const f = await fakeHerdr(['w1:p1']);
   let n = 0;
+  let reconnects = 0;
   f.h.onChange(() => n++);
+  f.h.onReconnect(() => reconnects++);
   await waitFor(() => n === 1);
+  expect(reconnects).toBe(0);
   const lost = Date.now();
   f.push({ id: 'drover-events', error: { code: 'events_lost', message: 'events lost' } });
   await waitFor(() => f.requests.length === 2 && n === 2);
   expect(Date.now() - lost).toBeGreaterThanOrEqual(450); // first backoff step is 0.5 s
+  expect(reconnects).toBe(1); // the connection was lost and is back: herdr may have restarted
   f.drop();
   await waitFor(() => f.requests.length === 3 && n === 3);
+  expect(reconnects).toBe(2);
   f.h.close();
   f.drop();
   await Bun.sleep(600);

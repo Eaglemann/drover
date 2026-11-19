@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { ticketDir } from '../paths';
 import type { Proof } from '../types';
 
@@ -16,8 +16,11 @@ export function createTicketFolder(key: string, title: string, body: string): st
   return dir;
 }
 
+/** The directory of run `n`, created if needed; it is always directly inside the ticket folder. */
 export function runDir(key: string, n: number, stageId: string): string {
-  const dir = join(ticketDir(key), `${String(n).padStart(2, '0')}-${stageId}`);
+  const root = resolve(ticketDir(key));
+  const dir = resolve(root, `${String(n).padStart(2, '0')}-${stageId}`);
+  if (!validKey(key) || dirname(dir) !== root) throw new Error(`run directory for stage ${stageId} would be outside the ticket folder of ${key}`);
   mkdirSync(dir, { recursive: true });
   return dir;
 }

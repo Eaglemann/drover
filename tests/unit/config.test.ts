@@ -1,9 +1,9 @@
 import { afterEach, beforeAll, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ConfigError, loadProject, parsePersona, unsupportedFields } from '../../src/config/project';
-import { ensureFixtureRepos, FIXTURE, writeTempProject } from './helpers-config';
+import { ensureFixtureRepos, FIXTURE, removeTempProjects, writeTempProject } from './helpers-config';
 
 beforeAll(ensureFixtureRepos);
 
@@ -79,7 +79,7 @@ test('unsupportedFields names stage and field', () => {
 
 const dirs: string[] = [];
 const savedHome = process.env.HOME;
-afterEach(() => { process.env.HOME = savedHome; for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+afterEach(() => { process.env.HOME = savedHome; for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); removeTempProjects(); });
 
 test('repo paths expand ~ and must exist', () => {
   const home = mkdtempSync(join(tmpdir(), 'drover-home-'));
@@ -120,4 +120,55 @@ test('prompt path problems and prototype names are not crashes', () => {
   expect(one({ stages: [{ id: 'a', owner: 'planner', prompt: '../outside.md' }] })).toMatch(/outside the project/);
   expect(one({ stages: [{ id: 'a', owner: 'constructor' }] })).toMatch(/unknown persona constructor/);
   expect(() => parsePersona('x', '---\nagent: [unclosed\n---\n')).toThrow(ConfigError);
+});
+
+test('names that become part of a path are restricted', () => {
+  const one = (overrides: Record<string, unknown>) => problemsOf(writeTempProject(overrides)).join('\n');
+  expect(one({ stages: [{ id: 'x/../../../../escaped', owner: 'planner' }] })).toMatch(/stage #1: id must be/);
+  expect(one({ stages: [{ id: 'x'.repeat(65), owner: 'planner' }] })).toMatch(/id must be/);
+  expect(one({ name: 'a/b' })).toMatch(/name must be/);
+  expect(one({ name: 'a\nb' })).toMatch(/name must be/);
+  expect(one({ name: 7 })).toMatch(/name must be/);
+  expect(one({ repos: { 'api:x': 'repos/api' } })).toMatch(/repo name api:x must be/);
+  expect(one({ repos: { api: 5 } })).toMatch(/repo api: the path must be a string/);
+  expect(loadProject(writeTempProject({ name: 'shop.v2_a-b' })).name).toBe('shop.v2_a-b');
+});
+
+test('branch, setup, vault, script, goal and review are checked for shape', () => {
+  const one = (overrides: Record<string, unknown>) => problemsOf(writeTempProject(overrides)).join('\n');
+  const st = (extra: object) => ({ stages: [{ id: 'a', owner: 'planner', ...extra }] });
+  expect(one({ branch: 5 })).toMatch(/branch must be a string containing \{key\}/);
+  expect(one({ branch: 'feat/{slug}' })).toMatch(/branch must be a string containing \{key\}/);
+  expect(one({ setup: ['a'] })).toMatch(/setup must be a file path/);
+  expect(one({ vault: 7 })).toMatch(/vault must be a mapping/);
+  expect(one({ vault: { path: 1 } })).toMatch(/vault.path must be a string/);
+  expect(one({ vault: { path: '~/v', mcp: 3 } })).toMatch(/vault.mcp must be a string/);
+  expect(one(st({ script: 5 }))).toMatch(/script must be a string/);
+  expect(one(st({ goal: ['x'] }))).toMatch(/goal must be a string/);
+  expect(one(st({ prompt: 5 }))).toMatch(/prompt must be a file path/);
+  expect(one({ review: 'x' })).toMatch(/review must be a mapping/);
+  expect(one({ review: { owners: 'skeptic' } })).toMatch(/review.owners must be a list of personas/);
+  expect(one({ review: { owners: ['ghost'] } })).toMatch(/review.owners: unknown persona ghost/);
+  expect(one({ review: { prompt: 5, brief: [], brief_prompt: {}, remember: 1 } })).toMatch(/review.prompt must be a string[\s\S]*review.brief must be a string[\s\S]*review.brief_prompt must be a string[\s\S]*review.remember must be a string/);
+  const ok = loadProject(writeTempProject({
+    vault: { path: '~/v', mcp: 'tolaria' },
+    review: { owners: ['skeptic'], prompt: 'prompts/review.md', brief: 'planner', brief_prompt: 'prompts/review.md', remember: 'planner' },
+  }));
+  expect(ok.vault).toEqual({ path: '~/v', mcp: 'tolaria' });
+});
+
+test('setup must be a regular file inside the project and its contents are snapshotted', () => {
+  const one = (overrides: Record<string, unknown>) => problemsOf(writeTempProject(overrides)).join('\n');
+  expect(one({ setup: 'scripts/nope.sh' })).toMatch(/setup file scripts\/nope.sh not found/);
+  expect(one({ setup: '../outside.sh' })).toMatch(/setup file ..\/outside.sh is outside the project/);
+  expect(one({ setup: 'scripts' })).toMatch(/setup file scripts is not a file/);
+  const c = loadProject(writeTempProject({ setup: 'scripts/setup.sh' }));
+  expect(c.setup).toBe('scripts/setup.sh');
+  expect(c.prompts['scripts/setup.sh']).toContain('fixture setup script');
+});
+
+test('a persona file named human is refused: the name is the human owner', () => {
+  const root = writeTempProject({});
+  writeFileSync(join(root, 'personas/human.md'), '---\nagent: fake\ncan: []\n---\nx\n');
+  expect(problemsOf(root).join('\n')).toMatch(/persona human: the name is reserved/);
 });

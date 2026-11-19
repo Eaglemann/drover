@@ -204,7 +204,7 @@ test('an ask title with a newline and an ESC yields exactly one inbox line', asy
   const { out } = await run('inbox');
   expect(out.trimEnd().split('\n')).toEqual([`#${id}  SHOP-1  approve  ${plain(NASTY)}`]);
   expect(out).not.toContain('\x1b');
-  expect(JSON.parse((await run('inbox', '--json')).out)[0].title).toBe(NASTY); // json is untouched
+  expect(JSON.parse((await run('inbox', '--json')).out).asks[0].title).toBe(NASTY); // json is untouched
   const show = (await run('ticket', 'show', 'SHOP-1')).out;
   expect(show).not.toContain('\x1b');
   expect(show.split('\n').filter(l => l.includes('#99'))).toHaveLength(1);
@@ -292,4 +292,37 @@ test('daemon stop returns only once the lock file is gone', async () => {
   expect(await run('daemon', 'stop')).toEqual({ code: 0, out: 'stopped\n', err: '' });
   expect(Date.now() - started).toBeGreaterThanOrEqual(140);
   expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
+});
+
+test('inbox lists failed tickets after the asks, with the reason they failed', async () => {
+  const { repo, herdr, engine } = await withStartedTicket();
+  expect((await run('ticket', 'add', 'SHOP-2', '--project', 'shop', '--title', 'Other')).code).toBe(0);
+  expect((await run('ticket', 'start', 'SHOP-2')).code).toBe(0);
+  const ask = await engine.raiseAsk({ runId: repo.liveRuns().find(r => r.ticket === 'SHOP-2')!.id }, { type: 'question', title: 'Which db?' });
+  herdr.failNext('splitPane', new Error('herdr said\nno \x1b[31m'));
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' }); // spec cannot be launched
+  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
+  expect((await run('inbox')).out).toBe(`#${ask.id}  SHOP-2  question  Which db?\n!  SHOP-1  failed  herdr said?no ?[31m\n`);
+  const json = JSON.parse((await run('inbox', '--json')).out);
+  expect(json.asks.map((a: { id: number }) => a.id)).toEqual([ask.id]);
+  expect(json.failed).toEqual([{ key: 'SHOP-1', stageId: 'spec', reason: 'herdr said\nno \x1b[31m' }]);
+  expect((await run('ticket', 'list')).out).toContain('SHOP-1  failed  spec');
+});
+
+test('ticket close removes the clean worktrees of a finished ticket, keeps dirty ones and says so', async () => {
+  const { repo, herdr } = await withStartedTicket();
+  const [api, web] = repo.worktreesFor('SHOP-1');
+  expect(await run('ticket', 'close', 'SHOP-1')).toMatchObject({ code: 1, err: 'error: cannot close ticket SHOP-1: it is active\n' });
+  repo.updateRun(liveRun(repo).id, { state: 'passed', endedAt: 0 });
+  repo.updateTicket('SHOP-1', { state: 'done' });
+  herdr.markDirty(web!.workspaceId);
+  const first = await run('ticket', 'close', 'SHOP-1');
+  expect(first).toEqual({ code: 0, err: '', out: `SHOP-1 closed\n  api  removed\n  web  kept: it has uncommitted changes (${web!.path})\n` });
+  expect(herdr.calls.filter(c => c.method === 'removeWorktree').map(c => c.args[0])).toEqual([api!.workspaceId, web!.workspaceId]);
+  expect(repo.getTicket('SHOP-1')!.state).toBe('done'); // the ticket stays as it is
+  expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['web']);
+  herdr.markDirty(web!.workspaceId, false);
+  expect(JSON.parse((await run('ticket', 'close', 'SHOP-1', '--json')).out)).toEqual({ worktrees: [{ repo: 'web', path: web!.path, outcome: 'removed' }] });
+  expect((await run('ticket', 'close', 'SHOP-1')).out).toBe('SHOP-1 closed\n  no worktrees left\n');
+  expect(repo.logFor('SHOP-1').filter(e => e.action === 'ticket.close')).toHaveLength(3);
 });

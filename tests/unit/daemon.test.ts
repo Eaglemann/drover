@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join, resolve } from 'node:path';
 import { call } from '../../src/daemon/client';
+import { bindSession } from '../../src/daemon/main';
 import { acquireLock, LockHeldError } from '../../src/daemon/lock';
 import { startServer } from '../../src/daemon/server';
 import { HerdrError } from '../../src/herdr/driver';
@@ -15,17 +16,58 @@ import { serve, stopServers } from './helpers-server';
 const MAIN = resolve(import.meta.dir, '../../src/daemon/main.ts');
 const noAuto = { autoStart: false };
 const savedHerdr = process.env.DROVER_HERDR;
+const savedTest = process.env.DROVER_TEST;
+// The mock driver is honoured only together with DROVER_TEST=1; every daemon these tests start gets both.
+const MOCK = { DROVER_HERDR: 'mock', DROVER_TEST: '1' };
 
-const daemonPids = (): number[] =>
-  Bun.spawnSync(['pgrep', '-f', 'daemon/main.ts']).stdout.toString().split('\n').filter(Boolean).map(Number);
-const before = new Set(daemonPids()); // daemons that were not started by these tests
+const stateDirs = new Set<string>(); // every state directory these tests gave a daemon
+
+/** A fresh, short state directory (the socket path is limited), remembered so its daemons can be found. */
+function stateDir(): string {
+  const dir = mkdtempSync('/tmp/drv-');
+  stateDirs.add(dir);
+  return dir;
+}
+
+/**
+ * The daemons running on one of this file's own state directories, found by `DROVER_STATE_DIR` in
+ * their environment (`ps e`): a daemon someone else started, a real one included, never matches.
+ */
+function daemonPids(): number[] {
+  const lines = Bun.spawnSync(['ps', 'axeww', '-o', 'pid=,command=']).stdout.toString().split('\n');
+  const mine = (line: string) => [...stateDirs].some(d => `${line} `.includes(` DROVER_STATE_DIR=${d} `));
+  return lines.filter(l => l.includes('daemon/main.ts') && mine(l)).map(l => Number.parseInt(l, 10));
+}
 
 /** Kills every daemon process these tests started, and returns how many were running. */
 function sweep(): number {
-  const mine = daemonPids().filter(p => !before.has(p));
+  const mine = daemonPids();
   for (const pid of mine) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
   return mine.length;
 }
+
+test('sweep only finds daemons on this file\'s own state directories', async () => {
+  const mine = stateDir();
+  const foreign = mkdtempSync('/tmp/drv-'); // not registered: stands for anyone else's daemon
+  const script = join(mine, 'daemon', 'main.ts'); // a stand-in whose command line looks like a daemon's
+  mkdirSync(join(mine, 'daemon'));
+  writeFileSync(script, 'await Bun.sleep(30000);\n');
+  const spawn = (dir: string) => Bun.spawn(['bun', script], { env: { ...process.env, DROVER_STATE_DIR: dir } });
+  const [ours, theirs] = [spawn(mine), spawn(foreign)];
+  try {
+    await Bun.sleep(200);
+    expect(daemonPids()).toEqual([ours.pid]);
+    expect(sweep()).toBe(1);
+    await ours.exited;
+    expect(theirs.killed).toBe(false);
+    expect(theirs.exitCode).toBeNull();
+  } finally {
+    ours.kill('SIGKILL');
+    theirs.kill('SIGKILL');
+    await theirs.exited;
+    for (const d of [mine, foreign]) rmSync(d, { recursive: true, force: true });
+  }
+});
 
 afterEach(async () => {
   sweep();
@@ -33,6 +75,8 @@ afterEach(async () => {
   teardown();
   if (savedHerdr === undefined) delete process.env.DROVER_HERDR;
   else process.env.DROVER_HERDR = savedHerdr;
+  if (savedTest === undefined) delete process.env.DROVER_TEST;
+  else process.env.DROVER_TEST = savedTest;
 });
 
 /** Sends raw text on one connection and collects `n` response lines. */
@@ -251,18 +295,80 @@ test('lock: only one of many simultaneous acquirers wins and no temp files are l
   }
 });
 
-test('createHerdr picks the mock only when asked', async () => {
-  process.env.DROVER_HERDR = 'mock';
+test('createHerdr picks the mock only when asked, and only under DROVER_TEST=1', async () => {
+  Object.assign(process.env, MOCK);
   expect(createHerdr()).toBeInstanceOf(MockHerdr);
+  delete process.env.DROVER_TEST;
+  const warned: string[] = [];
+  const error = console.error;
+  console.error = (line: string) => void warned.push(line);
+  try {
+    expect(createHerdr()).toBeInstanceOf(RealHerdr); // a stray DROVER_HERDR=mock does not switch a real daemon to the mock
+  } finally {
+    console.error = error;
+  }
+  expect(warned).toEqual(['warning: DROVER_HERDR=mock is ignored without DROVER_TEST=1; using herdr']);
   delete process.env.DROVER_HERDR;
   expect(createHerdr()).toBeInstanceOf(RealHerdr);
 });
 
+test('the state directory is bound to the herdr session of its first start', async () => {
+  const { repo, herdr } = await serve();
+  herdr.socket = '/sessions/a/herdr.sock';
+  await bindSession(repo, herdr);
+  await bindSession(repo, herdr); // the same session again
+  expect(repo.getMeta('herdr_socket')).toBe('/sessions/a/herdr.sock');
+  herdr.socket = '/sessions/b/herdr.sock';
+  await expect(bindSession(repo, herdr)).rejects.toMatchObject({
+    message: 'this drover state belongs to herdr session /sessions/a/herdr.sock; current session is /sessions/b/herdr.sock (set DROVER_HERDR_SESSION, or use another DROVER_STATE_DIR)',
+  });
+  expect(repo.getMeta('herdr_socket')).toBe('/sessions/a/herdr.sock');
+});
+
+test('a daemon started against another herdr session than the state belongs to refuses with one line and reconciles nothing', () => withFreshDir(async dir => {
+  const session = process.env.DROVER_HERDR_SESSION;
+  delete process.env.DROVER_HERDR_SESSION;
+  try {
+    expect(await call('ping', {})).toEqual({ type: 'pong' }); // first start: bound to the default session
+    expect(await call('daemon.stop', {})).toEqual({ ok: true });
+    for (let i = 0; i < 100 && existsSync(join(dir, 'daemon.lock')); i++) await Bun.sleep(50);
+    const p = Bun.spawn(['bun', MAIN], { env: { ...process.env, ...MOCK, DROVER_STATE_DIR: dir, DROVER_HERDR_SESSION: 'other' }, stderr: 'pipe' });
+    expect(await p.exited).toBe(1);
+    expect((await new Response(p.stderr).text()).trim().split('\n')).toEqual([
+      'error: this drover state belongs to herdr session /mock/default/herdr.sock; current session is /mock/other/herdr.sock (set DROVER_HERDR_SESSION, or use another DROVER_STATE_DIR)',
+    ]);
+    expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
+    expect(existsSync(join(dir, 'drover.sock'))).toBe(false);
+    expect(await call('ping', {})).toEqual({ type: 'pong' }); // the right session still starts
+  } finally {
+    if (session !== undefined) process.env.DROVER_HERDR_SESSION = session;
+  }
+}), 20000);
+
+test('DROVER_HERDR=mock without DROVER_TEST=1 is ignored with one warning line: the daemon uses herdr', async () => {
+  const dir = stateDir();
+  const bin = stubHerdr({ running: false }); // first on PATH: no real herdr is reached
+  try {
+    const env: Record<string, string | undefined> = { ...process.env, DROVER_STATE_DIR: dir, DROVER_HERDR: 'mock', PATH: `${bin}:${process.env.PATH}` };
+    delete env.DROVER_TEST;
+    delete env.DROVER_HERDR_SESSION;
+    const p = Bun.spawn(['bun', MAIN], { env, stderr: 'pipe' });
+    expect(await p.exited).toBe(1);
+    expect((await new Response(p.stderr).text()).trim().split('\n')).toEqual([
+      'warning: DROVER_HERDR=mock is ignored without DROVER_TEST=1; using herdr',
+      'error: herdr is not running (start it with: herdr)',
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
 test('second daemon on the same state dir exits 1 with one line', async () => {
-  const dir = mkdtempSync('/tmp/drv-');
+  const dir = stateDir();
   const lock = acquireLock(dir);
   try {
-    const p = Bun.spawn(['bun', MAIN], { env: { ...process.env, DROVER_STATE_DIR: dir, DROVER_HERDR: 'mock' }, stderr: 'pipe' });
+    const p = Bun.spawn(['bun', MAIN], { env: { ...process.env, ...MOCK, DROVER_STATE_DIR: dir }, stderr: 'pipe' });
     expect(await p.exited).toBe(1);
     const err = (await new Response(p.stderr).text()).trim();
     expect(err.split('\n')).toEqual([`drover daemon is already running for ${dir}`]);
@@ -281,11 +387,12 @@ function stubHerdr(server: object): string {
 
 /** Starts a daemon on the real driver against a stub herdr; returns its exit code, stderr and whether the lock is gone. */
 async function daemonAgainst(server: object) {
-  const dir = mkdtempSync('/tmp/drv-');
+  const dir = stateDir();
   const bin = stubHerdr(server);
   try {
     const env: Record<string, string | undefined> = { ...process.env, DROVER_STATE_DIR: dir, PATH: `${bin}:${process.env.PATH}` };
     delete env.DROVER_HERDR;
+    delete env.DROVER_TEST;
     delete env.DROVER_HERDR_SESSION;
     const p = Bun.spawn(['bun', MAIN], { env, stderr: 'pipe' });
     return { code: await p.exited, stderr: (await new Response(p.stderr).text()).trim(), lockGone: !existsSync(join(dir, 'daemon.lock')) };
@@ -309,10 +416,13 @@ test('a daemon whose herdr speaks an unsupported protocol prints one line, frees
 
 /** A fresh state dir with a mock-herdr daemon wanted; the daemon the test starts is killed whatever happens. */
 async function withFreshDir(body: (dir: string) => Promise<void>, mock = true): Promise<void> {
-  const dir = mkdtempSync('/tmp/drv-');
+  const dir = stateDir();
   process.env.DROVER_STATE_DIR = dir;
-  if (mock) process.env.DROVER_HERDR = 'mock';
-  else delete process.env.DROVER_HERDR;
+  if (mock) Object.assign(process.env, MOCK);
+  else {
+    delete process.env.DROVER_HERDR;
+    delete process.env.DROVER_TEST;
+  }
   try {
     await body(dir);
   } finally {
@@ -339,7 +449,7 @@ test('two concurrent calls on a fresh state dir end with exactly one daemon and 
   expect(answers).toEqual([{ type: 'pong' }, { type: 'pong' }]);
   await Bun.sleep(300); // the loser exits on its own
   const pid = Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'));
-  expect(daemonPids().filter(p => !before.has(p))).toEqual([pid]);
+  expect(daemonPids()).toEqual([pid]);
 }), 15000);
 
 test('a stale socket file and a lock holding a dead pid do not stop auto-start', () => withFreshDir(async dir => {
@@ -358,12 +468,16 @@ test('a failed auto-start reports daemon_unavailable promptly and leaves no proc
   delete process.env.DROVER_HERDR_SESSION;
   try {
     const started = Date.now();
-    await expect(call('ping', {})).rejects.toMatchObject({ code: 'daemon_unavailable', message: expect.stringContaining('daemon.log') });
+    writeFileSync(join(dir, 'daemon.log'), 'an older line from an earlier start\n');
+    await expect(call('ping', {})).rejects.toMatchObject({
+      code: 'daemon_unavailable',
+      message: `could not start the drover daemon: error: herdr is not running (start it with: herdr) (see ${join(dir, 'daemon.log')})`,
+    });
     expect(Date.now() - started).toBeLessThan(4000);
     expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
     expect(readFileSync(join(dir, 'daemon.log'), 'utf8')).toContain('error: herdr is not running (start it with: herdr)');
     await Bun.sleep(100);
-    expect(daemonPids().filter(p => !before.has(p))).toEqual([]);
+    expect(daemonPids()).toEqual([]);
   } finally {
     process.env.PATH = path;
     if (session !== undefined) process.env.DROVER_HERDR_SESSION = session;

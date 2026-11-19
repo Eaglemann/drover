@@ -8,7 +8,9 @@ import { RpcError } from '../daemon/protocol';
 import { InitRefused, initProject } from '../init/init';
 import { stateDir } from '../paths';
 import type { Ask } from '../types';
-import { askLine, logLine, plain, projectLine, showText, type TicketRow, ticketLine } from './format';
+import {
+  askLine, type CloseRow, closeText, type FailedRow, failedLine, logLine, plain, projectLine, showText, type TicketRow, ticketLine,
+} from './format';
 
 export interface IO { out(s: string): unknown; err(s: string): unknown; stdin?(): string | Promise<string> }
 
@@ -154,11 +156,19 @@ const commands: Record<string, Cmd> = {
     usage: 'ticket move <key> <stage>', args: 2,
     run: async ([key, stage]) => (await call('ticket.move', { key, stage }), { data: { ok: true }, text: `${key} moved to ${stage}` }),
   },
+  'ticket close': {
+    usage: 'ticket close <key>', args: 1,
+    run: async ([key]) => {
+      const r = await call<{ worktrees: CloseRow[] }>('ticket.close', { key });
+      return { data: r, text: closeText(key!, r.worktrees) };
+    },
+  },
   inbox: {
     usage: 'inbox', args: 0,
     run: async () => {
       const asks = await call<Ask[]>('inbox', {});
-      return { data: asks, text: asks.map(askLine).join('\n') };
+      const failed = await call<FailedRow[]>('failed', {});
+      return { data: { asks, failed }, text: [...asks.map(askLine), ...failed.map(failedLine)].join('\n') };
     },
   },
   answer: {

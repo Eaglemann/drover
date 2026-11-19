@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { Actor, Ask, LogEntry, RunState, StageRun, Ticket, Worktree } from '../types';
+import type { Actor, Ask, LogEntry, RunState, StageRun, Ticket, TicketState, Worktree } from '../types';
 
 type Row = Record<string, any>;
 
@@ -56,6 +56,14 @@ export class Repo {
     return this.all('SELECT name, path FROM projects ORDER BY name') as { name: string; path: string }[];
   }
 
+  /** Facts about this state directory itself, such as the herdr session it belongs to. */
+  getMeta(key: string): string | null {
+    return (this.one('SELECT value FROM meta WHERE key = ?', key)?.value as string | undefined) ?? null;
+  }
+  setMeta(key: string, value: string): void {
+    this.db.query('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+  }
+
   insertTicket(t: Ticket): void {
     this.db.query('INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(t.key, t.project, t.title, t.state, t.stageId, +t.dry, t.config === null ? null : JSON.stringify(t.config), Date.now());
@@ -69,6 +77,13 @@ export class Repo {
       ? this.all('SELECT * FROM tickets ORDER BY created_at, key')
       : this.all('SELECT * FROM tickets WHERE project = ? ORDER BY created_at, key', project);
     return rows.map(toTicket);
+  }
+  /** Every ticket's key, project and state, oldest first, without parsing its config snapshot: for the scheduler's frequent reads. */
+  ticketRows(project?: string): { key: string; project: string; state: TicketState }[] {
+    const rows = project === undefined
+      ? this.all('SELECT key, project, state FROM tickets ORDER BY created_at, key')
+      : this.all('SELECT key, project, state FROM tickets WHERE project = ? ORDER BY created_at, key', project);
+    return rows as { key: string; project: string; state: TicketState }[];
   }
   updateTicket(key: string, patch: Partial<Ticket>): void {
     this.patch('tickets', 'key', key, TICKET_COLS, patch);
@@ -141,15 +156,17 @@ export class Repo {
    * `ticket.queue`, `ask.defer` and `ask.deliver` entries carry continuation state (schedule.ts), and
    * so do, for recovery (recovery.ts), `ask.apply` (the answer to one of the daemon's asks was carried
    * out), `recover.ask` (marks a missing-worktree ask), `stage.start`, `stage.stop` and `recover.stop`
-   * (tell a stop whose ask was never stored), `ask.supersede` and `worktree.keep`: never prune or
-   * reword them.
+   * (tell a stop whose ask was never stored), `gate.wait` (with `stage.start`: whether a run reached
+   * its gate), `ask.supersede`, `worktree.keep` and `pane.foreign` (said once per pane): never prune
+   * or reword them.
    */
   log(e: { ticket: string | null; actor: Actor; action: string; reason?: string; source?: string }): void {
     this.db.query('INSERT INTO log (ts, ticket, actor, action, reason, source) VALUES (?, ?, ?, ?, ?, ?)')
       .run(Date.now(), e.ticket, e.actor, e.action, e.reason ?? null, e.source ?? null);
   }
-  logFor(ticket: string): LogEntry[] {
-    return this.all('SELECT * FROM log WHERE ticket = ? ORDER BY id', ticket) as LogEntry[];
+  /** The ticket's entries, oldest first; `null` gives the entries that belong to no ticket. */
+  logFor(ticket: string | null): LogEntry[] {
+    return this.all('SELECT * FROM log WHERE ticket IS ? ORDER BY id', ticket) as LogEntry[];
   }
   /** The id of the ticket's latest log entry with this action (and reason, when given); see `log` on continuation entries. */
   lastLogId(ticket: string, action: string, reason?: string): number | null {

@@ -25,6 +25,11 @@ CREATE TABLE IF NOT EXISTS log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, ticket TEXT, actor TEXT NOT NULL,
   action TEXT NOT NULL, reason TEXT, source TEXT
 );
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_log_ticket_action ON log (ticket, action);
+CREATE INDEX IF NOT EXISTS idx_runs_ticket ON stage_runs (ticket);
+CREATE INDEX IF NOT EXISTS idx_asks_run ON asks (run_id);
+CREATE INDEX IF NOT EXISTS idx_asks_ticket_state ON asks (ticket, state);
 PRAGMA user_version = 1;
 `;
 

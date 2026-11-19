@@ -40,17 +40,26 @@ async function stoppedAtBuild(fails = ['x', 'y', 'z']) {
   return { ...env, run };
 }
 
-/** A runner whose first call waits until `release()`; every call passes. */
+/** A runner whose first call waits until `release()` or until it is killed (it then fails, as a killed command does); every other call passes. */
 function blockedFirst() {
   let release!: () => void;
   const gate = new Promise<void>(r => (release = r));
   const calls: string[] = [];
-  const runner: CheckRunner = async (_command, cwd) => {
+  const kills: string[] = [];
+  const runner: CheckRunner = (_command, cwd) => {
     calls.push(cwd);
-    if (calls.length === 1) await gate;
-    return { code: 0, output: '', timedOut: false };
+    if (calls.length !== 1) return { result: Promise.resolve({ code: 0, output: '', timedOut: false }), kill() {} };
+    let killed = false;
+    return {
+      result: gate.then(() => (killed ? { code: -1, output: 'killed', timedOut: false } : { code: 0, output: '', timedOut: false })),
+      kill() {
+        killed = true;
+        kills.push(cwd);
+        release();
+      },
+    };
   };
-  return { runner, calls, release };
+  return { runner, calls, kills, release };
 }
 
 // ---- agent asks ----
@@ -387,6 +396,29 @@ test('pause while a check is in flight discards its result', async () => {
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'review' });
 });
 
+for (const [what, op] of [
+  ['pause', (e: Engine) => e.pauseTicket('SHOP-1')],
+  ['cancel', (e: Engine) => e.cancelTicket('SHOP-1')],
+  ['move', (e: Engine) => e.moveTicket('SHOP-1', 'spec')],
+] as const) {
+  test(`${what} kills the check in flight of its ticket, and its result is discarded`, async () => {
+    const { runner, calls, kills } = blockedFirst();
+    const { engine, repo } = await atStage('SHOP-1', 'build', runner);
+    const run = liveRun(repo);
+    const api = repo.worktreesFor('SHOP-1').find(w => w.repo === 'api')!.path;
+    await engine.agentDone({ runId: run.id }, pass);
+    await until(() => calls.length === 1);
+    await op(engine);
+    await engine.idle(); // nothing releases the check: this returns only because it was killed
+    expect(kills).toEqual([api]);
+    expect(calls).toEqual([api]); // the second repo's command never started
+    expect(actions(repo)).toContain('check.discard');
+    expect(actions(repo)).not.toContain('check.pass');
+    expect(actions(repo)).not.toContain('check.fail');
+    expect(repo.getRun(run.id)!.round).toBe(1);
+  });
+}
+
 test('an ask raised while checking discards the check, which runs again after the answer', async () => {
   const { runner, calls, release } = blockedFirst();
   const { engine, herdr, repo } = await atStage('SHOP-1', 'build', runner);
@@ -613,4 +645,30 @@ test('asks survive a new Engine on the same store', async () => {
   await fresh.answerAsk(before[0]!.id, { answer: 'the job queue' });
   expect(herdr.prompts(run.paneId!).at(-1)).toBe('Answer to "Which queue?": the job queue');
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
+});
+
+test('an answer given while herdr cannot be read is deferred, not spent, and delivered once herdr is read', async () => {
+  const { engine, herdr, repo } = await atStage('SHOP-1', 'build');
+  const run = liveRun(repo);
+  const ask = await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
+  const read = herdr.snapshot.bind(herdr);
+  let down = true;
+  herdr.snapshot = async () => {
+    if (down) throw new Error('herdr is down');
+    return read();
+  };
+  await answer(engine, repo, 'SHOP-1', 'jobs');
+  expect(repo.getTicket('SHOP-1')!.state).toBe('queued'); // not failed: the answer waits
+  expect(repo.getRun(run.id)!.state).toBe('working');
+  expect(herdr.prompts(run.paneId!)).toEqual([]);
+  expect(actions(repo)).not.toContain('ask.deliver');
+  expect(actions(repo).filter(a => a === 'ask.defer')).toHaveLength(1);
+  const entries = repo.logFor('SHOP-1').length;
+  for (let i = 0; i < 3; i++) await tick(engine); // the scheduler tries on every pass: nothing is logged again
+  expect(repo.logFor('SHOP-1').length).toBe(entries);
+  down = false;
+  await tick(engine);
+  expect(herdr.prompts(run.paneId!)).toEqual(['Answer to "Which queue?": jobs']);
+  expect(repo.getTicket('SHOP-1')!.state).toBe('active');
+  expect(repo.logFor('SHOP-1').filter(e => e.action === 'ask.deliver' && e.reason === String(ask.id))).toHaveLength(1);
 });

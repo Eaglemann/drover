@@ -47,3 +47,19 @@ test('openDb twice on one file is harmless', () => {
     openDb(f).close(); expect(() => openDb(f).close()).not.toThrow();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('the tables on hot paths are indexed', () => {
+  const db = openDb(':memory:');
+  const names = (db.query(`SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name`).all() as { name: string }[]).map(r => r.name);
+  expect(names).toEqual(['idx_asks_run', 'idx_asks_ticket_state', 'idx_log_ticket_action', 'idx_runs_ticket']);
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 1 });
+});
+
+test('ticket rows without their config snapshot, and daemon-level log entries', () => {
+  const r = repo();
+  r.insertTicket({ ...ticket, config: { name: 'shop' } as any });
+  expect(r.ticketRows()).toEqual([{ key: 'SHOP-1', project: 'shop', state: 'new' }]);
+  r.log({ ticket: null, actor: 'daemon', action: 'herdr.error' });
+  r.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'x' });
+  expect(r.logFor(null).map(e => e.action)).toEqual(['herdr.error']);
+});

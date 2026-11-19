@@ -3,7 +3,8 @@ import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../typ
 import { cancel, closePane, type Core, findRun, pause, promptRun, restartStage } from './control';
 import { EngineError } from './errors';
 import { answerMissingWorktree, missingWorktreeOpen, missingWorktreeRepo } from './worktree-recovery';
-import { deferAnswer, slotFree } from './schedule';
+import { notReconciled } from './recovery';
+import { deferAnswer, slotFree, undelivered } from './schedule';
 
 export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
 
@@ -204,14 +205,24 @@ export function undeliveredAnswer(repo: Repo, run: StageRun): Ask | null {
  * its rounds) to the run's pane: the ticket is active and the round timer starts now. When the pane
  * is gone the stage starts again with the text as feedback. The caller has made sure of a slot.
  * `ask.deliver` is logged just before the text goes out, so an answer is delivered at most once.
+ *
+ * While herdr cannot be read, or was never read by this engine, nothing is known about the pane and
+ * nothing is typed: the answer is deferred (`ask.defer`), not spent, and the scheduler delivers it
+ * once herdr is read.
  */
 export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
   const { repo } = core.deps;
   const stopped = isStopAsk(ask);
   const text = deliveryText(core, ticket, run, ask);
   const delivered = () => repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.deliver', reason: String(ask.id) });
-  const panes = await core.panes(ticket.key);
-  if (panes && !panes.has(run.paneId!)) {
+  const panes = notReconciled(core) ? null : await core.snapshot();
+  if (!panes) {
+    // Deferred once: the scheduler comes back here on every pass while herdr stays unreadable.
+    const waiting = core.ticket(ticket.key).state === 'queued' && undelivered(repo, run)?.id === ask.id;
+    if (!waiting) deferAnswer(repo, ticket, ask);
+    return;
+  }
+  if (!core.runPane(ticket, run, panes)) {
     delivered();
     return restartStage(core, ticket, run, 'pane gone when the answer came', text);
   }
@@ -220,7 +231,7 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
   core.startTimer(run.id, stopped ? ask.body : null);
   delivered();
   try {
-    await promptRun(core, ticket, run, text);
+    await promptRun(core, ticket, run, text, panes);
   } catch (e) {
     core.failRun(ticket, run, e);
   }

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { closeSync, mkdirSync, openSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { socketPath, stateDir } from '../paths';
@@ -51,12 +51,30 @@ function exchange(method: string, params: object, timeoutMs = CALL_TIMEOUT_MS): 
 const notListening = (e: unknown): boolean => ['ECONNREFUSED', 'ENOENT'].includes((e as NodeJS.ErrnoException)?.code ?? '');
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-/** Spawns the daemon and waits up to 5 s for `ping`. A leftover socket file is the daemon's to remove, under its lock. */
+/** The last line with text of what was appended to `file` after byte `from`, or '' when there is none. */
+function lastLineSince(file: string, from: number): string {
+  try {
+    return readFileSync(file).subarray(from).toString('utf8').split('\n').map(l => l.trim()).filter(Boolean).at(-1) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Spawns the daemon and waits up to 5 s for `ping`. A leftover socket file is the daemon's to remove,
+ * under its lock. A failure carries the last line this start wrote to `daemon.log`: the cause.
+ */
 async function startDaemon(): Promise<void> {
   const dir = stateDir();
-  const unavailable = () => new RpcError('daemon_unavailable', `could not start the drover daemon; see ${join(dir, 'daemon.log')}`);
+  const logFile = join(dir, 'daemon.log');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const log = openSync(join(dir, 'daemon.log'), 'a');
+  const log = openSync(logFile, 'a');
+  const from = fstatSync(log).size;
+  const unavailable = () => {
+    const cause = lastLineSince(logFile, from);
+    return new RpcError('daemon_unavailable',
+      cause ? `could not start the drover daemon: ${cause} (see ${logFile})` : `could not start the drover daemon; see ${logFile}`);
+  };
   let child;
   let exited = false;
   try {

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse, stringify } from 'yaml';
@@ -258,6 +258,127 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     await finishAll(['P-1'], 120_000);
     await expectPanesClosed(['P-1']);
   }), 180_000);
+
+  const SCRIPT = { build: [{ write: { file: 'WORKTREE:api/fixed.txt', text: 'x' } }, 'pass'] };
+  const PASSED = ['intake passed', 'spec passed', 'build passed', 'review passed', 'test passed', 'pr passed'];
+  const apiOf = async (key: string) => (await show(key)).worktrees.find(w => w.repo === 'api')!;
+  const asksOf = async (key: string) => (await rpc<Ask[]>('inbox')).filter(a => a.ticket === key);
+
+  /** The ticket finished every stage once, and build's check found the file its agent wrote in the api worktree at `path`. */
+  async function expectBuiltIn(key: string, path: string): Promise<void> {
+    const { runs } = await show(key);
+    expect(runs.filter(r => r.state === 'passed').map(r => `${r.stageId} ${r.state}`)).toEqual(PASSED);
+    expect(runs.find(r => r.stageId === 'build' && r.state === 'passed')!.proof).toBe('verified');
+    expect(existsSync(join(path, 'fixed.txt'))).toBe(true);
+    expect(realpathSync((await apiOf(key)).path)).toBe(realpathSync(path));
+  }
+
+  // Budget: to the gate 60 s, daemon restart 30 s, the ask 30 s, finishing 120 s.
+  test('a worktree whose workspace was closed: asked about after a restart, reopened on approval, the gate kept and the next stage run in it', () => explained(async () => {
+    await addTicket('W-1', SCRIPT);
+    const gate = await whenAsked('W-1', 'spec ready');
+    const api = await apiOf('W-1');
+    herdr('workspace', 'close', api.workspaceId); // as a user closing it in herdr: the checkout and its branch stay
+    expect(existsSync(api.path)).toBe(true);
+    await stopDaemon();
+    await startDaemon();
+    const missing = await whenAsked('W-1', 'worktree for api is missing', 30_000);
+    await expect(rpc('ask.answer', { id: gate.id, answer: 'approve' })).rejects.toMatchObject({ code: 'bad_state' }); // the worktree first
+    await rpc('ask.answer', { id: missing.id, answer: 'approve' });
+    const reopened = await apiOf('W-1');
+    expect(realpathSync(reopened.path)).toBe(realpathSync(api.path)); // the same checkout, opened again
+    expect((await new RealHerdr({ session: SESSION }).snapshot()).some(p => p.workspaceId === reopened.workspaceId)).toBe(true);
+    expect((await asksOf('W-1')).map(a => a.id)).toEqual([gate.id]); // the gate is still there
+    expect((await show('W-1')).ticket.state).toBe('waiting_human');
+    await rpc('ask.answer', { id: gate.id, answer: 'approve' });
+    await finishAll(['W-1'], 120_000);
+    await expectBuiltIn('W-1', api.path);
+    const log = await rpc<{ action: string }[]>('log', { ticket: 'W-1' });
+    expect(log.filter(l => l.action === 'ticket.fail' || l.action === 'stage.fail')).toEqual([]);
+    await expectPanesClosed(['W-1']);
+  }), 300_000);
+
+  // Budget: to the gate 60 s, the ask 30 s, finishing 120 s.
+  test('a workspace closed while the daemon runs: the next stage starts no agent and asks, then goes on in the reopened worktree', () => explained(async () => {
+    await addTicket('W-2', SCRIPT);
+    const gate = await whenAsked('W-2', 'spec ready');
+    const api = await apiOf('W-2');
+    herdr('workspace', 'close', api.workspaceId);
+    await rpc('ask.answer', { id: gate.id, answer: 'approve' }); // build would start in a workspace that is gone
+    const missing = await whenAsked('W-2', 'worktree for api is missing', 30_000);
+    const held = await show('W-2');
+    expect(held.ticket).toMatchObject({ state: 'waiting_human', stageId: 'build' });
+    expect(held.runs.at(-1)).toMatchObject({ stageId: 'build', state: 'interrupted', paneId: null });
+    await rpc('ask.answer', { id: missing.id, answer: 'approve' });
+    await finishAll(['W-2'], 120_000);
+    await expectBuiltIn('W-2', api.path);
+    await expectPanesClosed(['W-2']);
+  }), 300_000);
+
+  // Budget: to the gate 60 s, finishing 120 s.
+  test('a worktree whose root pane was closed by hand still gets the next stages', () => explained(async () => {
+    await addTicket('R-1', SCRIPT);
+    const gate = await whenAsked('R-1', 'spec ready');
+    const api = await apiOf('R-1');
+    herdr('pane', 'close', api.rootPaneId); // the spec agent's pane keeps the workspace open
+    await rpc('ask.answer', { id: gate.id, answer: 'approve' });
+    await finishAll(['R-1'], 120_000);
+    await expectBuiltIn('R-1', api.path);
+    const now = await apiOf('R-1');
+    expect(now.workspaceId).toBe(api.workspaceId);
+    expect(now.rootPaneId).not.toBe(api.rootPaneId);
+    expect((await asksOf('R-1'))).toEqual([]);
+    await expectPanesClosed(['R-1']);
+  }), 300_000);
+
+  // Budget: finishing 120 s, the close 30 s.
+  test('ticket close removes a done ticket\'s clean worktree and its workspace, keeps the dirty one, and deletes no branch', () => explained(async () => {
+    await addTicket('C-1', SCRIPT); // build writes fixed.txt into the api worktree: untracked, so api is dirty
+    await finishAll(['C-1'], 120_000);
+    const before = (await show('C-1')).worktrees;
+    const [api, web] = ['api', 'web'].map(name => before.find(w => w.repo === name)!);
+    const closed = await rpc<{ worktrees: { repo: string; outcome: string }[] }>('ticket.close', { key: 'C-1' }, 30_000);
+    expect(closed.worktrees.map(w => `${w.repo} ${w.outcome}`)).toEqual(['api dirty', 'web removed']);
+    expect(existsSync(web!.path)).toBe(false);
+    expect(existsSync(join(api!.path, 'fixed.txt'))).toBe(true);
+    const { ticket, worktrees } = await show('C-1');
+    expect(ticket.state).toBe('done');
+    expect(worktrees.map(w => w.repo)).toEqual(['api']);
+    const open = new Set((await new RealHerdr({ session: SESSION }).snapshot()).map(p => p.workspaceId));
+    expect(open.has(web!.workspaceId)).toBe(false);
+    expect(open.has(api!.workspaceId)).toBe(true);
+    const branches = (repo: string) => Bun.spawnSync(['git', '-C', join(project, 'repos', repo), 'branch', '--list', web!.branch], { timeout: GIT_MS }).stdout.toString();
+    expect(branches('web')).toContain(web!.branch); // the worktree is gone, its branch is not
+    rmSync(join(api!.path, 'fixed.txt'));
+    expect((await rpc<typeof closed>('ticket.close', { key: 'C-1' }, 30_000)).worktrees.map(w => `${w.repo} ${w.outcome}`)).toEqual(['api removed']);
+    expect(existsSync(api!.path)).toBe(false);
+    expect(branches('api')).toContain(api!.branch);
+  }), 240_000);
+
+  // Budget: to the gate 60 s, herdr stop and start 30 s, the daemon's reconnect 20 s, finishing 120 s.
+  test('herdr restarted under the running daemon: the daemon reconciles again and a ticket parked at a gate goes on in its restored worktree', () => explained(async () => {
+    await addTicket('H-1', SCRIPT);
+    const gate = await whenAsked('H-1', 'spec ready');
+    const api = await apiOf('H-1');
+    const pid = daemon!.pid;
+    await stopServer(server);
+    server = await startServer(join(root, 'config.toml')); // the session comes back: same ids, new terminals
+    // The driver reconnects with backoff, and the daemon reconciles; nothing of the parked ticket changes.
+    const h = new RealHerdr({ session: SESSION });
+    await waitFor(async () => (await h.snapshot()).some(p => p.workspaceId === api.workspaceId), 10_000, 'the restored workspace');
+    await Bun.sleep(3000);
+    expect(exited(daemon!)).toBe(false);
+    expect(daemon!.pid).toBe(pid);
+    expect((await asksOf('H-1')).map(a => a.id)).toEqual([gate.id]);
+    expect((await show('H-1')).ticket.state).toBe('waiting_human');
+    await rpc('ask.answer', { id: gate.id, answer: 'approve' });
+    await finishAll(['H-1'], 120_000);
+    await expectBuiltIn('H-1', api.path);
+    expect((await apiOf('H-1')).workspaceId).toBe(api.workspaceId);
+    const log = await rpc<{ action: string }[]>('log', { ticket: 'H-1' });
+    expect(log.filter(l => ['ticket.fail', 'stage.fail', 'recover.ask', 'pane.foreign'].includes(l.action))).toEqual([]);
+    await expectPanesClosed(['H-1']);
+  }), 300_000);
 
   // Budget: the ticket to build 60 s, kill 10 s, restart 15 s, finishing 120 s.
   test('a daemon killed mid-stage restarts and the ticket finishes without repeating a stage', () => explained(async () => {

@@ -1,8 +1,10 @@
-import { resolve } from 'node:path';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { AgentStatus } from '../herdr/driver';
+import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Stage, Ticket } from '../types';
-import type { CheckRunner } from './check';
+import type { CheckRunner, RunningCheck } from './check';
 
 const QUIET_NUDGE_MS = 60_000;
 const QUIET_STOP_MS = 5 * 60_000;
@@ -15,44 +17,70 @@ export interface CheckOutcome { setUp: string[]; passed: string[]; failure: { re
 /**
  * What `stage.check` runs, read from the store inside the queue: one step per repo in config order,
  * in its worktree; a repo without a worktree (pruned at intake) is skipped. A worktree not yet set
- * up runs the project's `setup` first.
+ * up runs the project's `setup` first: the copy of the script taken when the ticket started, written
+ * to `setup.sh` in the ticket folder, never the project's live file.
  */
 export function checkSteps(repo: Repo, ticket: Ticket, stage: Stage): CheckStep[] {
   const config = ticket.config!;
   const worktrees = repo.worktreesFor(ticket.key);
+  let setupCommand: string | undefined;
+  const setup = (): string => {
+    if (setupCommand) return setupCommand;
+    const script = config.prompts[config.setup!];
+    if (script === undefined) throw new Error(`ticket ${ticket.key} has no copy of its setup script ${config.setup}`);
+    const file = join(ticketDir(ticket.key), 'setup.sh');
+    writeFileSync(file, script);
+    return (setupCommand = `sh ${shellQuote(file)}`);
+  };
   return Object.entries(stage.check!).flatMap(([name, command]) => {
     const wt = worktrees.find(w => w.repo === name);
     if (!wt) return [];
-    const setup = config.setup && !wt.setupDone ? `sh ${shellQuote(resolve(config.root, config.setup))}` : null;
-    return [{ repo: name, cwd: wt.path, command, setup }];
+    return [{ repo: name, cwd: wt.path, command, setup: config.setup && !wt.setupDone ? setup() : null }];
   });
 }
 
 /**
  * Runs the steps in order and stops at the first failure. It touches no store, so it runs outside
  * the queue. A runner that throws counts as a failure; a setup failure is reported for its repo.
+ * `kill()` kills the command that is running and starts no further one; the outcome that follows is
+ * a failure the caller must discard. `pgidFile` is passed to each command (see check.ts).
  */
-export async function runCheckSteps(runCheck: CheckRunner, steps: CheckStep[], timeoutMs: number): Promise<CheckOutcome> {
-  const outcome: CheckOutcome = { setUp: [], passed: [], failure: null };
+export function runCheckSteps(
+  runCheck: CheckRunner, steps: CheckStep[], timeoutMs: number, pgidFile?: string,
+): { outcome: Promise<CheckOutcome>; kill(): void } {
+  let current: RunningCheck | undefined;
+  let killed = false;
   const run = async (command: string, cwd: string): Promise<string | null> => {
+    if (killed) return '[check killed]';
     try {
-      const r = await runCheck(command, cwd, timeoutMs);
+      current = runCheck(command, cwd, timeoutMs, pgidFile);
+      const r = await current.result;
       return r.code === 0 && !r.timedOut ? null : r.output;
     } catch (e) {
       return `[check runner error] ${e instanceof Error ? e.message : String(e)}`;
     }
   };
-  for (const step of steps) {
-    if (step.setup) {
-      const out = await run(step.setup, step.cwd);
-      if (out !== null) return { ...outcome, failure: { repo: step.repo, output: `[setup failed]\n${out}` } };
-      outcome.setUp.push(step.repo);
+  const all = async (): Promise<CheckOutcome> => {
+    const outcome: CheckOutcome = { setUp: [], passed: [], failure: null };
+    for (const step of steps) {
+      if (step.setup) {
+        const out = await run(step.setup, step.cwd);
+        if (out !== null) return { ...outcome, failure: { repo: step.repo, output: `[setup failed]\n${out}` } };
+        outcome.setUp.push(step.repo);
+      }
+      const out = await run(step.command, step.cwd);
+      if (out !== null) return { ...outcome, failure: { repo: step.repo, output: out } };
+      outcome.passed.push(step.repo);
     }
-    const out = await run(step.command, step.cwd);
-    if (out !== null) return { ...outcome, failure: { repo: step.repo, output: out } };
-    outcome.passed.push(step.repo);
-  }
-  return outcome;
+    return outcome;
+  };
+  return {
+    outcome: all(),
+    kill() {
+      killed = true;
+      current?.kill();
+    },
+  };
 }
 
 interface Timer {

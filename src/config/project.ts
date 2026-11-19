@@ -22,9 +22,15 @@ const DEFAULT_ASK_FIRST: Record<string, string[]> = {
 
 type Raw = Record<string, any>;
 
+// Stage ids and repo names become part of file paths and log entries; the project name may also hold dots.
+const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const ID_RULE = 'letters, digits, _ and - only, starting with a letter or digit, at most 64 characters';
+
 const isPosInt = (v: unknown): boolean => Number.isInteger(v) && (v as number) > 0;
 const isStrList = (v: unknown): boolean => Array.isArray(v) && v.every(x => typeof x === 'string');
 const has = (o: object, k: unknown): boolean => typeof k === 'string' && Object.hasOwn(o, k);
+const isMap = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
 
 function expand(p: string, root: string): string {
   if (p === '~' || p.startsWith('~/')) return join(process.env.HOME ?? homedir(), p.slice(1));
@@ -42,14 +48,20 @@ export function loadProject(rootArg: string): ProjectConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ConfigError(`${file}: not a mapping`);
 
   for (const k of Object.keys(raw)) if (!TOP_KEYS.includes(k)) problems.push(`unknown key: ${k}`);
-  if (typeof raw.name !== 'string' || !raw.name) problems.push('name is required');
+  if (raw.name === undefined || raw.name === null || raw.name === '') problems.push('name is required');
+  else if (typeof raw.name !== 'string' || !NAME.test(raw.name)) problems.push(`name must be ${ID_RULE} (dots allowed)`);
+  if (raw.branch !== undefined && (typeof raw.branch !== 'string' || !raw.branch.includes('{key}'))) {
+    problems.push('branch must be a string containing {key}');
+  }
 
   const repos: Record<string, string> = {};
-  if (!raw.repos || typeof raw.repos !== 'object' || !Object.keys(raw.repos).length) {
+  if (!isMap(raw.repos) || !Object.keys(raw.repos).length) {
     problems.push('repos must name at least one repo');
   } else {
     for (const [name, p] of Object.entries(raw.repos)) {
-      const abs = expand(String(p), root);
+      if (!ID.test(name)) problems.push(`repo name ${name} must be ${ID_RULE}`);
+      if (typeof p !== 'string' || !p) { problems.push(`repo ${name}: the path must be a string`); continue; }
+      const abs = expand(p, root);
       repos[name] = abs;
       if (!existsSync(abs) || !statSync(abs).isDirectory()) problems.push(`repo ${name}: ${abs} does not exist`);
     }
@@ -76,12 +88,43 @@ export function loadProject(rootArg: string): ProjectConfig {
   if (existsSync(dir)) {
     for (const f of readdirSync(dir).filter(f => f.endsWith('.md')).sort()) {
       const name = f.slice(0, -3);
+      if (name === 'human') { problems.push('persona human: the name is reserved for the human owner of a stage'); continue; }
       try { personas[name] = parsePersona(name, readFileSync(join(dir, f), 'utf8')); }
       catch (e) { problems.push(...(e instanceof ConfigError ? e.problems : [String(e)])); }
     }
   }
 
   const prompts: Record<string, string> = {};
+  /** A file of the project whose contents a ticket takes with it: inside the project, a regular file. */
+  const snapshotFile = (label: string, value: unknown): void => {
+    if (typeof value !== 'string' || !value) return void problems.push(`${label} must be a file path`);
+    const p = resolve(root, value);
+    if (p !== root && !p.startsWith(root + sep)) problems.push(`${label} file ${value} is outside the project`);
+    else if (!existsSync(p)) problems.push(`${label} file ${value} not found`);
+    else if (!statSync(p).isFile()) problems.push(`${label} file ${value} is not a file`);
+    else prompts[value] = readFileSync(p, 'utf8');
+  };
+  if (raw.setup !== undefined) snapshotFile('setup', raw.setup);
+  if (raw.vault !== undefined) {
+    if (!isMap(raw.vault)) problems.push('vault must be a mapping');
+    else {
+      if (typeof raw.vault.path !== 'string' || !raw.vault.path) problems.push('vault.path must be a string');
+      if (raw.vault.mcp !== undefined && typeof raw.vault.mcp !== 'string') problems.push('vault.mcp must be a string');
+    }
+  }
+  if (raw.review !== undefined) {
+    const r = raw.review;
+    if (!isMap(r)) problems.push('review must be a mapping');
+    else {
+      if (r.owners !== undefined) {
+        if (!isStrList(r.owners)) problems.push('review.owners must be a list of personas');
+        else for (const o of r.owners) if (!has(personas, o)) problems.push(`review.owners: unknown persona ${o}`);
+      }
+      for (const k of ['prompt', 'brief', 'brief_prompt', 'remember']) {
+        if (r[k] !== undefined && typeof r[k] !== 'string') problems.push(`review.${k} must be a string`);
+      }
+    }
+  }
   const rawStages: Raw[] = Array.isArray(raw.stages) ? raw.stages : [];
   if (!Array.isArray(raw.stages) || !rawStages.length) problems.push('stages must be a non-empty list');
   const ids = rawStages.map(s => s?.id);
@@ -93,6 +136,7 @@ export function loadProject(rootArg: string): ProjectConfig {
     if (!s || typeof s !== 'object') { problems.push(`${label}: not a mapping`); continue; }
     for (const k of Object.keys(s)) if (!STAGE_KEYS.includes(k)) problems.push(`${label}: unknown key ${k}`);
     if (typeof s.id !== 'string' || !s.id) problems.push(`${label}: id is required`);
+    else if (!ID.test(s.id)) problems.push(`stage #${i + 1}: id must be ${ID_RULE}`);
     else if (seen.has(s.id)) problems.push(`${label}: duplicate id`);
     else seen.add(s.id);
 
@@ -113,12 +157,10 @@ export function loadProject(rootArg: string): ProjectConfig {
       problems.push(`${label}: on_reject names unknown stage ${s.on_reject}`);
     }
     for (const k of ['prompt', 'instructions'] as const) {
-      if (s[k] === undefined) continue;
-      const p = resolve(root, String(s[k]));
-      if (p !== root && !p.startsWith(root + sep)) problems.push(`${label}: ${k} file ${s[k]} is outside the project`);
-      else if (!existsSync(p)) problems.push(`${label}: ${k} file ${s[k]} not found`);
-      else if (!statSync(p).isFile()) problems.push(`${label}: ${k} file ${s[k]} is not a file`);
-      else prompts[s[k]] = readFileSync(p, 'utf8');
+      if (s[k] !== undefined) snapshotFile(`${label}: ${k}`, s[k]);
+    }
+    for (const k of ['script', 'goal']) {
+      if (s[k] !== undefined && typeof s[k] !== 'string') problems.push(`${label}: ${k} must be a string`);
     }
     for (const k of ['max_attempts', 'timeout']) {
       if (s[k] !== undefined && !isPosInt(s[k])) problems.push(`${label}: ${k} must be a positive integer`);

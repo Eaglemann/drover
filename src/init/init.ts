@@ -10,8 +10,12 @@ export class InitRefused extends Error {}
 
 const exists = (p: string): boolean => { try { lstatSync(p); return true; } catch { return false; } };
 
-export const projectName = (dir: string): string =>
-  basename(resolve(dir)).toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '') || 'my-project';
+/** From the folder's name; a folder named `.drover` (the project kept inside its repo) is named after the folder above it. */
+export function projectName(dir: string): string {
+  const path = resolve(dir);
+  const folder = basename(path) === '.drover' ? basename(dirname(path)) : basename(path);
+  return folder.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '') || 'my-project';
+}
 
 /** Copy the template into `dir`. Writes nothing if any template file is already there. */
 export function initProject(dirArg: string): { dir: string; name: string; files: string[] } {

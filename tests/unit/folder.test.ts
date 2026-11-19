@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { branchName, createTicketFolder, readRepos, runDir, validKey, writeResult } from '../../src/engine/folder';
 import { buildPrompt } from '../../src/engine/prompt';
 import type { Persona, Worktree } from '../../src/types';
@@ -32,6 +32,15 @@ test('createTicketFolder refuses an invalid key and an existing folder', () => {
   expect(() => createTicketFolder('../x', 't', 'b')).toThrow();
   createTicketFolder('SHOP-1', 't', 'b');
   expect(() => createTicketFolder('SHOP-1', 't', 'b')).toThrow();
+});
+
+test('a run directory outside the ticket folder is refused and nothing is created', () => {
+  createTicketFolder('SHOP-1', 't', 'b');
+  const escaped = `escaped-${basename(state)}`; // beside the state dir, four levels up from a run directory
+  expect(() => runDir('SHOP-1', 1, `x/../../../../${escaped}`)).toThrow(/outside the ticket folder/);
+  expect(() => runDir('SHOP-1', 1, 'a/b')).toThrow(/outside the ticket folder/);
+  expect(existsSync(join(state, '..', escaped))).toBe(false);
+  expect(existsSync(join(state, 'tickets', 'SHOP-1', '01-a'))).toBe(false);
 });
 
 test('run directories are numbered by run', () => {

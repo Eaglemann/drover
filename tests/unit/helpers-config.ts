@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { parse, stringify } from 'yaml';
@@ -19,15 +19,23 @@ export function ensureFixtureRepos(): void {
   }
 }
 
-/** Copy the fixture to a temp dir, replace top-level drover.yaml keys, create repo dirs, return the root. */
+const made: string[] = [];
+
+/** Removes every temp project `writeTempProject` made; each test file calls it after each test (or all). */
+export function removeTempProjects(): void {
+  for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true });
+}
+
+/** Copy the fixture to a temp dir, replace top-level drover.yaml keys, create repo dirs, return the root. Removed by `removeTempProjects`. */
 export function writeTempProject(overrides: Record<string, unknown>): string {
   const root = mkdtempSync(join(tmpdir(), 'drover-proj-'));
+  made.push(root);
   cpSync(FIXTURE, root, { recursive: true, filter: src => !src.startsWith(join(FIXTURE, 'repos')) });
   const file = join(root, 'drover.yaml');
   const cfg = { ...parse(readFileSync(file, 'utf8')), ...overrides };
   writeFileSync(file, stringify(cfg));
   for (const p of Object.values(cfg.repos as Record<string, string>)) {
-    if (p.startsWith('~')) continue;
+    if (typeof p !== 'string' || p.startsWith('~')) continue;
     mkdirSync(isAbsolute(p) ? p : join(root, p), { recursive: true });
   }
   return root;

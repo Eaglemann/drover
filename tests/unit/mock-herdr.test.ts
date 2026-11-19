@@ -38,14 +38,14 @@ test('createWorktree returns ids, a real temp dir and a root pane with status no
   expect(statSync(a.path).isDirectory()).toBe(true);
   expect(a.path).not.toBe(b.path);
   const snap = await h.snapshot();
-  expect(snap).toContainEqual({ paneId: 'w1:p1', workspaceId: 'w1', status: 'none' });
+  expect(snap).toContainEqual({ paneId: 'w1:p1', workspaceId: 'w1', status: 'none', workspacePath: a.path, terminalId: expect.any(String) });
 });
 
 test('splitPane adds a pane in the same workspace; unknown pane rejects', async () => {
   const w = await worktree();
   expect(await h.splitPane(w.rootPaneId)).toBe('w1:p2');
   expect(await h.splitPane(w.rootPaneId)).toBe('w1:p3');
-  expect(await h.snapshot()).toContainEqual({ paneId: 'w1:p2', workspaceId: 'w1', status: 'none' });
+  expect(await h.snapshot()).toContainEqual(expect.objectContaining({ paneId: 'w1:p2', workspaceId: 'w1', status: 'none' }));
   expect(await code(h.splitPane('nope'))).toBe('failed');
 });
 
@@ -92,7 +92,7 @@ test('snapshot reflects setStatus and omits a killed pane without recording clos
   const p2 = await h.splitPane(w.rootPaneId);
   h.setStatus(w.rootPaneId, 'working');
   h.killPane(p2);
-  expect(await h.snapshot()).toEqual([{ paneId: w.rootPaneId, workspaceId: w.workspaceId, status: 'working' }]);
+  expect(await h.snapshot()).toMatchObject([{ paneId: w.rootPaneId, workspaceId: w.workspaceId, status: 'working' }]);
   expect(h.calls.some(c => c.method === 'closePane')).toBe(false);
 });
 
@@ -120,7 +120,7 @@ test('removeWorktree removes the workspace and its panes; unknown workspace reso
   await h.splitPane(w.rootPaneId);
   await h.removeWorktree(w.workspaceId);
   await h.removeWorktree('w99');
-  expect(await h.snapshot()).toEqual([{ paneId: other.rootPaneId, workspaceId: other.workspaceId, status: 'none' }]);
+  expect(await h.snapshot()).toMatchObject([{ paneId: other.rootPaneId, workspaceId: other.workspaceId, status: 'none' }]);
 });
 
 test('onChange callbacks run on fire', () => {
@@ -155,4 +155,33 @@ test('failNext rejects the next call of that method once, and still records it',
   const custom = new HerdrError('dirty', 'custom');
   h.failNext('closePane', custom);
   await expect(h.closePane('x')).rejects.toBe(custom);
+});
+
+test('openWorktree returns the open workspace of a checkout, or opens one; a path that is not there rejects', async () => {
+  const w = await worktree();
+  expect(await h.openWorktree(w.path)).toEqual(w);
+  h.closeWorkspace(w.workspaceId);
+  expect((await h.snapshot()).some(p => p.workspaceId === w.workspaceId)).toBe(false);
+  const again = await h.openWorktree(w.path);
+  expect(again).toMatchObject({ path: w.path, workspaceId: 'w2', rootPaneId: 'w2:p1' });
+  expect(await code(h.openWorktree('/no/such/checkout'))).toBe('failed');
+});
+
+test('id reuse and restarts can be simulated', async () => {
+  const w = await worktree();
+  const pane = await h.splitPane(w.rootPaneId);
+  h.killPane(pane);
+  const stranger = h.recyclePane(pane);
+  expect((await h.snapshot()).find(p => p.paneId === pane)).toMatchObject({ workspaceId: stranger, workspacePath: '/somewhere/else' });
+  const root = h.recycleWorkspace(w.workspaceId, '/other/checkout');
+  expect((await h.snapshot()).filter(p => p.workspaceId === w.workspaceId)).toMatchObject([{ paneId: root, workspacePath: '/other/checkout' }]);
+  const before = (await h.snapshot()).map(p => p.terminalId);
+  let reconnects = 0;
+  h.onReconnect(() => reconnects++);
+  h.restart();
+  const after = await h.snapshot();
+  expect(after.map(p => p.paneId)).toHaveLength(before.length);
+  expect(after.some(p => before.includes(p.terminalId))).toBe(false);
+  expect(reconnects).toBe(1);
+  expect(await h.socketPath()).toBe('/mock/herdr.sock');
 });

@@ -6,6 +6,7 @@ import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import { answer, atStage, liveRun, runDirOf, setup, started, teardown } from './helpers';
+import { writeTempProject } from './helpers-config';
 
 afterEach(teardown);
 
@@ -179,7 +180,9 @@ test('a dirty worktree is kept and logged', async () => {
   writeFileSync(`${runDirOf(run)}/repos.json`, '["api"]');
   await engine.agentDone({ runId: run.id }, { status: 'pass', summary: '' });
   expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api', 'web']);
-  expect(repo.logFor('SHOP-1').find(e => e.action === 'worktree.keep')).toMatchObject({ reason: expect.stringContaining('web') });
+  // Not `worktree.keep`: that one tells recovery the worktree was kept when the ticket ended.
+  expect(repo.logFor('SHOP-1').find(e => e.action === 'worktree.prune_keep')).toMatchObject({ reason: expect.stringContaining('web') });
+  expect(repo.logFor('SHOP-1').some(e => e.action === 'worktree.keep')).toBe(false);
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
 });
 
@@ -379,4 +382,33 @@ test('a non-fake agent sent back is prompted with the rejecter summary', async (
   expect(again).toMatchObject({ stageId: 'intake', n: 2 });
   expect(herdr.prompts(again.paneId!)[0]).toContain('acceptance criteria missing');
   expect(repo.logFor('SHOP-1').find(e => e.action === 'stage.reject')).toMatchObject({ actor: 'persona:planner' });
+});
+
+test('a project name registered at another path is refused; the same path again is fine', async () => {
+  const { engine, repo, projectRoot } = await setup();
+  const other = writeTempProject({});
+  await expect(engine.addProject(other)).rejects.toMatchObject({
+    code: 'project_exists', message: expect.stringMatching(new RegExp(`shop.*${projectRoot}.*${other}`)),
+  });
+  expect(repo.getProject('shop')!.path).toBe(projectRoot);
+  await expect(engine.addProject(projectRoot)).resolves.toMatchObject({ name: 'shop' });
+  expect(repo.listProjects()).toEqual([{ name: 'shop', path: projectRoot }]);
+});
+
+test('closing a ticket: only done or cancelled, clean worktrees removed, what is not the ticket\'s left alone, panes closed', async () => {
+  const { engine, herdr, repo } = await atStage('SHOP-1', 'build');
+  await expect(engine.closeTicket('SHOP-1')).rejects.toMatchObject({ code: 'bad_state' });
+  const run = liveRun(repo);
+  const [api, web] = repo.worktreesFor('SHOP-1');
+  herdr.markDirty(web!.workspaceId);
+  await engine.cancelTicket('SHOP-1'); // web is dirty: kept
+  expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['web']);
+  expect(repo.getRun(run.id)!.state).toBe('interrupted');
+  herdr.recycleWorkspace(web!.workspaceId); // herdr restarted: the id now names another checkout
+  const removes = herdr.calls.filter(c => c.method === 'removeWorktree').length;
+  expect(await engine.closeTicket('SHOP-1')).toEqual({ worktrees: [{ repo: 'web', path: web!.path, outcome: 'gone' }] });
+  expect(herdr.calls.filter(c => c.method === 'removeWorktree')).toHaveLength(removes); // never asked to remove a stranger's workspace
+  expect(repo.getTicket('SHOP-1')!.state).toBe('cancelled');
+  expect(repo.worktreesFor('SHOP-1')).toEqual([]);
+  expect(api).toBeDefined();
 });

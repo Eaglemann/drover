@@ -22,7 +22,14 @@
  *   --focus, --trust-repository) → `result.worktree.path`, `result.workspace.workspace_id`,
  *   `result.root_pane.pane_id`. The checkout goes under `[worktrees] directory` of herdr's config
  *   (default ~/.herdr/worktrees/<repo>/<branch>). herdr also opens a workspace for the main checkout,
- *   or reuses an open one; drover leaves it alone.
+ *   or reuses an open one; drover leaves it alone. When the checkout directory already exists (its
+ *   workspace was closed, which leaves the checkout and the branch) herdr passes on git's refusal:
+ *   `worktree_create_failed`, "fatal: '<path>' already exists". When only the branch exists (the
+ *   checkout was removed) create works and checks that branch out.
+ * - `worktree open --path <checkout> --no-focus` (also --workspace, --cwd, --branch, --label, --focus,
+ *   --trust-repository) opens a workspace for a checkout that exists → the same `result` shape as
+ *   create, plus `already_open`: when a workspace is open for that checkout it is returned
+ *   (`already_open: true`) and nothing is created. A path that is not a checkout: `worktree_not_found`.
  * - `worktree remove --workspace <id>` (also --force, --trust-repository; force is never used) →
  *   `result.type: worktree_removed`, and the workspace closes. Dirty tree: `dirty_worktree_requires_force`
  *   (git's "contains modified or untracked files" message) → HerdrError('dirty'). Unknown workspace:
@@ -47,16 +54,43 @@
  * - `agent read <target> [--source --lines --format --ansi]` addresses agents; `read()` uses
  *   `pane read <pane> --source recent --lines <n>` instead, which works for any pane and prints plain text
  *   (ANSI stripped) plus a trailing newline; a missing pane is `pane_not_found`.
- * - `api snapshot` → `result.snapshot.panes[]` with `pane_id`, `workspace_id`, `agent_status`
- *   (idle | working | blocked | done | unknown) and `agent` (absent for a plain shell, whose
- *   `agent_status` is `unknown`): no `agent` maps to `none`.
+ * - `api snapshot` → `result.snapshot.panes[]` with `pane_id`, `workspace_id`, `terminal_id`,
+ *   `agent_status` (idle | working | blocked | done | unknown) and `agent` (absent for a plain shell,
+ *   whose `agent_status` is `unknown`): no `agent` maps to `none`. `result.snapshot.workspaces[]` has
+ *   `workspace_id` and, for a workspace opened for a git checkout, `worktree.checkout_path`; a
+ *   workspace made with `workspace create --cwd <plain dir>` has no `worktree`. herdr does not spell
+ *   paths one way: create answers `/var/folders/x/T//d/wt/repo/b` and the snapshot may say that or
+ *   `/private/var/folders/x/T/d/wt/repo/b` for the same checkout, so paths are compared by real path.
+ * - `status --json` has `server.socket`, `server.session`, `server.running`, `server.protocol` and
+ *   versions; no pid and no start time, so nothing there tells one server process from the next.
+ *
+ * Ids (checked by tests/e2e/herdr-driver.test.ts unless marked "seen by hand"):
+ * - Workspace ids are `w1` … `w9`, `wA`, … (not decimal); pane ids `<workspace>:p<n>`.
+ * - While one server runs no id is handed out twice: closing pane `w2:p2` and splitting again gives
+ *   `w2:p3`; closing workspace `w3` and creating another gives `w4`.
+ * - Closing a workspace's root pane leaves the workspace to its other panes; closing its last pane
+ *   closes the workspace. Either way the checkout stays on disk.
+ * - The session survives a server restart: `server stop` and a new `herdr server` bring back every
+ *   workspace and pane under the same ids, each pane on a new terminal (`terminal_id` changes) with a
+ *   fresh shell; what ran in the panes is gone. The pane counter of a restored workspace goes on
+ *   where it was. The workspace counter does not: it starts above the restored workspaces, so a
+ *   workspace closed before the restart gives its id to the next one created, for another checkout
+ *   (`w3` closed, restart, create → `w3` again with a different `checkout_path`).
+ * - Seen by hand, not in a test (it depends on when herdr last saved the session): after the server
+ *   was killed with SIGKILL it restored an older state, without a workspace opened shortly before,
+ *   and a split then returned a pane id (`w4:p3`) that had been used and closed before the kill.
+ * So an id drover recorded can later name something else. drover therefore treats a pane as its own
+ * only when the snapshot shows it in a workspace recorded for the ticket whose checkout path is the
+ * recorded worktree's (engine/ownership.ts), and a run's pane as gone when its terminal changed.
+ * The event connection breaks when the server stops; `onReconnect` reports its return.
  *
  * Events (socket, newline-delimited JSON, one request per connection): `events.subscribe` with
  * `subscriptions: [{type}]`. Lifecycle entries (`pane.created`, `pane.closed`, `pane.exited`,
  * `pane.agent_detected`, `workspace.created`, `workspace.closed`, …) take only `type`.
  * `pane.agent_status_changed` requires `pane_id` (optional `agent_status`); there is no unfiltered form,
  * and an entry for a pane that no longer exists rejects the whole request and closes the connection.
- * So the driver subscribes one agent-status entry per current pane and resubscribes on `pane_created`.
+ * So the driver subscribes one agent-status entry per current pane and resubscribes on `pane_created`
+ * (once for a burst, at most every 250 ms: each resubscription runs `status` and `api snapshot`).
  * First line `{id, result: {type: subscription_started}}` (waited for 10 s, then reconnect); pushed lines are `{event, data}` with
  * `event` like `pane_closed` or `pane.agent_status_changed`. Every `pane.report_agent` also emits
  * `pane_agent_detected`. Falling behind gives `{id, error: {code: events_lost}}` and a closed connection
@@ -64,7 +98,7 @@
  */
 import { connect, type Socket } from 'node:net';
 import type { AgentKind } from '../types';
-import { type AgentStatus, FAKE_CONTINUE, type HerdrDriver, HerdrError, type PaneInfo } from './driver';
+import { type AgentStatus, FAKE_CONTINUE, type HerdrDriver, HerdrError, type PaneInfo, type WorktreeInfo } from './driver';
 
 export const SUPPORTED_PROTOCOLS: number[] = [22];
 
@@ -72,6 +106,7 @@ const COMMAND_TIMEOUT_MS = 30_000;
 const AGENT_START_TIMEOUT_MS = 25_000;
 const BACKOFF_MIN_MS = 500;
 const BACKOFF_MAX_MS = 10_000;
+const RESUBSCRIBE_MIN_MS = 250; // new panes come in bursts; each resubscription costs two herdr commands
 const LIFECYCLE = ['pane.created', 'pane.closed', 'pane.exited', 'pane.agent_detected', 'workspace.created', 'workspace.closed'];
 const STATUSES = new Set<AgentStatus>(['working', 'blocked', 'done', 'idle', 'unknown']);
 
@@ -95,10 +130,14 @@ export class RealHerdr implements HerdrDriver {
   private readonly session?: string;
   private readonly bin: string;
   private listeners: (() => void)[] = [];
+  private reconnectListeners: (() => void)[] = [];
+  private lost = false; // the event connection broke and no subscription has started since
   private events?: Socket;
   private generation = 0; // bumped whenever the current subscription is replaced or closed
   private backoff = BACKOFF_MIN_MS;
   private retry?: ReturnType<typeof setTimeout>;
+  private resub?: ReturnType<typeof setTimeout>; // a resubscription that is due
+  private subscribedAt = 0;
   private closed = false;
 
   constructor(opts: { session?: string; bin?: string } = {}) {
@@ -146,12 +185,18 @@ export class RealHerdr implements HerdrDriver {
     }
   }
 
-  async createWorktree(repoPath: string, branch: string) {
-    const label = 'herdr worktree create';
-    const result = await this.herdr(['worktree', 'create', '--cwd', repoPath, '--branch', branch, '--no-focus'], 'result');
-    return {
-      path: text(result.worktree?.path, label), workspaceId: text(result.workspace?.workspace_id, label), rootPaneId: text(result.root_pane?.pane_id, label),
-    };
+  async createWorktree(repoPath: string, branch: string): Promise<WorktreeInfo> {
+    return worktree(await this.herdr(['worktree', 'create', '--cwd', repoPath, '--branch', branch, '--no-focus'], 'result'), 'herdr worktree create');
+  }
+
+  async openWorktree(path: string): Promise<WorktreeInfo> {
+    return worktree(await this.herdr(['worktree', 'open', '--path', path, '--no-focus'], 'result'), 'herdr worktree open');
+  }
+
+  async socketPath(): Promise<string> {
+    const socket = (await this.herdr(['status', '--json'], 'status')).socket;
+    if (typeof socket !== 'string' || !socket) throw new HerdrError('failed', 'herdr status gave no socket path');
+    return socket;
   }
 
   async removeWorktree(workspaceId: string): Promise<void> {
@@ -205,12 +250,21 @@ export class RealHerdr implements HerdrDriver {
     const result = await this.herdr(['api', 'snapshot'], 'result');
     const panes = result.snapshot?.panes;
     if (!Array.isArray(panes)) throw new HerdrError('failed', 'herdr api snapshot returned an unexpected answer');
-    return (panes as { pane_id: string; workspace_id: string; agent?: string | null; agent_status: string }[])
-      .map(p => ({
-        paneId: p.pane_id,
-        workspaceId: p.workspace_id,
-        status: !p.agent ? 'none' : STATUSES.has(p.agent_status as AgentStatus) ? p.agent_status as AgentStatus : 'unknown',
-      }));
+    // A workspace herdr lists without a worktree was not opened for a checkout: its path is ''.
+    const workspaces: { workspace_id: string; worktree?: { checkout_path?: string } }[] | undefined =
+      Array.isArray(result.snapshot.workspaces) ? result.snapshot.workspaces : undefined;
+    const paths = workspaces && new Map(workspaces.map(w => [w.workspace_id, typeof w.worktree?.checkout_path === 'string' ? w.worktree.checkout_path : '']));
+    return (panes as { pane_id: string; workspace_id: string; terminal_id?: string; agent?: string | null; agent_status: string }[])
+      .map(p => {
+        const pane: PaneInfo = {
+          paneId: p.pane_id,
+          workspaceId: p.workspace_id,
+          status: !p.agent ? 'none' : STATUSES.has(p.agent_status as AgentStatus) ? p.agent_status as AgentStatus : 'unknown',
+        };
+        if (paths) pane.workspacePath = paths.get(p.workspace_id) ?? '';
+        if (typeof p.terminal_id === 'string') pane.terminalId = p.terminal_id;
+        return pane;
+      });
   }
 
   onChange(cb: () => void): void {
@@ -218,11 +272,16 @@ export class RealHerdr implements HerdrDriver {
     if (this.listeners.length === 1) this.subscribe();
   }
 
+  onReconnect(cb: () => void): void {
+    this.reconnectListeners.push(cb);
+  }
+
   /** Ends the event connection and stops reconnecting. */
   close(): void {
     this.closed = true;
     this.generation++;
     clearTimeout(this.retry);
+    clearTimeout(this.resub);
     this.events?.destroy();
     this.events = undefined;
   }
@@ -235,6 +294,9 @@ export class RealHerdr implements HerdrDriver {
   private subscribe(): void {
     if (this.closed) return;
     const gen = ++this.generation;
+    this.subscribedAt = Date.now();
+    clearTimeout(this.resub);
+    this.resub = undefined;
     clearTimeout(this.retry);
     this.events?.destroy();
     this.events = undefined;
@@ -243,8 +305,7 @@ export class RealHerdr implements HerdrDriver {
 
   /** Lifecycle events for everything, agent status for each pane that exists now. */
   private async open(gen: number): Promise<void> {
-    const socketPath = (await this.herdr(['status', '--json'], 'status')).socket;
-    if (typeof socketPath !== 'string' || !socketPath) throw new HerdrError('failed', 'herdr status gave no socket path');
+    const socketPath = await this.socketPath();
     const panes = await this.snapshot();
     if (gen !== this.generation) return;
     const subscriptions = [
@@ -283,13 +344,28 @@ export class RealHerdr implements HerdrDriver {
     if (msg.result?.type === 'subscription_started') {
       started();
       this.backoff = BACKOFF_MIN_MS;
+      if (this.lost) { // back after a break, not after replacing our own subscription: herdr may have restarted
+        this.lost = false;
+        for (const cb of this.reconnectListeners) cb();
+      }
     }
     this.fire(); // an event, or a fresh subscription after which the engine re-reads the snapshot
-    if (msg.event === 'pane_created') this.subscribe(); // the new pane needs its own agent-status entry
+    if (msg.event === 'pane_created') this.resubscribe(); // the new pane needs its own agent-status entry
+  }
+
+  /** Replaces the subscription so that it covers the panes there are now: once for a burst of new panes, at most every 250 ms. */
+  private resubscribe(): void {
+    if (this.resub || this.closed) return;
+    const wait = Math.max(0, this.subscribedAt + RESUBSCRIBE_MIN_MS - Date.now());
+    this.resub = setTimeout(() => {
+      this.resub = undefined;
+      this.subscribe();
+    }, wait);
   }
 
   private reconnect(gen: number): void {
     if (gen !== this.generation || this.closed) return;
+    this.lost = true;
     this.events?.destroy();
     this.events = undefined;
     const delay = this.backoff;
@@ -304,6 +380,13 @@ function parse(s: string): any {
   } catch {
     return undefined;
   }
+}
+
+/** What `worktree create` and `worktree open` answer with. */
+function worktree(result: any, label: string): WorktreeInfo {
+  return {
+    path: text(result.worktree?.path, label), workspaceId: text(result.workspace?.workspace_id, label), rootPaneId: text(result.root_pane?.pane_id, label),
+  };
 }
 
 function text(v: unknown, label: string): string {

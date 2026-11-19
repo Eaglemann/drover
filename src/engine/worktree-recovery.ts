@@ -1,4 +1,5 @@
-import { HerdrError } from '../herdr/driver';
+import { existsSync } from 'node:fs';
+import { HerdrError, type WorktreeInfo } from '../herdr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, StageRun, Ticket, Worktree } from '../types';
 import { insertAsk, logApplied, unapplied } from './asks';
@@ -66,7 +67,7 @@ function askForWorktrees(core: Core, ticket: Ticket, fresh: Worktree[]): void {
   for (const wt of fresh) {
     const ask = insertAsk(core, {
       ticket: ticket.key, runId: null, type: 'approve', title: `worktree for ${wt.repo} is missing`,
-      body: `The worktree at ${wt.path}, on branch ${wt.branch}, is gone from herdr. Approve to recreate it on that branch and go on; reject to cancel the ticket.`,
+      body: `The worktree at ${wt.path}, on branch ${wt.branch}, is gone from herdr. Approve to open it again (or, if the folder is gone too, recreate it on that branch) and go on; reject to cancel the ticket.`,
       options: [],
     }, 'daemon');
     log(core, ticket.key, 'recover.ask', `${ask.id}:${wt.repo}`);
@@ -92,7 +93,10 @@ export function missingWorktreeRepo(repo: Repo, ask: Ask): string | null {
 }
 
 /**
- * Reject cancels the ticket. Approve recreates the worktree on its recorded branch; once no other
+ * Reject cancels the ticket. Approve brings the worktree back: a checkout that is still on disk
+ * (its workspace was closed, which leaves the checkout and the branch) is opened again as it is,
+ * since herdr refuses to create a worktree over an existing directory; one that is gone is created
+ * on its recorded branch. Once no other
  * worktree of the ticket is still asked about, the ticket goes on: a paused one stays paused, one
  * with an open ask (a gate) waits on it, and any other goes on from its runs as `settle` decides,
  * a restarted stage told the worktree was recreated. A herdr failure here fails the ticket and the
@@ -104,9 +108,9 @@ export async function answerMissingWorktree(core: Core, ticket: Ticket, ask: Ask
   if (ask.answer === 'reject') return cancel(core, ticket, ask);
   const name = missingWorktreeRepo(repo, ask)!;
   const wt = repo.worktreesFor(ticket.key).find(w => w.repo === name)!;
-  let created: Awaited<ReturnType<typeof herdr.createWorktree>>;
+  let created: WorktreeInfo;
   try {
-    created = await herdr.createWorktree(ticket.config!.repos[name]!, wt.branch);
+    created = existsSync(wt.path) ? await herdr.openWorktree(wt.path) : await herdr.createWorktree(ticket.config!.repos[name]!, wt.branch);
   } catch (e) {
     logApplied(repo, ask);
     repo.updateTicket(ticket.key, { state: 'failed' });

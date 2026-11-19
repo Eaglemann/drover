@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { ConfigError } from '../config/project';
+import { fakePersona } from '../engine/control';
 import { EngineError } from '../engine/errors';
 import type { Engine } from '../engine/engine';
 import { runDir } from '../engine/folder';
@@ -34,7 +35,7 @@ const optStrings = (p: Params, name: string): string[] | undefined => {
 
 /** Real agents need the policy layer, not built yet: a flow with a stage owned by a persona that is not fake runs only dry. */
 function refuseRealAgents(config: ProjectConfig): void {
-  const real = config.stages.some(s => s.owner !== undefined && s.owner !== 'human' && config.personas[s.owner]?.agent !== 'fake');
+  const real = config.stages.some(s => s.owner !== undefined && s.owner !== 'human' && !fakePersona(config, s.owner));
   if (real) throw new EngineError('unsupported_flow', 'real agents need the policy layer, which is not built yet; start this ticket with --dry');
 }
 
@@ -86,7 +87,13 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     'ticket.resume': async p => (await engine.resumeTicket(str(p, 'key')), ok),
     'ticket.cancel': async p => (await engine.cancelTicket(str(p, 'key')), ok),
     'ticket.move': async p => (await engine.moveTicket(str(p, 'key'), str(p, 'stage')), ok),
+    'ticket.close': p => engine.closeTicket(str(p, 'key')),
     inbox: () => repo.openAsks(),
+    // A failed ticket raises no ask: the inbox lists it with why it failed (its last `stage.fail` or `ticket.fail`).
+    failed: () => repo.ticketRows().filter(t => t.state === 'failed').map(t => ({
+      key: t.key, stageId: repo.getTicket(t.key)!.stageId,
+      reason: repo.logFor(t.key).filter(e => e.action === 'stage.fail' || e.action === 'ticket.fail').at(-1)?.reason ?? '',
+    })),
     'ask.answer': async p => (await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note') }), ok),
     'agent.done': async p => {
       await engine.agentDone({ paneId: optStr(p, 'paneId'), runId: optInt(p, 'runId') }, {

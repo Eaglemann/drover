@@ -11,6 +11,25 @@ export const ticketLine = (t: TicketRow): string => plain(`${t.key}  ${stateLabe
 
 export const askLine = (a: Ask): string => plain(`#${a.id}  ${a.ticket}  ${a.type}  ${a.title}`);
 
+export interface FailedRow { key: string; stageId: string | null; reason: string }
+
+/** A failed ticket in the inbox: it raised no ask, so this line is how the human hears of it. */
+export const failedLine = (f: FailedRow): string => plain(`!  ${f.key}  failed  ${f.reason}`);
+
+export interface CloseRow { repo: string; path: string; outcome: 'removed' | 'gone' | 'dirty' | 'failed' | 'unread' }
+
+const CLOSE_TEXT: Record<CloseRow['outcome'], (path: string) => string> = {
+  removed: () => 'removed',
+  gone: path => `its workspace is gone from herdr; nothing was removed (${path})`,
+  dirty: path => `kept: it has uncommitted changes (${path})`,
+  failed: path => `kept: herdr could not remove it; see the ticket's log (${path})`,
+  unread: path => `kept: herdr could not be read (${path})`,
+};
+
+/** What `ticket close` did, one line per worktree the ticket still had. */
+export const closeText = (key: string, rows: CloseRow[]): string =>
+  [`${key} closed`, ...(rows.length ? rows.map(r => plain(`  ${r.repo}  ${CLOSE_TEXT[r.outcome](r.path)}`)) : ['  no worktrees left'])].join('\n');
+
 export const logLine = (e: LogEntry): string => plain(`${new Date(e.ts).toISOString()}  ${e.actor}  ${e.action}  ${e.reason ?? ''}`);
 
 export const projectLine = (p: { name: string; path: string }): string => plain(`${p.name}  ${p.path}`);

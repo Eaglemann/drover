@@ -22,7 +22,7 @@ const pendingFile = (key: string): string => join(ticketDir(key), 'pending-feedb
 /** Whether the project has room for `ticket` to be active with a live agent; its own slot and agent are not counted. */
 export function slotFree(repo: Repo, ticket: Ticket): boolean {
   const { maxActiveTickets, maxAgents } = ticket.config!.limits;
-  const others = new Set(repo.listTickets(ticket.project).filter(t => t.state === 'active' && t.key !== ticket.key).map(t => t.key));
+  const others = new Set(repo.ticketRows(ticket.project).filter(t => t.state === 'active' && t.key !== ticket.key).map(t => t.key));
   const agents = repo.liveRuns().filter(r => r.persona !== null && others.has(r.ticket)).length;
   return others.size < maxActiveTickets && agents < maxAgents;
 }
@@ -90,8 +90,8 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
   }
   const ask = undelivered(repo, run);
   if (ask) return deliver(core, ticket, run, ask);
-  const panes = await core.panes(ticket.key);
-  if (panes && !panes.has(run.paneId!)) return restartStage(core, ticket, run, 'pane gone while waiting for a slot');
+  const panes = await core.snapshot();
+  if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone while waiting for a slot');
   repo.updateTicket(ticket.key, { state: 'active' });
   core.startTimer(run.id);
 }
@@ -102,12 +102,14 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
  */
 export async function schedule(core: Core): Promise<void> {
   const { repo } = core.deps;
-  const queued = repo.listTickets().filter(t => t.state === 'queued')
+  // Rows only: the config snapshot of a ticket is parsed just for the ones that are queued.
+  const queued = repo.ticketRows().filter(t => t.state === 'queued')
     .map(t => ({ t, at: repo.lastLogId(t.key, 'ticket.queue') ?? 0 }))
     .sort((a, b) => a.at - b.at);
   const full = new Set<string>();
-  for (const { t: ticket } of queued) {
-    if (full.has(ticket.project)) continue;
+  for (const { t } of queued) {
+    if (full.has(t.project)) continue;
+    const ticket = core.ticket(t.key);
     if (!slotFree(repo, ticket)) {
       full.add(ticket.project);
       continue;

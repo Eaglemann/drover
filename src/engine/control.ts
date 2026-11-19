@@ -1,19 +1,23 @@
-import { type AgentStatus, HerdrError } from '../herdr/driver';
+import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
-import type { Actor, Ask, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
+import type { Actor, Ask, ProjectConfig, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
 import type { EngineDeps } from './engine';
 import { logApplied } from './asks';
 import { EngineError, message } from './errors';
+import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
-import { createWorktrees, removeWorktree } from './worktrees';
+import { createWorktrees, type Removal, removeWorktree } from './worktrees';
 
 /** What the ask and ticket-command operations use of the engine; all of it runs inside the engine's queue. */
 export interface Core {
   deps: EngineDeps;
   ticket(key: string): Ticket;
   stage(ticket: Ticket, id: string): Stage;
-  panes(ticketKey: string | null): Promise<Map<string, AgentStatus> | null>;
+  snapshot(): Promise<PaneInfo[] | null>; // every pane herdr has, or null when it cannot be read (logged on change)
+  // The run's pane as the snapshot shows it, while it is the ticket's own (ownership.ts) and still on
+  // the terminal this engine first saw it on; undefined when it is gone.
+  runPane(ticket: Ticket, run: StageRun, panes: PaneInfo[]): PaneInfo | undefined;
   startTimer(runId: number, feedback?: string | null): void; // the round timer, from now
   dropTimers(runId: number): void; // round, quiet and pre-check timers
   startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void>;
@@ -38,41 +42,73 @@ function requireState(ticket: Ticket, allowed: TicketState[], what: string): voi
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `cannot ${what} ticket ${ticket.key}: it is ${ticket.state}`);
 }
 
+/** Whether the persona is drover's fake agent by its own `agent: fake`. */
+export const fakePersona = (config: ProjectConfig, persona: string): boolean => config.personas[persona]?.agent === 'fake';
+
 /**
  * Whether the persona's runs on this ticket are drover's fake agent: its own `agent: fake`, or any
- * persona on a dry ticket. The one place that decides, for launching and for prompting.
+ * persona on a dry ticket. The one place that decides, for launching, for prompting and (through
+ * `fakePersona`) for the daemon's refusal of real agents.
  */
 export function fakeRun(ticket: Ticket, persona: string): boolean {
-  return ticket.config!.personas[persona]?.agent === 'fake' || ticket.dry;
+  return fakePersona(ticket.config!, persona) || ticket.dry;
 }
 
 /**
- * Prompts a run's pane. drover's fake agent is a plain program, so it gets the driver's fixed
- * continue line (`fake: true`) instead of the text; a real agent gets the text.
+ * Prompts a run's pane, the only way a prompt reaches a pane after its launch. The pane must be the
+ * run's own in `panes` (a snapshot the caller has, else one is taken): a pane that is gone, or whose
+ * id now names something else, is never prompted, and neither is any pane while herdr cannot be
+ * read; both throw. drover's fake agent is a plain program, so it gets the driver's fixed continue
+ * line (`fake: true`) instead of the text; a real agent gets the text.
  */
-export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text: string): Promise<void> {
+export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text: string, panes?: PaneInfo[]): Promise<void> {
+  const seen = panes ?? await core.snapshot();
+  if (!seen) throw new HerdrError('failed', `cannot prompt run ${run.id}: herdr cannot be read`);
+  if (!core.runPane(ticket, run, seen)) throw new HerdrError('failed', `cannot prompt run ${run.id}: its pane ${run.paneId} is gone`);
   await core.deps.herdr.prompt(run.paneId!, text, fakeRun(ticket, run.persona!) ? { fake: true } : undefined);
 }
 
-export async function closePane(core: Core, ticketKey: string, paneId: string): Promise<void> {
+/**
+ * Closes a pane recorded for the ticket, if `panes` (a snapshot the caller has, else one is taken)
+ * shows it as the ticket's own. A pane that is gone, or whose id now names something else, is left
+ * alone, and so is every pane while herdr cannot be read. Returns whether herdr was asked to close it.
+ *
+ * herdr closes a workspace with its last pane. When the pane is the last one of its worktree's
+ * workspace (the root pane was closed by hand), a fresh pane is split off first and recorded as the
+ * root, so the worktree stays open for the next stage, or for its removal.
+ */
+export async function closePane(core: Core, ticketKey: string, paneId: string, panes?: PaneInfo[] | null): Promise<boolean> {
+  const { repo, herdr } = core.deps;
+  const seen = panes === undefined ? await core.snapshot() : panes;
+  const pane = seen && ours(repo, ticketKey, paneId, seen);
+  if (!seen || !pane) return false;
   try {
-    await core.deps.herdr.closePane(paneId);
+    const wt = repo.worktreesFor(ticketKey).find(w => w.workspaceId === pane.workspaceId);
+    if (wt && !seen.some(p => p.workspaceId === pane.workspaceId && p.paneId !== paneId)) {
+      const root = await herdr.splitPane(paneId);
+      repo.upsertWorktree({ ...wt, rootPaneId: root });
+      repo.log({ ticket: ticketKey, actor: 'daemon', action: 'worktree.root', reason: `${wt.repo}: ${paneId} was its last pane, ${root} is the root now` });
+    }
+    await herdr.closePane(paneId);
   } catch (e) {
-    core.deps.repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `close pane ${paneId}: ${message(e)}` });
+    repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `close pane ${paneId}: ${message(e)}` });
   }
+  return true;
 }
 
 /**
  * A ticket that ends (cancelled or done) closes every pane still recorded on its runs: a pass closes
  * its own pane, but rejected, failed and interrupted runs may have left theirs open for inspection.
- * With `only`, just the panes it accepts are closed. Returns the panes it tried to close.
+ * Only panes that are still the ticket's own are closed (`closePane`). Returns those.
  */
-export async function closeLeftPanes(core: Core, ticketKey: string, only?: (paneId: string) => boolean): Promise<string[]> {
+export async function closeLeftPanes(core: Core, ticketKey: string, panes?: PaneInfo[] | null): Promise<string[]> {
+  let seen = panes === undefined ? await core.snapshot() : panes;
   const closed: string[] = [];
   for (const run of core.deps.repo.runsFor(ticketKey)) {
-    if (!run.paneId || run.state === 'passed' || (only && !only(run.paneId))) continue;
-    await closePane(core, ticketKey, run.paneId);
+    if (!run.paneId || run.state === 'passed' || closed.includes(run.paneId)) continue;
+    if (!(await closePane(core, ticketKey, run.paneId, seen))) continue;
     closed.push(run.paneId);
+    seen = await core.snapshot(); // what is left decides whether the next one is a workspace's last pane
   }
   return closed;
 }
@@ -138,8 +174,8 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
     return;
   }
   if (!undelivered(repo, run)) {
-    const panes = await core.panes(ticket.key);
-    if (panes && !panes.has(run.paneId!)) return restartStage(core, ticket, run, 'pane gone at resume');
+    const panes = await core.snapshot();
+    if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone at resume');
     repo.updateRun(run.id, { round: 1, lastOutput: null });
   }
   if (slotFree(repo, ticket)) await proceed(core, ticket);
@@ -164,7 +200,30 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
   if (answered) logApplied(repo, answered);
   await closeLeftPanes(core, ticket.key);
-  for (const wt of repo.worktreesFor(ticket.key)) await removeWorktree(core.deps, wt, 'ticket cancelled');
+  const panes = await core.snapshot(); // after the panes were closed: a workspace may have closed with its last pane
+  for (const wt of repo.worktreesFor(ticket.key)) await removeWorktree(core.deps, wt, 'ticket cancelled', panes);
+}
+
+export interface CloseReport { worktrees: { repo: string; path: string; outcome: Removal }[] }
+
+/**
+ * Cleans up after a ticket that has ended: panes its runs left are closed and each of its worktrees
+ * is removed through herdr, which refuses a dirty one (kept, and reported). The branch is never
+ * deleted and the ticket stays as it is, with its folder and history. A done ticket keeps its
+ * worktrees until this is asked for; a cancelled one may have kept a dirty one.
+ */
+export async function close(core: Core, ticket: Ticket): Promise<CloseReport> {
+  const { repo } = core.deps;
+  requireState(ticket, ['done', 'cancelled'], 'close');
+  await closeLeftPanes(core, ticket.key);
+  const panes = await core.snapshot();
+  if (!panes) throw new EngineError('herdr_failed', `cannot close ticket ${ticket.key}: herdr cannot be read`);
+  repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.close' });
+  const worktrees: CloseReport['worktrees'] = [];
+  for (const wt of repo.worktreesFor(ticket.key)) {
+    worktrees.push({ repo: wt.repo, path: wt.path, outcome: await removeWorktree(core.deps, wt, 'ticket closed', panes) });
+  }
+  return { worktrees };
 }
 
 /**

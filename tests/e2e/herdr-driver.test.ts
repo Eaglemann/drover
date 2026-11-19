@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RealHerdr } from '../../src/herdr/real';
@@ -92,7 +92,7 @@ describe.skipIf(Boolean(skip))('herdr driver', () => {
     await h.runInPane(pane, 'echo drover-marker-$((6*7))'); // the sum appears only if Enter ran the line
     await waitForText(h, pane, 'drover-marker-42');
     const snap = await h.snapshot();
-    expect(snap.find(p => p.paneId === pane)).toEqual({ paneId: pane, workspaceId: wt.workspaceId, status: 'none' });
+    expect(snap.find(p => p.paneId === pane)).toMatchObject({ paneId: pane, workspaceId: wt.workspaceId, status: 'none' });
     await h.closePane(pane);
     await h.closePane(pane);
     expect((await h.snapshot()).some(p => p.paneId === pane)).toBe(false);
@@ -214,15 +214,114 @@ describe.skipIf(Boolean(skip))('herdr driver', () => {
     }
   }, 30000);
 
-  test('onChange resubscribes after herdr restarts, and close() stops it', async () => {
+  // ---- what herdr does with ids, paths and existing checkouts: the facts recorded in src/herdr/real.ts ----
+
+  const wsClose = (workspaceId: string) => herdr('workspace', 'close', workspaceId);
+
+  test('the snapshot gives each pane its workspace checkout path and a terminal id', async () => {
+    const wt = await h.createWorktree(repo, 'feat/t-10');
+    const plain = JSON.parse(herdr('workspace', 'create', '--cwd', root, '--no-focus')).result.workspace.workspace_id as string;
+    try {
+      const snap = await h.snapshot();
+      const pane = snap.find(p => p.paneId === wt.rootPaneId)!;
+      expect(realpathSync(pane.workspacePath!)).toBe(realpathSync(wt.path)); // herdr's spelling differs: /var/..//x and /private/var/x
+      expect(pane.terminalId).toMatch(/^term_/);
+      // A workspace not opened for a git checkout has no worktree entry: the driver reports ''.
+      expect(snap.find(p => p.workspaceId === plain)!.workspacePath).toBe('');
+    } finally {
+      wsClose(plain);
+      await h.removeWorktree(wt.workspaceId);
+    }
+  }, 30000);
+
+  test('closing the root pane leaves the workspace to its other panes; closing the last pane closes it', async () => {
+    const wt = await h.createWorktree(repo, 'feat/t-11');
+    try {
+      const other = await h.splitPane(wt.rootPaneId);
+      await h.closePane(wt.rootPaneId);
+      expect((await h.snapshot()).filter(p => p.workspaceId === wt.workspaceId).map(p => p.paneId)).toEqual([other]);
+      expect(await h.splitPane(other)).not.toBe(wt.rootPaneId);
+      for (const p of (await h.snapshot()).filter(p => p.workspaceId === wt.workspaceId)) await h.closePane(p.paneId);
+      expect((await h.snapshot()).some(p => p.workspaceId === wt.workspaceId)).toBe(false);
+      expect(existsSync(wt.path)).toBe(true); // the checkout stays on disk
+    } finally {
+      const again = await h.openWorktree(wt.path);
+      await h.removeWorktree(again.workspaceId);
+    }
+  }, 30000);
+
+  test('a closed workspace leaves its checkout: create refuses it, open adopts it, and open again returns the same workspace', async () => {
+    const wt = await h.createWorktree(repo, 'feat/t-12');
+    wsClose(wt.workspaceId);
+    expect((await h.snapshot()).some(p => p.workspaceId === wt.workspaceId)).toBe(false);
+    expect(existsSync(wt.path)).toBe(true);
+    await expect(h.createWorktree(repo, 'feat/t-12')).rejects.toMatchObject({ code: 'failed', message: expect.stringContaining('already exists') });
+    const opened = await h.openWorktree(wt.path);
+    try {
+      expect(realpathSync(opened.path)).toBe(realpathSync(wt.path));
+      expect(opened.workspaceId).not.toBe(wt.workspaceId); // a new workspace, with a new id
+      expect(await h.openWorktree(wt.path)).toMatchObject({ workspaceId: opened.workspaceId, rootPaneId: opened.rootPaneId });
+      await expect(h.openWorktree(join(root, 'wt', 'no-such-checkout'))).rejects.toMatchObject({ code: 'failed', message: 'worktree path not found' });
+    } finally {
+      await h.removeWorktree(opened.workspaceId);
+    }
+    // The checkout removed and the branch kept: create works again on that branch.
+    const recreated = await h.createWorktree(repo, 'feat/t-12');
+    expect(existsSync(recreated.path)).toBe(true);
+    await h.removeWorktree(recreated.workspaceId);
+  }, 30000);
+
+  test('ids are not reused while the server runs; a restart keeps pane ids on new terminals and hands a closed workspace id to the next workspace', async () => {
+    const keep = await h.createWorktree(repo, 'feat/t-13');
+    const closedPane = await h.splitPane(keep.rootPaneId);
+    await h.closePane(closedPane);
+    const nextPane = await h.splitPane(keep.rootPaneId);
+    expect(nextPane).not.toBe(closedPane); // not reused while the server runs
+    await h.closePane(nextPane);
+    const gone = await h.createWorktree(repo, 'feat/t-14');
+    wsClose(gone.workspaceId); // as a user closing it: the checkout stays
+    const later = await h.createWorktree(repo, 'feat/t-15');
+    expect(later.workspaceId).not.toBe(gone.workspaceId); // not reused while the server runs (ids are not decimal: w9 is followed by wA)
+    await h.removeWorktree(later.workspaceId);
+    const before = (await h.snapshot()).find(p => p.paneId === keep.rootPaneId)!;
+
+    await stopServer();
+    await startServer();
+
+    const after = (await h.snapshot()).find(p => p.paneId === keep.rootPaneId)!;
+    expect(after.workspaceId).toBe(before.workspaceId); // the session is restored: same workspace and pane ids
+    expect(realpathSync(after.workspacePath!)).toBe(realpathSync(keep.path));
+    expect(after.terminalId).not.toBe(before.terminalId); // but a new terminal: whatever ran in the pane is gone
+    // After a clean stop the pane counter of a restored workspace goes on where it was.
+    expect([closedPane, nextPane]).not.toContain(await h.splitPane(keep.rootPaneId));
+    // The workspace counter starts again above the restored workspaces: the next workspace gets the id
+    // the closed one had, for another checkout. Only its path tells the two apart.
+    const stranger = await h.createWorktree(repo, 'feat/t-17');
+    expect(stranger.workspaceId).toBe(gone.workspaceId);
+    const pane = (await h.snapshot()).find(p => p.workspaceId === gone.workspaceId)!;
+    expect(realpathSync(pane.workspacePath!)).toBe(realpathSync(stranger.path));
+    expect(realpathSync(pane.workspacePath!)).not.toBe(realpathSync(gone.path));
+    await h.removeWorktree(stranger.workspaceId);
+    await h.removeWorktree((await h.openWorktree(gone.path)).workspaceId);
+    await h.removeWorktree(keep.workspaceId);
+  }, 60000);
+
+  test('onChange resubscribes after herdr restarts and onReconnect says so; close() stops it', async () => {
     const watcher = driver();
     let n = 0;
+    let reconnects = 0;
     watcher.onChange(() => n++);
+    watcher.onReconnect(() => reconnects++);
     await waitFor(() => n > 0);
+    const wt0 = await h.createWorktree(repo, 'feat/t-16'); // a new pane: the driver replaces its own subscription
+    await h.removeWorktree(wt0.workspaceId);
+    await Bun.sleep(500);
+    expect(reconnects).toBe(0); // which is not a reconnect
     await stopServer();
     n = 0;
     await startServer();
     await waitFor(() => n > 0, 15000); // reconnected and told the engine to re-read
+    await waitFor(() => reconnects === 1, 5000);
     watcher.close();
     await Bun.sleep(300);
     const after = n;

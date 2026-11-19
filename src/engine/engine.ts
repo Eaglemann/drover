@@ -1,20 +1,23 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadProject, unsupportedFields } from '../config/project';
-import type { AgentStatus, HerdrDriver } from '../herdr/driver';
+import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
-import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket } from '../types';
+import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import { answer, holdAtGate, insertAsk, logApplied, raise, STOP_OPTIONS, startHumanStage } from './asks';
-import { type CheckRunner, normalise } from './check';
-import { cancel, closeLeftPanes, closePane, type Core, fakeRun, findRun, move, pause, promptRun, resume } from './control';
+import { CHECK_PGID, type CheckRunner, normalise } from './check';
+import {
+  cancel, close, closeLeftPanes, closePane, type CloseReport, type Core, endRun, fakeRun, findRun, move, pause, promptRun, resume,
+} from './control';
 import { EngineError, message } from './errors';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
 import { buildPrompt } from './prompt';
-import { notReconciled, reconcile } from './recovery';
+import { ours, panesOf, present } from './ownership';
+import { interrupt, notReconciled, reconcile } from './recovery';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
-import { holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
+import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { orderedWorktrees, pruneWorktrees } from './worktrees';
 
 export interface Clock { now(): number }
@@ -26,6 +29,13 @@ export interface EngineDeps {
 export { EngineError };
 
 type Report = { status: 'pass' | 'reject'; summary: string; artifact?: string };
+
+/** A launch found worktrees of the ticket gone from herdr: no agent starts, the human is asked (worktree-recovery.ts). */
+class WorktreesMissing extends Error {
+  constructor(readonly missing: Worktree[]) {
+    super(`gone from herdr: the worktree for ${missing.map(w => w.repo).join(', ')}`);
+  }
+}
 
 const CHECK_WAIT_MS = 60_000;
 
@@ -45,6 +55,12 @@ const CHECK_WAIT_MS = 60_000;
  * A herdr failure never rejects an operation that did not cause it and never leaves a ticket
  * active without a live run: the affected ticket is marked failed instead.
  *
+ * herdr hands ids out again after a restart, so nothing in herdr is touched by its recorded id alone:
+ * a pane is closed, prompted or split, and a worktree removed, only while a snapshot shows it as the
+ * ticket's own (ownership.ts). What is not is treated as gone. A live run whose pane is gone is
+ * interrupted and its stage starts again (`review`); a worktree that is gone is asked about before
+ * any agent starts (`launchAgent`, worktree-recovery.ts).
+ *
  * An engine whose `reconcile` could not read herdr has not finished starting (`notReconciled`): until
  * a reconcile succeeds, which every tick tries first, no agent is started. Starting, resuming and
  * moving a ticket are refused, the scheduler waits, and a stage that would start an agent parks its
@@ -53,8 +69,11 @@ const CHECK_WAIT_MS = 60_000;
 export class Engine {
   private queue: Promise<unknown> = Promise.resolve();
   private timers = new RoundTimers();
-  private checks = new Map<number, { round: number; job: Promise<void> }>(); // run id -> its check in flight, settled once applied
+  private checks = new Map<number, { round: number; job: Promise<void>; kill(): void }>(); // run id -> its check in flight, settled once applied
   private checkWaits = new Map<number, number>(); // run id -> when it began waiting for its agent to stop working
+  private herdrDown = false; // whether the last snapshot failed
+  private changed?: Promise<void>; // the review queued for herdr events, until it starts
+  private terminals = new Map<number, string>(); // live run id -> the terminal its pane was first seen on
   private core: Core;
 
   constructor(private deps: EngineDeps) {
@@ -62,11 +81,13 @@ export class Engine {
       deps,
       ticket: key => this.ticket(key),
       stage: (ticket, id) => this.stage(ticket, id),
-      panes: key => this.panes(key),
+      snapshot: () => this.snapshot(),
+      runPane: (ticket, run, panes) => this.runPane(ticket, run, panes),
       startTimer: (runId, feedback) => this.timers.start(runId, deps.clock.now(), feedback ?? null),
       dropTimers: runId => {
         this.timers.drop(runId);
         this.checkWaits.delete(runId);
+        this.checks.get(runId)?.kill(); // its result would be discarded: it does not go on running in the worktree
       },
       startStage: (...a) => this.startStage(...a),
       passRun: (...a) => this.passRun(...a),
@@ -81,6 +102,11 @@ export class Engine {
   addProject(root: string): Promise<ProjectConfig> {
     return this.enqueue(() => {
       const config = loadProject(root);
+      const existing = this.deps.repo.getProject(config.name);
+      if (existing && existing.path !== config.root) {
+        throw new EngineError('project_exists',
+          `a project named ${config.name} is already registered at ${existing.path}; ${config.root} has the same name (change \`name:\` in its drover.yaml)`);
+      }
       this.deps.repo.addProject(config.name, config.root);
       return config;
     });
@@ -159,6 +185,11 @@ export class Engine {
     return this.enqueue(() => cancel(this.core, this.ticket(key)));
   }
 
+  /** Removes what a done or cancelled ticket still has in herdr: its clean worktrees (see `close` in control.ts). */
+  closeTicket(key: string): Promise<CloseReport> {
+    return this.enqueue(() => close(this.core, this.ticket(key)));
+  }
+
   moveTicket(key: string, stageId: string): Promise<void> {
     return this.enqueue(() => {
       this.requireStarted();
@@ -182,9 +213,24 @@ export class Engine {
     });
   }
 
-  /** herdr reported a change: re-reads its panes, the same evaluation as `tick`. */
+  /**
+   * herdr reported a change: re-reads its panes, the same evaluation as `tick`. Events come in
+   * bursts and each review takes a snapshot, so at most one review waits in the queue: an event
+   * that arrives while one waits is answered by it.
+   */
   herdrChanged(): Promise<void> {
-    return this.enqueue(() => this.review());
+    return this.changed ??= this.enqueue(() => {
+      this.changed = undefined;
+      return this.review();
+    });
+  }
+
+  /**
+   * Kills every check in flight, with all it started: the daemon is stopping. Their runs stay
+   * `checking` and are checked again by the next daemon.
+   */
+  killChecks(): void {
+    for (const check of this.checks.values()) check.kill();
   }
 
   /** Resolves once every queued operation, including ones queued meanwhile, has finished and no check is in flight. */
@@ -245,19 +291,47 @@ export class Engine {
       await this.launchAgent(ticket, run, stage, dir, feedback);
     } catch (e) {
       // Not rethrown: the operation that led here (a done, or activation) has already succeeded.
+      // A missing worktree ends this run as recovery would, and the ticket waits on the human, in one
+      // step; then the human is asked. The stage starts again, with this run's feedback, once the
+      // worktree is back.
+      if (e instanceof WorktreesMissing) {
+        endRun(this.core, run, 'a worktree is missing');
+        repo.updateTicket(ticket.key, { state: 'waiting_human' });
+        repo.log({ ticket: ticket.key, actor: 'daemon', action: 'recover.interrupt', reason: `run ${run.id}: a worktree is missing` });
+        return handleMissing(this.core, this.ticket(ticket.key), e.missing);
+      }
       this.failRun(ticket, run, e);
     }
   }
 
-  /** A fresh agent for the stage's persona, in a pane split from the first worktree's root pane. */
+  /**
+   * A fresh agent for the stage's persona, in a pane split from the first worktree's root pane. What
+   * is split is checked against a snapshot first (ownership.ts): every worktree of the ticket must
+   * be there, or nothing starts (`WorktreesMissing`); and when the recorded root pane is gone, or
+   * its id now names something else, another pane of that workspace is split and recorded as root.
+   */
   private async launchAgent(ticket: Ticket, run: StageRun, stage: Stage, dir: string, feedback?: string): Promise<void> {
     const { repo, herdr } = this.deps;
     const config = ticket.config!;
     const persona = config.personas[stage.owner!]!;
     const fake = fakeRun(ticket, stage.owner!);
     if (!fake && this.deps.refuseRealAgents) throw new Error('real agents need the policy layer, which is not built yet');
+    const panes = await this.snapshot();
+    if (!panes) throw new HerdrError('failed', 'herdr cannot be read');
     const worktrees = orderedWorktrees(repo, ticket);
-    const paneId = await herdr.splitPane(worktrees[0]!.rootPaneId);
+    const first = worktrees[0];
+    if (!first) throw new Error(`ticket ${ticket.key} has no worktree`);
+    const missing = worktrees.filter(w => !present(w, panes));
+    if (missing.length) throw new WorktreesMissing(missing);
+    const own = panesOf(first, panes);
+    const root = (own.find(p => p.paneId === first.rootPaneId) ?? own[0]!).paneId;
+    if (root !== first.rootPaneId) {
+      ours(repo, ticket.key, first.rootPaneId, panes); // says so once when the id now names something else
+      repo.upsertWorktree({ ...first, rootPaneId: root });
+      first.rootPaneId = root;
+      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.root', reason: `${first.repo}: its root pane was gone, ${root} is the root now` });
+    }
+    const paneId = await herdr.splitPane(root);
     repo.updateRun(run.id, { paneId });
     if (fake) {
       await herdr.runInPane(paneId, this.deps.fakeAgentCommand(run.id));
@@ -279,8 +353,8 @@ export class Engine {
     const { repo, clock } = this.deps;
     repo.updateRun(run.id, { state: 'checking', summary });
     this.checkWaits.set(run.id, clock.now());
-    const panes = await this.panes(ticket.key);
-    await this.considerCheck(ticket, repo.getRun(run.id)!, stage, panes ? panes.get(run.paneId!) : 'working');
+    const panes = await this.snapshot();
+    await this.considerCheck(ticket, repo.getRun(run.id)!, stage, panes ? this.runPane(ticket, run, panes)?.status : 'working');
   }
 
   /**
@@ -304,25 +378,33 @@ export class Engine {
       if (clock.now() - since < CHECK_WAIT_MS) return;
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.forced', reason: `agent still shown working after ${CHECK_WAIT_MS / 1000} s` });
     }
-    const job = runCheckSteps(runCheck, steps, stage.timeoutMin * 60_000)
-      .then(outcome => this.enqueue(() => this.applyCheck(run.id, run.round, outcome)))
+    const pgidFile = join(runDir(ticket.key, run.n, run.stageId), CHECK_PGID);
+    const running = runCheckSteps(runCheck, steps, stage.timeoutMin * 60_000, pgidFile);
+    let killed = false;
+    const job = running.outcome
+      .then(outcome => this.enqueue(() => this.applyCheck(run.id, run.round, killed ? null : outcome)))
       .catch(e => console.error('drover: applying a check failed:', e));
-    this.checks.set(run.id, { round: run.round, job });
+    const kill = () => {
+      killed = true;
+      running.kill();
+    };
+    this.checks.set(run.id, { round: run.round, job, kill });
   }
 
   /**
    * A finished check of `round`, applied inside the queue; it frees the run's check slot either way.
-   * Discarded when the run is no longer `checking` in that round or the ticket no longer active; the
-   * next review starts a fresh check if one is still wanted. If applying throws, the run fails.
+   * Discarded when it was killed (`outcome` null: what it reports is the kill, not the code), or the
+   * run is no longer `checking` in that round, or the ticket no longer active; the next review
+   * starts a fresh check if one is still wanted. If applying throws, the run fails.
    */
-  private async applyCheck(runId: number, round: number, outcome: CheckOutcome): Promise<void> {
+  private async applyCheck(runId: number, round: number, outcome: CheckOutcome | null): Promise<void> {
     const { repo } = this.deps;
     this.checks.delete(runId);
     this.checkWaits.delete(runId);
     const run = repo.getRun(runId)!;
     const ticket = this.ticket(run.ticket);
-    if (run.state !== 'checking' || run.round !== round || ticket.state !== 'active') {
-      const reason = `check of run ${run.id} round ${round}: run is ${run.state} in round ${run.round}, ticket is ${ticket.state}`;
+    if (!outcome || run.state !== 'checking' || run.round !== round || ticket.state !== 'active') {
+      const reason = `check of run ${run.id} round ${round}${outcome ? '' : ' (killed)'}: run is ${run.state} in round ${run.round}, ticket is ${ticket.state}`;
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.discard', reason });
       return;
     }
@@ -376,50 +458,83 @@ export class Engine {
 
   /**
    * One herdr snapshot against every live run of an active ticket: waiting checks may start, working
-   * runs' timers fire. Without a snapshot only the forced start of a waiting check can happen.
+   * runs' timers fire. A run whose pane is gone from the snapshot (closed, or no longer the ticket's
+   * own, or back on a new terminal after herdr restarted) will not finish: it is interrupted at once,
+   * as recovery does, and its stage starts again within its rounds. Without a snapshot nothing is
+   * concluded about panes: only the forced start of a waiting check can happen.
    */
   private async review(): Promise<void> {
     const { repo, clock } = this.deps;
-    const panes = await this.panes(null);
-    for (const run of repo.liveRuns()) {
+    const panes = await this.snapshot();
+    const live = repo.liveRuns();
+    for (const id of this.terminals.keys()) if (!live.some(r => r.id === id)) this.terminals.delete(id);
+    for (const run of live) {
       try {
         const ticket = this.ticket(run.ticket);
         if (ticket.state !== 'active' || !run.paneId) continue;
         const stage = this.stage(ticket, run.stageId);
-        const status = panes?.get(run.paneId);
-        if (run.state === 'checking') {
-          await this.considerCheck(ticket, run, stage, panes ? status : 'working');
+        const pane = panes ? this.runPane(ticket, run, panes) : undefined;
+        if (panes && !pane) {
+          await interrupt(this.core, ticket, run, false, 'running');
+        } else if (run.state === 'checking') {
+          await this.considerCheck(ticket, run, stage, pane ? pane.status : 'working');
         } else if (run.state === 'working' && panes) {
-          const verdict = this.timers.observe(run.id, status, clock.now(), stage.timeoutMin * 60_000);
-          if (verdict === 'nudge') await this.nudge(ticket, run);
+          const verdict = this.timers.observe(run.id, pane!.status, clock.now(), stage.timeoutMin * 60_000);
+          if (verdict === 'nudge') await this.nudge(ticket, run, panes);
           if (verdict === 'stop') this.stopStage(ticket, run, stage, 'timed out', this.timers.feedback(run.id) ?? run.lastOutput ?? '');
         }
       } catch (e) {
-        // One broken ticket must not stop the timers and checks of the others.
-        repo.log({ ticket: run.ticket, actor: 'daemon', action: 'review.error', reason: message(e) });
+        // One broken ticket must not stop the timers and checks of the others, nor fail again on
+        // every tick: its run fails, once.
+        try {
+          this.failRun(this.ticket(run.ticket), run, e);
+        } catch {
+          repo.log({ ticket: run.ticket, actor: 'daemon', action: 'review.error', reason: message(e) });
+        }
       }
     }
   }
 
-  private async nudge(ticket: Ticket, run: StageRun): Promise<void> {
+  private async nudge(ticket: Ticket, run: StageRun, panes: PaneInfo[]): Promise<void> {
     const n = this.timers.minutes(run.id, this.deps.clock.now());
     try {
       await promptRun(this.core, ticket, run,
-        `You have been working for ${n} minutes. If you are finished, run drover done. If you are stuck, run drover ask.`);
+        `You have been working for ${n} minutes. If you are finished, run drover done. If you are stuck, run drover ask.`, panes);
     } catch (e) {
       return this.failRun(ticket, run, e);
     }
     this.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.nudge', reason: `${n} minutes into round ${run.round}` });
   }
 
-  /** Pane statuses by pane id, or null when herdr cannot be read (logged; the caller retries on the next tick). */
-  private async panes(ticketKey: string | null): Promise<Map<string, AgentStatus> | null> {
+  /**
+   * Every pane herdr has, or null when herdr cannot be read (the caller retries on the next tick).
+   * A read failure is logged when it starts (`herdr.error`) and when it ends (`herdr.ok`), not each time.
+   */
+  private async snapshot(): Promise<PaneInfo[] | null> {
+    const { repo, herdr } = this.deps;
     try {
-      return new Map((await this.deps.herdr.snapshot()).map(p => [p.paneId, p.status]));
+      const panes = await herdr.snapshot();
+      if (this.herdrDown) repo.log({ ticket: null, actor: 'daemon', action: 'herdr.ok', reason: 'snapshot' });
+      this.herdrDown = false;
+      return panes;
     } catch (e) {
-      this.deps.repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `snapshot: ${message(e)}` });
+      if (!this.herdrDown) repo.log({ ticket: null, actor: 'daemon', action: 'herdr.error', reason: `snapshot: ${message(e)}` });
+      this.herdrDown = true;
       return null;
     }
+  }
+
+  /**
+   * The run's pane as `panes` shows it, while it is the ticket's own (ownership.ts) and on the
+   * terminal this engine first saw it on: herdr brings panes back under their ids after a restart,
+   * on new terminals, with whatever ran in them gone. Undefined when the pane is gone in that sense.
+   */
+  private runPane(ticket: Ticket, run: StageRun, panes: PaneInfo[]): PaneInfo | undefined {
+    const pane = ours(this.deps.repo, ticket.key, run.paneId, panes);
+    if (!pane || pane.terminalId === undefined) return pane;
+    const first = this.terminals.get(run.id);
+    if (first === undefined) this.terminals.set(run.id, pane.terminalId);
+    return first === undefined || first === pane.terminalId ? pane : undefined;
   }
 
   private failRun(ticket: Ticket, run: StageRun, e: unknown): void {
@@ -447,7 +562,7 @@ export class Engine {
     repo.log({ ticket: ticket.key, actor, action: 'stage.pass', reason: summary });
     if (answered) logApplied(repo, answered);
     if (run.paneId) await closePane(this.core, ticket.key, run.paneId);
-    if (intakeRepos) await pruneWorktrees(this.deps, ticket, intakeRepos);
+    if (intakeRepos) await pruneWorktrees(this.deps, ticket, intakeRepos, await this.snapshot());
     await this.advance(ticket, stage);
   }
 

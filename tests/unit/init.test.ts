@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../../src/cli/main';
 import { loadProject } from '../../src/config/project';
+import { projectName } from '../../src/init/init';
 
 const FILES = ['drover.yaml', 'personas/planner.md', 'personas/minimalist.md', 'personas/skeptic.md',
   'prompts/intake.md', 'prompts/spec.md', 'prompts/build.md', 'prompts/review.md', 'prompts/manual-test.md', 'prompts/pr.md'];
@@ -159,4 +160,10 @@ test('init needs no daemon', async () => {
   expect(readdirSync(state)).toEqual([]);
   expect(existsSync(join(state, 'drover.sock'))).toBe(false);
   expect(existsSync(join(state, 'daemon.lock'))).toBe(false);
+});
+
+test('a project folder named .drover takes its name from the folder above it', () => {
+  expect(projectName('/work/My Shop/.drover')).toBe('my-shop');
+  expect(projectName('/work/shop-api/.drover/')).toBe('shop-api');
+  expect(projectName('/work/shop-api')).toBe('shop-api');
 });

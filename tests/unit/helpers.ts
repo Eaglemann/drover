@@ -8,7 +8,7 @@ import { MockHerdr } from '../../src/herdr/mock';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
 import type { Ask, StageRun } from '../../src/types';
-import { writeTempProject } from './helpers-config';
+import { removeTempProjects, writeTempProject } from './helpers-config';
 
 const dirs: string[] = [];
 const herdrs: MockHerdr[] = [];
@@ -21,12 +21,13 @@ export type ScriptedChecks = CheckRunner & { calls: { command: string; cwd: stri
 /** Answers successive calls from `script` (`fail:<output>` exits 1 with that output, `pass` exits 0), then exits 0. */
 export function checks(script: string[] = []): ScriptedChecks {
   const calls: { command: string; cwd: string }[] = [];
-  const runner: CheckRunner = async (command, cwd) => {
+  const runner: CheckRunner = (command, cwd) => {
     calls.push({ command, cwd });
     const step = script[calls.length - 1] ?? 'pass';
-    return step.startsWith('fail:')
+    const result = step.startsWith('fail:')
       ? { code: 1, output: step.slice('fail:'.length), timedOut: false }
       : { code: 0, output: '', timedOut: false };
+    return { result: Promise.resolve(result), kill() {} };
   };
   return Object.assign(runner, { calls });
 }
@@ -102,6 +103,7 @@ export function liveRun(repo: Repo): StageRun {
 export function teardown(): void {
   for (const h of herdrs.splice(0)) h.cleanup();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  removeTempProjects();
   if (savedStateDir === undefined) delete process.env.DROVER_STATE_DIR;
   else process.env.DROVER_STATE_DIR = savedStateDir;
 }
