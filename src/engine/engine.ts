@@ -168,7 +168,7 @@ export class Engine {
       const ticket = this.ticket(run.ticket);
       if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
       const stage = this.stage(ticket, run.stageId);
-      const scope = r.status === 'pass' && stage.id === 'spec' ? readSpecScope(ticket, run) : null; // refused before anything changes
+      const scope = r.status === 'pass' && stage.id === 'spec' ? readSpecScope(this.deps.repo, ticket, run) : null; // refused before anything changes
       vetReport(this.core, ticket, run, r); // so is this
       if (scope) holdSpec(ticket, run, scope);
       const actor: Actor = `persona:${run.persona}`;

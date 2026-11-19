@@ -314,6 +314,23 @@ test('ticket show prints an open ask body, indented, cleaned and capped', async 
   expect(lines.join('\n')).not.toContain('\x1b');
 });
 
+test('a spec gate with the most important changes a scope may hold still shows every fence line', async () => { // Task 10 review, Important 3
+  const { repo, engine } = await withStartedTicket();
+  await agent(repo, 'done', '--status', 'pass', '--summary', 'ok'); // intake
+  await engine.idle();
+  const important = Array.from({ length: 100 }, (_, i) => ({ category: 'dependencies', repo: 'api', files: [`p${i}/package.json`], why: `bump ${i}` }));
+  writeFileSync(join(runDirOf(liveRun(repo)), 'scope.json'), JSON.stringify({ fence: { api: ['src', 'lib'], web: ['app'] }, important }));
+  const summary = Array.from({ length: 45 }, (_, i) => `s${i}`).join('\n');
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary });
+  const lines = (await run('ticket', 'show', 'SHOP-1')).out.split('\n');
+  for (const l of ['    Scope fence:', '    - api: src, lib', '    - web: app', '    - dependencies: api: p99/package.json: bump 99', '    Summary written by the agent:']) {
+    expect(lines).toContain(l);
+  }
+  expect(lines).toContain('    s39'); // the summary is capped, from its heading on
+  expect(lines).not.toContain('    s40');
+  expect(lines).toContain('    … (5 more lines; use --json)');
+});
+
 test('a log reason with control characters stays on one line', async () => {
   const { repo } = await serve();
   repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'x', reason: NASTY });

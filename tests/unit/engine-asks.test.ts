@@ -224,7 +224,7 @@ test('spec gate holds the ticket until approved', async () => {
   await done(engine, run.id, { status: 'pass', summary: 'spec written' });
   expect(repo.getRun(run.id)).toMatchObject({ state: 'waiting_gate', summary: 'spec written', endedAt: null });
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'waiting_human', stageId: 'spec' });
-  const body = 'Important changes:\n- none\n\nScope fence:\n- api: .\n- web: .\n\nspec written'; // the scope atStage wrote, then the summary
+  const body = 'Important changes:\n- none\n\nScope fence:\n- api: .\n- web: .\n\nSummary written by the agent:\nspec written'; // the scope atStage wrote, then the summary
   expect(openAsk(repo, 'SHOP-1')).toMatchObject({ type: 'approve', title: 'spec ready', body, runId: run.id });
   expect(closed(herdr, run.paneId!)).toBe(false);
   expect(repo.logFor('SHOP-1').find(e => e.action === 'gate.wait')).toMatchObject({ actor: 'daemon', reason: 'spec' });
@@ -265,7 +265,7 @@ test('gate comes after check', async () => {
   expect(repo.openAsks()).toEqual([]);
   await done(engine, run.id, { status: 'pass', summary: 'fixed' });
   expect(repo.getRun(run.id)).toMatchObject({ state: 'waiting_gate', proof: 'verified' });
-  expect(openAsk(repo, 'SHOP-1')).toMatchObject({ type: 'approve', title: 'build ready', body: 'fixed' });
+  expect(openAsk(repo, 'SHOP-1')).toMatchObject({ type: 'approve', title: 'build ready', body: 'Summary written by the agent:\nfixed' }); // every gate sets the agent's summary apart
   await answer(engine, repo, 'SHOP-1', 'approve');
   expect(repo.getRun(run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
   expect(JSON.parse(readFileSync(resultPath(run), 'utf8'))).toEqual({ status: 'pass', summary: 'fixed', proof: 'verified', rounds: 2 });

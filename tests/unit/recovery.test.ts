@@ -1,11 +1,12 @@
 import { afterEach, expect, test } from 'bun:test';
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { STOP_OPTIONS } from '../../src/engine/asks';
+import { SCOPE_LOST, STOP_OPTIONS } from '../../src/engine/asks';
 import { cliPath, ctlDir } from '../../src/agents/channel';
 import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { holdSpec } from '../../src/engine/gates';
+import { scopeText } from '../../src/policy/scope';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
@@ -261,12 +262,27 @@ test('a reject recorded before the ticket moved goes to the onReject stage with 
 
 test('a gate held without its ask has the ask raised again', async () => {
   const env = await endedAt('spec', { state: 'waiting_gate', proof: 'reported' });
-  holdSpec(env.repo.getTicket('SHOP-1')!, env.run, { fence: { api: ['.'] }, important: [] }); // kept at its pass, as `agentDone` does
+  const scope = { fence: { api: ['src'] }, important: [{ category: 'dependencies', repo: 'api', files: ['package.json'], why: 'adds a library' }] };
+  holdSpec(env.repo.getTicket('SHOP-1')!, env.run, scope); // kept at its pass, as `agentDone` does
   const runs = env.repo.runsFor('SHOP-1').length;
   const engine = await reconciled(env);
   expect(env.repo.runsFor('SHOP-1')).toHaveLength(runs);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('waiting_human');
   expect(openAsk(env.repo, 'SHOP-1')).toMatchObject({ runId: env.run.id, type: 'approve', title: 'spec ready' });
+  expect(openAsk(env.repo, 'SHOP-1').body).toBe(`${scopeText(scope)}\n\nSummary written by the agent:\nok`); // the kept copy, as first shown
+  expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.gate']);
+  await secondChangesNothing(env, engine);
+});
+
+test('a spec gate held without its ask and without a kept scope runs the spec again instead', async () => { // Task 10 review, Important 5
+  const env = await endedAt('spec', { state: 'waiting_gate', proof: 'reported' }); // a store from before scopes were kept
+  const engine = await reconciled(env);
+  expect(env.repo.getRun(env.run.id)!.state).toBe('interrupted');
+  expect(env.repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'spec' });
+  const again = liveRun(env.repo);
+  expect(again).toMatchObject({ stageId: 'spec', n: env.run.n + 1, state: 'working' });
+  expect(feedbackOf(again)).toBe(`${SCOPE_LOST}\n`);
+  expect(env.repo.openAsks()).toEqual([]);
   expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.gate']);
   await secondChangesNothing(env, engine);
 });

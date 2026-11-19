@@ -1,3 +1,4 @@
+import { SUMMARY_HEADING } from '../engine/gates';
 import type { Ask, LogEntry, StageRun, Ticket, Worktree } from '../types';
 
 export type TicketRow = Omit<Ticket, 'config'> & { runCount?: number };
@@ -39,19 +40,25 @@ export const runLine = (r: StageRun): string =>
 
 const BODY_CAP = 40;
 
-/** An ask's body, indented four spaces, each line cleaned on its own, capped at BODY_CAP lines. */
-function bodyLines(body: string): string[] {
-  const all = body.split(/\r\n|\r|\n/);
+/**
+ * An ask's body, indented four spaces, each line cleaned on its own, capped at BODY_CAP lines. In a
+ * gate ask, drover's own text above the agent's summary (the scope a human approves) is never cut:
+ * the cap counts from SUMMARY_HEADING on.
+ */
+function bodyLines(ask: Ask): string[] {
+  const all = ask.body.split(/\r\n|\r|\n/);
   while (all.length && all[all.length - 1] === '') all.pop();
-  const out = all.slice(0, BODY_CAP).map(l => plain(`    ${l}`));
-  if (all.length > BODY_CAP) out.push(`    … (${all.length - BODY_CAP} more lines; use --json)`);
+  const head = ask.kind === 'gate' ? all.indexOf(SUMMARY_HEADING) + 1 : 0;
+  const rest = all.length - head;
+  const out = all.slice(0, head + BODY_CAP).map(l => plain(`    ${l}`));
+  if (rest > BODY_CAP) out.push(`    … (${rest - BODY_CAP} more lines; use --json)`);
   return out;
 }
 
 export function showText(s: { ticket: TicketRow; runs: StageRun[]; asks: Ask[]; worktrees: Worktree[] }): string {
   const lines = [ticketLine({ ...s.ticket, runCount: s.runs.length })];
   if (s.runs.length) lines.push('runs:', ...s.runs.map(runLine));
-  if (s.asks.length) lines.push('asks:', ...s.asks.flatMap(a => [`  ${askLine(a)}`, ...(a.state === 'open' ? bodyLines(a.body) : [])]));
+  if (s.asks.length) lines.push('asks:', ...s.asks.flatMap(a => [`  ${askLine(a)}`, ...(a.state === 'open' ? bodyLines(a) : [])]));
   if (s.worktrees.length) lines.push('worktrees:', ...s.worktrees.map(w => plain(`  ${w.repo}  ${w.path}`)));
   return lines.join('\n');
 }

@@ -864,9 +864,42 @@ test('a run directory swapped for a link to another run\'s, right before a pass,
 // ---- the source scan: what in src/ writes where a path built from a run directory points ----
 
 const WRITE = /\b(writeFileSync|writeAtomic|keepFile|writeResult|mkdirSync|renameSync|rmSync|unlinkSync|appendFileSync|copyFileSync|cpSync|symlinkSync|linkSync|chmodSync|truncateSync|openSync)\(/;
-const RUN_DIR = /\b(runPath|runDir|requestDir)\(/;
-// Where a function or method starts: names bound in one do not reach another.
-const DECL = /^(?:export )?(?:async )?function\b|^(?:export )?(?:const|let) \w+ = |^ {2}(?!(?:if|for|while|switch|catch|return)\b)(?:private |public |static |async )*\w+(?:<[^>]*>)?\(.*\{\s*$/;
+const RUN_DIR = ['runPath', 'runDir', 'requestDir'];
+// Where a function or method starts (its name is the first group of one of the three): names bound in one do not reach another.
+const DECL = /^(?:export )?(?:async )?function\s+(\w+)|^(?:export )?(?:const|let) (\w+) = |^ {2}(?!(?:if|for|while|switch|catch|return)\b)(?:private |public |static |async )*(\w+)(?:<[^>]*>)?\(.*\{\s*$/;
+
+/** `text` split where each function or method starts, each piece with the name it declares. */
+function functionsOf(text: string): { name: string | null; lines: string[] }[] {
+  const out: { name: string | null; lines: string[] }[] = [{ name: null, lines: [] }];
+  for (const line of text.split('\n')) {
+    const m = DECL.exec(line);
+    if (m) out.push({ name: m[1] ?? m[2] ?? m[3] ?? null, lines: [] });
+    out.at(-1)!.lines.push(line);
+  }
+  return out;
+}
+
+/** Whether `text` calls one of `fns` other than as `basename(<fn>(...))`, which keeps only the name. */
+const callsOne = (text: string, fns: string[]): boolean =>
+  fns.some(fn => [...text.matchAll(new RegExp(`\\b${fn}\\(`, 'g'))].some(m => !text.slice(0, m.index).endsWith('basename(')));
+
+/**
+ * The functions, in any of `texts` (the files of src/), that build a path from a run directory: whose
+ * body calls `runPath(`, `runDir(` or `requestDir(`, or another such function, other than inside
+ * `basename(`. A call to one is a run-directory path wherever it is made.
+ */
+function runDirHelpers(texts: string[]): string[] {
+  const fns = [...RUN_DIR];
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const text of texts) {
+      for (const { name, lines } of functionsOf(text)) {
+        if (name && !fns.includes(name) && callsOne(lines.slice(1).join('\n') + lines[0]!.slice(lines[0]!.indexOf(name) + name.length), fns)) grew = !!fns.push(name);
+      }
+    }
+  }
+  return fns;
+}
 
 /** The top-level arguments of a call, from the text after its '('. */
 function callArgs(rest: string): string[] {
@@ -887,19 +920,15 @@ function callArgs(rest: string): string[] {
 
 /**
  * Each call in `text` that writes, creates, renames, links or removes at a path built from a run
- * directory: from `runPath(`, `runDir(` or `requestDir(`, from a name bound to one in the same
- * function (followed through further bindings), or from anything named `runDir`.
+ * directory: from a call to `runPath(`, `runDir(`, `requestDir(` or another of `helpers`
+ * (`runDirHelpers`), from a name bound to one in the same function (followed through further
+ * bindings), or from anything named `runDir`.
  */
-function runDirWrites(text: string): string[] {
-  const chunks: string[][] = [[]];
-  for (const line of text.split('\n')) {
-    if (DECL.test(line)) chunks.push([]);
-    chunks.at(-1)!.push(line);
-  }
+function runDirWrites(text: string, helpers: string[] = RUN_DIR): string[] {
   const sites: string[] = [];
-  for (const lines of chunks) {
+  for (const { lines } of functionsOf(text)) {
     const bound = new Set(['runDir']);
-    const named = (t: string) => RUN_DIR.test(t) || [...bound].some(b => new RegExp(`\\b${b}\\b(?!\\()`).test(t));
+    const named = (t: string) => callsOne(t, helpers) || [...bound].some(b => new RegExp(`\\b${b}\\b(?!\\()`).test(t));
     for (let grew = true; grew;) {
       grew = false;
       for (const line of lines) {
@@ -925,14 +954,24 @@ test('the source scan finds a write at a path built from a run directory, direct
   expect(runDirWrites("  rmSync(requestDir(dir), { recursive: true });")).toHaveLength(1);
   // A name bound in another function, or a run directory only in what is written, is not a target.
   expect(runDirWrites("function f() {\n  const d = runPath(key, n, id);\n}\nfunction g(d: string) {\n  writeFileSync(other, d);\n}")).toEqual([]);
+  // Through a helper that builds the path, in the same file or exported from another (Task 10 review, Important 1).
+  const same = "const f = () => join(runPath(a, b, c), 'x');\nfunction g() {\n  keepFile(f(), t);\n}";
+  expect(runDirWrites(same, runDirHelpers([same]))).toEqual(['keepFile(f(), t);']);
+  const a = "export const runFile = (k: string): string => join(runPath(k, 1, 's'), 'x');\nexport function deeper(k: string) {\n  return join(runFile(k), 'y');\n}";
+  const b = "function g() {\n  writeAtomic(runFile(key), text);\n  const p = deeper(key);\n  rmSync(p);\n}";
+  expect(runDirWrites(b, runDirHelpers([a, b]))).toEqual(['writeAtomic(runFile(key), text);', 'rmSync(p);']);
+  // A helper that keeps only the run directory's name builds no path into it.
+  const kept = "export const kept = (k: string) => join(ticketDir(k), 'r', basename(runPath(k, 1, 's')));\nfunction g() {\n  keepFile(kept(k), t);\n}";
+  expect(runDirWrites(kept, runDirHelpers([kept]))).toEqual([]);
 });
 
 test('no daemon code creates or writes in a run directory once its agent may exist', () => {
+  const files = [...new Bun.Glob('**/*.ts').scanSync('src')].map(f => ({ f, text: readFileSync(`src/${f}`, 'utf8') }));
+  const helpers = runDirHelpers(files.map(x => x.text));
   const sites: string[] = [];
-  for (const f of new Bun.Glob('**/*.ts').scanSync('src')) {
-    const text = readFileSync(`src/${f}`, 'utf8');
+  for (const { f, text } of files) {
     expect(text).not.toMatch(/'(result\.json|feedback\.md)'/); // the daemon's own files are in the ticket folder
-    sites.push(...runDirWrites(text).map(line => `${f}: ${line}`));
+    sites.push(...runDirWrites(text, helpers).map(line => `${f}: ${line}`));
   }
   expect(sites.sort()).toEqual([
     // The agent's side: its request files, and the fake agent's scope.

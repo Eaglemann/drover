@@ -5,13 +5,14 @@ import type { Repo } from '../store/repo';
 import type { Ask, Stage, StageRun, Ticket, TicketState, Worktree } from '../types';
 import {
   applyFailed, applyGateAnswer, applyRejectLimit, backToWork, deliver, deliveryText, holdAtGate, insertAsk, isStopAsk, logApplied,
-  STOP_OPTIONS, startHumanStage, unapplied, undeliveredAnswer,
+  restartLostScope, STOP_OPTIONS, startHumanStage, unapplied, undeliveredAnswer,
 } from './asks';
 import { CHECK_PGID, killRecordedCheck } from './check';
 import { cancel, closeLeftPanes, closePane, openRun, pause, promptRun, restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
 import { feedbackFile, readKept, readTicketRepos } from './folder';
+import { scopeKept } from './gates';
 import { present } from './ownership';
 import { discardPendingFeedback, park, pendingFeedback, slotFree, undelivered } from './schedule';
 import { runTo, ticketTo } from './transitions';
@@ -274,7 +275,7 @@ function gateAsk(repo: Repo, run: StageRun): Ask | undefined {
 /**
  * A run held at its gate (or a human-owned stage) with no open ask: its ask was answered and the
  * answer not carried out (the daemon died doing so), so it is carried out now; or the ask was never
- * stored, so it is raised again.
+ * stored, so it is raised again, unless it is a spec gate with no kept scope, whose stage runs again.
  */
 async function settleGate(core: Core, ticket: Ticket, run: StageRun): Promise<void> {
   const { repo } = core.deps;
@@ -286,6 +287,7 @@ async function settleGate(core: Core, ticket: Ticket, run: StageRun): Promise<vo
   }
   log(core, ticket.key, 'recover.gate', stage.id);
   if (run.persona === null) return startHumanStage(core, ticket, run, stage);
+  if (stage.id === 'spec' && !scopeKept(ticket, run)) return restartLostScope(core, ticket, run); // nothing to show the human
   return holdAtGate(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
 }
 

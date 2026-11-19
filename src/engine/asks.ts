@@ -5,7 +5,7 @@ import { cancel, closePane, fakeRun, findRun, move, pause, promptRun, restartSta
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { note } from './folder';
-import { gateBody } from './gates';
+import { gateBody, scopeKept } from './gates';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { hasOpenAsk, notReconciled } from './recovery';
 import { deferAnswer, keepFeedback, pendingFeedback, slotFree, undelivered } from './schedule';
@@ -246,9 +246,24 @@ export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun,
     if (ask.answer === 'pass') return passByHuman(core, ticket, run, stage, 'verified', reason, ask);
     return core.rejectRun(ticket, run, stage, reason, 'human', ask);
   }
+  if (ask.answer === 'approve' && stage.id === 'spec' && !scopeKept(ticket, run)) return restartLostScope(core, ticket, run, ask);
   if (ask.answer === 'approve') return passByHuman(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '', ask);
   if (run.paneId) await closePane(core, ticket.key, run.paneId);
   return core.rejectRun(ticket, run, stage, reason, 'human', ask);
+}
+
+/** What the spec stage is told when it runs again because its kept scope was lost. */
+export const SCOPE_LOST = 'The scope your last spec run reported was not kept, so it could not be approved. Write scope.json in the run directory again, as the stage prompt says.';
+
+/**
+ * A spec run at its gate whose kept scope is gone (`scopeKept`: a store from before scopes were kept,
+ * or a lost file): nothing can be shown or approved, so the stage runs again, told why. `ask`, the
+ * human's approve, is marked applied with the run's end.
+ */
+export async function restartLostScope(core: Core, ticket: Ticket, run: StageRun, ask?: Ask): Promise<void> {
+  if (run.paneId) await closePane(core, ticket.key, run.paneId);
+  if (ask) logApplied(core.deps.repo, ask);
+  return restartStage(core, ticket, run, 'no scope was kept for the spec gate', SCOPE_LOST);
 }
 
 /**
