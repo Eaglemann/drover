@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname } from 'node:path';
@@ -13,7 +14,7 @@ import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { ProjectConfig, Ticket } from '../types';
 import { MAX_LINE, type Request, type Response } from './protocol';
 
-export interface ServerDeps { engine: Engine; repo: Repo; onStop?: () => void }
+export interface ServerDeps { engine: Engine; repo: Repo; key: string; onStop?: () => void }
 
 const SOCKET_PATH_LIMIT = 100; // bytes; macOS allows 104, Linux 108
 
@@ -57,6 +58,13 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     return t;
   };
   const ok = { ok: true };
+  const key = Buffer.from(deps.key);
+  /** Whether a request carries the human key; a missing, empty or wrong key is the same no. */
+  const human = (k: unknown): boolean => {
+    if (typeof k !== 'string') return false;
+    const given = Buffer.from(k);
+    return given.length === key.length && timingSafeEqual(given, key);
+  };
 
   const methods: Record<string, (p: Params) => unknown> = {
     ping: () => ({ type: 'pong' }),
@@ -128,6 +136,8 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     } catch {
       return { response: fail('', 'bad_request', 'each line must be a JSON object {id, method, params}') };
     }
+    // Every method but `ping`, `daemon.stop` and unknown ones included, is for the human only.
+    if (req.method !== 'ping' && !human(req.key)) return { response: fail(req.id, 'forbidden', 'this command is for the human at the terminal') };
     const fn = Object.hasOwn(methods, req.method) ? methods[req.method] : undefined;
     if (req.method === 'daemon.stop') return { response: { id: req.id, result: ok }, stop: true };
     if (!fn) return { response: fail(req.id, 'unknown_method', `unknown method: ${req.method}`) };

@@ -8,6 +8,7 @@ import { createHerdr } from '../herdr/index';
 import { socketPath, stateDir } from '../paths';
 import { openDb } from '../store/db';
 import { Repo } from '../store/repo';
+import { ensureKey } from './key';
 import { acquireLock, LockHeldError } from './lock';
 import { startServer } from './server';
 
@@ -58,6 +59,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   try {
+    const key = ensureKey(dir); // exists before the socket listens: no client is ever without one
     const db = openDb(join(dir, 'drover.db'));
     const repo = new Repo(db);
     const herdr = createHerdr();
@@ -71,7 +73,7 @@ async function main(): Promise<void> {
     // else may create a file meanwhile. An agent nudged or relaunched by reconciliation calls the
     // daemon at once, and the fake agent does not retry.
     const server = await startServer({
-      engine, repo,
+      engine, repo, key,
       onStop: () => void shutdown(),
     }, socketPath());
     // Queued before any request can arrive (none is read before this turn ends), so every request's
