@@ -45,12 +45,16 @@ async function main(): Promise<void> {
     const engine = new Engine({
       repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: id => fakeAgentCommand(id), refuseRealAgents: true,
     });
+    // Queued first, so every request's operation runs after it. The server starts meanwhile: an agent
+    // nudged or relaunched by reconciliation calls the daemon at once, and the fake agent does not retry.
+    const reconciled = engine.reconcile();
     const timer = setInterval(() => engine.tick().catch(logError), TICK_MS);
     let stopping = false;
     const server = await startServer({
       engine, repo,
       onStop: () => void shutdown(),
     }, socketPath());
+    await reconciled;
     async function shutdown() {
       if (stopping) return;
       stopping = true;

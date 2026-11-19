@@ -12,6 +12,7 @@ import { EngineError, message } from './errors';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
 import { buildPrompt } from './prompt';
+import { reconcile } from './recovery';
 import { park, parkAtStage, schedule, slotFree } from './schedule';
 import { orderedWorktrees, pruneWorktrees } from './worktrees';
 
@@ -65,6 +66,7 @@ export class Engine {
       passRun: (...a) => this.passRun(...a),
       rejectRun: (...a) => this.rejectRun(...a),
       failRun: (...a) => this.failRun(...a),
+      advance: (...a) => this.advance(...a),
     };
   }
 
@@ -149,6 +151,11 @@ export class Engine {
 
   moveTicket(key: string, stageId: string): Promise<void> {
     return this.enqueue(() => move(this.core, this.ticket(key), stageId));
+  }
+
+  /** Brings the store in line with what herdr has, once, when the daemon starts (see recovery.ts). */
+  reconcile(): Promise<void> {
+    return this.enqueue(() => reconcile(this.core));
   }
 
   /** Evaluates round and quiet-agent timers against `clock.now()`, and runs checks that were waiting. */

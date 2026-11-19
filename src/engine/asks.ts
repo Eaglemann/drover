@@ -1,24 +1,29 @@
+import type { Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
 import { cancel, closePane, type Core, findRun, pause, promptRun, restartStage } from './control';
 import { EngineError } from './errors';
+import { answerMissingWorktree, missingWorktreeRepo } from './recovery';
 import { deferAnswer, slotFree } from './schedule';
 
 export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
 
-type AskKind = 'gate' | 'human_stage' | 'stopped_stage' | 'agent';
+type AskKind = 'gate' | 'human_stage' | 'stopped_stage' | 'missing_worktree' | 'agent';
 
 /**
  * Which of the daemon's asks this is, or an agent's own, told apart by how each is created rather
  * than by anything stored: a gate is the only `approve` raised on a run already `waiting_gate`; a
  * human-owned stage is the only `task` on a `waiting_gate` run without a persona; a stopped stage
- * leaves its run `working` and offers exactly STOP_OPTIONS. Agents raise asks only on `working` or
- * `checking` runs and may not offer any of STOP_OPTIONS (see `raise`), so none is taken for these.
+ * leaves its run `working` and offers exactly STOP_OPTIONS; a missing worktree is the only ask
+ * without a run, an `approve` with its `recover.ask` log entry (see recovery.ts). Agents raise asks
+ * only on `working` or `checking` runs and may not offer any of STOP_OPTIONS (see `raise`), so none
+ * is taken for these.
  */
-function kindOf(ask: Ask, run: StageRun): AskKind {
-  if (run.state === 'waiting_gate' && ask.type === 'approve') return 'gate';
-  if (run.state === 'waiting_gate' && ask.type === 'task' && run.persona === null) return 'human_stage';
+function kindOf(repo: Repo, ask: Ask, run: StageRun | null): AskKind {
+  if (ask.type === 'approve' && run === null && missingWorktreeRepo(repo, ask) !== null) return 'missing_worktree';
+  if (run?.state === 'waiting_gate' && ask.type === 'approve') return 'gate';
+  if (run?.state === 'waiting_gate' && ask.type === 'task' && run.persona === null) return 'human_stage';
   const stopOptions = ask.options.length === STOP_OPTIONS.length && ask.options.every((o, i) => o === STOP_OPTIONS[i]);
-  if (ask.type === 'choice' && run.state === 'working' && stopOptions) return 'stopped_stage';
+  if (ask.type === 'choice' && run?.state === 'working' && stopOptions) return 'stopped_stage';
   return 'agent';
 }
 
@@ -86,13 +91,16 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   if (!validAnswer(ask, a.answer)) throw new EngineError('bad_answer', `not an answer to this ${ask.type} ask: ${a.answer}`);
   const ticket = core.ticket(ask.ticket);
   if (ticket.state !== 'waiting_human') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not waiting_human`);
-  const run = repo.getRun(ask.runId!)!;
-  const stage = core.stage(ticket, run.stageId);
+  const run = ask.runId === null ? null : repo.getRun(ask.runId)!;
+  const kind = kindOf(repo, ask, run);
+  const stage = run && core.stage(ticket, run.stageId);
   const note = a.note ?? null;
   repo.answerAsk(ask.id, a.answer, note);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ask.answer', reason: a.answer, source: note ?? undefined });
+  if (kind === 'missing_worktree') return answerMissingWorktree(core, ticket, ask, a.answer);
+  if (!run || !stage) throw new Error(`ask ${ask.id} has no run`); // only a missing-worktree ask has none
 
-  switch (kindOf(ask, run)) {
+  switch (kind) {
     case 'gate':
       repo.updateTicket(ticket.key, { state: 'active' });
       if (a.answer === 'approve') return passByHuman(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
@@ -133,7 +141,7 @@ async function backToWork(core: Core, ticket: Ticket, run: StageRun, ask: Ask): 
  */
 export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
   const { repo } = core.deps;
-  const stopped = kindOf(ask, run) === 'stopped_stage';
+  const stopped = kindOf(repo, ask, run) === 'stopped_stage';
   const last = ask.body === '' ? '' : `\nThe last output was:\n${ask.body}`;
   const text = stopped
     ? `You have ${core.stage(ticket, run.stageId).maxAttempts} more rounds.${last}\nWhen you are finished, run drover done.`

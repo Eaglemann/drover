@@ -18,6 +18,7 @@ export interface Core {
   passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor): Promise<void>;
   rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor): Promise<void>;
   failRun(ticket: Ticket, run: StageRun, e: unknown): void;
+  advance(ticket: Ticket, stage: Stage): Promise<void>; // after `stage` passed: the next stage, or done
 }
 
 const OPEN_RUN: RunState[] = ['starting', 'working', 'checking', 'waiting_gate'];
@@ -69,7 +70,7 @@ export async function closeLeftPanes(core: Core, ticketKey: string): Promise<voi
 }
 
 /** Ends a run that will not finish as `interrupted`; its open asks are superseded, since nobody can act on them. */
-function endRun(core: Core, run: StageRun, why: string): void {
+export function endRun(core: Core, run: StageRun, why: string): void {
   const { repo, clock } = core.deps;
   core.dropTimers(run.id);
   repo.updateRun(run.id, { state: 'interrupted', endedAt: clock.now() });

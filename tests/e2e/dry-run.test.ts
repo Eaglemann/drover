@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse, stringify } from 'yaml';
@@ -105,6 +105,30 @@ function makeProject(): string {
   return dir;
 }
 
+/** Which socket file is there (inode and change time, since an inode can be reused), or null. */
+const socketId = (): string | null => {
+  try {
+    const s = statSync(join(state, 'drover.sock'));
+    return `${s.ino}:${s.ctimeMs}`;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Starts a daemon on the state dir, its output appended to daemon.log, and waits until it answers.
+ * No connect is made before a socket other than `stale` exists: under `bun test` a failed connect
+ * to a missing socket can be reported as an unhandled error although the client handles it (seen in
+ * 2 runs of 12). Budget: socket 10 s, ping 5 s.
+ */
+async function startDaemon(stale: string | null = null): Promise<void> {
+  const log = openSync(join(state, 'daemon.log'), 'a');
+  daemon = Bun.spawn([process.execPath, MAIN], { env: { ...process.env }, stdout: log, stderr: log });
+  closeSync(log);
+  await waitFor(() => ![null, stale].includes(socketId()), 10_000, 'the daemon socket');
+  await waitFor(async () => rpc('ping', {}, 1000).then(() => true, () => false), 5000, 'the daemon');
+}
+
 /** Asks the daemon to stop, kills it after 10 s; resolves once it has exited (at most about 15 s). */
 async function stopDaemon(): Promise<void> {
   if (!daemon) return;
@@ -173,13 +197,7 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     server = await startServer(config);
     project = makeProject();
     Object.assign(process.env, { DROVER_STATE_DIR: state, DROVER_HERDR_SESSION: SESSION, HERDR_CONFIG_PATH: config });
-    const log = openSync(join(state, 'daemon.log'), 'a');
-    daemon = Bun.spawn([process.execPath, MAIN], { env: { ...process.env }, stdout: log, stderr: log });
-    closeSync(log);
-    // No connect before the socket exists: under `bun test` a failed connect to a missing socket can be
-    // reported as an unhandled error although the client handles it (seen in 2 runs of 12).
-    await waitFor(() => existsSync(join(state, 'drover.sock')), 10_000, 'the daemon socket');
-    await waitFor(async () => rpc('ping', {}, 1000).then(() => true, () => false), 5000, 'the daemon');
+    await startDaemon();
     await rpc('project.add', { path: project }, HOOK_RPC_MS);
   }), 120_000);
 
@@ -240,4 +258,35 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     await finishAll(['P-1'], 120_000);
     await expectPanesClosed(['P-1']);
   }), 180_000);
+
+  // Budget: the ticket to build 60 s, kill 10 s, restart 15 s, finishing 120 s.
+  test('a daemon killed mid-stage restarts and the ticket finishes without repeating a stage', () => explained(async () => {
+    // The first build check fails (no fixed.txt yet), so the build agent is sent back once: a window
+    // in which an agent waits on the daemon.
+    await addTicket('K-1', { build: ['pass', { write: { file: 'WORKTREE:api/fixed.txt', text: 'x' } }, 'pass'] });
+    await acceptWhenAsked('K-1', 'spec ready');
+    await until('K-1 at build', async () => ((await show('K-1')).ticket.stageId === 'build' ? true : undefined), 60_000);
+    const killed = daemon!;
+    killed.kill('SIGKILL');
+    await Promise.race([killed.exited, Bun.sleep(10_000)]);
+    expect(exited(killed)).toBe(true);
+    // The killed daemon left its lock and socket behind; neither may stop the next one.
+    const lock = join(state, 'daemon.lock');
+    expect(readFileSync(lock, 'utf8')).toBe(String(killed.pid));
+    const stale = socketId();
+    expect(stale).not.toBeNull();
+    await startDaemon(stale);
+    expect(readFileSync(lock, 'utf8')).toBe(String(daemon!.pid));
+
+    await finishAll(['K-1'], 120_000);
+    const { runs } = await show('K-1');
+    for (const stage of new Set(runs.map(r => r.stageId))) {
+      const states = runs.filter(r => r.stageId === stage).map(r => r.state);
+      expect(states.some((s, i) => s === 'passed' && states[i - 1] === 'passed')).toBe(false);
+    }
+    const log = await rpc<{ actor: string; action: string }[]>('log', { ticket: 'K-1' });
+    expect(log.filter(l => l.action.startsWith('recover.')).length).toBeGreaterThan(0);
+    expect(log.filter(l => l.action.startsWith('recover.')).every(l => l.actor === 'daemon')).toBe(true);
+    await expectPanesClosed(['K-1']);
+  }), 240_000);
 });
