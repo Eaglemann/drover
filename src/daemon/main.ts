@@ -2,6 +2,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { runCheck } from '../engine/check';
 import { Engine } from '../engine/engine';
+import { realGit } from '../engine/git';
 import { type HerdrDriver, HerdrError } from '../herdr/driver';
 import { createHerdr } from '../herdr/index';
 import { socketPath, stateDir } from '../paths';
@@ -63,7 +64,7 @@ async function main(): Promise<void> {
     await herdr.ensureReady();
     await bindSession(repo, herdr); // before anything is reconciled against this session
     const engine = new Engine({
-      repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: id => fakeAgentCommand(id), refuseRealAgents: true,
+      repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: id => fakeAgentCommand(id), git: realGit, refuseRealAgents: true,
     });
     let stopping = false;
     // The server listens first: it narrows the process umask while the socket is made, and nothing
@@ -92,7 +93,7 @@ async function main(): Promise<void> {
     }
     herdr.onChange(() => engine.herdrChanged().catch(logError));
     // herdr may have restarted while this daemon ran: ids may name other things now, so everything is reconciled again.
-    herdr.onReconnect(() => engine.reconcile().catch(logError));
+    herdr.onReconnect(() => engine.reconcile('reconnect').catch(logError));
     process.on('SIGINT', () => void shutdown());
     process.on('SIGTERM', () => void shutdown());
   } catch (e) {

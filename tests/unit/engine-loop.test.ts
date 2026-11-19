@@ -5,7 +5,7 @@ import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import type { Repo } from '../../src/store/repo';
 import { ticketDir } from '../../src/paths';
-import { answer, atStage, checks, liveRun, runDirOf, setup, started, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, liveRun, runDirOf, setup, started, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -219,7 +219,7 @@ test('a stopping daemon kills checks in flight; the run stays checking and the n
   expect(actions(repo)).not.toContain('check.fail'); // a killed check is not a failed one
   expect(herdr.prompts(run.paneId!)).toEqual([]);
   const next = checks();
-  const restarted = new Engine({ repo, herdr, clock, runCheck: next, fakeAgentCommand: id => `fake --run ${id}` });
+  const restarted = new Engine({ repo, herdr, clock, runCheck: next, fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(repo) });
   await restarted.reconcile();
   await tick(restarted);
   expect(next.calls).toHaveLength(2);
@@ -547,7 +547,7 @@ test('a new engine on an existing store starts the round timer from now', async 
   const { herdr, repo, clock } = await atStage('SHOP-1', 'build');
   const run = liveRun(repo);
   clock.t += 100 * MIN;
-  const engine = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}` });
+  const engine = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(repo) });
   await tick(engine);
   expect(herdr.prompts(run.paneId!)).toEqual([]);
   clock.t += 61 * MIN;

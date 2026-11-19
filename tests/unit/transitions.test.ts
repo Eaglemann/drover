@@ -63,13 +63,13 @@ test('an illegal move writes nothing, patch included', () => {
   expect(rr.getRun(id)).toMatchObject({ state: 'passed', summary: null });
 });
 
-test('updateTicket and updateRun never write the state', () => {
+test('updateTicket and updateRun refuse a patch that carries a state, and write nothing', () => {
   const r = repoWithTicket('queued');
-  r.updateTicket('S-1', { stageId: 'build', state: 'done' } as any);
-  expect(r.getTicket('S-1')).toMatchObject({ state: 'queued', stageId: 'build' });
+  expect(() => r.updateTicket('S-1', { stageId: 'build', state: 'done' } as any)).toThrow('a patch cannot change the state');
+  expect(r.getTicket('S-1')).toMatchObject({ state: 'queued', stageId: null });
   const { r: rr, id } = repoWithRun('working');
-  rr.updateRun(id, { round: 2, state: 'passed' } as any);
-  expect(rr.getRun(id)).toMatchObject({ state: 'working', round: 2 });
+  expect(() => rr.updateRun(id, { round: 2, state: 'passed' } as any)).toThrow('a patch cannot change the state');
+  expect(rr.getRun(id)).toMatchObject({ state: 'working', round: 1 });
 });
 
 test('state is written nowhere else', () => {

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { runDir } from '../../src/engine/folder';
+import type { GitReader } from '../../src/engine/git';
 import { MockHerdr } from '../../src/herdr/mock';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
@@ -32,6 +33,14 @@ export function checks(script: string[] = []): ScriptedChecks {
   return Object.assign(runner, { calls });
 }
 
+/** A git that answers, for a path, the branch recorded for the worktree at that path (null for any other); `overrides` replace methods. */
+export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): GitReader {
+  return {
+    branch: async path => repo.listTickets().flatMap(t => repo.worktreesFor(t.key)).find(w => w.path === path)?.branch ?? null,
+    ...overrides,
+  };
+}
+
 /** Engine on a temp copy of the fixture (top-level drover.yaml keys replaced by `overrides`), project added. */
 export async function setup(overrides: Record<string, unknown> = {}, runCheck: CheckRunner = checks()) {
   const projectRoot = writeTempProject(overrides);
@@ -42,9 +51,10 @@ export async function setup(overrides: Record<string, unknown> = {}, runCheck: C
   herdrs.push(herdr);
   const repo = new Repo(openDb(':memory:'));
   const clock = clockAt();
-  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: runId => `fake --run ${runId}` });
+  const git = fakeGit(repo); // a test may replace its methods
+  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: runId => `fake --run ${runId}`, git });
   await engine.addProject(projectRoot);
-  return { engine, herdr, repo, projectRoot, clock };
+  return { engine, herdr, repo, projectRoot, clock, git };
 }
 
 /** Another temp copy of the fixture, for a second project on the same engine; removed at teardown. */

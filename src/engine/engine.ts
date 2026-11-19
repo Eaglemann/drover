@@ -8,23 +8,24 @@ import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, Stage
 import { answer, holdAtGate, insertAsk, logApplied, raise, STOP_OPTIONS, startHumanStage } from './asks';
 import { CHECK_PGID, type CheckRunner, normalise } from './check';
 import {
-  cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, pause, promptRun, resume,
+  cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, PaneGone, pause, promptRun, resume,
 } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
+import type { GitReader } from './git';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
 import { buildPrompt } from './prompt';
 import { ours, panesOf, present } from './ownership';
 import { interrupt, notReconciled, reconcile } from './recovery';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
-import { runTo, ticketTo } from './transitions';
+import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { orderedWorktrees, pruneWorktrees } from './worktrees';
 
 export interface Clock { now(): number }
 export interface EngineDeps {
-  repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runId: number) => string;
+  repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runId: number) => string; git: GitReader;
   refuseRealAgents?: boolean; // the daemon's guard behind its start check: a run that is not fake fails instead of starting an agent
 }
 
@@ -92,6 +93,7 @@ export class Engine {
         this.checkWaits.delete(runId);
         this.checks.get(runId)?.kill(); // its result would be discarded: it does not go on running in the worktree
       },
+      hasCheck: runId => this.checks.has(runId),
       startStage: (...a) => this.startStage(...a),
       passRun: (...a) => this.passRun(...a),
       rejectRun: (...a) => this.rejectRun(...a),
@@ -201,9 +203,12 @@ export class Engine {
     });
   }
 
-  /** Brings the store in line with what herdr has, when the daemon starts (see recovery.ts). */
-  reconcile(): Promise<void> {
-    return this.enqueue(() => reconcile(this.core));
+  /**
+   * Brings the store in line with what herdr has (see recovery.ts): when the daemon starts, and again
+   * when herdr's event connection came back after it was lost (`reconnect`: herdr may have restarted).
+   */
+  reconcile(cause: 'start' | 'reconnect' = 'start'): Promise<void> {
+    return this.enqueue(() => reconcile(this.core, cause));
   }
 
   /**
@@ -426,7 +431,7 @@ export class Engine {
   /**
    * All pass: the stage passes as verified. A failure with the same repo and output as the last
    * round stops for no progress; at `maxAttempts` it stops for rounds; otherwise the output goes to
-   * the same pane and a new round starts.
+   * the same pane and a new round starts. A pane gone by then interrupts the run, as `review` would.
    */
   private async checkOutcome(ticket: Ticket, run: StageRun, outcome: CheckOutcome): Promise<void> {
     const { repo, clock } = this.deps;
@@ -445,6 +450,7 @@ export class Engine {
     try {
       await promptRun(this.core, ticket, run, `The check failed in ${failure.repo}:\n${failure.output}\nFix it, then run drover done again.`);
     } catch (e) {
+      if (e instanceof PaneGone) return interrupt(this.core, ticket, repo.getRun(run.id)!, false, 'running');
       this.failRun(ticket, run, e);
     }
   }
@@ -457,7 +463,8 @@ export class Engine {
   private stopStage(ticket: Ticket, run: StageRun, stage: Stage, cause: string, body: string): void {
     const { repo } = this.deps;
     this.timers.drop(run.id);
-    runTo(repo, run.id, 'working', { stops: run.stops + 1, stopCause: cause });
+    repo.countStop(run.id, cause);
+    runTo(repo, run.id, 'working');
     ticketTo(repo, ticket.key, 'waiting_human');
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
     insertAsk(this.core, {
@@ -548,11 +555,17 @@ export class Engine {
     return first === null || first === pane.terminalId ? pane : undefined;
   }
 
+  /**
+   * Something went wrong for the run: its timers and any check in flight end, the run fails while it
+   * is still open, and the ticket fails unless it has ended. A run that already ended (its pass was
+   * recorded, or `interrupt` ended it, before what followed threw) is kept as recorded.
+   */
   private failRun(ticket: Ticket, run: StageRun, e: unknown): void {
     const { repo, clock } = this.deps;
-    this.timers.drop(run.id);
-    runTo(repo, run.id, 'failed', { endedAt: clock.now() });
-    ticketTo(repo, ticket.key, 'failed');
+    this.core.dropTimers(run.id);
+    if (RUN_TRANSITIONS[repo.getRun(run.id)!.state].includes('failed')) runTo(repo, run.id, 'failed', { endedAt: clock.now() });
+    const now = repo.getTicket(ticket.key)!.state;
+    if (now !== 'done' && now !== 'cancelled') ticketTo(repo, ticket.key, 'failed');
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.fail', reason: message(e) });
   }
 

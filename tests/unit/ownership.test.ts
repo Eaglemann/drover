@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, checks, liveRun, openAsk, runDirOf, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, liveRun, openAsk, runDirOf, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -146,7 +146,7 @@ test('a pane id that is no longer the ticket\'s is never prompted: its run is in
   expect(foreign(repo)).toEqual([run.paneId]);
 });
 
-test('a failed check is not reported to a pane that is no longer the ticket\'s: the run fails instead', async () => {
+test('a failed check is not reported to a pane that is no longer the ticket\'s: the run is interrupted and its stage starts again', async () => {
   const { engine, herdr, repo } = await atStage('SHOP-1', 'build', checks(['fail:x']));
   const run = liveRun(repo);
   const snapshot = herdr.snapshot.bind(herdr);
@@ -162,8 +162,10 @@ test('a failed check is not reported to a pane that is no longer the ticket\'s: 
   await engine.agentDone({ runId: run.id }, pass);
   await engine.idle();
   expect(herdr.prompts(run.paneId!)).toEqual([]);
-  expect(repo.getRun(run.id)!.state).toBe('failed');
-  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
+  expect(repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(liveRun(repo)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
+  expect(liveRun(repo).paneId).not.toBe(run.paneId);
+  expect(repo.getTicket('SHOP-1')!.state).toBe('active');
 });
 
 // ---- splitting: the root pane (item 7) ----
@@ -358,7 +360,7 @@ test('a reconnect with every pane still on its terminal changes nothing', async 
 async function restarted(env: { repo: Repo; herdr: MockHerdr; clock: { now(): number }; engine: Engine }): Promise<Engine> {
   await env.engine.idle();
   const { Engine } = await import('../../src/engine/engine');
-  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}` });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(env.repo) });
   await engine.reconcile();
   await engine.idle();
   return engine;

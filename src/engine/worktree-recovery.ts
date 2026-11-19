@@ -89,8 +89,9 @@ const missingWorktreeRepo = (ask: Ask): string | null => ask.kind === 'missing_w
 /**
  * Reject cancels the ticket. Approve brings the worktree back: a checkout that is still on disk
  * (its workspace was closed, which leaves the checkout and the branch) is opened again as it is,
- * since herdr refuses to create a worktree over an existing directory; one that is gone is created
- * on its recorded branch. Once no other
+ * since herdr refuses to create a worktree over an existing directory, provided it is still on its
+ * recorded branch (one on another branch fails as herdr does); one that is gone is created on its
+ * recorded branch. Once no other
  * worktree of the ticket is still asked about, the ticket goes on: a paused one stays paused, one
  * with an open ask (a gate) waits on it, and any other goes on from its runs as `settle` decides,
  * a restarted stage told the worktree was recreated. A herdr failure here fails the ticket and the
@@ -98,13 +99,17 @@ const missingWorktreeRepo = (ask: Ask): string | null => ask.kind === 'missing_w
  * and the worktree, still missing, is asked about again, so no agent starts meanwhile.
  */
 export async function answerMissingWorktree(core: Core, ticket: Ticket, ask: Ask): Promise<void> {
-  const { repo, herdr } = core.deps;
+  const { repo, herdr, git } = core.deps;
   if (ask.answer === 'reject') return cancel(core, ticket, ask);
   const name = missingWorktreeRepo(ask)!;
   const wt = repo.worktreesFor(ticket.key).find(w => w.repo === name)!;
   let created: WorktreeInfo;
   try {
-    created = existsSync(wt.path) ? await herdr.openWorktree(wt.path) : await herdr.createWorktree(ticket.config!.repos[name]!, wt.branch);
+    if (existsSync(wt.path)) {
+      const on = await git.branch(wt.path);
+      if (on !== wt.branch) throw new HerdrError('failed', `the checkout at ${wt.path} is on ${on ?? 'no branch'}, not ${wt.branch}`);
+      created = await herdr.openWorktree(wt.path);
+    } else created = await herdr.createWorktree(ticket.config!.repos[name]!, wt.branch);
   } catch (e) {
     logApplied(repo, ask);
     ticketTo(repo, ticket.key, 'failed');

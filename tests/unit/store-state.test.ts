@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, checks, liveRun, openAsk, setup, started, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, liveRun, openAsk, setup, started, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -12,7 +12,7 @@ interface Env { engine: Engine; herdr: MockHerdr; repo: Repo; clock: { now(): nu
 /** A new engine on the same store and herdr, as a restarted daemon has, reconciled. */
 async function restarted(env: Env): Promise<Engine> {
   await env.engine.idle();
-  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}` });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(env.repo) });
   await engine.reconcile();
   await engine.idle();
   return engine;
@@ -21,8 +21,9 @@ async function restarted(env: Env): Promise<Engine> {
 const emptyLog = (repo: Repo) => (repo as unknown as { db: { run(sql: string): void } }).db.run('DELETE FROM log');
 
 test('no engine file reads the log to decide', () => {
-  for (const f of ['asks', 'schedule', 'recovery', 'worktree-recovery', 'worktrees', 'ownership', 'engine', 'control'])
-    expect(readFileSync(`src/engine/${f}.ts`, 'utf8')).not.toMatch(/logFor\(|lastLogId\(/);
+  const files = [...new Bun.Glob('*.ts').scanSync('src/engine')];
+  expect(files).toContain('engine.ts');
+  for (const f of files) expect(readFileSync(`src/engine/${f}`, 'utf8')).not.toMatch(/logFor\(|lastLogId\(|\bFROM\s+log\b/i);
 });
 
 test('a decision survives an emptied log', async () => {

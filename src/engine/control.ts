@@ -12,6 +12,13 @@ import { createWorktrees, type Removal, removeWorktree } from './worktrees';
 
 const OPEN_RUN: RunState[] = ['starting', 'working', 'checking', 'waiting_gate'];
 
+/** A prompt was refused because the run's pane is gone, or its id now names something else (`promptRun`). */
+export class PaneGone extends HerdrError {
+  constructor(message: string) {
+    super('failed', message);
+  }
+}
+
 export function findRun(repo: Repo, ref: { runId?: number; paneId?: string }): StageRun | null {
   return ref.runId !== undefined ? repo.getRun(ref.runId) : ref.paneId !== undefined ? repo.runByPane(ref.paneId) : null;
 }
@@ -40,20 +47,21 @@ export function fakeRun(ticket: Ticket, persona: string): boolean {
  * Prompts a run's pane, the only way a prompt reaches a pane after its launch. The pane must be the
  * run's own in `panes` (a snapshot the caller has, else one is taken): a pane that is gone, or whose
  * id now names something else, is never prompted, and neither is any pane while herdr cannot be
- * read; both throw. drover's fake agent is a plain program, so it gets the driver's fixed continue
- * line (`fake: true`) instead of the text; a real agent gets the text.
+ * read; both throw, the first as `PaneGone`. drover's fake agent is a plain program, so it gets the
+ * driver's fixed continue line (`fake: true`) instead of the text; a real agent gets the text.
  */
 export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text: string, panes?: PaneInfo[]): Promise<void> {
   const seen = panes ?? await core.snapshot();
   if (!seen) throw new HerdrError('failed', `cannot prompt run ${run.id}: herdr cannot be read`);
-  if (!core.runPane(ticket, run, seen)) throw new HerdrError('failed', `cannot prompt run ${run.id}: its pane ${run.paneId} is gone`);
+  if (!core.runPane(ticket, run, seen)) throw new PaneGone(`cannot prompt run ${run.id}: its pane ${run.paneId} is gone`);
   await core.deps.herdr.prompt(run.paneId!, text, fakeRun(ticket, run.persona!) ? { fake: true } : undefined);
 }
 
 /**
  * Closes a pane recorded for the ticket, if `panes` (a snapshot the caller has, else one is taken)
  * shows it as the ticket's own. A pane that is gone, or whose id now names something else, is left
- * alone, and so is every pane while herdr cannot be read. Returns whether herdr was asked to close it.
+ * alone, and so is every pane while herdr cannot be read. Returns whether it was closed: false also
+ * when herdr failed to split or close (logged), so a later pass tries again.
  *
  * herdr closes a workspace with its last pane. When the pane is the last one of its worktree's
  * workspace (the root pane was closed by hand), a fresh pane is split off first and recorded as the
@@ -74,6 +82,7 @@ export async function closePane(core: Core, ticketKey: string, paneId: string, p
     await herdr.closePane(paneId);
   } catch (e) {
     repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `close pane ${paneId}: ${message(e)}` });
+    return false;
   }
   return true;
 }

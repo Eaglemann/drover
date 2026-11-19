@@ -6,7 +6,7 @@ export interface RunningCheck { result: Promise<CheckResult>; kill(): void }
 /** `pgidFile`: where the command's process group is recorded while it runs (see `recordCheck`). */
 export type CheckRunner = (command: string, cwd: string, timeoutMs: number, pgidFile?: string) => RunningCheck;
 
-const KEEP_ENV = ['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USER'];
+export const KEEP_ENV = ['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USER'];
 const OUTPUT_LIMIT = 65536;
 const PIPE_WAIT_MS = 2000;
 /** The file in a run's directory that holds its running check command's process group (`recordCheck`). */

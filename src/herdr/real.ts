@@ -131,7 +131,8 @@ export class RealHerdr implements HerdrDriver {
   private readonly bin: string;
   private listeners: (() => void)[] = [];
   private reconnectListeners: (() => void)[] = [];
-  private lost = false; // the event connection broke and no subscription has started since
+  private up = false; // a subscription started and its connection has not broken since (replacing it does not count)
+  private lost = false; // a connection that had started broke, and no subscription has started since
   private events?: Socket;
   private generation = 0; // bumped whenever the current subscription is replaced or closed
   private backoff = BACKOFF_MIN_MS;
@@ -316,6 +317,7 @@ export class RealHerdr implements HerdrDriver {
     this.events = conn;
     conn.setEncoding('utf8');
     const starting = setTimeout(() => conn.destroy(), this.startTimeoutMs); // no acknowledgement: reconnect
+    const sub = { started: false, refused: false };
     let buf = '';
     conn.on('connect', () => conn.write(`${JSON.stringify({ id: 'drover-events', method: 'events.subscribe', params: { subscriptions } })}\n`));
     conn.on('data', (chunk: string) => {
@@ -323,25 +325,33 @@ export class RealHerdr implements HerdrDriver {
       for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
         const line = buf.slice(0, i);
         buf = buf.slice(i + 1);
-        if (line.trim()) this.handle(gen, line, () => clearTimeout(starting));
+        if (line.trim()) this.handle(gen, line, sub, () => clearTimeout(starting));
       }
     });
     conn.on('error', () => {}); // 'close' follows
     conn.on('close', () => {
       clearTimeout(starting);
-      this.reconnect(gen);
+      this.reconnect(gen, sub.refused);
     });
   }
 
-  private handle(gen: number, line: string, started: () => void): void {
+  /**
+   * One line of the event connection. An error before `subscription_started` is a refused request (a
+   * listed pane closed in between): subscribed again, nothing was lost. An error after it
+   * (`events_lost`) breaks the connection like a close does.
+   */
+  private handle(gen: number, line: string, sub: { started: boolean; refused: boolean }, started: () => void): void {
     if (gen !== this.generation) return;
     const msg = parse(line);
     if (!msg) return;
-    if (msg.error) { // events_lost, or the request was refused: the close handler reconnects
+    if (msg.error) { // the close handler subscribes again
+      sub.refused = !sub.started;
       this.events?.destroy();
       return;
     }
     if (msg.result?.type === 'subscription_started') {
+      sub.started = true;
+      this.up = true;
       started();
       this.backoff = BACKOFF_MIN_MS;
       if (this.lost) { // back after a break, not after replacing our own subscription: herdr may have restarted
@@ -363,9 +373,17 @@ export class RealHerdr implements HerdrDriver {
     }, wait);
   }
 
-  private reconnect(gen: number): void {
+  /**
+   * The current connection closed, or could not be opened: subscribe again after the backoff. Only a
+   * break after a subscription had started, and not a refused request, makes the next start a
+   * reconnect (`lost`): herdr may have restarted in between.
+   */
+  private reconnect(gen: number, refused = false): void {
     if (gen !== this.generation || this.closed) return;
-    this.lost = true;
+    if (this.up && !refused) {
+      this.up = false;
+      this.lost = true;
+    }
     this.events?.destroy();
     this.events = undefined;
     const delay = this.backoff;

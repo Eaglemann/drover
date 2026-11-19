@@ -51,15 +51,18 @@ const reconciled = new WeakMap<Core, boolean>();
  */
 export const notReconciled = (core: Core): boolean => reconciled.get(core) === false;
 
-/** What reconciliation knows: the snapshot's panes, and whether this is the engine's first reconcile. */
-interface Seen { panes: PaneInfo[]; first: boolean }
+/**
+ * What reconciliation knows: the snapshot's panes, whether this is the engine's first reconcile, and
+ * whether the daemon started (`start`) or herdr's event connection came back (`reconnect`).
+ */
+interface Seen { panes: PaneInfo[]; first: boolean; cause: 'start' | 'reconnect' }
 
 export const hasOpenAsk = (repo: Repo, key: string): boolean => repo.openAsks().some(a => a.ticket === key);
 
 const log = (core: Core, key: string, action: string, reason: string): void =>
   core.deps.repo.log({ ticket: key, actor: 'daemon', action, reason });
 
-export async function reconcile(core: Core): Promise<void> {
+export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'start'): Promise<void> {
   const { repo } = core.deps;
   const snapshot = await core.snapshot();
   if (!snapshot) {
@@ -70,7 +73,7 @@ export async function reconcile(core: Core): Promise<void> {
     if (!retry) repo.log({ ticket: null, actor: 'daemon', action: 'recover.error', reason: 'snapshot: herdr could not be read' });
     return;
   }
-  const seen: Seen = { panes: snapshot, first: !reconciled.get(core) };
+  const seen: Seen = { panes: snapshot, first: !reconciled.get(core), cause };
   reconciled.set(core, true);
   for (const { key } of repo.ticketRows()) {
     try {
@@ -84,9 +87,10 @@ export async function reconcile(core: Core): Promise<void> {
 async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<void> {
   const { repo } = core.deps;
   // A daemon that was killed may have left a check command running in a worktree: only a ticket's
-  // latest run can have one. It is killed before anything is checked again or removed.
+  // latest run can have one. It is killed before anything is checked again or removed; a check this
+  // engine started (before herdr could first be read) is its own and goes on.
   const latest = repo.runsFor(key).at(-1);
-  if (seen.first && latest) killRecordedCheck(join(runDir(key, latest.n, latest.stageId), CHECK_PGID));
+  if (seen.first && latest && !core.hasCheck(latest.id)) killRecordedCheck(join(runDir(key, latest.n, latest.stageId), CHECK_PGID));
   // A ticket without runs may be part way through creating its worktrees: only one with runs is checked.
   // A worktree is there only while its workspace is open for its path (ownership.ts).
   const missing = !repo.runsFor(key).length ? [] : repo.worktreesFor(key).filter(w => !present(w, seen.panes));
@@ -166,7 +170,7 @@ export async function settle(core: Core, ticket: Ticket, seen: Seen | null, sent
  * through the slot check and a working agent is nudged once, since whether its last prompt arrived is
  * not known.
  */
-async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, first }: Seen): Promise<void> {
+async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, first, cause }: Seen): Promise<void> {
   const { repo } = core.deps;
   const answered = undeliveredAnswer(repo, run);
   if (ticket.state === 'queued') {
@@ -177,11 +181,13 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
   // `recover.reask`, not `recover.stop`: the stop itself is already counted (see `unaskedStop`). The
   // ask copes with a gone pane: `more rounds` then starts the stage again.
   if (unaskedStop(repo, run)) {
-    const cause = run.stopCause ?? '';
-    return raiseStop(core, ticket, run, cause, run.lastOutput ?? '', 'recover.reask', cause);
+    const stopCause = run.stopCause ?? '';
+    return raiseStop(core, ticket, run, stopCause, run.lastOutput ?? '', 'recover.reask', stopCause);
   }
   const there = core.runPane(ticket, run, panes) !== undefined;
-  if (!there || run.state === 'starting') return interrupt(core, ticket, run, there, 'restarted', panes);
+  if (!there || run.state === 'starting') {
+    return interrupt(core, ticket, run, there, cause === 'reconnect' ? 'herdr_restarted' : 'daemon_restarted', panes);
+  }
   if (answered) {
     log(core, ticket.key, 'recover.deliver', `ask ${answered.id}`);
     return ticket.state === 'active' ? deliver(core, ticket, run, answered) : backToWork(core, ticket, run, answered);
@@ -204,14 +210,14 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
 const unaskedStop = (repo: Repo, run: StageRun): boolean => run.stops > repo.asksFor(run.id).filter(isStopAsk).length;
 
 /**
- * The stopped-stage ask, as `stopStage` raises it. A new stop (`recover.stop`) is counted, with its
- * cause, before the ask is stored (see `unaskedStop`); one asked again (`recover.reask`) is not.
+ * The stopped-stage ask, as `stopStage` raises it. A new stop is counted by the caller, with its
+ * cause, before this stores the ask (see `unaskedStop`); one asked again is not counted again.
  */
 function raiseStop(core: Core, ticket: Ticket, run: StageRun, cause: string, body: string, action: string, reason: string): void {
   const { repo } = core.deps;
   const stage = core.stage(ticket, run.stageId);
   core.dropTimers(run.id);
-  runTo(repo, run.id, 'working', action === 'recover.stop' ? { stops: run.stops + 1, stopCause: cause } : {});
+  runTo(repo, run.id, 'working');
   ticketTo(repo, ticket.key, 'waiting_human');
   log(core, ticket.key, action, reason);
   insertAsk(core, {
@@ -324,23 +330,27 @@ async function nudge(core: Core, ticket: Ticket, run: StageRun, panes: PaneInfo[
  * there is closed, since what runs in it is unknown). The stage starts again on a fresh run, with
  * the feedback of `feedbackAfter`; with no rounds left the human chooses instead, through the
  * stopped-stage ask, its run kept `working` as that ask needs (see asks.ts). `when` says whether a
- * restarted daemon found it so or a running one saw the pane go (engine.ts `review`).
+ * restarted daemon found it so, or the reconcile after herdr's event connection came back, or a
+ * running daemon saw the pane go (engine.ts `review`, or a check failure it could not prompt).
  */
 export async function interrupt(
-  core: Core, ticket: Ticket, run: StageRun, present: boolean, when: 'restarted' | 'running', panes?: PaneInfo[],
+  core: Core, ticket: Ticket, run: StageRun, present: boolean, when: 'daemon_restarted' | 'herdr_restarted' | 'running', panes?: PaneInfo[],
 ): Promise<void> {
   const stage = core.stage(ticket, run.stageId);
   const why = run.paneId === null ? `run ${run.id} was starting and has no pane`
     : present ? `run ${run.id} was still starting` : `the pane of run ${run.id} is gone`;
   if (present) await closePane(core, ticket.key, run.paneId!, panes);
   if (run.round >= stage.maxAttempts) {
-    const body = when === 'restarted' ? `The drover daemon was restarted and ${why}. The stage has no rounds left.`
+    const body = when === 'daemon_restarted' ? `The drover daemon was restarted and ${why}. The stage has no rounds left.`
+      : when === 'herdr_restarted' ? `herdr was restarted and ${why}. The stage has no rounds left.`
       : `While the stage was running, ${why}. The stage has no rounds left.`;
+    core.deps.repo.countStop(run.id, 'interrupted');
     return raiseStop(core, ticket, run, 'interrupted', body, 'recover.stop', why);
   }
   log(core, ticket.key, 'recover.interrupt', why);
   log(core, ticket.key, 'recover.restart', stage.id);
-  const restart = { run, why: when === 'restarted' ? `${why} at daemon restart` : why };
+  const at = when === 'daemon_restarted' ? ' at daemon restart' : when === 'herdr_restarted' ? ' at herdr restart' : '';
+  const restart = { run, why: `${why}${at}` };
   await startWithFeedback(core, ticket, stage, feedbackAfter(core, ticket, run, INTERRUPTED), restart);
 }
 

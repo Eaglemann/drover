@@ -21,7 +21,8 @@ async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
 /**
  * A fake herdr: a stub binary that logs its arguments and answers `status --json` and `api snapshot`
  * (plus any `cases`, shell case arms tried first), and a socket that acknowledges subscriptions
- * unless `ack` is false.
+ * unless `ack` is false. `refuse()` makes the next subscribe request be answered with an error and the
+ * connection closed, as herdr does when a listed pane is gone.
  */
 async function fakeHerdr(panes: string[], { cases = '', ack = true, socketPath }: { cases?: string; ack?: boolean; socketPath?: string } = {}) {
   const dir = mkdtempSync('/tmp/drv-');
@@ -44,6 +45,7 @@ esac
   chmodSync(bin, 0o755);
   const requests: { id: string; params: { subscriptions: object[] } }[] = [];
   const conns: Socket[] = [];
+  let refusals = 0;
   const server = createServer(c => {
     conns.push(c);
     c.setEncoding('utf8');
@@ -51,7 +53,10 @@ esac
       for (const line of d.split('\n').filter(Boolean)) {
         const req = JSON.parse(line);
         requests.push(req);
-        if (ack) c.write(`${JSON.stringify({ id: req.id, result: { type: 'subscription_started' } })}\n`);
+        if (refusals > 0) {
+          refusals--;
+          c.end(`${JSON.stringify({ id: req.id, error: { code: 'pane_not_found', message: 'pane w1:p9 not found' } })}\n`);
+        } else if (ack) c.write(`${JSON.stringify({ id: req.id, result: { type: 'subscription_started' } })}\n`);
       }
     });
   });
@@ -65,7 +70,7 @@ esac
   });
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
   const setSnapshot = (snapshot: object) => writeFileSync(snap, JSON.stringify({ result: { snapshot } }));
-  return { h, requests, calls, setPanes, setSnapshot, push: (msg: object) => conns.at(-1)!.write(`${JSON.stringify(msg)}\n`), drop: () => conns.at(-1)!.destroy() };
+  return { h, requests, calls, setPanes, setSnapshot, refuse: () => refusals++, push: (msg: object) => conns.at(-1)!.write(`${JSON.stringify(msg)}\n`), drop: () => conns.at(-1)!.destroy() };
 }
 
 test('onChange subscribes to lifecycle events and to the agent status of every pane, and resubscribes when a pane appears', async () => {
@@ -202,4 +207,33 @@ test('a subscription that is never acknowledged is dropped and retried', async (
   (f.h as any).startTimeoutMs = 100;
   f.h.onChange(() => {});
   await waitFor(() => f.requests.length >= 2);
+});
+
+test('a refused subscription is not a reconnect', async () => {
+  const f = await fakeHerdr(['w1:p1']);
+  f.refuse();
+  let n = 0;
+  let reconnects = 0;
+  f.h.onChange(() => n++);
+  f.h.onReconnect(() => reconnects++);
+  await waitFor(() => f.requests.length === 2 && n === 1); // refused, then subscribed again and started
+  f.refuse(); // a pane listed in a resubscription closed in between
+  f.setPanes(['w1:p1', 'w1:p2']);
+  f.push({ event: 'pane_created', data: {} });
+  await waitFor(() => f.requests.length === 4 && n === 3);
+  expect(reconnects).toBe(0);
+});
+
+test('a lost connection that returns is a reconnect, once', async () => {
+  const f = await fakeHerdr(['w1:p1']);
+  let n = 0;
+  let reconnects = 0;
+  f.h.onChange(() => n++);
+  f.h.onReconnect(() => reconnects++);
+  await waitFor(() => n === 1);
+  f.refuse(); // the first try after the break is refused: still the same break
+  f.drop();
+  await waitFor(() => f.requests.length === 3 && n === 2);
+  await Bun.sleep(100);
+  expect(reconnects).toBe(1);
 });

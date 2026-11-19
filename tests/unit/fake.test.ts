@@ -10,7 +10,7 @@ import { loadProject } from '../../src/config/project';
 import { Engine } from '../../src/engine/engine';
 import { runDir } from '../../src/engine/folder';
 import { ticketDir } from '../../src/paths';
-import { answer, checks, clockAt, liveRun, setup, teardown } from './helpers';
+import { answer, checks, clockAt, fakeGit, liveRun, setup, teardown } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const FAKE = resolve(import.meta.dir, '../../src/agents/fake.ts');
@@ -230,7 +230,7 @@ test('with refuseRealAgents, a stored non-dry ticket with a claude persona fails
   await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
   // As an older state directory might hold it: started without --dry, before the daemon checked.
   repo.setTicketState('SHOP-1', 'queued', { config: loadProject(projectRoot), dry: false });
-  const guarded = new Engine({ repo, herdr, clock: clockAt(), runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, refuseRealAgents: true });
+  const guarded = new Engine({ repo, herdr, clock: clockAt(), runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(repo), refuseRealAgents: true });
   await guarded.tick();
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
   expect(repo.runsFor('SHOP-1')).toEqual([expect.objectContaining({ stageId: 'intake', state: 'failed' })]);

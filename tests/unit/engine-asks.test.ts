@@ -6,7 +6,7 @@ import { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
-import { answer, atStage, checks, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -639,7 +639,7 @@ test('asks survive a new Engine on the same store', async () => {
   const run = liveRun(repo);
   await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
   const before = repo.openAsks();
-  const fresh = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}` });
+  const fresh = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(repo) });
   await tick(fresh);
   expect(repo.openAsks()).toEqual(before);
   await fresh.answerAsk(before[0]!.id, { answer: 'the job queue' });

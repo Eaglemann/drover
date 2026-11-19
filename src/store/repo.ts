@@ -42,6 +42,11 @@ const toGrant = (r: Row): Grant => ({
   id: r.id, ticket: r.ticket, runId: r.run_id, kind: r.kind, key: r.key, detail: r.detail, state: r.state, askId: r.ask_id,
 });
 
+/** A patch that carries a `state` (a spread of a whole row, say) is a mistake: states go through setTicketState and setRunState. */
+function refuseState(patch: object): void {
+  if ('state' in patch) throw new Error('a patch cannot change the state; use engine/transitions.ts');
+}
+
 export class Repo {
   constructor(private db: Database) {}
 
@@ -57,6 +62,11 @@ export class Repo {
     const sets = keys.map(k => `${cols[k]} = ?`).join(', ');
     const vals = keys.map(k => k === 'config' ? (patch[k] === null ? null : JSON.stringify(patch[k])) : k === 'dry' ? +patch[k] : patch[k]);
     this.db.query(`UPDATE ${table} SET ${sets} WHERE ${idCol} = ?`).run(...vals, id);
+  }
+
+  /** Runs `fn` as one transaction: every write in it happens, or none. */
+  atomically(fn: () => void): void {
+    this.db.transaction(fn)();
   }
 
   addProject(name: string, path: string): void {
@@ -100,6 +110,7 @@ export class Repo {
     return rows as { key: string; project: string; state: TicketState; queuedSeq: number | null }[];
   }
   updateTicket(key: string, patch: Omit<Partial<Ticket>, 'state'>): void {
+    refuseState(patch);
     this.patch('tickets', 'key', key, TICKET_COLS, patch);
   }
   /** Writes the state and the patch in one statement. Only engine/transitions.ts calls it (and tests building a state). */
@@ -126,11 +137,16 @@ export class Repo {
     return r && toRun(r);
   }
   updateRun(id: number, patch: Omit<Partial<StageRun>, 'state'>): void {
+    refuseState(patch);
     this.patch('stage_runs', 'id', id, RUN_COLS, patch);
   }
   /** Writes the state and the patch in one statement. Only engine/transitions.ts calls it (and tests building a state). */
   setRunState(id: number, state: RunState, patch: Omit<Partial<StageRun>, 'state'> = {}): void {
     this.patch('stage_runs', 'id', id, { ...RUN_COLS, state: 'state' }, { ...patch, state });
+  }
+  /** Counts one more stop of the run, from the stored count, with its cause. */
+  countStop(id: number, cause: string): void {
+    this.db.query('UPDATE stage_runs SET stops = stops + 1, stop_cause = ? WHERE id = ?').run(cause, id);
   }
   runsFor(ticket: string): StageRun[] {
     return this.all('SELECT * FROM stage_runs WHERE ticket = ? ORDER BY id', ticket).map(toRun);

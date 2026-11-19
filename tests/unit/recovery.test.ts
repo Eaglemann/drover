@@ -8,7 +8,7 @@ import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun, TicketState } from '../../src/types';
-import { answer, atStage, checks, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -19,7 +19,7 @@ interface Env { engine: Engine; herdr: MockHerdr; repo: Repo; clock: { now(): nu
 
 /** A new engine on the same store and herdr, as a restarted daemon has; `reconcile` is not called yet. */
 function restarted(env: Env, runCheck: CheckRunner = checks()): Engine {
-  return new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck, fakeAgentCommand: id => `fake --run ${id}` });
+  return new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck, fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(env.repo) });
 }
 
 async function reconciled(env: Env, runCheck?: CheckRunner): Promise<Engine> {

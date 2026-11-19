@@ -147,15 +147,17 @@ export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun,
 }
 
 /**
- * passRun can refuse before it changes anything (a bad intake repos.json); the ticket then fails rather
- * than stay active without a run, and the answer is over all the same.
+ * passRun can refuse before it changes anything (a bad intake repos.json), or throw after the pass is
+ * recorded (the next stage could not start); the ticket then fails rather than stay active without a
+ * run, and the answer is over all the same, recorded once.
  */
 async function passByHuman(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, ask: Ask): Promise<void> {
+  const { repo } = core.deps;
   try {
     await core.passRun(ticket, run, stage, proof, summary, 'human', ask);
   } catch (e) {
     core.failRun(ticket, run, e);
-    logApplied(core.deps.repo, ask);
+    if (unapplied(repo.getAsk(ask.id)!)) logApplied(repo, ask);
   }
 }
 

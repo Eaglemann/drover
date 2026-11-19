@@ -30,10 +30,12 @@ export function slotFree(repo: Repo, ticket: Ticket): boolean {
   return others.size < maxActiveTickets && agents < maxAgents;
 }
 
-/** The ticket waits for a slot, at `stageId` when given. */
+/** The ticket waits for a slot, at `stageId` when given; its state and its place in line are written together. */
 export function park(repo: Repo, key: string, stageId?: string): void {
-  ticketTo(repo, key, 'queued');
-  repo.queueTicket(key, stageId);
+  repo.atomically(() => {
+    ticketTo(repo, key, 'queued');
+    repo.queueTicket(key, stageId);
+  });
   repo.log({ ticket: key, actor: 'daemon', action: 'ticket.queue', reason: stageId });
 }
 
@@ -101,7 +103,8 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
 
 /**
  * Continues queued tickets while their project has room, lowest `queuedSeq` first; a project
- * that is full stops taking tickets, the others go on. One that cannot be continued fails alone.
+ * that is full stops taking tickets, the others go on. One that cannot be continued fails alone,
+ * unless it has ended meanwhile, which keeps its state.
  */
 export async function schedule(core: Core): Promise<void> {
   const { repo } = core.deps;
@@ -118,7 +121,8 @@ export async function schedule(core: Core): Promise<void> {
     try {
       await proceed(core, ticket);
     } catch (e) {
-      ticketTo(repo, ticket.key, 'failed');
+      const now = repo.getTicket(ticket.key)!.state;
+      if (now !== 'done' && now !== 'cancelled') ticketTo(repo, ticket.key, 'failed');
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
     }
   }
