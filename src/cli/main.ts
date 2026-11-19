@@ -64,14 +64,14 @@ const commands: Record<string, Cmd> = {
   init: {
     usage: 'init [dir]', args: 1, optionalArg: true,
     run: async ([dirArg]) => {
-      const dir = dirArg ?? '.';
       let r;
       try {
-        r = initProject(dir);
+        r = initProject(dirArg ?? '.');
       } catch (e) {
         if (e instanceof InitRefused) throw new RpcError('exists', e.message);
         throw e;
       }
+      const dir = r.dir;
       return {
         data: r,
         text: [

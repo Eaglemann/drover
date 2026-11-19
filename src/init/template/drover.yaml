@@ -2,7 +2,7 @@
 name: my-project
 
 # Your repos: name -> path. Relative paths are relative to this folder.
-# At least one repo is required before the project loads.
+# At least one repo is required before the project loads. Replace {} with your repos.
 repos: {}
 #  api: ../my-api
 #  web: ~/work/my-web
@@ -22,7 +22,7 @@ limits:
 #   check         a command per repo, run in the worktree; it must exit 0 for the stage to pass
 #   gate: human   after the stage passes, you must approve before the ticket moves on
 #   on_reject     the stage the ticket returns to when this one rejects
-#   max_attempts  rounds before the ticket pauses and asks you (default 3)
+#   max_attempts  rounds before the ticket waits for you with a choice: more rounds, take over, or cancel (default 3)
 #   timeout       minutes of agent work per round (default 60)
 stages:
   - id: intake

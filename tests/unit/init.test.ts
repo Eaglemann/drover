@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../../src/cli/main';
@@ -73,8 +73,36 @@ test('the project name comes from the directory name', async () => {
   const dir = join(base, 'My Shop_2.0');
   const r = await run('init', dir);
   expect(r.code).toBe(0);
-  expect(readFileSync(join(dir, 'drover.yaml'), 'utf8')).toMatch(/^name: my-shop-2-0$/m);
+  expect(readFileSync(join(dir, 'drover.yaml'), 'utf8')).toMatch(/^name: "my-shop-2-0"$/m);
   expect(r.out).toContain('--project my-shop-2-0');
+});
+
+test.each(['123', 'true', 'null', '1e3', '-', '___'])('a directory named %s gets a name that loads as a string', async leaf => {
+  const dir = join(tmp(), leaf);
+  const r = await run('init', dir);
+  expect(r.code).toBe(0);
+  addRepo(dir);
+  const p = loadProject(dir);
+  expect(typeof p.name).toBe('string');
+  expect(r.out).toContain(`--project ${p.name} `);
+  expect(readFileSync(join(dir, 'drover.yaml'), 'utf8')).toContain(`name: "${p.name}"`);
+});
+
+test('init drops a trailing slash from the printed directory', async () => {
+  const dir = tmp();
+  const r = await run('init', `${dir}/`);
+  expect(r.out).toContain(`initialised in ${dir}\n`);
+  expect(r.out).toContain(`edit ${dir}/drover.yaml`);
+});
+
+test('a dangling symlink counts as an existing file', async () => {
+  const dir = tmp();
+  mkdirSync(join(dir, 'prompts'));
+  symlinkSync(join(dir, 'nowhere'), join(dir, 'prompts/pr.md'));
+  const r = await run('init', dir);
+  expect(r.code).toBe(1);
+  expect(r.err).toContain('prompts/pr.md');
+  expect(existsSync(join(dir, 'drover.yaml'))).toBe(false);
 });
 
 test('init creates a missing directory', async () => {

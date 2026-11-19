@@ -16,13 +16,17 @@ Running several coding agents today makes you the message bus. You spot the stuc
 ## Install from source
 
 ```
-git clone <repository-url> drover
-cd drover
+cd drover        # your clone of this repository
 bun install
-bun link
 ```
 
-`bun link` puts `drover` on your PATH. Without it, call the CLI directly: `bun /path/to/drover/src/cli/main.ts <command>`.
+Run the CLI with `bun /path/to/drover/src/cli/main.ts <command>`. To get a `drover` command, add an alias to your shell profile:
+
+```
+alias drover='bun /path/to/drover/src/cli/main.ts'
+```
+
+A small wrapper script on your PATH that runs the same line works too.
 
 ## Walkthrough: one ticket, dry run
 
@@ -40,7 +44,7 @@ next:
   4. drover ticket start DEMO-1 --dry
 ```
 
-Edit `my-shop/drover.yaml` and replace `repos: {}` with your repos. Paths are relative to the project folder, or absolute, or start with `~`.
+Edit `my-shop/drover.yaml` and replace `repos: {}` with your repos. Paths are relative to the project folder, or absolute, or start with `~`. Each repo must be a git repository with at least one commit.
 
 ```yaml
 repos:
@@ -76,7 +80,7 @@ $ drover accept 1
 ask 1 answered
 ```
 
-Build and review run next. Then the test stage, which is owned by a human, raises a task:
+Build and review run next. Then the test stage, which is owned by a human, raises a task. `drover inbox` shows only titles. `drover ticket show DEMO-1` shows what a task or question asks, under its line in the `asks:` list.
 
 ```
 $ drover inbox
@@ -85,7 +89,18 @@ $ drover answer 2 pass
 ask 2 answered
 ```
 
-Answer `pass` when the manual test works, or `reject` to send the ticket back to `build` (the `test` stage declares `on_reject: build`). `drover accept 2` is the same as answering `pass`.
+Answer `pass` when the manual test works, or `fail` to send the ticket back to `build` (the `test` stage declares `on_reject: build`). `drover accept 2` is the same as answering `pass`.
+
+Valid answers depend on the ask type:
+
+| Ask type | Valid answers |
+|---|---|
+| `approve` | `approve` or `reject` |
+| `task` | `pass` or `fail` |
+| `choice` | one of the ask's options |
+| `question` | any text |
+
+`accept` is the shortcut for `approve` on an approve ask and `pass` on a task ask.
 
 The `pr` stage ends in a second gate:
 
@@ -133,13 +148,13 @@ Every command takes `--json` and then prints one JSON document: the result, or `
 | `drover ticket add <key> --project <p> --title <t> [--body-file <f>]` | Add a ticket. `--body-file -` reads the body from stdin. |
 | `drover ticket start <key> [--dry]` | Start a ticket. `--dry` is required in this version. |
 | `drover ticket list` | List tickets with state and stage. |
-| `drover ticket show <key>` | Show runs, open asks and worktrees. |
+| `drover ticket show <key>` | Show runs, asks (with the body of each open ask) and worktrees. |
 | `drover ticket pause <key>` | Pause a ticket. |
 | `drover ticket resume <key>` | Resume a paused ticket. |
 | `drover ticket cancel <key>` | Cancel a ticket and remove its clean worktrees. |
 | `drover ticket move <key> <stage>` | Move a ticket to a stage. |
 | `drover inbox` | List open asks. |
-| `drover answer <ask-id> <answer> [--note <text>]` | Answer an ask. |
+| `drover answer <ask-id> <answer> [--note <text>]` | Answer an ask. Valid answers: `approve` or `reject` (approve), `pass` or `fail` (task), one of the options (choice), any text (question). |
 | `drover accept <ask-id>` | Answer `approve` on an approve ask, or `pass` on a task ask. |
 | `drover log <ticket>` | Show the ticket's event log. |
 | `drover done --status pass\|reject --summary <text> [--artifact <path>] [--run <id>]` | Used by agents: finish the current stage. |
@@ -151,7 +166,7 @@ All commands also accept `--json`. `done` and `ask` find their run from the herd
 
 One daemon per state directory holds the store, runs the flow and talks to herdr. The CLI connects to it over a Unix socket and starts it if needed.
 
-The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs.
+The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock, `daemon.log` (look here when the daemon will not start) and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs.
 
 The daemon takes a snapshot of the project's flow, personas and prompts when a ticket starts. Editing `drover.yaml` later does not change tickets already started.
 
@@ -169,7 +184,9 @@ To stop the daemon, run `drover daemon stop`. Restarting it picks up where it le
 
 ## This is not a sandbox
 
-drover's limits are rules the daemon enforces. They are not containment. In this version no real agent runs. When they do, they will run in their own sandbox modes. Check commands run code an agent has edited, on your machine, with your user's rights.
+drover's limits are rules the daemon enforces. They are not containment.
+
+In this version the daemon enforces flow rules: gates, limits, bounded rounds, the reduced environment for check commands, and the refusal of real agents. Persona powers (`can:`) are read and validated but not yet enforced, because no real agent runs. Containment for real agents is not built. When they run, they will run in their own sandbox modes. Check commands run code an agent has edited, on your machine, with your user's rights.
 
 ## Not built yet
 

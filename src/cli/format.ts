@@ -18,10 +18,21 @@ export const projectLine = (p: { name: string; path: string }): string => plain(
 export const runLine = (r: StageRun): string =>
   plain(`  ${String(r.n).padStart(2, '0')} ${r.stageId}  ${r.state}  ${r.proof ?? '-'}  round ${r.round}`);
 
+const BODY_CAP = 40;
+
+/** An ask's body, indented four spaces, each line cleaned on its own, capped at BODY_CAP lines. */
+function bodyLines(body: string): string[] {
+  const all = body.split(/\r\n|\r|\n/);
+  while (all.length && all[all.length - 1] === '') all.pop();
+  const out = all.slice(0, BODY_CAP).map(l => plain(`    ${l}`));
+  if (all.length > BODY_CAP) out.push(`    … (${all.length - BODY_CAP} more lines; use --json)`);
+  return out;
+}
+
 export function showText(s: { ticket: TicketRow; runs: StageRun[]; asks: Ask[]; worktrees: Worktree[] }): string {
   const lines = [ticketLine({ ...s.ticket, runCount: s.runs.length })];
   if (s.runs.length) lines.push('runs:', ...s.runs.map(runLine));
-  if (s.asks.length) lines.push('asks:', ...s.asks.map(a => `  ${askLine(a)}`));
+  if (s.asks.length) lines.push('asks:', ...s.asks.flatMap(a => [`  ${askLine(a)}`, ...(a.state === 'open' ? bodyLines(a.body) : [])]));
   if (s.worktrees.length) lines.push('worktrees:', ...s.worktrees.map(w => plain(`  ${w.repo}  ${w.path}`)));
   return lines.join('\n');
 }

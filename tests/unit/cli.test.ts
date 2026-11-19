@@ -210,6 +210,19 @@ test('an ask title with a newline and an ESC yields exactly one inbox line', asy
   expect(show.split('\n').filter(l => l.includes('#99'))).toHaveLength(1);
 });
 
+test('ticket show prints an open ask body, indented, cleaned and capped', async () => {
+  const { repo } = await withStartedTicket();
+  const body = `first\x1b[31m line\n${Array.from({ length: 44 }, (_, i) => `l${i}`).join('\n')}`;
+  await runWith({ stdin: () => body }, 'ask', '--type', 'question', '--title', 'Q?', '--body-file', '-', '--run', String(liveRun(repo).id));
+  const lines = (await run('ticket', 'show', 'SHOP-1')).out.split('\n');
+  const at = lines.findIndex(l => l.includes('question  Q?'));
+  expect(lines[at + 1]).toBe('    first?[31m line');
+  expect(lines[at + 2]).toBe('    l0');
+  expect(lines[at + 40]).toBe('    l38');
+  expect(lines[at + 41]).toBe('    … (5 more lines; use --json)');
+  expect(lines.join('\n')).not.toContain('\x1b');
+});
+
 test('a log reason with control characters stays on one line', async () => {
   const { repo } = await serve();
   repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'x', reason: NASTY });

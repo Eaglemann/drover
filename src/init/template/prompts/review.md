@@ -1,4 +1,4 @@
-Review the ticket branch against the spec and the acceptance criteria.
+Review the ticket branch against the spec and the acceptance criteria. The spec is spec.md in the ticket folder, in the newest stage directory whose name ends in -spec.
 Read the diff in each repo you are given, and read the tests.
 Write findings.md in the run directory: each finding with file, line and why it matters,
 most serious first. Say plainly if you found nothing.
