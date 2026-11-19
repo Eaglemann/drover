@@ -86,13 +86,38 @@ test('repo paths expand ~ and must exist', () => {
   dirs.push(home);
   mkdirSync(join(home, 'work/api'), { recursive: true });
   process.env.HOME = home;
-  const ok = loadProject(writeTempProject({ repos: { api: '~/work/api' } }));
+  const ok = loadProject(writeTempProject({ repos: { api: '~/work/api', web: '~/work/api' } }));
   expect(ok.repos.api).toBe(join(home, 'work/api'));
 
-  const missing = problemsOf(writeTempProject({ repos: { api: '~/work/nope' } }));
+  const missing = problemsOf(writeTempProject({ repos: { api: '~/work/nope', web: '~/work/nope' } }));
   expect(missing.join('\n')).toContain(join(home, 'work/nope'));
-  expect(() => loadProject(writeTempProject({ repos: { api: '~/work/nope' } }))).toThrow(/work\/nope/);
+  expect(() => loadProject(writeTempProject({ repos: { api: '~/work/nope', web: '~/work/nope' } }))).toThrow(/work\/nope/);
 
   const abs = join(home, 'work/api');
-  expect(loadProject(writeTempProject({ repos: { api: abs } })).repos.api).toBe(abs);
+  expect(loadProject(writeTempProject({ repos: { api: abs, web: abs } })).repos.api).toBe(abs);
+});
+
+test('bad scalar and collection shapes are problems', () => {
+  const one = (overrides: Record<string, unknown>) => problemsOf(writeTempProject(overrides)).join('\n');
+  const st = (extra: object) => ({ stages: [{ id: 'a', owner: 'planner', ...extra }] });
+  expect(one(st({ max_attempts: 'x' }))).toMatch(/max_attempts must be a positive integer/);
+  expect(one(st({ max_attempts: 0 }))).toMatch(/max_attempts must be a positive integer/);
+  expect(one(st({ timeout: -5 }))).toMatch(/timeout must be a positive integer/);
+  expect(one({ limits: { max_agents: 'many' } })).toMatch(/limits.max_agents/);
+  expect(one({ limits: { tokens_per_ticket: 0 } })).toMatch(/limits.tokens_per_ticket/);
+  expect(one({ never_auto: 'x' })).toMatch(/never_auto must be a list/);
+  expect(one({ never_auto: [1] })).toMatch(/never_auto must be a list/);
+  expect(one({ ask_first: { infra: 'x' } })).toMatch(/ask_first must map/);
+  expect(one({ ask_first: ['x'] })).toMatch(/ask_first must map/);
+  expect(one(st({ check: 'true' }))).toMatch(/check must map/);
+  expect(one(st({ check: { api: 1 } }))).toMatch(/check must map/);
+  expect(one(st({ check: { apii: 'true' } }))).toMatch(/check names undeclared repo apii/);
+});
+
+test('prompt path problems and prototype names are not crashes', () => {
+  const one = (overrides: Record<string, unknown>) => problemsOf(writeTempProject(overrides)).join('\n');
+  expect(one({ stages: [{ id: 'a', owner: 'planner', prompt: 'prompts' }] })).toMatch(/not a file/);
+  expect(one({ stages: [{ id: 'a', owner: 'planner', prompt: '../outside.md' }] })).toMatch(/outside the project/);
+  expect(one({ stages: [{ id: 'a', owner: 'constructor' }] })).toMatch(/unknown persona constructor/);
+  expect(() => parsePersona('x', '---\nagent: [unclosed\n---\n')).toThrow(ConfigError);
 });

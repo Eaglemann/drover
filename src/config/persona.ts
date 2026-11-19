@@ -16,7 +16,9 @@ const READ_ONLY: Power[] = ['read_code', 'comment', 'reject_stage'];
 export function parsePersona(name: string, text: string): Persona {
   const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n([\s\S]*))?$/.exec(text);
   if (!m) throw new ConfigError(`persona ${name}: missing front matter`);
-  const fm = parse(m[1]!) as Record<string, unknown> | null;
+  let fm: Record<string, unknown> | null;
+  try { fm = parse(m[1]!) as Record<string, unknown> | null; }
+  catch (e) { throw new ConfigError(`persona ${name}: invalid front matter: ${(e as Error).message}`); }
   if (!fm || typeof fm !== 'object') throw new ConfigError(`persona ${name}: front matter is not a mapping`);
   const agent = fm.agent as AgentKind;
   if (!AGENTS.includes(agent)) throw new ConfigError(`persona ${name}: unknown agent ${JSON.stringify(fm.agent)}`);
