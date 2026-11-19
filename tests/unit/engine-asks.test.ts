@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
@@ -62,6 +62,28 @@ test('agent ask returns at once and parks the ticket', async () => {
   expect(repo.openAsks()).toEqual([expect.objectContaining({ id: ask.id, ticket: 'SHOP-1', runId: liveRun(repo).id, type: 'question', body: '', options: [] })]);
   expect(liveRun(repo).state).toBe('working');
   expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'ask.raise', actor: 'persona:minimalist' });
+});
+
+test('prompts to a fake persona carry fake: true; prompts to a claude persona carry no options', async () => {
+  const prompts = (herdr: MockHerdr, paneId: string) => herdr.calls.filter(c => c.method === 'prompt' && c.args[0] === paneId).map(c => c.args);
+  const fake = await atStage('SHOP-1', 'build');
+  const run = liveRun(fake.repo);
+  const ask = await fake.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
+  await fake.engine.answerAsk(ask.id, { answer: 'jobs' });
+  expect(prompts(fake.herdr, run.paneId!)).toEqual([[run.paneId, 'Answer to "Which queue?": jobs', { fake: true }]]);
+  teardown();
+
+  const real = await setup();
+  writeFileSync(`${real.projectRoot}/personas/planner.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou plan.\n');
+  await real.engine.addTicket({ project: 'shop', key: 'SHOP-2', title: 'T', body: 'B' });
+  await real.engine.startTicket('SHOP-2');
+  const claude = liveRun(real.repo);
+  const ask2 = await real.engine.raiseAsk({ runId: claude.id }, { type: 'question', title: 'Which queue?' });
+  await real.engine.answerAsk(ask2.id, { answer: 'jobs' });
+  const calls = prompts(real.herdr, claude.paneId!);
+  expect(calls).toHaveLength(2); // the launch prompt, then the answer
+  for (const args of calls) expect(args).toHaveLength(2);
+  expect(calls[1]).toEqual([claude.paneId, 'Answer to "Which queue?": jobs']);
 });
 
 test('answer is delivered to the pane', async () => {
@@ -331,6 +353,7 @@ test('take over pauses; resume continues the same run', async () => {
   clock.t += 31 * MIN;
   await tick(engine);
   expect(herdr.prompts(run.paneId!).at(-1)).toBe(NUDGE_61);
+  expect(herdr.calls.filter(c => c.method === 'prompt').at(-1)!.args[2]).toEqual({ fake: true });
 });
 
 test('cancel on a stopped stage cancels the ticket', async () => {

@@ -34,6 +34,15 @@ function requireState(ticket: Ticket, allowed: TicketState[], what: string): voi
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `cannot ${what} ticket ${ticket.key}: it is ${ticket.state}`);
 }
 
+/**
+ * Prompts a run's pane. drover's fake agent is a plain program, so it gets the driver's fixed
+ * continue line (`fake: true`) instead of the text; a real agent gets the text. The one place that decides.
+ */
+export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text: string): Promise<void> {
+  const fake = ticket.config!.personas[run.persona!]?.agent === 'fake';
+  await core.deps.herdr.prompt(run.paneId!, text, fake ? { fake: true } : undefined);
+}
+
 export async function closePane(core: Core, ticketKey: string, paneId: string): Promise<void> {
   try {
     await core.deps.herdr.closePane(paneId);

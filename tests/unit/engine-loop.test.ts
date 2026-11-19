@@ -222,6 +222,7 @@ test('failure is fed back to the same pane and the round increases', async () =>
   await done(engine, run.id);
   expect(liveRun(repo)).toMatchObject({ id: run.id, paneId: run.paneId, round: 2, state: 'working', lastOutput: 'api\nboom in api' });
   expect(herdr.prompts(run.paneId!).at(-1)).toBe('The check failed in api:\nboom in api\nFix it, then run drover done again.');
+  expect(herdr.calls.filter(c => c.method === 'prompt').at(-1)!.args[2]).toEqual({ fake: true }); // the fixture's personas are fake
   expect(herdr.calls.some(c => c.method === 'closePane' && c.args[0] === run.paneId)).toBe(false);
   expect(repo.logFor('SHOP-1').find(e => e.action === 'check.fail')).toMatchObject({ actor: 'daemon', reason: 'api' });
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'build' });

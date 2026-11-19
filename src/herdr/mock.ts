@@ -85,8 +85,8 @@ export class MockHerdr implements HerdrDriver {
     h.lines.push(command);
   }
 
-  async prompt(paneId: string, text: string): Promise<void> {
-    this.record('prompt', [paneId, text]);
+  async prompt(paneId: string, text: string, opts?: { fake?: boolean }): Promise<void> {
+    this.record('prompt', opts === undefined ? [paneId, text] : [paneId, text, opts]);
     this.pane(paneId);
     const h = this.history(paneId);
     h.prompts.push(text);

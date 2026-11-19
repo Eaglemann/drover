@@ -7,7 +7,7 @@ import type { Repo } from '../store/repo';
 import type { Actor, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket } from '../types';
 import { answer, holdAtGate, insertAsk, raise, STOP_OPTIONS, startHumanStage } from './asks';
 import { type CheckRunner, normalise } from './check';
-import { cancel, closeLeftPanes, closePane, type Core, findRun, move, pause, resume } from './control';
+import { cancel, closeLeftPanes, closePane, type Core, findRun, move, pause, promptRun, resume } from './control';
 import { EngineError, message } from './errors';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
@@ -295,7 +295,7 @@ export class Engine {
    * the same pane and a new round starts.
    */
   private async checkOutcome(ticket: Ticket, run: StageRun, outcome: CheckOutcome): Promise<void> {
-    const { repo, herdr, clock } = this.deps;
+    const { repo, clock } = this.deps;
     const stage = this.stage(ticket, run.stageId);
     for (const wt of repo.worktreesFor(ticket.key)) if (outcome.setUp.includes(wt.repo)) repo.upsertWorktree({ ...wt, setupDone: true });
     for (const name of outcome.passed) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.pass', reason: name });
@@ -309,7 +309,7 @@ export class Engine {
     repo.updateRun(run.id, { round: run.round + 1, state: 'working' });
     this.timers.start(run.id, clock.now(), failure.output);
     try {
-      await herdr.prompt(run.paneId!, `The check failed in ${failure.repo}:\n${failure.output}\nFix it, then run drover done again.`);
+      await promptRun(this.core, ticket, run, `The check failed in ${failure.repo}:\n${failure.output}\nFix it, then run drover done again.`);
     } catch (e) {
       this.failRun(ticket, run, e);
     }
@@ -357,7 +357,7 @@ export class Engine {
   private async nudge(ticket: Ticket, run: StageRun): Promise<void> {
     const n = this.timers.minutes(run.id, this.deps.clock.now());
     try {
-      await this.deps.herdr.prompt(run.paneId!,
+      await promptRun(this.core, ticket, run,
         `You have been working for ${n} minutes. If you are finished, run drover done. If you are stuck, run drover ask.`);
     } catch (e) {
       return this.failRun(ticket, run, e);

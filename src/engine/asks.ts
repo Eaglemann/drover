@@ -1,5 +1,5 @@
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
-import { cancel, closePane, type Core, findRun, pause, restartStage } from './control';
+import { cancel, closePane, type Core, findRun, pause, promptRun, restartStage } from './control';
 import { EngineError } from './errors';
 import { deferAnswer, slotFree } from './schedule';
 
@@ -132,7 +132,7 @@ async function backToWork(core: Core, ticket: Ticket, run: StageRun, ask: Ask): 
  * is gone the stage starts again with the text as feedback. The caller has made sure of a slot.
  */
 export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
-  const { repo, herdr } = core.deps;
+  const { repo } = core.deps;
   const stopped = kindOf(ask, run) === 'stopped_stage';
   const last = ask.body === '' ? '' : `\nThe last output was:\n${ask.body}`;
   const text = stopped
@@ -145,7 +145,7 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
   repo.updateTicket(ticket.key, { state: 'active' });
   core.startTimer(run.id, stopped ? ask.body : null);
   try {
-    await herdr.prompt(run.paneId!, text);
+    await promptRun(core, ticket, run, text);
   } catch (e) {
     core.failRun(ticket, run, e);
   }

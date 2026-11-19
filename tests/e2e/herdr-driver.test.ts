@@ -143,11 +143,46 @@ describe.skipIf(Boolean(skip))('herdr driver', () => {
     await expect(h.read('w999:p1', 5)).rejects.toMatchObject({ code: 'failed', message: 'pane w999:p1 not found' });
   });
 
-  test('prompt to a pane with no agent types the text and presses Enter', async () => {
-    const wt = await h.createWorktree(repo, 'feat/t-3');
+  /** A worktree whose root pane's shell has started and runs input. */
+  async function readyWorktree(branch: string) {
+    const wt = await h.createWorktree(repo, branch);
+    await h.runInPane(wt.rootPaneId, 'echo ready-$((1+1))');
+    await waitForText(h, wt.rootPaneId, 'ready-2');
+    return wt;
+  }
+
+  test('prompt to a plain shell pane fails and types nothing', async () => {
+    const wt = await readyWorktree('feat/t-3');
     try {
-      await h.prompt(wt.rootPaneId, 'echo prompted-$((40+2))');
-      await waitForText(h, wt.rootPaneId, 'prompted-42');
+      await expect(h.prompt(wt.rootPaneId, 'echo SHOULD-NOT-RUN-$((40+2))')).rejects.toMatchObject({ code: 'failed' });
+      await Bun.sleep(1000);
+      expect(await h.read(wt.rootPaneId, 20)).not.toContain('SHOULD-NOT-RUN');
+    } finally {
+      await h.removeWorktree(wt.workspaceId);
+    }
+  }, 30000);
+
+  test('prompt with fake sends drover-continue and Enter, never the text', async () => {
+    const wt = await readyWorktree('feat/t-8');
+    const marker = join(root, 'should-not-exist');
+    try {
+      await h.runInPane(wt.rootPaneId, '/bin/cat');
+      await waitForText(h, wt.rootPaneId, '/bin/cat');
+      await h.prompt(wt.rootPaneId, `ignored $(touch ${marker})`, { fake: true });
+      await waitForText(h, wt.rootPaneId, 'drover-continue');
+      const shown = await h.read(wt.rootPaneId, 20);
+      expect(shown).not.toContain('ignored');
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      await h.removeWorktree(wt.workspaceId);
+    }
+  }, 30000);
+
+  test('runInPane passes text that starts with dashes to the pane, not to herdr', async () => {
+    const wt = await readyWorktree('feat/t-9');
+    try {
+      await h.runInPane(wt.rootPaneId, '--help; echo dash-$((1+1))'); // herdr would print its usage if it parsed the flag
+      await waitForText(h, wt.rootPaneId, 'dash-2');
     } finally {
       await h.removeWorktree(wt.workspaceId);
     }

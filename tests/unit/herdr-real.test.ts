@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
+import { FAKE_CONTINUE } from '../../src/herdr/driver';
 import { RealHerdr } from '../../src/herdr/real';
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -17,8 +18,12 @@ async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
   }
 }
 
-/** A fake herdr: a stub binary answering `status --json` and `api snapshot`, and a socket that acknowledges subscriptions. */
-async function fakeHerdr(panes: string[]) {
+/**
+ * A fake herdr: a stub binary that logs its arguments and answers `status --json` and `api snapshot`
+ * (plus any `cases`, shell case arms tried first), and a socket that acknowledges subscriptions
+ * unless `ack` is false.
+ */
+async function fakeHerdr(panes: string[], { cases = '', ack = true, socketPath }: { cases?: string; ack?: boolean; socketPath?: string } = {}) {
   const dir = mkdtempSync('/tmp/drv-');
   const socket = join(dir, 'h.sock');
   const snap = join(dir, 'snapshot.json');
@@ -27,9 +32,12 @@ async function fakeHerdr(panes: string[]) {
   } } }));
   setPanes(panes);
   const bin = join(dir, 'herdr');
+  const log = join(dir, 'calls.log');
   writeFileSync(bin, `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
 case "$*" in
-  *status*) echo '${JSON.stringify({ server: { running: true, protocol: 22, socket } })}' ;;
+${cases}
+  *status*) echo '${JSON.stringify({ server: { running: true, protocol: 22, socket: socketPath ?? socket } })}' ;;
   *snapshot*) cat '${snap}' ;;
 esac
 `);
@@ -43,7 +51,7 @@ esac
       for (const line of d.split('\n').filter(Boolean)) {
         const req = JSON.parse(line);
         requests.push(req);
-        c.write(`${JSON.stringify({ id: req.id, result: { type: 'subscription_started' } })}\n`);
+        if (ack) c.write(`${JSON.stringify({ id: req.id, result: { type: 'subscription_started' } })}\n`);
       }
     });
   });
@@ -55,7 +63,8 @@ esac
     server.close();
     rmSync(dir, { recursive: true, force: true });
   });
-  return { h, requests, setPanes, push: (msg: object) => conns.at(-1)!.write(`${JSON.stringify(msg)}\n`), drop: () => conns.at(-1)!.destroy() };
+  const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
+  return { h, requests, calls, setPanes, push: (msg: object) => conns.at(-1)!.write(`${JSON.stringify(msg)}\n`), drop: () => conns.at(-1)!.destroy() };
 }
 
 test('onChange subscribes to lifecycle events and to the agent status of every pane, and resubscribes when a pane appears', async () => {
@@ -93,4 +102,52 @@ test('events_lost and a dropped connection reconnect with backoff and fire after
   await Bun.sleep(600);
   expect(f.requests.length).toBe(3);
   expect(n).toBe(3);
+});
+
+const NOT_FOUND = `  "agent prompt"*) echo '{"error":{"code":"agent_not_found","message":"agent target w1:p1 not found"}}' >&2; exit 1 ;;`;
+
+test('prompt without fake goes to herdr agent prompt only; agent_not_found fails and nothing is typed', async () => {
+  const f = await fakeHerdr(['w1:p1'], { cases: NOT_FOUND });
+  await expect(f.h.prompt('w1:p1', 'echo SHOULD-NOT-RUN')).rejects.toMatchObject({ code: 'failed', message: 'agent target w1:p1 not found' });
+  expect(f.calls()).toEqual(['agent prompt w1:p1 echo SHOULD-NOT-RUN']);
+});
+
+test('prompt with fake sends only the fixed continue line and Enter, never the text', async () => {
+  const f = await fakeHerdr(['w1:p1'], { cases: NOT_FOUND });
+  await f.h.prompt('w1:p1', 'ignored $(touch x)', { fake: true });
+  expect(f.calls()).toEqual([`pane send-text w1:p1 ${FAKE_CONTINUE}`, 'pane send-keys w1:p1 enter']);
+});
+
+test('an error on stdout, a missing result and non-JSON output are failures', async () => {
+  const f = await fakeHerdr(['w1:p1'], { cases: [
+    `  "pane run"*) echo '{"error":{"code":"boom","message":"it broke"}}' ;;`,
+    `  "pane split"*) echo '{"id":"x"}' ;;`,
+    `  "worktree create"*) echo 'not json' ;;`,
+  ].join('\n') });
+  await expect(f.h.runInPane('w1:p1', 'ls')).rejects.toMatchObject({ code: 'failed', message: 'it broke' });
+  await expect(f.h.splitPane('w1:p1')).rejects.toMatchObject({ code: 'failed', message: 'herdr pane split returned an unexpected answer' });
+  await expect(f.h.createWorktree('/r', 'b')).rejects.toMatchObject({ code: 'failed', message: 'herdr worktree create returned an unexpected answer' });
+});
+
+test('a missing binary is not installed; one that cannot run is a plain failure', async () => {
+  const dir = mkdtempSync('/tmp/drv-');
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  await expect(new RealHerdr({ bin: join(dir, 'nope') }).ensureReady()).rejects.toMatchObject({ code: 'not_running', message: expect.stringContaining('not installed') });
+  writeFileSync(join(dir, 'herdr'), '#!/bin/sh\n', { mode: 0o644 });
+  const err = await new RealHerdr({ bin: join(dir, 'herdr') }).ensureReady().catch(e => e);
+  expect(err).toMatchObject({ code: 'failed' });
+  expect(err.message).not.toContain('not installed');
+});
+
+test('a status without a socket path is retried, never an unhandled rejection', async () => {
+  const f = await fakeHerdr(['w1:p1'], { socketPath: '' });
+  f.h.onChange(() => {});
+  await waitFor(() => f.calls().filter(c => c.startsWith('status')).length >= 2); // first try, then after 0.5 s
+});
+
+test('a subscription that is never acknowledged is dropped and retried', async () => {
+  const f = await fakeHerdr(['w1:p1'], { ack: false });
+  (f.h as any).startTimeoutMs = 100;
+  f.h.onChange(() => {});
+  await waitFor(() => f.requests.length >= 2);
 });
