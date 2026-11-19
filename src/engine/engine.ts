@@ -7,7 +7,7 @@ import type { Repo } from '../store/repo';
 import type { Actor, ProjectConfig, Proof, Stage, StageRun, Ticket } from '../types';
 import { type CheckRunner, normalise } from './check';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
-import { RoundTimers, runStageCheck } from './loop';
+import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
 import { buildPrompt } from './prompt';
 import { createWorktrees, orderedWorktrees, pruneWorktrees } from './worktrees';
 
@@ -24,6 +24,7 @@ export class EngineError extends Error {
 type Report = { status: 'pass' | 'reject'; summary: string; artifact?: string };
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+const CHECK_WAIT_MS = 60_000;
 
 /**
  * The ticket state machine. Every public method is one operation on a single promise queue, so no
@@ -32,6 +33,7 @@ const message = (e: unknown): string => (e instanceof Error ? e.message : String
  * Ticket: new -> queued -> active -> done | failed, or active -> waiting_human when a stage stops.
  * Run: starting -> working -> passed | rejected; a stage with a check goes working -> checking ->
  * passed, or back to working for another round. A run fails when herdr cannot launch or prompt it.
+ * Check commands run outside the queue; their outcome is applied by a queued operation.
  *
  * A herdr failure never rejects an operation that did not cause it and never leaves a ticket
  * active without a live run: the affected ticket is marked failed instead.
@@ -39,6 +41,8 @@ const message = (e: unknown): string => (e instanceof Error ? e.message : String
 export class Engine {
   private queue: Promise<unknown> = Promise.resolve();
   private timers = new RoundTimers();
+  private checks = new Map<number, Promise<void>>(); // run id -> its check in flight, settled once applied
+  private checkWaits = new Map<number, number>(); // run id -> when it began waiting for its agent to stop working
 
   constructor(private deps: EngineDeps) {}
 
@@ -109,11 +113,12 @@ export class Engine {
     return this.enqueue(() => this.review());
   }
 
-  /** Resolves once every queued operation, including ones queued meanwhile, has finished. */
+  /** Resolves once every queued operation, including ones queued meanwhile, has finished and no check is in flight. */
   async idle(): Promise<void> {
     for (let q = this.queue; ; q = this.queue) {
       await q;
-      if (q === this.queue) return;
+      if (this.checks.size) await Promise.all(this.checks.values());
+      else if (q === this.queue) return;
     }
   }
 
@@ -201,26 +206,59 @@ export class Engine {
 
   /**
    * The agent reported pass. Without a check the report passes the stage. With one the run waits
-   * in `checking` until herdr stops showing the agent as working, then is checked. Task 7 raises
-   * the `gate: human` ask here.
+   * in `checking` for its check (see `considerCheck`). Task 7 raises the `gate: human` ask here.
    */
   private async afterReportedPass(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor): Promise<void> {
     if (!stage.check) return this.passRun(ticket, run, stage, 'reported', summary, actor);
     this.deps.repo.updateRun(run.id, { state: 'checking', summary });
+    this.checkWaits.set(run.id, this.deps.clock.now());
     const panes = await this.panes(ticket.key);
-    if (panes && panes.get(run.paneId!) !== 'working') await this.check(ticket, this.deps.repo.getRun(run.id)!, stage);
+    this.considerCheck(ticket, run, stage, panes ? panes.get(run.paneId!) : 'working');
   }
 
   /**
-   * Checks a run in `checking`. All pass: the stage passes as verified. A failure with the same
+   * Starts the check of a `checking` run once herdr no longer shows its agent as working (status
+   * 'working' also stands for herdr being unreadable), or after CHECK_WAIT_MS regardless, since
+   * herdr's state is only a hint. One check per run at a time; the commands run outside the queue.
+   */
+  private considerCheck(ticket: Ticket, run: StageRun, stage: Stage, status: AgentStatus | undefined): void {
+    const { repo, clock, runCheck } = this.deps;
+    if (this.checks.has(run.id)) return;
+    const since = this.checkWaits.get(run.id) ?? clock.now();
+    this.checkWaits.set(run.id, since);
+    if (status === 'working') {
+      if (clock.now() - since < CHECK_WAIT_MS) return;
+      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.forced', reason: `agent still shown working after ${CHECK_WAIT_MS / 1000} s` });
+    }
+    const job = runCheckSteps(runCheck, checkSteps(repo, ticket, stage), stage.timeoutMin * 60_000)
+      .then(outcome => this.enqueue(() => this.applyCheck(run.id, outcome)))
+      .catch(e => console.error('drover: applying a check failed:', e));
+    this.checks.set(run.id, job);
+  }
+
+  /**
+   * A finished check, applied inside the queue. Discarded when the run is no longer `checking` or the
+   * ticket no longer active. All pass: the stage passes as verified. A failure with the same repo and
    * output as the last round stops for no progress; at `maxAttempts` it stops for rounds; otherwise
    * the output goes to the same pane and a new round starts.
    */
-  private async check(ticket: Ticket, run: StageRun, stage: Stage): Promise<void> {
+  private async applyCheck(runId: number, outcome: CheckOutcome): Promise<void> {
     const { repo, herdr, clock } = this.deps;
-    const failure = await runStageCheck(this.deps, ticket, stage);
+    this.checks.delete(runId);
+    this.checkWaits.delete(runId);
+    const run = repo.getRun(runId)!;
+    const ticket = this.ticket(run.ticket);
+    if (run.state !== 'checking' || ticket.state !== 'active') {
+      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.discard', reason: `run ${run.id} is ${run.state}, ticket is ${ticket.state}` });
+      return;
+    }
+    const stage = this.stage(ticket, run.stageId);
+    for (const wt of repo.worktreesFor(ticket.key)) if (outcome.setUp.includes(wt.repo)) repo.upsertWorktree({ ...wt, setupDone: true });
+    for (const name of outcome.passed) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.pass', reason: name });
+    const { failure } = outcome;
     if (!failure) return this.passRun(ticket, run, stage, 'verified', run.summary ?? '', `persona:${run.persona}`);
-    const output = normalise(failure.output);
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.fail', reason: failure.repo });
+    const output = `${failure.repo}\n${normalise(failure.output)}`;
     repo.updateRun(run.id, { lastOutput: output });
     if (output === run.lastOutput) return this.stopStage(ticket, run, stage, 'no progress', failure.output);
     if (run.round >= stage.maxAttempts) return this.stopStage(ticket, run, stage, 'rounds used up', failure.output);
@@ -246,19 +284,21 @@ export class Engine {
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
   }
 
-  /** One herdr snapshot against every live run of an active ticket: waiting checks run, working runs' timers fire. */
+  /**
+   * One herdr snapshot against every live run of an active ticket: waiting checks may start, working
+   * runs' timers fire. Without a snapshot only the forced start of a waiting check can happen.
+   */
   private async review(): Promise<void> {
     const { repo, clock } = this.deps;
     const panes = await this.panes(null);
-    if (!panes) return;
     for (const run of repo.liveRuns()) {
       const ticket = this.ticket(run.ticket);
       if (ticket.state !== 'active' || !run.paneId) continue;
       const stage = this.stage(ticket, run.stageId);
-      const status = panes.get(run.paneId);
+      const status = panes?.get(run.paneId);
       if (run.state === 'checking') {
-        if (status !== 'working') await this.check(ticket, run, stage);
-      } else if (run.state === 'working') {
+        this.considerCheck(ticket, run, stage, panes ? status : 'working');
+      } else if (run.state === 'working' && panes) {
         const verdict = this.timers.observe(run.id, status, clock.now(), stage.timeoutMin * 60_000);
         if (verdict === 'nudge') await this.nudge(ticket, run);
         if (verdict === 'stop') this.stopStage(ticket, run, stage, 'timed out', run.lastOutput ?? '');

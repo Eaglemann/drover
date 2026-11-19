@@ -55,13 +55,15 @@ export async function started(key: string, overrides: Record<string, unknown> = 
 
 /**
  * Start a ticket and pass each earlier stage's run until the ticket is at `stageId`. Fake agents'
- * panes never show `working`, so a stage with a check is checked at once by `runCheck`.
+ * panes never show `working`, so a stage with a check is checked at once by `runCheck`; `idle()`
+ * waits for that check to be applied.
  */
 export async function atStage(key: string, stageId: string, runCheck?: CheckRunner, overrides: Record<string, unknown> = {}) {
   const env = await started(key, overrides, runCheck);
   for (let ticket = env.repo.getTicket(key)!; ticket.stageId !== stageId; ticket = env.repo.getTicket(key)!) {
     if (ticket.state !== 'active') throw new Error(`ticket ${key} is ${ticket.state} before reaching ${stageId}`);
     await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'ok' });
+    await env.engine.idle();
   }
   return env;
 }

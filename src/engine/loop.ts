@@ -9,39 +9,50 @@ const QUIET_STOP_MS = 5 * 60_000;
 
 const shellQuote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 
+export interface CheckStep { repo: string; cwd: string; command: string; setup: string | null }
+export interface CheckOutcome { setUp: string[]; passed: string[]; failure: { repo: string; output: string } | null }
+
 /**
- * Runs `stage.check` in config order, each command in its repo's worktree; a repo without a
- * worktree (pruned at intake) is skipped. Before a worktree's first check the project's `setup`
- * runs there; the worktree is marked set up only when it exits 0. Stops at the first failure and
- * returns it; a runner that throws counts as a failure. Returns null when every check passed.
+ * What `stage.check` runs, read from the store inside the queue: one step per repo in config order,
+ * in its worktree; a repo without a worktree (pruned at intake) is skipped. A worktree not yet set
+ * up runs the project's `setup` first.
  */
-export async function runStageCheck(
-  { repo, runCheck }: { repo: Repo; runCheck: CheckRunner }, ticket: Ticket, stage: Stage,
-): Promise<{ repo: string; output: string } | null> {
+export function checkSteps(repo: Repo, ticket: Ticket, stage: Stage): CheckStep[] {
   const config = ticket.config!;
-  const run = async (command: string, cwd: string) => {
+  const worktrees = repo.worktreesFor(ticket.key);
+  return Object.entries(stage.check!).flatMap(([name, command]) => {
+    const wt = worktrees.find(w => w.repo === name);
+    if (!wt) return [];
+    const setup = config.setup && !wt.setupDone ? `sh ${shellQuote(resolve(config.root, config.setup))}` : null;
+    return [{ repo: name, cwd: wt.path, command, setup }];
+  });
+}
+
+/**
+ * Runs the steps in order and stops at the first failure. It touches no store, so it runs outside
+ * the queue. A runner that throws counts as a failure; a setup failure is reported for its repo.
+ */
+export async function runCheckSteps(runCheck: CheckRunner, steps: CheckStep[], timeoutMs: number): Promise<CheckOutcome> {
+  const outcome: CheckOutcome = { setUp: [], passed: [], failure: null };
+  const run = async (command: string, cwd: string): Promise<string | null> => {
     try {
-      const r = await runCheck(command, cwd, stage.timeoutMin * 60_000);
+      const r = await runCheck(command, cwd, timeoutMs);
       return r.code === 0 && !r.timedOut ? null : r.output;
     } catch (e) {
-      return e instanceof Error ? e.message : String(e);
+      return `[check runner error] ${e instanceof Error ? e.message : String(e)}`;
     }
   };
-  const worktrees = repo.worktreesFor(ticket.key);
-  for (const [name, command] of Object.entries(stage.check!)) {
-    const wt = worktrees.find(w => w.repo === name);
-    if (!wt) continue;
-    let failed: string | null = null;
-    if (config.setup && !wt.setupDone) {
-      const out = await run(`sh ${shellQuote(resolve(config.root, config.setup))}`, wt.path);
-      if (out === null) repo.upsertWorktree({ ...wt, setupDone: true });
-      else failed = `[setup failed]\n${out}`;
+  for (const step of steps) {
+    if (step.setup) {
+      const out = await run(step.setup, step.cwd);
+      if (out !== null) return { ...outcome, failure: { repo: step.repo, output: `[setup failed]\n${out}` } };
+      outcome.setUp.push(step.repo);
     }
-    failed ??= await run(command, wt.path);
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: failed === null ? 'check.pass' : 'check.fail', reason: name });
-    if (failed !== null) return { repo: name, output: failed };
+    const out = await run(step.command, step.cwd);
+    if (out !== null) return { ...outcome, failure: { repo: step.repo, output: out } };
+    outcome.passed.push(step.repo);
   }
-  return null;
+  return outcome;
 }
 
 interface Timer { roundStart: number; nudgedAt: number | null; quietSince: number | null }
