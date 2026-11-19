@@ -166,6 +166,8 @@ export async function cancel(core: Core, ticket: Ticket): Promise<void> {
 export async function move(core: Core, ticket: Ticket, stageId: string): Promise<void> {
   const { repo } = core.deps;
   requireState(ticket, ['queued', 'active', 'waiting_human', 'paused', 'failed'], 'move');
+  // No agent starts while a worktree is missing (recovery.ts); only cancel supersedes that ask.
+  if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const stage = core.stage(ticket, stageId);
   // A ticket without runs failed while its worktrees were being created; one with runs may have been pruned at intake.
   if (!repo.runsFor(ticket.key).length) {
@@ -181,7 +183,6 @@ export async function move(core: Core, ticket: Ticket, stageId: string): Promise
   const run = openRun(repo, ticket.key);
   if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, `ticket moved to ${stageId}`);
-  supersede(core, ticket.key, ask => ask.runId === null, `ticket moved to ${stageId}`); // a missing-worktree ask (recovery.ts)
   discardPendingFeedback(ticket.key);
   repo.updateTicket(ticket.key, { state: 'active' });
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });
