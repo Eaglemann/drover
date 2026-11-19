@@ -59,7 +59,7 @@ function validAnswer(ask: Ask, answer: string): boolean {
 }
 
 /** Stores an open ask and logs who raised it. */
-export function insertAsk(core: Core, a: Omit<Ask, 'id' | 'state' | 'answer' | 'note'>, actor: Actor): Ask {
+export function insertAsk(core: Core, a: Omit<Ask, 'id' | 'state' | 'answer' | 'note' | 'appliedAt' | 'deliveredAt' | 'deferredAt'>, actor: Actor): Ask {
   const ask = core.deps.repo.insertAsk(a);
   core.deps.repo.log({ ticket: a.ticket, actor, action: 'ask.raise', reason: `${a.type}: ${a.title}` });
   return ask;
@@ -82,7 +82,7 @@ export function raise(
   if (a.type === 'choice' && (options.length < 2 || options.length > 4)) throw new EngineError('bad_ask', 'a choice needs 2 to 4 options');
   core.dropTimers(run.id);
   repo.updateTicket(ticket.key, { state: 'waiting_human' });
-  return insertAsk(core, { ticket: ticket.key, runId: run.id, type: a.type, title: a.title, body: a.body ?? '', options }, `persona:${run.persona}`);
+  return insertAsk(core, { ticket: ticket.key, runId: run.id, type: a.type, title: a.title, body: a.body ?? '', options, kind: 'agent', subject: null }, `persona:${run.persona}`);
 }
 
 /** A stage that passed its check (or its report, without one) and has `gate: human`: the human approves. */
@@ -92,7 +92,7 @@ export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Sta
   repo.updateRun(run.id, { state: 'waiting_gate', proof, summary });
   repo.updateTicket(ticket.key, { state: 'waiting_human' });
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'gate.wait', reason: stage.id });
-  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body: summary, options: [] }, 'daemon');
+  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body: summary, options: [], kind: 'gate', subject: null }, 'daemon');
 }
 
 /** An `owner: human` stage: no pane, a task ask with the stage's instructions; its gate, if any, is moot. */
@@ -101,7 +101,7 @@ export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage
   const body = stage.instructions === undefined ? '' : ticket.config!.prompts[stage.instructions]!;
   repo.updateRun(run.id, { state: 'waiting_gate' });
   repo.updateTicket(ticket.key, { state: 'waiting_human' });
-  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'task', title: `${stage.id} to do`, body, options: [] }, 'daemon');
+  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'task', title: `${stage.id} to do`, body, options: [], kind: 'human_stage', subject: null }, 'daemon');
 }
 
 /**

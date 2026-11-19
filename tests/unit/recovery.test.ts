@@ -249,7 +249,7 @@ test('a pass of a gated stage whose gate was never answered raises the gate agai
 
 test('a pass of the last stage, its gate approved, finishes the ticket', async () => {
   const env = await endedAt('pr', { state: 'passed', proof: 'reported' });
-  const gate = env.repo.insertAsk({ ticket: 'SHOP-1', runId: env.run.id, type: 'approve', title: 'pr ready', body: '', options: [] });
+  const gate = env.repo.insertAsk({ ticket: 'SHOP-1', runId: env.run.id, type: 'approve', title: 'pr ready', body: '', options: [], kind: 'gate', subject: null });
   env.repo.answerAsk(gate.id, 'approve', null);
   const runs = env.repo.runsFor('SHOP-1').length;
   const engine = await reconciled(env);
@@ -793,7 +793,7 @@ test('pending feedback is used by a recovery start only when written for that st
 test('an ask that cannot be handled is refused before anything is written', async () => {
   const env = await atStage('SHOP-1', 'build');
   await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
-  const stray = env.repo.insertAsk({ ticket: 'SHOP-1', runId: null, type: 'question', title: 'stray', body: '', options: [] });
+  const stray = env.repo.insertAsk({ ticket: 'SHOP-1', runId: null, type: 'question', title: 'stray', body: '', options: [], kind: 'agent', subject: null });
   const log = env.repo.logFor('SHOP-1').length;
   await expect(env.engine.answerAsk(stray.id, { answer: 'x' })).rejects.toMatchObject({ code: 'bad_ask' });
   expect(env.repo.getAsk(stray.id)!.state).toBe('open');
@@ -877,7 +877,7 @@ test('a queued ticket with an open missing-worktree ask is not continued when a 
 test('a stage that would start an agent while a worktree is missing starts nothing; the recreate goes on from the store', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: null, type: 'approve', title: 'worktree for web is missing', body: '', options: [] });
+  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: null, type: 'approve', title: 'worktree for web is missing', body: '', options: [], kind: 'missing_worktree', subject: 'web' });
   env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'recover.ask', reason: `${ask.id}:web` });
   await env.engine.agentDone({ runId: run.id }, pass); // build passes; review would start
   await env.engine.idle();
@@ -907,7 +907,7 @@ async function stopAnswered(answer: string, round: number, paneClosed: boolean) 
   env.repo.updateRun(run.id, { round });
   env.repo.updateTicket('SHOP-1', { state: 'waiting_human' });
   env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'stage.stop', reason: 'no progress' });
-  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS] });
+  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS], kind: 'stopped_stage', subject: null });
   env.repo.answerAsk(ask.id, answer, null);
   env.repo.log({ ticket: 'SHOP-1', actor: 'human', action: 'ask.answer', reason: answer });
   if (paneClosed) env.herdr.killPane(run.paneId!);
@@ -1141,7 +1141,7 @@ test('probe P2: a take over carried out, resumed, then a new stop with no ask: t
   const run = liveRun(env.repo);
   env.repo.updateTicket('SHOP-1', { state: 'waiting_human' });
   env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'stage.stop', reason: 'no progress' });
-  const first = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS] });
+  const first = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS], kind: 'stopped_stage', subject: null });
   await env.engine.answerAsk(first.id, { answer: 'take over' });
   await env.engine.resumeTicket('SHOP-1');
   await env.engine.idle();
@@ -1159,7 +1159,7 @@ test('probe P3: a stop answered cancel, cut short after its run ended: cancelled
   const run = liveRun(env.repo);
   env.repo.updateTicket('SHOP-1', { state: 'waiting_human' });
   env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'stage.stop', reason: 'no progress' });
-  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS] });
+  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS], kind: 'stopped_stage', subject: null });
   env.repo.answerAsk(ask.id, 'cancel', null);
   env.repo.updateRun(run.id, { state: 'interrupted', endedAt: 0 }); // the cancel ended the run, then died
   const runs = stagesRun(env.repo);
@@ -1212,7 +1212,7 @@ async function stopped() {
   const run = liveRun(env.repo);
   env.repo.updateTicket('SHOP-1', { state: 'waiting_human' });
   env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'stage.stop', reason: 'no progress' });
-  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS] });
+  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS], kind: 'stopped_stage', subject: null });
   return { ...env, run, ask };
 }
 

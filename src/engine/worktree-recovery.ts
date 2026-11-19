@@ -68,7 +68,7 @@ function askForWorktrees(core: Core, ticket: Ticket, fresh: Worktree[]): void {
     const ask = insertAsk(core, {
       ticket: ticket.key, runId: null, type: 'approve', title: `worktree for ${wt.repo} is missing`,
       body: `The worktree at ${wt.path}, on branch ${wt.branch}, is gone from herdr. Approve to open it again (or, if the folder is gone too, recreate it on that branch) and go on; reject to cancel the ticket.`,
-      options: [],
+      options: [], kind: 'missing_worktree', subject: wt.repo,
     }, 'daemon');
     log(core, ticket.key, 'recover.ask', `${ask.id}:${wt.repo}`);
   }

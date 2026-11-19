@@ -121,6 +121,7 @@ export class Engine {
       createTicketFolder(input.key, input.title, input.body);
       const ticket: Ticket = {
         key: input.key, project: input.project, title: input.title, state: 'new', stageId: null, dry: false, config: null,
+        queuedSeq: null, budgetGrants: 0,
       };
       repo.insertTicket(ticket);
       repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.add' });
@@ -282,6 +283,7 @@ export class Engine {
     const run = repo.insertRun({
       ticket: ticket.key, stageId: stage.id, n, round: 1, persona: human ? null : stage.owner!, paneId: null,
       state: 'starting', proof: null, summary: null, lastOutput: null, startedAt: clock.now(), endedAt: null,
+      terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null,
     });
     discardPendingFeedback(ticket.key);
     repo.updateTicket(ticket.key, { stageId: stage.id });
@@ -453,6 +455,7 @@ export class Engine {
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
     insertAsk(this.core, {
       ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body, options: [...STOP_OPTIONS],
+      kind: 'stopped_stage', subject: null,
     }, 'daemon');
   }
 

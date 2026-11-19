@@ -213,6 +213,7 @@ function raiseStop(core: Core, ticket: Ticket, run: StageRun, cause: string, bod
   log(core, ticket.key, action, reason);
   insertAsk(core, {
     ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body, options: [...STOP_OPTIONS],
+    kind: 'stopped_stage', subject: null,
   }, 'daemon');
 }
 

@@ -17,7 +17,7 @@ export async function createWorktrees({ repo, herdr }: Deps, ticket: Ticket): Pr
   for (const [name, path] of Object.entries(config.repos)) {
     if (existing.has(name)) continue;
     const wt = await herdr.createWorktree(path, branch);
-    repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false });
+    repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false, kept: false });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${wt.path} on ${branch}` });
   }
 }

@@ -1,32 +1,44 @@
 import type { Database } from 'bun:sqlite';
-import type { Actor, Ask, LogEntry, RunState, StageRun, Ticket, TicketState, Worktree } from '../types';
+import type { Actor, Ask, Grant, LogEntry, RunState, StageRun, Ticket, TicketState, Worktree } from '../types';
 
 type Row = Record<string, any>;
 
-const TICKET_COLS = { project: 'project', title: 'title', state: 'state', stageId: 'stage_id', dry: 'dry', config: 'config_json' };
+const TICKET_COLS = {
+  project: 'project', title: 'title', state: 'state', stageId: 'stage_id', dry: 'dry', config: 'config_json',
+  queuedSeq: 'queued_seq', budgetGrants: 'budget_grants',
+};
 const RUN_COLS = {
   ticket: 'ticket', stageId: 'stage_id', n: 'n', round: 'round', persona: 'persona', paneId: 'pane_id', state: 'state',
   proof: 'proof', summary: 'summary', lastOutput: 'last_output', startedAt: 'started_at', endedAt: 'ended_at',
+  terminalId: 'terminal_id', gateAt: 'gate_at', stops: 'stops', stopCause: 'stop_cause', transcript: 'transcript',
+  tokens: 'tokens', cacheTokens: 'cache_tokens',
 };
+const GRANT_COLS = { state: 'state', askId: 'ask_id' };
 /** A run whose agent may still be at work: it has not ended and is not waiting at a gate. */
 export const LIVE_RUN_STATES: readonly RunState[] = ['starting', 'working', 'checking'];
 const LIVE = `state IN (${LIVE_RUN_STATES.map(s => `'${s}'`).join(',')})`;
 
 const toTicket = (r: Row): Ticket => ({
   key: r.key, project: r.project, title: r.title, state: r.state, stageId: r.stage_id,
-  dry: !!r.dry, config: r.config_json === null ? null : JSON.parse(r.config_json),
+  dry: !!r.dry, config: r.config_json === null ? null : JSON.parse(r.config_json), queuedSeq: r.queued_seq, budgetGrants: r.budget_grants,
 });
 const toRun = (r: Row): StageRun => ({
   id: r.id, ticket: r.ticket, stageId: r.stage_id, n: r.n, round: r.round, persona: r.persona, paneId: r.pane_id,
   state: r.state, proof: r.proof, summary: r.summary, lastOutput: r.last_output, startedAt: r.started_at, endedAt: r.ended_at,
+  terminalId: r.terminal_id, gateAt: r.gate_at, stops: r.stops, stopCause: r.stop_cause, transcript: r.transcript,
+  tokens: r.tokens, cacheTokens: r.cache_tokens,
 });
 const toAsk = (r: Row): Ask => ({
   id: r.id, ticket: r.ticket, runId: r.run_id, type: r.type, title: r.title, body: r.body,
-  options: JSON.parse(r.options_json), state: r.state, answer: r.answer, note: r.note,
+  options: JSON.parse(r.options_json), state: r.state, answer: r.answer, note: r.note, kind: r.kind, subject: r.subject,
+  appliedAt: r.applied_at, deliveredAt: r.delivered_at, deferredAt: r.deferred_at,
 });
 const toWorktree = (r: Row): Worktree => ({
   ticket: r.ticket, repo: r.repo, path: r.path, workspaceId: r.workspace_id, rootPaneId: r.root_pane_id,
-  branch: r.branch, setupDone: !!r.setup_done,
+  branch: r.branch, setupDone: !!r.setup_done, kept: !!r.kept,
+});
+const toGrant = (r: Row): Grant => ({
+  id: r.id, ticket: r.ticket, runId: r.run_id, kind: r.kind, key: r.key, detail: r.detail, state: r.state, askId: r.ask_id,
 });
 
 export class Repo {
@@ -65,8 +77,8 @@ export class Repo {
   }
 
   insertTicket(t: Ticket): void {
-    this.db.query('INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(t.key, t.project, t.title, t.state, t.stageId, +t.dry, t.config === null ? null : JSON.stringify(t.config), Date.now());
+    this.db.query('INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at, queued_seq, budget_grants) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(t.key, t.project, t.title, t.state, t.stageId, +t.dry, t.config === null ? null : JSON.stringify(t.config), Date.now(), t.queuedSeq, t.budgetGrants);
   }
   getTicket(key: string): Ticket | null {
     const r = this.one('SELECT * FROM tickets WHERE key = ?', key);
@@ -88,11 +100,19 @@ export class Repo {
   updateTicket(key: string, patch: Partial<Ticket>): void {
     this.patch('tickets', 'key', key, TICKET_COLS, patch);
   }
+  /** Puts the ticket last in the queue order (and at `stageId`, when given); its state is the caller's. */
+  queueTicket(key: string, stageId?: string): void {
+    const seq = '(SELECT COALESCE(MAX(queued_seq), 0) + 1 FROM tickets)';
+    if (stageId === undefined) this.db.query(`UPDATE tickets SET queued_seq = ${seq} WHERE key = ?`).run(key);
+    else this.db.query(`UPDATE tickets SET queued_seq = ${seq}, stage_id = ? WHERE key = ?`).run(stageId, key);
+  }
 
   insertRun(r: Omit<StageRun, 'id'>): StageRun {
     const res = this.db.query(
-      'INSERT INTO stage_runs (ticket, stage_id, n, round, persona, pane_id, state, proof, summary, last_output, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(r.ticket, r.stageId, r.n, r.round, r.persona, r.paneId, r.state, r.proof, r.summary, r.lastOutput, r.startedAt, r.endedAt);
+      `INSERT INTO stage_runs (ticket, stage_id, n, round, persona, pane_id, state, proof, summary, last_output, started_at, ended_at,
+         terminal_id, gate_at, stops, stop_cause, transcript, tokens, cache_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(r.ticket, r.stageId, r.n, r.round, r.persona, r.paneId, r.state, r.proof, r.summary, r.lastOutput, r.startedAt, r.endedAt,
+      r.terminalId, r.gateAt, r.stops, r.stopCause, r.transcript, r.tokens, r.cacheTokens);
     return { ...r, id: Number(res.lastInsertRowid) };
   }
   getRun(id: number): StageRun | null {
@@ -113,11 +133,11 @@ export class Repo {
     return r && toRun(r);
   }
 
-  insertAsk(a: Omit<Ask, 'id' | 'state' | 'answer' | 'note'>): Ask {
+  insertAsk(a: Omit<Ask, 'id' | 'state' | 'answer' | 'note' | 'appliedAt' | 'deliveredAt' | 'deferredAt'>): Ask {
     const res = this.db.query(
-      `INSERT INTO asks (ticket, run_id, type, title, body, options_json, state, created_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?)`,
-    ).run(a.ticket, a.runId, a.type, a.title, a.body, JSON.stringify(a.options), Date.now());
-    return { ...a, id: Number(res.lastInsertRowid), state: 'open', answer: null, note: null };
+      `INSERT INTO asks (ticket, run_id, type, title, body, options_json, state, created_at, kind, subject) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+    ).run(a.ticket, a.runId, a.type, a.title, a.body, JSON.stringify(a.options), Date.now(), a.kind, a.subject);
+    return { ...a, id: Number(res.lastInsertRowid), state: 'open', answer: null, note: null, appliedAt: null, deliveredAt: null, deferredAt: null };
   }
   getAsk(id: number): Ask | null {
     const r = this.one('SELECT * FROM asks WHERE id = ?', id);
@@ -137,19 +157,39 @@ export class Repo {
     this.db.query(`UPDATE asks SET state = 'answered', answer = ?, note = ?, answered_at = ? WHERE id = ?`)
       .run(answer, note, Date.now(), id);
   }
+  /** Records when the ask's answer was carried out, delivered to the agent, or deferred. */
+  markAsk(id: number, what: 'applied' | 'delivered' | 'deferred'): void {
+    this.db.query(`UPDATE asks SET ${what}_at = ? WHERE id = ?`).run(Date.now(), id);
+  }
 
   upsertWorktree(w: Worktree): void {
     this.db.query(
-      `INSERT INTO worktrees (ticket, repo, path, workspace_id, root_pane_id, branch, setup_done) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO worktrees (ticket, repo, path, workspace_id, root_pane_id, branch, setup_done, kept) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(ticket, repo) DO UPDATE SET path = excluded.path, workspace_id = excluded.workspace_id,
-         root_pane_id = excluded.root_pane_id, branch = excluded.branch, setup_done = excluded.setup_done`,
-    ).run(w.ticket, w.repo, w.path, w.workspaceId, w.rootPaneId, w.branch, +w.setupDone);
+         root_pane_id = excluded.root_pane_id, branch = excluded.branch, setup_done = excluded.setup_done, kept = excluded.kept`,
+    ).run(w.ticket, w.repo, w.path, w.workspaceId, w.rootPaneId, w.branch, +w.setupDone, +w.kept);
   }
   worktreesFor(ticket: string): Worktree[] {
     return this.all('SELECT * FROM worktrees WHERE ticket = ? ORDER BY repo', ticket).map(toWorktree);
   }
   deleteWorktree(ticket: string, repo: string): void {
     this.db.query('DELETE FROM worktrees WHERE ticket = ? AND repo = ?').run(ticket, repo);
+  }
+
+  insertGrant(g: Omit<Grant, 'id'>): Grant {
+    const res = this.db.query(
+      'INSERT INTO grants (ticket, run_id, kind, key, detail, state, ask_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(g.ticket, g.runId, g.kind, g.key, g.detail, g.state, g.askId, Date.now());
+    return { ...g, id: Number(res.lastInsertRowid) };
+  }
+  grantsForRun(runId: number): Grant[] {
+    return this.all('SELECT * FROM grants WHERE run_id = ? ORDER BY id', runId).map(toGrant);
+  }
+  grantsForTicket(ticket: string): Grant[] {
+    return this.all('SELECT * FROM grants WHERE ticket = ? ORDER BY id', ticket).map(toGrant);
+  }
+  updateGrant(id: number, patch: Partial<Pick<Grant, 'state' | 'askId'>>): void {
+    this.patch('grants', 'id', id, GRANT_COLS, patch);
   }
 
   /**
