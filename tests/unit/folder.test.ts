@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { branchName, createTicketFolder, readRepos, runDir, validKey, writeResult } from '../../src/engine/folder';
+import { branchName, createTicketFolder, readRegular, readRepos, realInside, runDir, validKey, writeAtomic, writeResult } from '../../src/engine/folder';
 import { buildPrompt } from '../../src/engine/prompt';
 import type { Persona, Worktree } from '../../src/types';
 
@@ -58,6 +58,79 @@ test('writeResult writes pretty result.json', () => {
   const text = readFileSync(`${dir}/result.json`, 'utf8');
   expect(JSON.parse(text)).toEqual(result);
   expect(text).toContain('\n  "status"');
+});
+
+test('writeAtomic replaces what is there, a link or a file, and leaves no temporary file', () => {
+  const dir = runDir('SHOP-1', 1, 'intake');
+  const victim = join(state, 'victim');
+  writeFileSync(victim, 'precious');
+  symlinkSync(victim, join(dir, 'feedback.md'));
+  writeAtomic(join(dir, 'feedback.md'), 'one\n');
+  writeAtomic(join(dir, 'feedback.md'), 'two\n');
+  expect(readFileSync(victim, 'utf8')).toBe('precious');
+  expect(lstatSync(join(dir, 'feedback.md')).isFile()).toBe(true);
+  expect(readFileSync(join(dir, 'feedback.md'), 'utf8')).toBe('two\n');
+  expect(readdirSync(dir)).toEqual(['feedback.md']);
+});
+
+test('writeAtomic that cannot rename throws and leaves no temporary file', () => {
+  const dir = runDir('SHOP-1', 1, 'intake');
+  mkdirSync(join(dir, 'result.json', 'sub'), { recursive: true }); // a directory with something in it, where the file should go
+  expect(() => writeResult(dir, { status: 'pass', summary: 'ok', proof: null, rounds: 1 })).toThrow();
+  expect(readdirSync(dir)).toEqual(['result.json']);
+  expect(readdirSync(join(dir, 'result.json'))).toEqual(['sub']);
+});
+
+test('writeResult stores an artifact when there is one', () => {
+  const dir = runDir('SHOP-1', 1, 'intake');
+  writeResult(dir, { status: 'pass', summary: 'ok', proof: 'reported', rounds: 1, artifact: '/a/spec.md' });
+  expect(JSON.parse(readFileSync(`${dir}/result.json`, 'utf8'))).toEqual({ status: 'pass', summary: 'ok', proof: 'reported', rounds: 1, artifact: '/a/spec.md' });
+});
+
+test('readRegular reads a regular file within the limit, and nothing else', () => {
+  const dir = runDir('SHOP-1', 1, 'intake');
+  const file = join(dir, 'f');
+  expect(readRegular(file, 10)).toBeNull(); // missing
+  writeFileSync(file, 'héllo');
+  expect(readRegular(file, 6)).toBe('héllo'); // 6 bytes
+  expect(readRegular(file, 5)).toBeNull();
+  writeFileSync(file, '');
+  expect(readRegular(file, 0)).toBe('');
+  writeFileSync(join(state, 'outside'), 'secret');
+  symlinkSync(join(state, 'outside'), join(dir, 'link'));
+  expect(readRegular(join(dir, 'link'), 100)).toBeNull();
+  symlinkSync(join(state, 'gone'), join(dir, 'dangling'));
+  expect(readRegular(join(dir, 'dangling'), 100)).toBeNull();
+  expect(readRegular(dir, 100)).toBeNull(); // a directory
+  Bun.spawnSync(['mkfifo', join(dir, 'fifo')]);
+  expect(statSync(join(dir, 'fifo')).isFIFO()).toBe(true);
+  const start = Date.now();
+  expect(readRegular(join(dir, 'fifo'), 100)).toBeNull(); // no writer: opening it must not wait for one
+  expect(Date.now() - start).toBeLessThan(1000);
+});
+
+test('realInside gives the real path of what lies strictly inside a root, by real paths', () => {
+  const dir = runDir('SHOP-1', 1, 'intake');
+  const wt = mkdtempSync(join(tmpdir(), 'drover-wt-'));
+  try {
+    mkdirSync(join(wt, 'docs'));
+    writeFileSync(join(wt, 'docs', 'spec.md'), 's');
+    writeFileSync(join(dir, 'notes.md'), 'n');
+    symlinkSync(wt, join(dir, 'to-wt'));
+    symlinkSync('/etc', join(dir, 'to-etc'));
+    const roots = [dir, join(state, 'no-such-worktree'), wt];
+    expect(realInside('notes.md', dir, roots)).toBe(join(realpathSync(dir), 'notes.md'));
+    expect(realInside(join(wt, 'docs', 'spec.md'), dir, roots)).toBe(join(realpathSync(wt), 'docs', 'spec.md'));
+    expect(realInside('to-wt/docs/spec.md', dir, roots)).toBe(join(realpathSync(wt), 'docs', 'spec.md')); // a link, but to a place that is allowed
+    expect(realInside('to-wt/docs/spec.md', dir, [dir])).toBeNull();
+    for (const p of ['to-etc/hosts', '/etc/hosts', '..', '../ticket.md', '.', '', 'missing', wt, `${wt}/../x`, `${dir}/../../../etc/hosts`]) {
+      expect(realInside(p, dir, roots)).toBeNull();
+    }
+    expect(realInside('notes.md', dir, [])).toBeNull();
+    expect(realInside(`${basename(wt)}-other/x`, tmpdir(), [wt])).toBeNull(); // a sibling whose name starts like the root's
+  } finally {
+    rmSync(wt, { recursive: true, force: true });
+  }
 });
 
 test('readRepos: array, missing, malformed', () => {

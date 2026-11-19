@@ -1,5 +1,5 @@
-import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ctlDir, prepareRun } from '../agents/channel';
 import { loadProject, unsupportedFields } from '../config/project';
 import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
@@ -10,11 +10,11 @@ import {
 } from './asks';
 import { CHECK_PGID, type CheckRunner, normalise } from './check';
 import {
-  cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, PaneGone, pause, promptRun, resume,
+  artifactOf, cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, PaneGone, pause, promptRun, resume, vetReport,
 } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
-import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
+import { createTicketFolder, readRepos, runDir, validKey, writeAtomic, writeResult } from './folder';
 import type { GitReader } from './git';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
 import { buildPrompt } from './prompt';
@@ -27,7 +27,7 @@ import { orderedWorktrees, pruneWorktrees } from './worktrees';
 
 export interface Clock { now(): number }
 export interface EngineDeps {
-  repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runId: number) => string; git: GitReader;
+  repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runDir: string, ctl: string) => string; git: GitReader;
   refuseRealAgents?: boolean; // the daemon's guard behind its start check: a run that is not fake fails instead of starting an agent
 }
 
@@ -159,20 +159,21 @@ export class Engine {
     });
   }
 
-  agentDone(ref: { runId?: number; paneId?: string }, r: Report): Promise<void> {
+  agentDone(ref: { runId: number }, r: Report): Promise<void> {
     return this.enqueue(async () => {
       const run = findRun(this.deps.repo, ref);
       if (run?.state !== 'working') throw new EngineError('no_active_run', 'no working stage run matches this done');
       const ticket = this.ticket(run.ticket);
       if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
       const stage = this.stage(ticket, run.stageId);
+      vetReport(this.core, ticket, run, r); // refused before anything changes
       const actor: Actor = `persona:${run.persona}`;
       if (r.status === 'reject') await this.rejectRun(ticket, run, stage, r.summary, actor);
       else await this.afterReportedPass(ticket, run, stage, r.summary, actor);
     });
   }
 
-  raiseAsk(ref: { runId?: number; paneId?: string }, a: { type: AskType; title: string; body?: string; options?: string[] }): Promise<Ask> {
+  raiseAsk(ref: { runId: number }, a: { type: AskType; title: string; body?: string; options?: string[] }): Promise<Ask> {
     return this.enqueue(() => raise(this.core, ref, a));
   }
 
@@ -298,7 +299,7 @@ export class Engine {
       if (stage.owner !== 'human' && (reconcilePending(this.core) || !slotFree(repo, ticket))) return parkAtStage(repo, ticket, stage.id, feedback);
       const n = repo.runsFor(ticket.key).length + 1;
       const dir = runDir(ticket.key, n, stage.id);
-      if (feedback !== undefined) writeFileSync(join(dir, 'feedback.md'), `${feedback}\n`);
+      if (feedback !== undefined) writeAtomic(join(dir, 'feedback.md'), `${feedback}\n`);
       const human = stage.owner === 'human';
       run = repo.insertRun({
         ticket: ticket.key, stageId: stage.id, n, round: 1, persona: human ? null : stage.owner!, paneId: null,
@@ -309,6 +310,7 @@ export class Engine {
       repo.updateTicket(ticket.key, { stageId: stage.id });
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.start', reason: `${stage.id} run ${n}` });
       if (human) return startHumanStage(this.core, ticket, run, stage);
+      prepareRun(run.id, dir);
       await this.launchAgent(ticket, run, stage, dir, feedback);
     } catch (e) {
       // A missing worktree ends this run as recovery would, and the ticket waits on the human, in one
@@ -358,7 +360,7 @@ export class Engine {
     const split = await this.snapshot();
     if (split) this.runPane(ticket, { ...run, paneId }, split);
     if (fake) {
-      await herdr.runInPane(paneId, this.deps.fakeAgentCommand(run.id));
+      await herdr.runInPane(paneId, this.deps.fakeAgentCommand(dir, ctlDir(run.id)));
     } else {
       await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, []);
       const stagePrompt = stage.prompt === undefined ? '' : config.prompts[stage.prompt]!;
@@ -402,7 +404,7 @@ export class Engine {
       if (clock.now() - since < CHECK_WAIT_MS) return;
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.forced', reason: `agent still shown working after ${CHECK_WAIT_MS / 1000} s` });
     }
-    const pgidFile = join(runDir(ticket.key, run.n, run.stageId), CHECK_PGID);
+    const pgidFile = join(ctlDir(run.id), CHECK_PGID); // where no agent can name a process group to kill
     const running = runCheckSteps(runCheck, steps, stage.timeoutMin * 60_000, pgidFile);
     let killed = false;
     const job = running.outcome
@@ -613,7 +615,7 @@ export class Engine {
     const { repo, clock } = this.deps;
     const dir = runDir(ticket.key, run.n, stage.id);
     const intakeRepos = stage.id === 'intake' ? this.intakeRepos(dir) : null; // read first: a bad file changes nothing
-    writeResult(dir, { status: 'pass', summary, proof, rounds: run.round });
+    writeResult(dir, { status: 'pass', summary, proof, rounds: run.round, artifact: artifactOf(run.id) });
     this.timers.drop(run.id);
     runTo(repo, run.id, 'passed', { proof, summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.pass', reason: summary });
@@ -631,7 +633,7 @@ export class Engine {
    */
   private async rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void> {
     const { repo, clock } = this.deps;
-    writeResult(runDir(ticket.key, run.n, stage.id), { status: 'reject', summary, proof: null, rounds: run.round });
+    writeResult(runDir(ticket.key, run.n, stage.id), { status: 'reject', summary, proof: null, rounds: run.round, artifact: artifactOf(run.id) });
     this.timers.drop(run.id);
     runTo(repo, run.id, 'rejected', { summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.reject', reason: summary });

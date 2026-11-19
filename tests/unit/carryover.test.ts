@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ctlDir } from '../../src/agents/channel';
 import { CHECK_PGID, type CheckResult, type CheckRunner, runCheck } from '../../src/engine/check';
 import { HerdrError } from '../../src/herdr/driver';
 import type { Repo } from '../../src/store/repo';
@@ -30,7 +31,7 @@ test('reconcile does not kill a check this daemon started', async () => {
   env.clock.t += 61_000;
   await env.engine.tick(); // the reconcile fails again; the check is forced
   expect(entries(env.repo, 'check.forced')).toHaveLength(1);
-  const [pid] = readFileSync(join(runDirOf(run), CHECK_PGID), 'utf8').split(' ');
+  const [pid] = readFileSync(join(ctlDir(run.id), CHECK_PGID), 'utf8').split(' ');
   try {
     down = false;
     await env.engine.tick(); // the first reconcile that reads herdr

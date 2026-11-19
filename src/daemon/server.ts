@@ -6,11 +6,8 @@ import { ConfigError } from '../config/project';
 import { fakePersona } from '../engine/control';
 import { EngineError } from '../engine/errors';
 import type { Engine } from '../engine/engine';
-import { runDir } from '../engine/folder';
-import { orderedWorktrees } from '../engine/worktrees';
 import { HerdrError } from '../herdr/driver';
-import { ticketDir } from '../paths';
-import { LIVE_RUN_STATES, type Repo } from '../store/repo';
+import type { Repo } from '../store/repo';
 import type { ProjectConfig, Ticket } from '../types';
 import { MAX_LINE, type Request, type Response } from './protocol';
 
@@ -18,21 +15,13 @@ export interface ServerDeps { engine: Engine; repo: Repo; key: string; onStop?: 
 
 const SOCKET_PATH_LIMIT = 100; // bytes; macOS allows 104, Linux 108
 
-class BadParams extends Error {}
-type Params = Record<string, unknown>;
+export class BadParams extends Error {}
+export type Params = Record<string, unknown>;
 
-const bad = (name: string, want: string): never => { throw new BadParams(`${name} must be ${want}`); };
-const str = (p: Params, name: string): string => (typeof p[name] === 'string' ? p[name] as string : bad(name, 'a string'));
-const optStr = (p: Params, name: string): string | undefined => (p[name] === undefined ? undefined : str(p, name));
+export const bad = (name: string, want: string): never => { throw new BadParams(`${name} must be ${want}`); };
+export const str = (p: Params, name: string): string => (typeof p[name] === 'string' ? p[name] as string : bad(name, 'a string'));
+export const optStr = (p: Params, name: string): string | undefined => (p[name] === undefined ? undefined : str(p, name));
 const int = (p: Params, name: string): number => (Number.isInteger(p[name]) ? p[name] as number : bad(name, 'an integer'));
-const optInt = (p: Params, name: string): number | undefined => (p[name] === undefined ? undefined : int(p, name));
-const oneOf = <T extends string>(p: Params, name: string, values: readonly T[]): T =>
-  (values as readonly unknown[]).includes(p[name]) ? p[name] as T : bad(name, `one of ${values.join(', ')}`);
-const optStrings = (p: Params, name: string): string[] | undefined => {
-  const v = p[name];
-  if (v === undefined) return undefined;
-  return Array.isArray(v) && v.every(x => typeof x === 'string') ? v as string[] : bad(name, 'a list of strings');
-};
 
 /** Real agents need the policy layer, not built yet: a flow with a stage owned by a persona that is not fake runs only dry. */
 function refuseRealAgents(config: ProjectConfig): void {
@@ -49,6 +38,8 @@ const view = (t: Ticket, p: Params): Partial<Ticket> => {
 
 export function startServer(deps: ServerDeps, socket: string): Promise<{ close(): Promise<void> }> {
   const { engine, repo } = deps;
+  // An empty key would let a request with `key: ''` pass as the human.
+  if (deps.key === '') return Promise.reject(new Error('the daemon cannot serve without its human key'));
   if (Buffer.byteLength(socket) > SOCKET_PATH_LIMIT) {
     return Promise.reject(new Error(`socket path is too long (${Buffer.byteLength(socket)} bytes, limit ${SOCKET_PATH_LIMIT}): ${socket}; use a shorter DROVER_STATE_DIR`));
   }
@@ -103,24 +94,6 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       reason: repo.logFor(t.key).filter(e => e.action === 'stage.fail' || e.action === 'ticket.fail').at(-1)?.reason ?? '',
     })),
     'ask.answer': async p => (await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note') }), ok),
-    'agent.done': async p => {
-      await engine.agentDone({ paneId: optStr(p, 'paneId'), runId: optInt(p, 'runId') }, {
-        status: oneOf(p, 'status', ['pass', 'reject']), summary: str(p, 'summary'), artifact: optStr(p, 'artifact'),
-      });
-      return ok;
-    },
-    'agent.ask': async p => engine.raiseAsk({ paneId: optStr(p, 'paneId'), runId: optInt(p, 'runId') }, {
-      type: oneOf(p, 'type', ['approve', 'question', 'task', 'choice']), title: str(p, 'title'),
-      body: optStr(p, 'body'), options: optStrings(p, 'options'),
-    }),
-    'agent.context': p => {
-      const run = repo.getRun(int(p, 'runId'));
-      if (!run || !LIVE_RUN_STATES.includes(run.state)) throw new EngineError('no_active_run', 'no live stage run has this id');
-      return {
-        ticket: run.ticket, stageId: run.stageId, runDir: runDir(run.ticket, run.n, run.stageId), ticketDir: ticketDir(run.ticket),
-        worktrees: orderedWorktrees(repo, ticketOrThrow(run.ticket)).map(w => ({ repo: w.repo, path: w.path })),
-      };
-    },
     log: p => repo.logFor(str(p, 'ticket')),
   };
 

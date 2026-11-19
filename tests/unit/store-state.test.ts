@@ -12,7 +12,7 @@ interface Env { engine: Engine; herdr: MockHerdr; repo: Repo; clock: { now(): nu
 /** A new engine on the same store and herdr, as a restarted daemon has, reconciled. */
 async function restarted(env: Env): Promise<Engine> {
   await env.engine.idle();
-  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(env.repo) });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
   await engine.reconcile();
   await engine.idle();
   return engine;

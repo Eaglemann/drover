@@ -154,10 +154,6 @@ export class Repo {
   liveRuns(): StageRun[] {
     return this.all(`SELECT * FROM stage_runs WHERE ${LIVE} ORDER BY id`).map(toRun);
   }
-  runByPane(paneId: string): StageRun | null {
-    const r = this.one(`SELECT * FROM stage_runs WHERE pane_id = ? AND ${LIVE} ORDER BY id DESC LIMIT 1`, paneId);
-    return r && toRun(r);
-  }
 
   insertAsk(a: Omit<Ask, 'id' | 'state' | 'answer' | 'note' | 'appliedAt' | 'deliveredAt' | 'deferredAt'>): Ask {
     const res = this.db.query(

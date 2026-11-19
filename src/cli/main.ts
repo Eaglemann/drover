@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { type AgentMethod, agentCall } from '../agents/channel';
 import { call } from '../daemon/client';
 import { lockPath, readLockPid } from '../daemon/lock';
 import { RpcError } from '../daemon/protocol';
@@ -20,6 +21,7 @@ type Values = Record<string, any>;
 type Result = { data: unknown; text: string; code?: number };
 interface Cmd {
   usage: string;
+  agent?: true; // for agents, over the agent channel; every other command is for the human, over the socket
   args: number;
   optionalArg?: boolean;
   options?: Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>;
@@ -38,12 +40,17 @@ async function readBody(file: string | undefined, io: IO): Promise<string> {
   }
 }
 
-/** The run a `done` or `ask` belongs to: `--run`, else the herdr pane the command runs in. */
-function caller(v: Values): { runId: number } | { paneId: string } {
-  if (v.run !== undefined) return { runId: num(v.run, '--run') };
-  const paneId = process.env.HERDR_PANE_ID;
-  if (!paneId) throw new Usage('run this inside a drover agent pane, or pass --run');
-  return { paneId };
+const AGENT_TIMEOUT_MS = 120_000;
+
+/**
+ * An agent's request, through the run directory and control directory its `drover` command names
+ * (channel.ts). It never touches the socket and never starts a daemon.
+ */
+function fromAgent<T>(method: AgentMethod, params: object): Promise<T> {
+  const { DROVER_RUN_DIR, DROVER_CTL_DIR, DROVER_TEST, DROVER_AGENT_TIMEOUT_MS } = process.env;
+  if (!DROVER_RUN_DIR || !DROVER_CTL_DIR) throw new Usage('run this through the drover command your prompt names');
+  const timeoutMs = DROVER_TEST === '1' && DROVER_AGENT_TIMEOUT_MS ? Number(DROVER_AGENT_TIMEOUT_MS) : AGENT_TIMEOUT_MS;
+  return agentCall<T>(DROVER_RUN_DIR, DROVER_CTL_DIR, method, params, timeoutMs);
 }
 
 const ticketCmd = (usage: string, method: string, past: string, args = 1): Cmd => ({
@@ -197,27 +204,22 @@ const commands: Record<string, Cmd> = {
     },
   },
   done: {
-    usage: 'done --status pass|reject --summary <text> [--artifact <path>] [--run <id>]', args: 0,
-    options: { status: { type: 'string' }, summary: { type: 'string' }, artifact: { type: 'string' }, run: { type: 'string' } },
+    usage: 'done --status pass|reject --summary <text> [--artifact <path>]', args: 0, agent: true,
+    options: { status: { type: 'string' }, summary: { type: 'string' }, artifact: { type: 'string' } },
     run: async (_, v) => {
       const status = need(v, 'status'), summary = need(v, 'summary');
       if (status !== 'pass' && status !== 'reject') throw new Usage('--status must be pass or reject');
-      const who = caller(v);
-      await call('agent.done', { ...who, status, summary, artifact: v.artifact });
+      await fromAgent('done', { status, summary, artifact: v.artifact === undefined ? undefined : resolve(v.artifact) });
       return { data: { ok: true }, text: 'done recorded' };
     },
   },
   ask: {
-    usage: 'ask --type approve|question|task|choice --title <t> [--body-file <f>] [--option <o>]... [--run <id>]', args: 0,
-    options: {
-      type: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' },
-      option: { type: 'string', multiple: true }, run: { type: 'string' },
-    },
+    usage: 'ask --type approve|question|task|choice --title <t> [--body-file <f>] [--option <o>]...', args: 0, agent: true,
+    options: { type: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' }, option: { type: 'string', multiple: true } },
     run: async (_, v, io) => {
       const type = need(v, 'type'), title = need(v, 'title');
       if (!['approve', 'question', 'task', 'choice'].includes(type)) throw new Usage('--type must be approve, question, task or choice');
-      const who = caller(v);
-      const a = await call<Ask>('agent.ask', { ...who, type, title, body: await readBody(v['body-file'], io), options: v.option });
+      const a = await fromAgent<Ask>('ask', { type, title, body: await readBody(v['body-file'], io), options: v.option });
       return { data: a, text: `ask ${a.id} raised. Stop here and wait; the answer will arrive as a prompt.` };
     },
   },
@@ -235,6 +237,8 @@ export async function main(argv: string[], io: IO = defaultIO): Promise<number> 
     return code;
   };
   try {
+    // An agent's `drover` command sets DROVER_RUN_DIR: from there only `done` and `ask` are served.
+    if (process.env.DROVER_RUN_DIR && !cmd?.agent) throw new Usage('this command is not for agents');
     if (!cmd) throw new Usage(`unknown command${argv.length ? `: ${argv.slice(0, 2).join(' ')}` : ''}; commands: ${Object.values(commands).map(c => c.usage).join(' | ')}`);
     let parsed;
     try {

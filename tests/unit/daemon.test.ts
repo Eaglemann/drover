@@ -176,7 +176,6 @@ test('config errors and bad params map to their codes', async () => {
   await expect(call('project.add', { path: '/nonexistent/project' }, noAuto)).rejects.toMatchObject({ code: 'config_error' });
   await expect(call('ticket.start', {}, noAuto)).rejects.toMatchObject({ code: 'bad_params', message: expect.stringContaining('key') });
   await expect(call('ticket.add', { project: 'shop', key: 3, title: 't' }, noAuto)).rejects.toMatchObject({ code: 'bad_params', message: expect.stringContaining('key') });
-  await expect(call('agent.done', { runId: 1, status: 'maybe', summary: 's' }, noAuto)).rejects.toMatchObject({ code: 'bad_params', message: expect.stringContaining('status') });
 });
 
 test('herdr errors map to herdr_<code>; anything else is internal with no detail', async () => {
@@ -227,10 +226,31 @@ test('unknown method', async () => {
 });
 
 test('two requests on one connection are answered in order', async () => {
-  const { socket } = await serve();
-  const lines = await raw(socket,
-    '{"id":"a","method":"project.list","params":{}}\n{"id":"b","method":"ping","params":{}}\n{"id":"c","method":"inbox","params":{}}\n', 3);
-  expect(lines.map(l => JSON.parse(l).id)).toEqual(['a', 'b', 'c']);
+  const { socket, key, projectRoot } = await serve();
+  const lines = await raw(socket, [
+    { id: 'a', method: 'project.list', params: {}, key }, { id: 'b', method: 'ping', params: {} }, { id: 'c', method: 'inbox', params: {}, key },
+  ].map(r => `${JSON.stringify(r)}\n`).join(''), 3);
+  expect(lines.map(l => JSON.parse(l))).toEqual([
+    { id: 'a', result: [{ name: 'shop', path: projectRoot }] }, { id: 'b', result: { type: 'pong' } }, { id: 'c', result: [] },
+  ]);
+});
+
+test.each(['agent.done', 'agent.ask', 'agent.context'])('%s is not on the socket', async method => {
+  const { socket, key, repo } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const run = liveRun(repo);
+  const params = { runId: run.id, paneId: run.paneId, status: 'pass', summary: 'ok', type: 'question', title: 'Q?' };
+  expect(await ask(socket, { id: '1', method, params, key })).toEqual({ id: '1', error: { code: 'unknown_method', message: `unknown method: ${method}` } });
+  expect(repo.getRun(run.id)!.state).toBe('working');
+  expect(repo.openAsks()).toEqual([]);
+});
+
+test('a server is not started with an empty key', async () => {
+  const { engine, repo, dir } = await serve();
+  const socket = join(dir, 'other.sock');
+  await expect(startServer({ engine, repo, key: '' }, socket)).rejects.toThrow('the daemon cannot serve without its human key');
+  expect(existsSync(socket)).toBe(false);
 });
 
 test('a line over 1 MiB closes that connection', async () => {
@@ -282,18 +302,18 @@ test('ticket.list and ticket.show omit the config snapshot unless asked', async 
   expect(full.ticket.config.name).toBe('shop');
 });
 
-test('agent.done and agent.ask drive the engine; inbox and ask.answer round-trip', async () => {
+test('inbox and ask.answer round-trip an agent\'s ask', async () => {
   const { repo, engine } = await serve();
   await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
   await call('ticket.start', { key: 'SHOP-1' }, noAuto);
   const run = liveRun(repo);
-  const ask = await call<any>('agent.ask', { runId: run.id, type: 'question', title: 'Which?' }, noAuto);
+  const ask = await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which?' });
   const inbox = await call<any[]>('inbox', {}, noAuto);
   expect(inbox.map(a => a.id)).toEqual([ask.id]);
   await call('ask.answer', { id: ask.id, answer: 'this one' }, noAuto);
   await engine.idle();
   expect(await call<any[]>('inbox', {}, noAuto)).toEqual([]);
-  await call('agent.done', { runId: run.id, status: 'pass', summary: 'ok' }, noAuto);
+  await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
   await engine.idle();
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
   const log = await call<any[]>('log', { ticket: 'SHOP-1' }, noAuto);

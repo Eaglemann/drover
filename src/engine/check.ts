@@ -1,4 +1,5 @@
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 export interface CheckResult { code: number; output: string; timedOut: boolean }
 /** A check command in flight: its result, and a way to kill it now with everything it started. */
@@ -9,7 +10,7 @@ export type CheckRunner = (command: string, cwd: string, timeoutMs: number, pgid
 export const KEEP_ENV = ['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USER'];
 const OUTPUT_LIMIT = 65536;
 const PIPE_WAIT_MS = 2000;
-/** The file in a run's directory that holds its running check command's process group (`recordCheck`). */
+/** The file in a run's control directory (daemon-only) that holds its running check command's process group (`recordCheck`). */
 export const CHECK_PGID = 'check.pgid';
 
 /** When the process started, as `ps` prints it (the same text for the same process), or '' when there is none. */
@@ -27,6 +28,7 @@ function startedAt(pid: number): string {
  * another process; the start time tells.
  */
 export function recordCheck(pgidFile: string, pid: number): void {
+  mkdirSync(dirname(pgidFile), { recursive: true, mode: 0o700 });
   writeFileSync(pgidFile, `${pid} ${startedAt(pid)}\n`);
 }
 

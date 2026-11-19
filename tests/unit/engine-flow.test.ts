@@ -62,14 +62,14 @@ test('a fake persona runs the fake agent in a pane split from the first worktree
   expect(herdr.calls).toContainEqual({ method: 'splitPane', args: [api.rootPaneId] });
   expect(run.persona).toBe('planner');
   expect(run.paneId).toBeString();
-  expect(herdr.commands(run.paneId!)).toEqual([`fake --run ${run.id}`]);
+  expect(herdr.commands(run.paneId!)).toEqual([`fake --run-dir ${runDirOf(run)}`]);
   expect(herdr.calls.some(c => c.method === 'startAgent' || c.method === 'prompt')).toBe(false);
   expect(existsSync(runDirOf(run))).toBe(true);
 });
 
 test('a claude persona is started and prompted', async () => {
   const { engine, herdr, repo, projectRoot } = await setup();
-  writeFileSync(`${projectRoot}/personas/planner.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou plan carefully.\n');
+  writeFileSync(`${projectRoot}/personas/planner.md`, '---\nagent: claude\ncan: [read_code, reject_stage]\n---\nYou plan carefully.\n');
   await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
   await engine.startTicket('SHOP-1');
   const run = liveRun(repo);
@@ -98,20 +98,12 @@ test('pass closes the pane and moves on', async () => {
   expect(liveRun(repo)).toMatchObject({ stageId: 'spec', n: 2, state: 'working' });
 });
 
-test('done by pane id', async () => {
-  const { engine, repo } = await started('SHOP-1');
-  const run = liveRun(repo);
-  await engine.agentDone({ paneId: run.paneId! }, { status: 'pass', summary: 'ok' });
-  expect(repo.getRun(run.id)!.state).toBe('passed');
-  expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
-});
-
-test('done twice, or from a pane with no run, changes nothing', async () => {
+test('done twice, or for a run that does not exist, changes nothing', async () => {
   const { engine, repo } = await started('SHOP-1');
   const run = repo.liveRuns()[0]!;
   await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
   await expect(engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'again' })).rejects.toMatchObject({ code: 'no_active_run' });
-  await expect(engine.agentDone({ paneId: 'w9:p9' }, { status: 'pass', summary: '' })).rejects.toMatchObject({ code: 'no_active_run' });
+  await expect(engine.agentDone({ runId: 999 }, { status: 'pass', summary: '' })).rejects.toMatchObject({ code: 'no_active_run' });
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
 });
 
@@ -374,7 +366,7 @@ test('a launch failure after a reject has the same shape', async () => {
 
 test('a non-fake agent sent back is prompted with the rejecter summary', async () => {
   const { engine, herdr, repo, projectRoot } = await setup();
-  writeFileSync(`${projectRoot}/personas/planner.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou plan carefully.\n');
+  writeFileSync(`${projectRoot}/personas/planner.md`, '---\nagent: claude\ncan: [read_code, reject_stage]\n---\nYou plan carefully.\n');
   await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
   await engine.startTicket('SHOP-1');
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'reject', summary: 'acceptance criteria missing' });

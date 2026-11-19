@@ -98,7 +98,7 @@ test('prompts to a fake persona carry fake: true; prompts to a claude persona ca
 test('answer is delivered to the pane', async () => {
   const { engine, herdr, repo } = await atStage('SHOP-1', 'build');
   const run = liveRun(repo);
-  const ask = await engine.raiseAsk({ paneId: run.paneId! }, { type: 'question', title: 'Which queue?', body: 'Two queues exist.' });
+  const ask = await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?', body: 'Two queues exist.' });
   await engine.answerAsk(ask.id, { answer: 'the job queue', note: 'see ADR 4' });
   expect(herdr.prompts(run.paneId!).at(-1)).toBe('Answer to "Which queue?": the job queue\nNote: see ADR 4');
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'build' });
@@ -185,7 +185,7 @@ test('an ask needs a working or checking run', async () => {
   await done(engine, run.id);
   expect(repo.getRun(run.id)!.state).toBe('waiting_gate');
   await expect(engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Q' })).rejects.toMatchObject({ code: 'no_active_run' });
-  await expect(engine.raiseAsk({ paneId: 'w9:p9' }, { type: 'question', title: 'Q' })).rejects.toMatchObject({ code: 'no_active_run' });
+  await expect(engine.raiseAsk({ runId: 999 }, { type: 'question', title: 'Q' })).rejects.toMatchObject({ code: 'no_active_run' });
 });
 
 test('an answer to an agent whose pane is gone restarts the stage with the answer', async () => {
@@ -639,7 +639,7 @@ test('asks survive a new Engine on the same store', async () => {
   const run = liveRun(repo);
   await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
   const before = repo.openAsks();
-  const fresh = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(repo) });
+  const fresh = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) });
   await tick(fresh);
   expect(repo.openAsks()).toEqual(before);
   await fresh.answerAsk(before[0]!.id, { answer: 'the job queue' });

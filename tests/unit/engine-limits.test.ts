@@ -176,7 +176,7 @@ test('a new Engine on the same store continues parked tickets in order', async (
   await reply(env, 'A', 'jobs');
   await start(env, 'D');
   expect([stateOf(repo, 'A'), stateOf(repo, 'D')]).toEqual(['queued', 'queued']);
-  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(repo) }), repo };
+  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) }), repo };
   await ask(fresh, 'B');
   expect(repo.getTicket('A')).toMatchObject({ state: 'active', stageId: 'build' });
   expect(herdr.prompts(run.paneId!)).toEqual(['Answer to "Which queue?": jobs']);
@@ -385,7 +385,7 @@ test('pending feedback survives a new Engine on the same store', async () => {
   await start(env, 'B');
   await start(env, 'C');
   await reply(env, 'A', 'fail', 'checkout breaks on iPhone');
-  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(repo) }), repo };
+  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) }), repo };
   await ask(fresh, 'B');
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'build', state: 'working' });

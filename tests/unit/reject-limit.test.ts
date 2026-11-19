@@ -45,7 +45,7 @@ async function failedAtLaunch() {
 }
 
 const restarted = (env: Env) => new Engine({
-  repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(env.repo),
+  repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo),
 });
 const applies = (repo: Repo, askId: number) => repo.logFor('S-1').filter(e => e.action === 'ask.apply' && e.reason === String(askId)).length;
 

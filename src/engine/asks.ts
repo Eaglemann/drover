@@ -51,7 +51,7 @@ export function insertAsk(core: Core, a: Omit<Ask, 'id' | 'state' | 'answer' | '
 
 /** An agent's ask: stored at once, the ticket waits on the human and the run's timers stop. */
 export function raise(
-  core: Core, ref: { runId?: number; paneId?: string }, a: { type: AskType; title: string; body?: string; options?: string[] },
+  core: Core, ref: { runId: number }, a: { type: AskType; title: string; body?: string; options?: string[] },
 ): Ask {
   const { repo } = core.deps;
   const run = findRun(repo, ref);

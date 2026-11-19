@@ -1,5 +1,6 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { quote } from '../agents/channel';
 import { runCheck } from '../engine/check';
 import { Engine } from '../engine/engine';
 import { realGit } from '../engine/git';
@@ -8,6 +9,7 @@ import { createHerdr } from '../herdr/index';
 import { socketPath, stateDir } from '../paths';
 import { openDb } from '../store/db';
 import { Repo } from '../store/repo';
+import { agentHandlers, startAgentChannel } from './agents';
 import { ensureKey } from './key';
 import { acquireLock, LockHeldError } from './lock';
 import { startServer } from './server';
@@ -15,16 +17,13 @@ import { startServer } from './server';
 const TICK_MS = 5000;
 const FAKE_AGENT = resolve(import.meta.dir, '../agents/fake.ts');
 const logError = (e: unknown) => console.error(e instanceof Error ? e.stack : e);
-const quote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 
 /**
- * The line typed into a plain pane to start the fake agent. It holds only the run id and absolute
- * paths the daemon knows, each single-quoted: nothing from tickets, stages, personas or repos.
+ * The line typed into a plain pane to start the fake agent. It holds only absolute paths the daemon
+ * built (the run directory and the run's control directory among them), each single-quoted.
  */
-export function fakeAgentCommand(
-  runId: number, paths = { bun: process.execPath, script: FAKE_AGENT, stateDir: resolve(stateDir()) },
-): string {
-  return `DROVER_STATE_DIR=${quote(paths.stateDir)} ${quote(paths.bun)} ${quote(paths.script)} --run ${runId}`;
+export function fakeAgentCommand(runDir: string, ctl: string, paths = { bun: process.execPath, script: FAKE_AGENT }): string {
+  return `${quote(paths.bun)} ${quote(paths.script)} --run-dir ${quote(runDir)} --ctl ${quote(ctl)}`;
 }
 
 /** The state directory holds ids of one herdr session's panes and workspaces: it cannot be used with another. */
@@ -66,12 +65,12 @@ async function main(): Promise<void> {
     await herdr.ensureReady();
     await bindSession(repo, herdr); // before anything is reconciled against this session
     const engine = new Engine({
-      repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: id => fakeAgentCommand(id), git: realGit, refuseRealAgents: true,
+      repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: (runDir, ctl) => fakeAgentCommand(runDir, ctl), git: realGit, refuseRealAgents: true,
     });
     let stopping = false;
+    let channel: ReturnType<typeof startAgentChannel> | undefined;
     // The server listens first: it narrows the process umask while the socket is made, and nothing
-    // else may create a file meanwhile. An agent nudged or relaunched by reconciliation calls the
-    // daemon at once, and the fake agent does not retry.
+    // else may create a file meanwhile.
     const server = await startServer({
       engine, repo, key,
       onStop: () => void shutdown(),
@@ -81,10 +80,13 @@ async function main(): Promise<void> {
     const reconciled = engine.reconcile();
     const timer = setInterval(() => engine.tick().catch(logError), TICK_MS);
     await reconciled;
+    // Agents' requests wait in their run directories until now: none is carried out before the first reconcile.
+    if (!stopping) channel = startAgentChannel(repo, agentHandlers(engine, repo));
     async function shutdown() {
       if (stopping) return;
       stopping = true;
       clearInterval(timer);
+      channel?.stop();
       await server.close(); // stops accepting, drops connections, removes the socket
       engine.killChecks(); // a check must not outlive the daemon: its run is checked again on the next start
       await Promise.race([engine.idle().catch(logError), new Promise(r => setTimeout(r, 5000))]);

@@ -20,13 +20,6 @@ test('duplicate ticket key throws', () => {
   const r = repo(); r.insertTicket(ticket);
   expect(() => r.insertTicket(ticket)).toThrow();
 });
-test('runByPane returns only live runs', () => {
-  const r = repo(); r.insertTicket(ticket);
-  const run = r.insertRun({ ticket: 'SHOP-1', stageId: 'build', n: 1, round: 1, persona: 'm', paneId: 'w1:p2', state: 'working', proof: null, summary: null, lastOutput: null, startedAt: 1, endedAt: null, ...runExtras });
-  expect(r.runByPane('w1:p2')!.id).toBe(run.id);
-  r.setRunState(run.id, 'passed');
-  expect(r.runByPane('w1:p2')).toBeNull();
-});
 test('asks open then answered', () => {
   const r = repo(); r.insertTicket(ticket);
   const a = r.insertAsk({ ticket: 'SHOP-1', runId: null, type: 'choice', title: 'x', body: '', options: ['a', 'b'], kind: 'agent', subject: null });

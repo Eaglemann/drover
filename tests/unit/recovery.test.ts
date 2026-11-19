@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STOP_OPTIONS } from '../../src/engine/asks';
+import { ctlDir } from '../../src/agents/channel';
 import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
@@ -19,7 +20,7 @@ interface Env { engine: Engine; herdr: MockHerdr; repo: Repo; clock: { now(): nu
 
 /** A new engine on the same store and herdr, as a restarted daemon has; `reconcile` is not called yet. */
 function restarted(env: Env, runCheck: CheckRunner = checks()): Engine {
-  return new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck, fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(env.repo) });
+  return new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
 }
 
 async function reconciled(env: Env, runCheck?: CheckRunner): Promise<Engine> {
@@ -167,7 +168,7 @@ test('a check left running by a daemon that was killed is killed before the run 
   const run = liveRun(env.repo);
   env.repo.setRunState(run.id, 'checking', { summary: 'ok' });
   const left = Bun.spawn(['sh', '-c', 'sleep 43.1 & sleep 43.1; wait'], { detached: true, stdout: 'ignore', stderr: 'ignore' });
-  const file = join(runDirOf(run), CHECK_PGID);
+  const file = join(ctlDir(run.id), CHECK_PGID);
   try {
     recordCheck(file, left.pid); // as the dead daemon's runner did
     const runCheck = checks();
@@ -736,6 +737,24 @@ test('a human-stage fail cut short is applied: rejected to its onReject stage wi
 });
 
 // ---- review round 1: feedback carried over (finding 4, ruling D) ----
+
+test('feedback.md its agent replaced by a link is not read into the next run\'s feedback', async () => {
+  const env = await atStage('SHOP-1', 'review');
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'reject', summary: 'needs tests' });
+  await env.engine.idle();
+  const build = liveRun(env.repo);
+  const secret = join(ticketDir('SHOP-1'), '..', '..', 'human.key'); // a file the daemon can read and no agent may
+  writeFileSync(secret, 'the-human-key');
+  rmSync(join(runDirOf(build), 'feedback.md'));
+  symlinkSync(secret, join(runDirOf(build), 'feedback.md'));
+  env.herdr.killPane(build.paneId!);
+  await reconciled(env);
+  const fresh = liveRun(env.repo);
+  expect(fresh.n).toBe(build.n + 1);
+  expect(feedbackOf(fresh)).toBe('The previous attempt was interrupted.\n');
+  expect(lstatSync(join(runDirOf(fresh), 'feedback.md')).isFile()).toBe(true);
+  expect(readFileSync(secret, 'utf8')).toBe('the-human-key');
+});
 
 test('an interrupted run passes on its own feedback after the interrupt sentence', async () => {
   const env = await atStage('SHOP-1', 'review');

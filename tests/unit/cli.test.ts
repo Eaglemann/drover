@@ -1,21 +1,33 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ctlDir, prepareRun } from '../../src/agents/channel';
 import { main } from '../../src/cli/main';
 import { ticketDir } from '../../src/paths';
 import { plain, ticketLine } from '../../src/cli/format';
+import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { acquireLock } from '../../src/daemon/lock';
-import { liveRun, openAsk, teardown } from './helpers';
+import type { Repo } from '../../src/store/repo';
+import { liveRun, openAsk, runDirOf, teardown } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
-const savedPane = process.env.HERDR_PANE_ID;
+const AGENT_ENV = ['DROVER_RUN_DIR', 'DROVER_CTL_DIR', 'DROVER_TEST', 'DROVER_AGENT_TIMEOUT_MS'] as const;
+const saved = Object.fromEntries(AGENT_ENV.map(k => [k, process.env[k]]));
+const channels: { stop(): void }[] = [];
 
-beforeEach(() => { delete process.env.HERDR_PANE_ID; });
+function restoreEnv(): void {
+  for (const k of AGENT_ENV) {
+    if (saved[k] === undefined) delete process.env[k];
+    else process.env[k] = saved[k];
+  }
+}
+
+beforeEach(() => { for (const k of AGENT_ENV) delete process.env[k]; });
 afterEach(async () => {
+  for (const c of channels.splice(0)) c.stop();
   await stopServers();
   teardown();
-  if (savedPane === undefined) delete process.env.HERDR_PANE_ID;
-  else process.env.HERDR_PANE_ID = savedPane;
+  restoreEnv();
 });
 
 async function run(...argv: string[]) {
@@ -28,13 +40,28 @@ async function runWith(extra: { stdin?: () => string }, ...argv: string[]) {
   return { code, out, err };
 }
 
-/** An engine with SHOP-1 added and started, so run 1 of `intake` is live. */
+/** An engine with SHOP-1 added and started, so run 1 of `intake` is live, and the agent channel answering. */
 async function withStartedTicket() {
   const env = await serve();
   expect((await run('ticket', 'add', 'SHOP-1', '--project', 'shop', '--title', 'Fix')).code).toBe(0);
   expect((await run('ticket', 'start', 'SHOP-1')).code).toBe(0);
+  channels.push(startAgentChannel(env.repo, agentHandlers(env.engine, env.repo), 5));
   return env;
 }
+
+/** Runs a command as the live run's agent does: with the two directories its `drover` command sets, and nothing else. */
+async function agentWith(repo: Repo, extra: { stdin?: () => string }, ...argv: string[]) {
+  const live = liveRun(repo);
+  Object.assign(process.env, { DROVER_RUN_DIR: runDirOf(live), DROVER_CTL_DIR: ctlDir(live.id) });
+  try {
+    return await runWith(extra, ...argv);
+  } finally {
+    delete process.env.DROVER_RUN_DIR;
+    delete process.env.DROVER_CTL_DIR;
+  }
+}
+
+const agent = (repo: Repo, ...argv: string[]) => agentWith(repo, {}, ...argv);
 
 test('ticket add then list', async () => {
   await serve();
@@ -88,30 +115,92 @@ test('ticket start, show, pause, resume, move, cancel', async () => {
   expect((await run('log', 'SHOP-1')).out).toMatch(/^\d{4}-\d\d-\d\dT[\d:.]+Z {2}human {2}ticket\.add {2}\n/);
 });
 
-test('done without a pane or --run is a usage error', async () => {
-  await serve();
-  const r = await run('done', '--status', 'pass', '--summary', 'x');
-  expect(r).toMatchObject({ code: 2, err: 'error: run this inside a drover agent pane, or pass --run\n' });
+test('done without the run variables is a usage error and opens no socket', async () => {
+  const dir = mkdtempSync('/tmp/drv-'); // no daemon here: a socket client would start one and write daemon.log
+  const savedState = process.env.DROVER_STATE_DIR;
+  process.env.DROVER_STATE_DIR = dir;
+  try {
+    const usage = { code: 2, out: '', err: 'error: run this through the drover command your prompt names\n' };
+    expect(await run('done', '--status', 'pass', '--summary', 'x')).toEqual(usage);
+    expect(await run('ask', '--type', 'question', '--title', 'Q?')).toEqual(usage);
+    process.env.DROVER_CTL_DIR = join(dir, 'runs', '1'); // one of the two is not enough
+    expect(await run('done', '--status', 'pass', '--summary', 'x')).toEqual(usage);
+    expect(readdirSync(dir)).toEqual([]);
+  } finally {
+    if (savedState === undefined) delete process.env.DROVER_STATE_DIR;
+    else process.env.DROVER_STATE_DIR = savedState;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-test('done uses HERDR_PANE_ID', async () => {
+test('done with no daemon does not start one', async () => {
+  const dir = mkdtempSync('/tmp/drv-');
+  const savedState = process.env.DROVER_STATE_DIR;
+  process.env.DROVER_STATE_DIR = dir;
+  try {
+    const runDir = join(dir, 'tickets', 'S-1', '01-intake');
+    prepareRun(1, runDir);
+    Object.assign(process.env, { DROVER_RUN_DIR: runDir, DROVER_CTL_DIR: ctlDir(1), DROVER_TEST: '1', DROVER_AGENT_TIMEOUT_MS: '300' });
+    const r = await run('done', '--status', 'pass', '--summary', 'x');
+    expect(r).toEqual({
+      code: 1, out: '',
+      err: 'error: the drover daemon did not answer; it may be down, or this run may have ended. Wait, then run the same command again.\n',
+    });
+    expect(readdirSync(dir).sort()).toEqual(['runs', 'tickets']); // no daemon.lock, no daemon.log, no socket, no key
+    expect(readdirSync(join(runDir, '.rpc'))).toHaveLength(1); // the request stays for a daemon that starts later
+  } finally {
+    if (savedState === undefined) delete process.env.DROVER_STATE_DIR;
+    else process.env.DROVER_STATE_DIR = savedState;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the agent timeout hook is honoured only with DROVER_TEST=1', async () => {
+  const dir = mkdtempSync('/tmp/drv-');
+  try {
+    const runDir = join(dir, '01-intake');
+    mkdirSync(join(runDir, '.rpc'), { recursive: true });
+    Object.assign(process.env, { DROVER_RUN_DIR: runDir, DROVER_CTL_DIR: join(dir, 'ctl'), DROVER_AGENT_TIMEOUT_MS: '100' });
+    const call = run('done', '--status', 'pass', '--summary', 'x');
+    expect(await Promise.race([call.then(() => 'answered'), Bun.sleep(600).then(() => 'waiting')])).toBe('waiting');
+    // The daemon's answer ends the wait.
+    const [request] = readdirSync(join(runDir, '.rpc'));
+    mkdirSync(join(dir, 'ctl', 'res'), { recursive: true });
+    writeFileSync(join(dir, 'ctl', 'res', request!), JSON.stringify({ result: { ok: true } }));
+    expect(await call).toEqual({ code: 0, out: 'done recorded\n', err: '' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a human command from an agent environment is refused', async () => {
+  const { repo } = await withStartedTicket();
+  for (const argv of [['ticket', 'list'], ['inbox'], ['answer', '1', 'approve'], ['daemon', 'stop'], ['init'], ['frobnicate'], []]) {
+    expect(await agent(repo, ...argv)).toEqual({ code: 2, out: '', err: 'error: this command is not for agents\n' });
+  }
+  expect((await run('ticket', 'list')).code).toBe(0); // the daemon is still there, for the human
+});
+
+test('done goes through the channel to the run whose directory it was written in', async () => {
   const { repo, engine } = await withStartedTicket();
-  process.env.HERDR_PANE_ID = liveRun(repo).paneId!;
-  expect((await run('done', '--status', 'pass', '--summary', 'ok')).code).toBe(0);
+  const first = liveRun(repo);
+  expect(await agent(repo, 'done', '--status', 'pass', '--summary', 'ok')).toEqual({ code: 0, out: 'done recorded\n', err: '' });
   await engine.idle();
+  expect(repo.getRun(first.id)).toMatchObject({ state: 'passed', summary: 'ok' });
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
 });
 
-test('done --run works without a pane', async () => {
-  const { repo, engine } = await withStartedTicket();
-  expect((await run('done', '--status', 'pass', '--summary', 'ok', '--run', String(liveRun(repo).id))).code).toBe(0);
-  await engine.idle();
-  expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
+test('done reports the daemon\'s refusal with its code', async () => {
+  const { repo } = await withStartedTicket();
+  const r = await agent(repo, 'done', '--status', 'pass', '--summary', 'ok', '--artifact', '/etc/hosts', '--json');
+  expect(r.code).toBe(1);
+  expect(JSON.parse(r.out)).toMatchObject({ ok: false, error: { code: 'bad_artifact' } });
+  expect(liveRun(repo).state).toBe('working');
 });
 
 test('ask prints the wait instruction and shows in the inbox', async () => {
   const { repo } = await withStartedTicket();
-  const r = await run('ask', '--type', 'choice', '--title', 'Which db?', '--option', 'pg', '--option', 'sqlite', '--run', String(liveRun(repo).id));
+  const r = await agent(repo, 'ask', '--type', 'choice', '--title', 'Which db?', '--option', 'pg', '--option', 'sqlite');
   const id = openAsk(repo, 'SHOP-1').id;
   expect(r).toEqual({ code: 0, out: `ask ${id} raised. Stop here and wait; the answer will arrive as a prompt.\n`, err: '' });
   expect(openAsk(repo, 'SHOP-1').options).toEqual(['pg', 'sqlite']);
@@ -120,7 +209,7 @@ test('ask prints the wait instruction and shows in the inbox', async () => {
 
 test('answer answers an ask', async () => {
   const { repo } = await withStartedTicket();
-  await run('ask', '--type', 'question', '--title', 'Q?', '--run', String(liveRun(repo).id));
+  await agent(repo, 'ask', '--type', 'question', '--title', 'Q?');
   const id = openAsk(repo, 'SHOP-1').id;
   expect((await run('answer', String(id), 'yes', '--note', 'because')).out).toBe(`ask ${id} answered\n`);
   expect(repo.getAsk(id)).toMatchObject({ state: 'answered', answer: 'yes', note: 'because' });
@@ -129,7 +218,7 @@ test('answer answers an ask', async () => {
 test('accept approves an approve ask', async () => {
   const { repo, engine } = await withStartedTicket();
   for (let i = 0; i < 2; i++) { // intake, then spec, which ends at a human gate
-    await run('done', '--status', 'pass', '--summary', 'ok', '--run', String(liveRun(repo).id));
+    await agent(repo, 'done', '--status', 'pass', '--summary', 'ok');
     await engine.idle();
   }
   const ask = openAsk(repo, 'SHOP-1');
@@ -140,7 +229,7 @@ test('accept approves an approve ask', async () => {
 
 test('accept on a question ask exits 2', async () => {
   const { repo } = await withStartedTicket();
-  await run('ask', '--type', 'question', '--title', 'Q?', '--run', String(liveRun(repo).id));
+  await agent(repo, 'ask', '--type', 'question', '--title', 'Q?');
   const id = openAsk(repo, 'SHOP-1').id;
   expect(await run('accept', String(id))).toMatchObject({ code: 2, err: 'error: accept only applies to approve and task asks\n' });
   expect(repo.getAsk(id)!.state).toBe('open');
@@ -167,7 +256,8 @@ test('usage errors: unknown command, wrong argument count, unknown flag, bad sta
   expect((await run()).code).toBe(2);
   expect((await run('ticket', 'show')).code).toBe(2);
   expect((await run('ticket', 'list', '--bogus')).code).toBe(2);
-  expect((await run('done', '--status', 'maybe', '--summary', 'x', '--run', '1')).code).toBe(2);
+  expect(await run('done', '--status', 'maybe', '--summary', 'x')).toMatchObject({ code: 2, err: 'error: --status must be pass or reject\n' });
+  expect((await run('done', '--status', 'pass', '--summary', 'x', '--run', '1')).code).toBe(2); // --run is gone
 });
 
 test('daemon status and stop', async () => {
@@ -199,7 +289,7 @@ test('plain replaces every control character with ?', () => {
 
 test('an ask title with a newline and an ESC yields exactly one inbox line', async () => {
   const { repo } = await withStartedTicket();
-  await run('ask', '--type', 'approve', '--title', NASTY, '--run', String(liveRun(repo).id));
+  await agent(repo, 'ask', '--type', 'approve', '--title', NASTY);
   const id = openAsk(repo, 'SHOP-1').id;
   const { out } = await run('inbox');
   expect(out.trimEnd().split('\n')).toEqual([`#${id}  SHOP-1  approve  ${plain(NASTY)}`]);
@@ -213,7 +303,7 @@ test('an ask title with a newline and an ESC yields exactly one inbox line', asy
 test('ticket show prints an open ask body, indented, cleaned and capped', async () => {
   const { repo } = await withStartedTicket();
   const body = `first\x1b[31m line\n${Array.from({ length: 44 }, (_, i) => `l${i}`).join('\n')}`;
-  await runWith({ stdin: () => body }, 'ask', '--type', 'question', '--title', 'Q?', '--body-file', '-', '--run', String(liveRun(repo).id));
+  await agentWith(repo, { stdin: () => body }, 'ask', '--type', 'question', '--title', 'Q?', '--body-file', '-');
   const lines = (await run('ticket', 'show', 'SHOP-1')).out.split('\n');
   const at = lines.findIndex(l => l.includes('question  Q?'));
   expect(lines[at + 1]).toBe('    first?[31m line');
@@ -263,7 +353,7 @@ test('ticket add --body-file - reads stdin through io', async () => {
 
 test('accept on a task ask answers pass', async () => {
   const { repo } = await withStartedTicket();
-  await run('ask', '--type', 'task', '--title', 'Do the thing', '--run', String(liveRun(repo).id));
+  await agent(repo, 'ask', '--type', 'task', '--title', 'Do the thing');
   const id = openAsk(repo, 'SHOP-1').id;
   expect((await run('accept', String(id))).out).toBe(`ask ${id} answered\n`);
   expect(repo.getAsk(id)).toMatchObject({ state: 'answered', answer: 'pass' });

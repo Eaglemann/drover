@@ -1,9 +1,13 @@
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ctlDir } from '../agents/channel';
 import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Ask, ProjectConfig, RunState, StageRun, Ticket, TicketState } from '../types';
 import { logApplied } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
+import { realInside, runDir } from './folder';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
@@ -19,8 +23,38 @@ export class PaneGone extends HerdrError {
   }
 }
 
-export function findRun(repo: Repo, ref: { runId?: number; paneId?: string }): StageRun | null {
-  return ref.runId !== undefined ? repo.getRun(ref.runId) : ref.paneId !== undefined ? repo.runByPane(ref.paneId) : null;
+export function findRun(repo: Repo, ref: { runId: number }): StageRun | null {
+  return repo.getRun(ref.runId);
+}
+
+const artifactFile = (runId: number): string => join(ctlDir(runId), 'artifact');
+
+/** The artifact the run's last `done` named, as the real path checked then; kept where no agent can write. */
+export function artifactOf(runId: number): string | undefined {
+  try {
+    return readFileSync(artifactFile(runId), 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Refuses a `done` the run's persona may not send, before anything changes: a reject without
+ * `reject_stage`, or an artifact whose real path is not inside the run directory or one of the
+ * ticket's worktrees (a relative path is taken from the run directory). The artifact is then kept
+ * for `result.json`, in place of the one an earlier `done` of the run named.
+ */
+export function vetReport(core: Core, ticket: Ticket, run: StageRun, r: { status: 'pass' | 'reject'; artifact?: string }): void {
+  if (r.status === 'reject' && !ticket.config!.personas[run.persona!]?.can.includes('reject_stage')) {
+    throw new EngineError('not_permitted', `persona ${run.persona} may not reject a stage; pass, or ask a human`);
+  }
+  const dir = runDir(ticket.key, run.n, run.stageId);
+  const roots = [dir, ...core.deps.repo.worktreesFor(ticket.key).map(w => w.path)];
+  const artifact = r.artifact === undefined ? undefined : realInside(r.artifact, dir, roots);
+  if (artifact === null) throw new EngineError('bad_artifact', 'the artifact is not inside the run directory or one of the ticket\'s worktrees');
+  if (artifact === undefined) return rmSync(artifactFile(run.id), { force: true });
+  mkdirSync(ctlDir(run.id), { recursive: true, mode: 0o700 });
+  writeFileSync(artifactFile(run.id), artifact);
 }
 
 /** The ticket's run that has not ended, waiting at a gate included; a ticket has at most one. */

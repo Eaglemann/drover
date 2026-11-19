@@ -360,7 +360,7 @@ test('a reconnect with every pane still on its terminal changes nothing', async 
 async function restarted(env: { repo: Repo; herdr: MockHerdr; clock: { now(): number }; engine: Engine }): Promise<Engine> {
   await env.engine.idle();
   const { Engine } = await import('../../src/engine/engine');
-  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, git: fakeGit(env.repo) });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
   await engine.reconcile();
   await engine.idle();
   return engine;

@@ -53,7 +53,7 @@ export async function setup(overrides: Record<string, unknown> = {}, runCheck: C
   const repo = new Repo(openDb(':memory:'));
   const clock = clockAt();
   const git = fakeGit(repo); // a test may replace its methods
-  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: runId => `fake --run ${runId}`, git });
+  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git });
   await engine.addProject(projectRoot);
   return { engine, herdr, repo, projectRoot, clock, git };
 }

@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ctlDir } from '../agents/channel';
 import type { PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Ask, Stage, StageRun, Ticket, TicketState, Worktree } from '../types';
@@ -11,7 +11,7 @@ import { CHECK_PGID, killRecordedCheck } from './check';
 import { cancel, closeLeftPanes, closePane, openRun, pause, promptRun, restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
-import { runDir } from './folder';
+import { readRegular, runDir } from './folder';
 import { present } from './ownership';
 import { discardPendingFeedback, park, pendingFeedback, slotFree, undelivered } from './schedule';
 import { runTo, ticketTo } from './transitions';
@@ -35,6 +35,7 @@ import { removeWorktree } from './worktrees';
 
 const NUDGE = 'The drover daemon was restarted. If you had already finished, run drover done again; otherwise carry on.';
 const INTERRUPTED = 'The previous attempt was interrupted.';
+const FEEDBACK_LIMIT = 1024 * 1024;
 const CHECKED: TicketState[] = ['active', 'waiting_human', 'paused', 'queued'];
 
 /**
@@ -102,7 +103,7 @@ async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<voi
   // latest run can have one. It is killed before anything is checked again or removed; a check this
   // engine started (before herdr could first be read) is its own and goes on.
   const latest = repo.runsFor(key).at(-1);
-  if (seen.first && latest && !core.hasCheck(latest.id)) killRecordedCheck(join(runDir(key, latest.n, latest.stageId), CHECK_PGID));
+  if (seen.first && latest && !core.hasCheck(latest.id)) killRecordedCheck(join(ctlDir(latest.id), CHECK_PGID));
   // A ticket without runs may be part way through creating its worktrees: only one with runs is checked.
   // A worktree is there only while its workspace is open for its path (ownership.ts).
   const missing = !repo.runsFor(key).length ? [] : repo.worktreesFor(key).filter(w => !present(w, seen.panes));
@@ -318,7 +319,7 @@ async function continueTicket(core: Core, ticket: Ticket, sentence?: string): Pr
  */
 function feedbackAfter(core: Core, ticket: Ticket, run: StageRun, sentence: string): (string | undefined)[] {
   const file = join(runDir(ticket.key, run.n, run.stageId), 'feedback.md');
-  const given = existsSync(file) ? readFileSync(file, 'utf8').trimEnd() : undefined;
+  const given = readRegular(file, FEEDBACK_LIMIT)?.trimEnd(); // the run's agent could write there: never through a link
   const ask = undeliveredAnswer(core.deps.repo, run);
   if (ask) {
     log(core, ticket.key, 'ask.deliver', String(ask.id));
