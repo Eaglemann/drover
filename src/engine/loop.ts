@@ -55,7 +55,11 @@ export async function runCheckSteps(runCheck: CheckRunner, steps: CheckStep[], t
   return outcome;
 }
 
-interface Timer { roundStart: number; nudgedAt: number | null; quietSince: number | null }
+interface Timer {
+  roundStart: number; roundNudged: boolean;
+  quietSince: number | null; quietNudgedAt: number | null;
+  feedback: string | null; // the raw check output this round was started with
+}
 
 /**
  * Round and quiet-agent timers of working runs, keyed by run id. Kept in memory only: a run first
@@ -64,8 +68,8 @@ interface Timer { roundStart: number; nudgedAt: number | null; quietSince: numbe
 export class RoundTimers {
   private timers = new Map<number, Timer>();
 
-  start(runId: number, now: number): void {
-    this.timers.set(runId, { roundStart: now, nudgedAt: null, quietSince: null });
+  start(runId: number, now: number, feedback: string | null = null): void {
+    this.timers.set(runId, { roundStart: now, roundNudged: false, quietSince: null, quietNudgedAt: null, feedback });
   }
 
   drop(runId: number): void {
@@ -76,25 +80,33 @@ export class RoundTimers {
     return Math.floor((now - this.timers.get(runId)!.roundStart) / 60_000);
   }
 
+  feedback(runId: number): string | null {
+    return this.timers.get(runId)?.feedback ?? null;
+  }
+
   /**
-   * One snapshot of a working run's pane (`status` undefined when the pane is gone). A round gets
-   * one nudge: when it outlasts `timeoutMs`, or when the pane has shown idle or done on snapshots at
-   * least a minute apart. After the nudge it stops when the round runs another `timeoutMs`, or when
-   * the pane stays quiet for five minutes.
+   * One snapshot of a working run's pane (`status` undefined when the pane is gone). Two independent
+   * timers, each nudging once. Round: nudge after `timeoutMs`, stop after twice that. Quiet: nudge
+   * when the pane shows idle or done on snapshots at least a minute apart, stop when it is still
+   * quiet five minutes after that nudge; seeing the agent `working` resets the quiet timer entirely.
    */
   observe(runId: number, status: AgentStatus | undefined, now: number, timeoutMs: number): 'nudge' | 'stop' | null {
     if (!this.timers.has(runId)) this.start(runId, now);
     const t = this.timers.get(runId)!;
     const quiet = status === 'idle' || status === 'done';
+    if (status === 'working') t.quietNudgedAt = null;
     t.quietSince = quiet ? (t.quietSince ?? now) : null;
-    const overRound = now - t.roundStart > timeoutMs;
-    if (t.nudgedAt === null) {
-      if (!overRound && !(quiet && now - t.quietSince! >= QUIET_NUDGE_MS)) return null;
-      t.nudgedAt = now;
+    const round = now - t.roundStart;
+    if (t.roundNudged && round > 2 * timeoutMs) return 'stop';
+    if (quiet && t.quietNudgedAt !== null && now - Math.max(t.quietSince!, t.quietNudgedAt) >= QUIET_STOP_MS) return 'stop';
+    if (!t.roundNudged && round > timeoutMs) {
+      t.roundNudged = true;
       return 'nudge';
     }
-    if (overRound && now - t.nudgedAt > timeoutMs) return 'stop';
-    if (quiet && now - Math.max(t.quietSince!, t.nudgedAt) >= QUIET_STOP_MS) return 'stop';
+    if (quiet && t.quietNudgedAt === null && now - t.quietSince! >= QUIET_NUDGE_MS) {
+      t.quietNudgedAt = now;
+      return 'nudge';
+    }
     return null;
   }
 }

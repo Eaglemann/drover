@@ -45,6 +45,27 @@ test('the whole process group is killed on timeout', async () => {
   expect(Date.now() - started).toBeLessThan(5000);
 });
 
+/** Whether a process whose command line contains `marker` is running; waits up to 500 ms for it to go. */
+async function stillRunning(marker: string): Promise<boolean> {
+  const running = () => Bun.spawnSync(['ps', '-axo', 'command']).stdout.toString().split('\n').some(l => l.includes(marker));
+  for (let i = 0; i < 50 && running(); i++) await Bun.sleep(10);
+  return running();
+}
+
+test('a background child does not outlive the check', async () => {
+  const r = await runCheck('(sleep 7.31) >/dev/null 2>&1 & echo ok', tmp, 5000);
+  expect(r).toMatchObject({ code: 0, timedOut: false, output: 'ok\n' });
+  expect(await stillRunning('sleep 7.31')).toBe(false);
+});
+
+test('a background child holding the output does not turn a pass into a timeout', async () => {
+  const started = Date.now();
+  const r = await runCheck('sleep 3.17 & echo hi; exit 0', tmp, 2000);
+  expect(r).toEqual({ code: 0, output: 'hi\n', timedOut: false });
+  expect(Date.now() - started).toBeLessThan(1000);
+  expect(await stillRunning('sleep 3.17')).toBe(false);
+});
+
 test('output is cut to the last 64 KiB', async () => {
   const r = await runCheck('yes x | head -c 300000; echo TAIL', tmp, 5000);
   expect(r.output.length).toBeLessThanOrEqual(65536 + 32); expect(r.output).toContain('TAIL');
