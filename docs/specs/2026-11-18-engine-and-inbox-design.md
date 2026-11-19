@@ -302,7 +302,7 @@ human receives a brief. drover never writes to that PR.
    - **Findings**: blocking and `raise` findings with file and line; nits collapsed.
    - **Not covered**: what no reviewer could establish, such as paths with no tests.
    - **Questions for the author**: three to five, meant to show whether the author understands and owns the change: why this approach over the obvious alternative, what happens on failure, how it was tested, how it is rolled back.
-5. The brief lands in the inbox as a `task` ask. The human reads it and writes on the PR by hand. Marking the task done closes the review and removes the worktree.
+5. The brief lands in the inbox as a `task` ask. The human reads it and writes on the PR by hand. From the brief they can open the PR in a viewer pane to look deeper (section 17). Marking the task done closes the review and removes the worktree.
 6. Running `drover review` again on the same PR after new commits starts a new round; its brief says what changed since the last one and which earlier findings are resolved.
 
 A review ticket counts against `max_agents` and has the same token budget as any ticket. It does
@@ -550,6 +550,7 @@ drover propose <ask-id> --answer ... --source ...
 Existing herdr plugins to use rather than rebuild, chosen by the product owner:
 
 - Diff and document review at gates: drover builds no diff viewer. When `herdr-reviewr` or `herdr-annotate` is installed, the board pane offers to open it on the ticket's worktree; otherwise it opens the plain diff in a pane. Neither is a dependency.
+- Looking deeper at a PR on GitHub: drover builds no PR viewer. When `ghzinga` is installed, a review brief and any ticket with an open PR offer a key that opens it on that PR in a pane beside the board (`gzg <pr-url> --tab files`); otherwise `gh pr view`. Whatever the human posts or merges from there is their own action; drover still never writes to a PR. Not a dependency.
 - Stronger containment: the documentation points to the microVM sandbox plugins (OpenShell, Docker Sandboxes, E2B) as optional. drover does not require or configure them in this piece.
 
 ## 18. Success
