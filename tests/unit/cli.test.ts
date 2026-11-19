@@ -302,9 +302,10 @@ test('inbox lists failed tickets after the asks, with the reason they failed', a
   herdr.failNext('splitPane', new Error('herdr said\nno \x1b[31m'));
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' }); // spec cannot be launched
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect((await run('inbox')).out).toBe(`#${ask.id}  SHOP-2  question  Which db?\n!  SHOP-1  failed  herdr said?no ?[31m\n`);
+  const failed = repo.openAsks().find(a => a.kind === 'failed')!;
+  expect((await run('inbox')).out).toBe(`#${ask.id}  SHOP-2  question  Which db?\n#${failed.id}  SHOP-1  choice  SHOP-1 failed\n!  SHOP-1  failed  herdr said?no ?[31m\n`);
   const json = JSON.parse((await run('inbox', '--json')).out);
-  expect(json.asks.map((a: { id: number }) => a.id)).toEqual([ask.id]);
+  expect(json.asks.map((a: { id: number }) => a.id)).toEqual([ask.id, failed.id]);
   expect(json.failed).toEqual([{ key: 'SHOP-1', stageId: 'spec', reason: 'herdr said\nno \x1b[31m' }]);
   expect((await run('ticket', 'list')).out).toContain('SHOP-1  failed  spec');
 });

@@ -4,8 +4,8 @@ import type { PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Ask, Stage, StageRun, Ticket, TicketState, Worktree } from '../types';
 import {
-  applyGateAnswer, backToWork, deliver, deliveryText, holdAtGate, insertAsk, isStopAsk, logApplied, STOP_OPTIONS, startHumanStage,
-  unapplied, undeliveredAnswer,
+  applyFailed, applyGateAnswer, applyRejectLimit, backToWork, deliver, deliveryText, holdAtGate, insertAsk, isStopAsk, logApplied,
+  STOP_OPTIONS, startHumanStage, unapplied, undeliveredAnswer,
 } from './asks';
 import { CHECK_PGID, killRecordedCheck } from './check';
 import { cancel, closeLeftPanes, closePane, openRun, pause, promptRun, restartStage } from './control';
@@ -51,6 +51,13 @@ const reconciled = new WeakMap<Core, boolean>();
  */
 export const notReconciled = (core: Core): boolean => reconciled.get(core) === false;
 
+/** Engines (by their core) whose reconcile after a herdr reconnect could not read herdr and is still due. */
+const reconnects = new WeakSet<Core>();
+
+/** The reconcile still due, which every tick tries again: the first one (`start`), or one after a herdr reconnect. */
+export const reconcileDue = (core: Core): 'start' | 'reconnect' | null =>
+  notReconciled(core) ? 'start' : reconnects.has(core) ? 'reconnect' : null;
+
 /**
  * What reconciliation knows: the snapshot's panes, whether this is the engine's first reconcile, and
  * whether the daemon started (`start`) or herdr's event connection came back (`reconnect`).
@@ -68,13 +75,15 @@ export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'star
   if (!snapshot) {
     // Nothing is guessed: what herdr has is unknown, so nothing changes, and the engine tries again
     // on every tick. Logged when that starts, not on every try (the cause is in `herdr.error`).
-    const retry = notReconciled(core);
+    const retry = reconcileDue(core) !== null;
     if (!reconciled.get(core)) reconciled.set(core, false);
+    if (cause === 'reconnect') reconnects.add(core);
     if (!retry) repo.log({ ticket: null, actor: 'daemon', action: 'recover.error', reason: 'snapshot: herdr could not be read' });
     return;
   }
   const seen: Seen = { panes: snapshot, first: !reconciled.get(core), cause };
   reconciled.set(core, true);
+  reconnects.delete(core);
   for (const { key } of repo.ticketRows()) {
     try {
       await reconcileTicket(core, key, seen);
@@ -94,7 +103,7 @@ async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<voi
   // A ticket without runs may be part way through creating its worktrees: only one with runs is checked.
   // A worktree is there only while its workspace is open for its path (ownership.ts).
   const missing = !repo.runsFor(key).length ? [] : repo.worktreesFor(key).filter(w => !present(w, seen.panes));
-  if (await carryOutWord(core, key, missing)) return; // cancelled just now, the cancel cleaned up
+  if (await carryOutWord(core, key, missing)) return; // cancelled or started just now: nothing left to settle
   const ticket = core.ticket(key);
   if (ticket.state === 'done' || ticket.state === 'cancelled') return tidyEnded(core, ticket, seen.panes);
   // A failed ticket is checked for missing worktrees only: it may have failed because one vanished.
@@ -105,15 +114,18 @@ async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<voi
 
 /**
  * The human's recorded word comes first. An answer to one of the daemon's own asks that was recorded
- * and not carried out (`unapplied`) can only be on a missing-worktree ask or on the last ask of the
- * ticket's latest run, since nothing starts on a ticket between an answer and the reconcile after it.
+ * and not carried out (`unapplied`) can only be on a missing-worktree ask, a failed ticket's ask or
+ * the last ask of the ticket's latest run, since nothing starts on a ticket between an answer and the
+ * reconcile after it.
  * A missing worktree's `reject` and a stop's `cancel` cancel the ticket and `take over` pauses it,
  * each logged `recover.apply`. Carrying out is idempotent: on a ticket that is already there (the
  * daemon died between the state write and its `ask.apply`, or the store is older than `ask.apply`)
  * the ask is only marked applied (`logApplied`). The same goes for a worktree `approve` whose
  * worktree is there and for a gate's or human stage's answer whose run has ended; while those two
- * are still due they are `handleMissing`'s and `settleGate`'s. Returns whether the ticket was
- * cancelled here.
+ * are still due they are `handleMissing`'s and `settleGate`'s.
+ * A reject-limit or failed ticket's answer is carried out by the function `answer` uses, which marks
+ * it applied with its first state write; on an ended ticket it is only marked applied.
+ * Returns whether the ticket was cancelled, or a stage started, here: nothing else is left to settle.
  */
 async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promise<boolean> {
   const { repo } = core.deps;
@@ -139,6 +151,17 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
       await cancel(core, ticket, ask);
       cancelled = true;
     }
+  }
+  for (const ask of repo.asksForTicket(key)) {
+    if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed') || !unapplied(ask)) continue;
+    const ticket = core.ticket(key);
+    if (ticket.state === 'done' || ticket.state === 'cancelled') {
+      logApplied(repo, ask);
+      continue;
+    }
+    log(core, key, 'recover.apply', `ask ${ask.id}: ${ask.answer}`);
+    await (ask.kind === 'failed' ? applyFailed : applyRejectLimit)(core, ticket, ask);
+    if (ask.answer !== 'take over') return true;
   }
   return cancelled;
 }
@@ -344,8 +367,11 @@ export async function interrupt(
     const body = when === 'daemon_restarted' ? `The drover daemon was restarted and ${why}. The stage has no rounds left.`
       : when === 'herdr_restarted' ? `herdr was restarted and ${why}. The stage has no rounds left.`
       : `While the stage was running, ${why}. The stage has no rounds left.`;
-    core.deps.repo.countStop(run.id, 'interrupted');
-    return raiseStop(core, ticket, run, 'interrupted', body, 'recover.stop', why);
+    // Counted in the same transaction as the stop's state change (see `unaskedStop`).
+    return core.deps.repo.atomically(() => {
+      core.deps.repo.countStop(run.id, 'interrupted');
+      raiseStop(core, ticket, run, 'interrupted', body, 'recover.stop', why);
+    });
   }
   log(core, ticket.key, 'recover.interrupt', why);
   log(core, ticket.key, 'recover.restart', stage.id);

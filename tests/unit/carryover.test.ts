@@ -5,7 +5,7 @@ import { CHECK_PGID, type CheckResult, type CheckRunner, runCheck } from '../../
 import { HerdrError } from '../../src/herdr/driver';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, checks, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -169,7 +169,7 @@ test('a reopened checkout on another branch is refused', async () => {
   await env.engine.idle();
   expect(env.herdr.calls.filter(c => c.method === 'openWorktree')).toEqual([]);
   expect(env.repo.getTicket('S-1')!.state).toBe('failed');
-  const fresh = openAsk(env.repo, 'S-1');
+  const fresh = env.repo.openAsks().find(a => a.kind === 'missing_worktree')!;
   expect(fresh).toMatchObject({ kind: 'missing_worktree', subject: 'web' });
   expect(fresh.id).not.toBe(env.ask.id);
 });
@@ -284,4 +284,114 @@ test('an interrupt with no rounds left counts its stop once, at the call site', 
   await env.engine.idle();
   expect(env.repo.getRun(run.id)).toMatchObject({ state: 'working', stops: 1, stopCause: 'interrupted' });
   expect(env.repo.openAsks().filter(a => a.kind === 'stopped_stage')).toHaveLength(1);
+});
+
+// ---- Task 4 review items ----
+
+test('an agent reject whose target stage cannot start: the run stays rejected and the ticket fails', async () => {
+  const env = await atStage('S-1', 'review');
+  const run = liveRun(env.repo);
+  blockRunDir('S-1', run.n + 1, 'build');
+  await env.engine.agentDone({ runId: run.id }, { status: 'reject', summary: 'no' }); // does not throw
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)!.state).toBe('rejected');
+  expect(env.repo.runsFor('S-1')).toHaveLength(run.n);
+  expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+  expect(entries(env.repo, 'stage.fail')).toHaveLength(1);
+  expect(entries(env.repo, 'stage.fail')[0]!.reason).toContain(`${String(run.n + 1).padStart(2, '0')}-build`);
+  expect(openAsk(env.repo, 'S-1').kind).toBe('failed');
+});
+
+test('a gate reject whose stage cannot start again: the run stays rejected, the ticket fails, the answer is applied once', async () => {
+  const env = await atStage('S-1', 'spec');
+  const run = liveRun(env.repo);
+  await env.engine.agentDone({ runId: run.id }, pass);
+  await env.engine.idle();
+  const gate = openAsk(env.repo, 'S-1');
+  blockRunDir('S-1', run.n + 1, 'spec');
+  await env.engine.answerAsk(gate.id, { answer: 'reject', note: 'again' }); // does not throw
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)!.state).toBe('rejected');
+  expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+  expect(entries(env.repo, 'stage.fail')).toHaveLength(1);
+  expect(entries(env.repo, 'ask.apply').filter(e => e.reason === String(gate.id))).toHaveLength(1);
+});
+
+/** The next write of `state` to a ticket throws, as a store failure would. */
+function failNextTicketWrite(repo: Repo, state: string): void {
+  const write = repo.setTicketState.bind(repo);
+  let armed = true;
+  repo.setTicketState = (key, to, patch) => {
+    if (armed && to === state) {
+      armed = false;
+      throw new Error('disk full');
+    }
+    write(key, to, patch);
+  };
+}
+
+test('a stopped stage whose state write fails counts no stop', async () => {
+  const env = await atStage('S-1', 'build', checks(['fail:x', 'fail:x']));
+  const run = liveRun(env.repo);
+  await env.engine.agentDone({ runId: run.id }, pass);
+  await env.engine.idle(); // round 2
+  failNextTicketWrite(env.repo, 'waiting_human');
+  await env.engine.agentDone({ runId: run.id }, pass);
+  await env.engine.idle(); // the same output: no progress, and the stop cannot be written
+  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'failed', stops: 0, stopCause: null });
+});
+
+test('an interrupt with no rounds left whose state write fails counts no stop', async () => {
+  const env = await atStage('S-1', 'build');
+  const run = liveRun(env.repo);
+  env.repo.updateRun(run.id, { round: 3 });
+  env.herdr.killPane(run.paneId!);
+  failNextTicketWrite(env.repo, 'waiting_human');
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'failed', stops: 0, stopCause: null });
+});
+
+test('a check failure for a pane just gone does not use up the round it never started', async () => {
+  let fail!: () => void;
+  const failing: CheckRunner = () => ({
+    result: new Promise<CheckResult>(r => (fail = () => r({ code: 1, output: 'boom', timedOut: false }))), kill() {},
+  });
+  const env = await atStage('S-1', 'build', failing);
+  const run = liveRun(env.repo);
+  env.repo.updateRun(run.id, { round: 2 }); // build has max_attempts 3: one round left
+  await env.engine.agentDone({ runId: run.id }, pass);
+  env.herdr.killPane(run.paneId!);
+  fail();
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'interrupted', round: 2 });
+  expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
+  expect(env.repo.openAsks()).toEqual([]);
+});
+
+test('a reconcile after a herdr reconnect that cannot read herdr is tried again on the tick, worded as herdr\'s', async () => {
+  const env = await atStage('S-1', 'build');
+  const run = liveRun(env.repo);
+  await env.engine.reconcile(); // the daemon's start
+  const snapshot = env.herdr.snapshot.bind(env.herdr);
+  let down = true;
+  env.herdr.snapshot = async () => {
+    if (down) throw new HerdrError('failed', 'herdr is down');
+    return snapshot();
+  };
+  env.herdr.restart();
+  await env.engine.reconcile('reconnect');
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(entries(env.repo, 'stage.restart')).toEqual([]);
+  expect(env.repo.logFor(null).filter(e => e.action === 'recover.error')).toHaveLength(1);
+  down = false;
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(entries(env.repo, 'stage.restart').map(e => e.reason)).toEqual([`the pane of run ${run.id} is gone at herdr restart`]);
+  const after = liveRun(env.repo);
+  await env.engine.tick(); // done once: the next tick does not reconcile again
+  await env.engine.idle();
+  expect(liveRun(env.repo).id).toBe(after.id);
+  expect(entries(env.repo, 'stage.restart')).toHaveLength(1);
 });

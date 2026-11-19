@@ -5,7 +5,9 @@ import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from '.
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
-import { answer, holdAtGate, insertAsk, logApplied, raise, STOP_OPTIONS, startHumanStage } from './asks';
+import {
+  answer, FAILED_OPTIONS, holdAtGate, insertAsk, logApplied, raise, rejectsInARow, STOP_OPTIONS, startHumanStage, stopRejects,
+} from './asks';
 import { CHECK_PGID, type CheckRunner, normalise } from './check';
 import {
   cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, PaneGone, pause, promptRun, resume,
@@ -17,7 +19,7 @@ import type { GitReader } from './git';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
 import { buildPrompt } from './prompt';
 import { ours, panesOf, present } from './ownership';
-import { interrupt, notReconciled, reconcile } from './recovery';
+import { interrupt, notReconciled, reconcile, reconcileDue } from './recovery';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
@@ -98,6 +100,7 @@ export class Engine {
       passRun: (...a) => this.passRun(...a),
       rejectRun: (...a) => this.rejectRun(...a),
       failRun: (...a) => this.failRun(...a),
+      failTicket: (...a) => this.failTicket(...a),
       advance: (...a) => this.advance(...a),
     };
   }
@@ -213,11 +216,13 @@ export class Engine {
 
   /**
    * Evaluates round and quiet-agent timers against `clock.now()`, and runs checks that were waiting.
-   * While the engine has not reconciled, each tick first tries that again.
+   * While the engine has not reconciled, or a reconcile after a herdr reconnect could not read herdr,
+   * each tick first tries that again (`reconcileDue`).
    */
   tick(): Promise<void> {
     return this.enqueue(async () => {
-      if (notReconciled(this.core)) await reconcile(this.core);
+      const due = reconcileDue(this.core);
+      if (due) await reconcile(this.core, due);
       await this.review();
     });
   }
@@ -431,7 +436,8 @@ export class Engine {
   /**
    * All pass: the stage passes as verified. A failure with the same repo and output as the last
    * round stops for no progress; at `maxAttempts` it stops for rounds; otherwise the output goes to
-   * the same pane and a new round starts. A pane gone by then interrupts the run, as `review` would.
+   * the same pane and a new round starts. A pane gone by then interrupts the run, as `review` would,
+   * in the round it was in: the new one never started.
    */
   private async checkOutcome(ticket: Ticket, run: StageRun, outcome: CheckOutcome): Promise<void> {
     const { repo, clock } = this.deps;
@@ -450,22 +456,27 @@ export class Engine {
     try {
       await promptRun(this.core, ticket, run, `The check failed in ${failure.repo}:\n${failure.output}\nFix it, then run drover done again.`);
     } catch (e) {
-      if (e instanceof PaneGone) return interrupt(this.core, ticket, repo.getRun(run.id)!, false, 'running');
+      if (e instanceof PaneGone) {
+        repo.updateRun(run.id, { round: run.round }); // the new round never reached an agent
+        return interrupt(this.core, ticket, repo.getRun(run.id)!, false, 'running');
+      }
       this.failRun(ticket, run, e);
     }
   }
 
   /**
    * The run stays `working` with its pane open; the human chooses what follows (see asks.ts). The stop
-   * is counted, with its cause, before the ask is stored, so recovery can tell a stop whose ask was
-   * never stored.
+   * is counted, with its cause, in the same transaction as the state change and before the ask is
+   * stored, so recovery can tell a stop whose ask was never stored.
    */
   private stopStage(ticket: Ticket, run: StageRun, stage: Stage, cause: string, body: string): void {
     const { repo } = this.deps;
     this.timers.drop(run.id);
-    repo.countStop(run.id, cause);
-    runTo(repo, run.id, 'working');
-    ticketTo(repo, ticket.key, 'waiting_human');
+    repo.atomically(() => {
+      repo.countStop(run.id, cause);
+      runTo(repo, run.id, 'working');
+      ticketTo(repo, ticket.key, 'waiting_human');
+    });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
     insertAsk(this.core, {
       ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body, options: [...STOP_OPTIONS],
@@ -557,16 +568,31 @@ export class Engine {
 
   /**
    * Something went wrong for the run: its timers and any check in flight end, the run fails while it
-   * is still open, and the ticket fails unless it has ended. A run that already ended (its pass was
-   * recorded, or `interrupt` ended it, before what followed threw) is kept as recorded.
+   * is still open, and the ticket fails unless it has ended (`failTicket`).
    */
   private failRun(ticket: Ticket, run: StageRun, e: unknown): void {
-    const { repo, clock } = this.deps;
     this.core.dropTimers(run.id);
-    if (RUN_TRANSITIONS[repo.getRun(run.id)!.state].includes('failed')) runTo(repo, run.id, 'failed', { endedAt: clock.now() });
+    this.failTicket(ticket, message(e), run);
+  }
+
+  /**
+   * Every move to `failed` comes here. The run, when given, fails while it is still open: one that
+   * already ended (its pass or reject was recorded, or `interrupt` ended it, before what followed
+   * threw) is kept as recorded. The ticket fails unless it has ended, and the human is asked what to
+   * do with it (`FAILED_OPTIONS`, see asks.ts), once while that ask is open.
+   */
+  private failTicket(ticket: Ticket, reason: string, run?: StageRun): void {
+    const { repo, clock } = this.deps;
+    if (run && RUN_TRANSITIONS[repo.getRun(run.id)!.state].includes('failed')) runTo(repo, run.id, 'failed', { endedAt: clock.now() });
     const now = repo.getTicket(ticket.key)!.state;
-    if (now !== 'done' && now !== 'cancelled') ticketTo(repo, ticket.key, 'failed');
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.fail', reason: message(e) });
+    const ended = now === 'done' || now === 'cancelled';
+    if (!ended) ticketTo(repo, ticket.key, 'failed');
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: run ? 'stage.fail' : 'ticket.fail', reason });
+    if (ended || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'failed')) return;
+    insertAsk(this.core, {
+      ticket: ticket.key, runId: null, type: 'choice', title: `${ticket.key} failed`, body: reason, options: [...FAILED_OPTIONS],
+      kind: 'failed', subject: null,
+    }, 'daemon');
   }
 
   /** The stage's condition holds: a `gate: human` stage waits for the human's approval first. */
@@ -590,7 +616,12 @@ export class Engine {
     await this.advance(ticket, stage);
   }
 
-  /** The pane stays open for inspection; the ticket goes to `onReject` (default: this stage). */
+  /**
+   * The pane stays open for inspection; the ticket goes to `onReject` (default: this stage). An agent's
+   * reject that reaches the stage's bound stops there instead, the human choosing (`stopRejects`); a
+   * human's (`answered`) is never bounded. A stage that cannot start fails the ticket, the reject
+   * kept as recorded, as a pass would (`passByHuman`).
+   */
   private async rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void> {
     const { repo, clock } = this.deps;
     writeResult(runDir(ticket.key, run.n, stage.id), { status: 'reject', summary, proof: null, rounds: run.round });
@@ -598,7 +629,14 @@ export class Engine {
     runTo(repo, run.id, 'rejected', { summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.reject', reason: summary });
     if (answered) logApplied(repo, answered);
-    await this.startStage(ticket, this.stage(ticket, stage.onReject ?? stage.id), summary);
+    const target = this.stage(ticket, stage.onReject ?? stage.id);
+    const n = answered ? 0 : rejectsInARow(repo, ticket.key, stage.id);
+    if (n >= stage.maxAttempts) return stopRejects(this.core, ticket, run, stage, target, summary, n);
+    try {
+      await this.startStage(ticket, target, summary);
+    } catch (e) {
+      this.failRun(ticket, run, e);
+    }
   }
 
   private async advance(ticket: Ticket, stage: Stage): Promise<void> {

@@ -210,7 +210,7 @@ test('a failed answer prompt fails the run and the ticket', async () => {
   await answer(engine, repo, 'SHOP-1', 'jobs');
   expect(repo.getRun(run.id)!.state).toBe('failed');
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail', actor: 'daemon' }); // then the failed ask
 });
 
 // ---- gates ----

@@ -146,7 +146,8 @@ export function pause(core: Core, ticket: Ticket, answered?: Ask): void {
 }
 
 /**
- * Back to the open run. A run with an open ask, or waiting at a gate, waits on the human again; the
+ * Back to the open run. A run with an open ask, or waiting at a gate, waits on the human again, and
+ * so does a ticket stopped for its rejects (its open reject-limit ask is on an ended run); the
  * answer copes with a pane that is gone. Otherwise the agent works on in its pane with a fresh round
  * count (and any answer it was not given yet) once there is a slot, or, when the pane is gone, the
  * stage starts again. A ticket paused without an open run was waiting for a slot and waits again.
@@ -159,6 +160,10 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const run = openRun(repo, ticket.key);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.resume' });
+  if (!run && repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'reject_limit')) {
+    ticketTo(repo, ticket.key, 'waiting_human');
+    return;
+  }
   if (!run) return park(repo, ticket.key);
   if (run.state === 'waiting_gate' || repo.openAsks().some(a => a.runId === run.id)) {
     ticketTo(repo, ticket.key, 'waiting_human');
@@ -219,9 +224,11 @@ export async function close(core: Core, ticket: Ticket): Promise<CloseReport> {
 
 /**
  * Ends the open run, closes its pane and starts `stageId`; also the way out of `failed`. A ticket
- * that never got a run first gets the worktrees its failed activation did not create.
+ * that never got a run first gets the worktrees its failed activation did not create. An open
+ * failed or reject-limit ask is superseded. `answered` is the failed ask whose `retry` this carries
+ * out (see `logApplied`); when the worktrees cannot be created that answer is over too.
  */
-export async function move(core: Core, ticket: Ticket, stageId: string): Promise<void> {
+export async function move(core: Core, ticket: Ticket, stageId: string, answered?: Ask): Promise<void> {
   const { repo } = core.deps;
   requireState(ticket, ['queued', 'active', 'waiting_human', 'paused', 'failed'], 'move');
   // No agent starts while a worktree is missing (worktree-recovery.ts); only cancel supersedes that ask.
@@ -232,8 +239,8 @@ export async function move(core: Core, ticket: Ticket, stageId: string): Promise
     try {
       await createWorktrees(core.deps, ticket);
     } catch (e) {
-      ticketTo(repo, ticket.key, 'failed');
-      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
+      core.failTicket(ticket, message(e));
+      if (answered) logApplied(repo, answered);
       if (!(e instanceof HerdrError)) throw e;
       throw new EngineError('herdr_failed', `cannot create the worktrees of ticket ${ticket.key}: ${message(e)}`);
     }
@@ -241,8 +248,10 @@ export async function move(core: Core, ticket: Ticket, stageId: string): Promise
   const run = openRun(repo, ticket.key);
   if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, `ticket moved to ${stageId}`);
+  supersede(core, ticket.key, a => a.kind === 'failed' || a.kind === 'reject_limit', `ticket moved to ${stageId}`);
   discardPendingFeedback(ticket.key);
   ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });
+  if (answered) logApplied(repo, answered);
   await core.startStage(ticket, stage);
 }

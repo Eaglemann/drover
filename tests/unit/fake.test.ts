@@ -234,6 +234,6 @@ test('with refuseRealAgents, a stored non-dry ticket with a claude persona fails
   await guarded.tick();
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
   expect(repo.runsFor('SHOP-1')).toEqual([expect.objectContaining({ stageId: 'intake', state: 'failed' })]);
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', reason: 'real agents need the policy layer, which is not built yet' });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail', reason: 'real agents need the policy layer, which is not built yet' });
   expect(herdr.calls.some(c => c.method === 'startAgent' || c.method === 'splitPane')).toBe(false);
 });

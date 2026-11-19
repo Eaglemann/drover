@@ -19,7 +19,10 @@ export interface Core {
   // `answered`: the gate or human-stage ask this carries out; its `ask.apply` is logged with the run's new state.
   passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask): Promise<void>;
   rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void>;
-  // Ends the run's timers and check, then fails the run while it is open and the ticket unless it has ended.
+  // Ends the run's timers and check, then fails the run while it is open and the ticket unless it has ended (`failTicket`).
   failRun(ticket: Ticket, run: StageRun, e: unknown): void;
+  // The only move to `failed`: the run, when given and still open, and the ticket unless it has ended; logged
+  // `stage.fail` (with a run) or `ticket.fail`; a `failed` ask is raised unless the ticket has one open.
+  failTicket(ticket: Ticket, reason: string, run?: StageRun): void;
   advance(ticket: Ticket, stage: Stage): Promise<void>; // after `stage` passed: the next stage, or done
 }

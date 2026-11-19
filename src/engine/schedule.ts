@@ -40,11 +40,16 @@ export function park(repo: Repo, key: string, stageId?: string): void {
 }
 
 /**
- * A stage that needs an agent and has no slot: the ticket waits at it, its feedback kept in the ticket
- * folder. The file's first line, `stage: <id>`, names the stage the feedback is for.
+ * Keeps feedback for `stageId` in the ticket folder until that stage starts. The file's first line,
+ * `stage: <id>`, names the stage the feedback is for.
  */
+export function keepFeedback(key: string, stageId: string, feedback: string): void {
+  writeFileSync(pendingFile(key), `stage: ${stageId}\n${feedback}`);
+}
+
+/** A stage that needs an agent and has no slot: the ticket waits at it, its feedback kept (`keepFeedback`). */
 export function parkAtStage(repo: Repo, ticket: Ticket, stageId: string, feedback?: string): void {
-  if (feedback !== undefined) writeFileSync(pendingFile(ticket.key), `stage: ${stageId}\n${feedback}`);
+  if (feedback !== undefined) keepFeedback(ticket.key, stageId, feedback);
   park(repo, ticket.key, stageId);
 }
 
@@ -121,9 +126,7 @@ export async function schedule(core: Core): Promise<void> {
     try {
       await proceed(core, ticket);
     } catch (e) {
-      const now = repo.getTicket(ticket.key)!.state;
-      if (now !== 'done' && now !== 'cancelled') ticketTo(repo, ticket.key, 'failed');
-      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
+      core.failTicket(ticket, message(e));
     }
   }
 }

@@ -1,14 +1,15 @@
 import type { Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
-import { cancel, closePane, findRun, pause, promptRun, restartStage } from './control';
+import { cancel, closePane, findRun, move, pause, promptRun, restartStage } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { notReconciled } from './recovery';
-import { deferAnswer, slotFree, undelivered } from './schedule';
+import { deferAnswer, keepFeedback, pendingFeedback, slotFree, undelivered } from './schedule';
 import { runTo, ticketTo } from './transitions';
 
 export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
+export const FAILED_OPTIONS = ['retry', 'cancel'] as const;
 
 /** A stopped-stage ask: one of the daemon's, offering exactly STOP_OPTIONS. */
 export const isStopAsk = (ask: Ask): boolean => ask.kind === 'stopped_stage';
@@ -88,10 +89,63 @@ export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage
 }
 
 /**
+ * How many times in a row agents rejected `stageId` on the ticket: its runs an agent rejected (a
+ * persona's run with no gate ask: a human's reject at the gate is not counted) since the latest of
+ * its runs whose reject-limit ask was answered.
+ */
+export function rejectsInARow(repo: Repo, key: string, stageId: string): number {
+  const runs = repo.runsFor(key).filter(r => r.stageId === stageId);
+  const has = (r: StageRun, which: (a: Ask) => boolean) => repo.asksFor(r.id).some(which);
+  const since = runs.filter(r => has(r, a => a.kind === 'reject_limit' && a.state === 'answered')).at(-1)?.id ?? 0;
+  return runs.filter(r => r.id > since && r.state === 'rejected' && r.persona !== null && !has(r, a => a.kind === 'gate')).length;
+}
+
+/**
+ * Agents rejected `stage` `n` times in a row, `n` at its bound: the ticket waits on the human at the
+ * reject target, the summary kept as that stage's pending feedback, with a reject-limit ask on the
+ * rejected run (see `applyRejectLimit`).
+ */
+export function stopRejects(core: Core, ticket: Ticket, run: StageRun, stage: Stage, target: Stage, summary: string, n: number): void {
+  const { repo } = core.deps;
+  keepFeedback(ticket.key, target.id, summary);
+  ticketTo(repo, ticket.key, 'waiting_human', { stageId: target.id });
+  repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: `${stage.id} rejected ${n} times` });
+  insertAsk(core, {
+    ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: rejected ${n} times`, body: summary,
+    options: [...STOP_OPTIONS], kind: 'reject_limit', subject: null,
+  }, 'daemon');
+}
+
+/**
+ * The answer to a reject-limit ask, from `answer` or from recovery: `more rounds` starts the reject
+ * target (the ticket's stage) with its pending feedback, `take over` pauses (resume starts it), and
+ * `cancel` cancels. Each marks the ask applied with its first state write.
+ */
+export async function applyRejectLimit(core: Core, ticket: Ticket, ask: Ask): Promise<void> {
+  if (ask.answer === 'take over') return pause(core, ticket, ask);
+  if (ask.answer === 'cancel') return cancel(core, ticket, ask);
+  const { repo } = core.deps;
+  const stage = core.stage(ticket, ticket.stageId!);
+  ticketTo(repo, ticket.key, 'active');
+  logApplied(repo, ask);
+  await core.startStage(ticket, stage, pendingFeedback(ticket.key, stage.id));
+}
+
+/**
+ * The answer to a failed ticket's ask, from `answer` or from recovery: `retry` is `ticket move` to
+ * the ticket's stage (its first when it has none), `cancel` cancels. Each marks the ask applied with
+ * its first state write.
+ */
+export async function applyFailed(core: Core, ticket: Ticket, ask: Ask): Promise<void> {
+  if (ask.answer === 'cancel') return cancel(core, ticket, ask);
+  return move(core, ticket, ticket.stageId ?? ticket.config!.stages[0]!.id, ask);
+}
+
+/**
  * Records the human's answer, then acts on it according to the kind of ask, as stored when it was
  * raised. The ask is refused, if it cannot be handled, before anything is written. While the ticket
  * has an open missing-worktree ask, that one is answered first; it can be answered in any state but
- * an ended one.
+ * an ended one. A failed ticket's ask is answered while the ticket is failed.
  */
 export async function answer(core: Core, askId: number, a: { answer: string; note?: string }): Promise<void> {
   const { repo } = core.deps;
@@ -103,9 +157,11 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const run = ask.runId === null ? null : repo.getRun(ask.runId)!;
   const { kind } = ask;
   // A missing-worktree ask must never become unanswerable: any state but the ended ones will do.
-  const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed'] : ['waiting_human'];
-  if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not waiting_human`);
-  if (kind !== 'missing_worktree' && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);
+  const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed']
+    : kind === 'failed' ? ['failed'] : ['waiting_human'];
+  if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not ${allowed[0]}`);
+  const runless = kind === 'missing_worktree' || kind === 'failed';
+  if (!runless && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);
   if (kind !== 'missing_worktree' && missingWorktreeOpen(repo, ticket.key)) {
     throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   }
@@ -114,7 +170,9 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   repo.answerAsk(ask.id, a.answer, note);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ask.answer', reason: a.answer, source: note ?? undefined });
   const answered = repo.getAsk(ask.id)!;
-  if (!run || !stage) return answerMissingWorktree(core, ticket, answered);
+  if (kind === 'missing_worktree') return answerMissingWorktree(core, ticket, answered);
+  if (kind === 'failed') return applyFailed(core, ticket, answered);
+  if (!run || !stage) return;
 
   switch (kind) {
     case 'gate':
@@ -126,6 +184,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
       return backToWork(core, ticket, run, answered);
     case 'agent':
       return backToWork(core, ticket, run, answered);
+    case 'reject_limit':
+      return applyRejectLimit(core, ticket, answered);
   }
 }
 

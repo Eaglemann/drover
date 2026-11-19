@@ -413,7 +413,7 @@ test('a herdr failure recreating the worktree fails the ticket and the answer', 
   await expect(engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'herdr_failed' });
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed');
   // Ruling L: the failed recreate is over (`ask.apply`), and the worktree is asked about again.
-  expect(actions(env.repo).slice(-4)).toEqual(['ask.apply', 'ticket.fail', 'ask.raise', 'recover.ask']);
+  expect(actions(env.repo).slice(-5)).toEqual(['ask.apply', 'ticket.fail', 'ask.raise', 'ask.raise', 'recover.ask']); // the failed ask, then the worktree's
 });
 
 test('rejecting a missing worktree cancels the ticket', async () => {
@@ -467,7 +467,7 @@ async function removeWeb(env: Env) {
   return web;
 }
 
-const missingAsk = (repo: Repo) => repo.openAsks().find(a => a.runId === null)!;
+const missingAsk = (repo: Repo) => repo.openAsks().find(a => a.kind === 'missing_worktree')!;
 const gateAsk = (repo: Repo) => repo.openAsks().find(a => a.runId !== null)!;
 
 test('probe A: a gate waiting when a worktree goes missing keeps its run and ask; the recreate restarts nothing', async () => {
@@ -680,7 +680,7 @@ test('deliver logs ask.deliver just before the prompt, and before the restart wh
   const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
   env.herdr.failNext('prompt');
   await answer(env.engine, env.repo, 'SHOP-1', 'jobs');
-  expect(actions(env.repo).slice(-3)).toEqual(['ask.answer', 'ask.deliver', 'stage.fail']);
+  expect(actions(env.repo).slice(-4)).toEqual(['ask.answer', 'ask.deliver', 'stage.fail', 'ask.raise']);
   await secondChangesNothing(env, await reconciled(env));
   teardown();
 
@@ -1458,7 +1458,7 @@ test('probe S3: a failed recreate is not retried: the worktree is asked about ag
   await engine.answerAsk(again.id, { answer: 'approve' }); // herdr works again
   await engine.idle();
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed'); // move is the way out of failed
-  expect(env.repo.openAsks()).toEqual([]);
+  expect(env.repo.openAsks().map(a => a.kind)).toEqual(['failed']);
   await engine.moveTicket('SHOP-1', 'build');
   await engine.idle();
   expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', state: 'working' });
@@ -1475,7 +1475,7 @@ test('a recreate that fails when recovery carries a stored approve out is over t
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed');
   expect(applies(env.repo, first.id)).toHaveLength(1);
   expect(missingAsk(env.repo).id).not.toBe(first.id);
-  expect(actions(env.repo).slice(-6)).toEqual(['recover.apply', 'ask.apply', 'ticket.fail', 'ask.raise', 'recover.ask', 'recover.error']);
+  expect(actions(env.repo).slice(-7)).toEqual(['recover.apply', 'ask.apply', 'ticket.fail', 'ask.raise', 'ask.raise', 'recover.ask', 'recover.error']);
   const attempts = creates(env.herdr);
   await secondChangesNothing(env, engine);
   expect(creates(env.herdr)).toBe(attempts);

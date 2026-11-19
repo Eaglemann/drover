@@ -271,7 +271,7 @@ test('a failed activation fails that ticket only', async () => {
   failSecond(herdr, 'createWorktree');
   await engine.startTicket('SHOP-1');
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'ticket.fail', actor: 'daemon' });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'ticket.fail', actor: 'daemon' });
   expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api']);
   await engine.startTicket('SHOP-2');
   expect(repo.getTicket('SHOP-2')!.state).toBe('active');
@@ -356,7 +356,7 @@ test('a launch failure after a pass fails the new run, and the done still resolv
   expect(next.state).toBe('failed');
   expect(next.endedAt).not.toBeNull();
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
   expect(repo.liveRuns()).toEqual([]);
 });
 
@@ -368,7 +368,7 @@ test('a launch failure after a reject has the same shape', async () => {
   expect(repo.getRun(run.id)!.state).toBe('rejected');
   expect(repo.runsFor('SHOP-1').at(-1)).toMatchObject({ stageId: 'build', state: 'failed' });
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(actionsOf(repo, 'SHOP-1').at(-1)).toBe('stage.fail');
+  expect(actionsOf(repo, 'SHOP-1').at(-2)).toBe('stage.fail');
   expect(repo.liveRuns()).toEqual([]);
 });
 

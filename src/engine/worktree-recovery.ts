@@ -112,8 +112,7 @@ export async function answerMissingWorktree(core: Core, ticket: Ticket, ask: Ask
     } else created = await herdr.createWorktree(ticket.config!.repos[name]!, wt.branch);
   } catch (e) {
     logApplied(repo, ask);
-    ticketTo(repo, ticket.key, 'failed');
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
+    core.failTicket(ticket, message(e));
     askForWorktrees(core, core.ticket(ticket.key), [wt]);
     if (!(e instanceof HerdrError)) throw e;
     throw new EngineError('herdr_failed', `cannot recreate the worktree for ${name} of ticket ${ticket.key}: ${message(e)}`);

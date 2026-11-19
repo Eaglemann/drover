@@ -89,7 +89,7 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     'ticket.move': async p => (await engine.moveTicket(str(p, 'key'), str(p, 'stage')), ok),
     'ticket.close': p => engine.closeTicket(str(p, 'key')),
     inbox: () => repo.openAsks(),
-    // A failed ticket raises no ask: the inbox lists it with why it failed (its last `stage.fail` or `ticket.fail`).
+    // Failed tickets with why they failed (their last `stage.fail` or `ticket.fail`); failing also raises a `failed` ask.
     failed: () => repo.ticketRows().filter(t => t.state === 'failed').map(t => ({
       key: t.key, stageId: repo.getTicket(t.key)!.stageId,
       reason: repo.logFor(t.key).filter(e => e.action === 'stage.fail' || e.action === 'ticket.fail').at(-1)?.reason ?? '',

@@ -276,7 +276,7 @@ test('a check outcome that cannot be applied fails the run instead of re-checkin
   await done(engine, run.id);
   expect(repo.getRun(run.id)!.state).toBe('failed');
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
   await tick(engine);
   expect(runner.calls.length).toBe(1);
 });
@@ -423,7 +423,7 @@ test('a failed feedback prompt fails the run and the ticket', async () => {
   await done(engine, run.id);
   expect(repo.getRun(run.id)!.state).toBe('failed');
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
   expect(repo.liveRuns()).toEqual([]);
 });
 
@@ -507,7 +507,7 @@ test('a broken ticket does not stop the review of the others', async () => {
   clock.t += 61 * MIN;
   await tick(engine);
   // Its run fails, once, instead of an error logged on every tick.
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', actor: 'daemon', reason: expect.stringContaining('build') });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail', actor: 'daemon', reason: expect.stringContaining('build') });
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
   expect(repo.getRun(broken.id)!.state).toBe('failed');
   expect(herdr.prompts(runOf('SHOP-2').paneId!)).toEqual([`You have been working for 61 minutes. ${NUDGE}`]);
@@ -602,7 +602,7 @@ test('a failed nudge fails the run and the ticket', async () => {
   await tick(engine);
   expect(repo.getRun(run.id)!.state).toBe('failed');
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail' });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail' });
 });
 
 test('a stage without check passes as reported', async () => {
