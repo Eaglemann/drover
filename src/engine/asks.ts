@@ -1,10 +1,12 @@
 import type { Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
-import { cancel, closePane, type Core, findRun, pause, promptRun, restartStage } from './control';
+import { cancel, closePane, findRun, pause, promptRun, restartStage } from './control';
+import type { Core } from './core';
 import { EngineError } from './errors';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { notReconciled } from './recovery';
 import { deferAnswer, slotFree, undelivered } from './schedule';
+import { runTo, ticketTo } from './transitions';
 
 export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
 
@@ -62,7 +64,7 @@ export function raise(
   const options = a.type === 'choice' ? a.options ?? [] : [];
   if (a.type === 'choice' && (options.length < 2 || options.length > 4)) throw new EngineError('bad_ask', 'a choice needs 2 to 4 options');
   core.dropTimers(run.id);
-  repo.updateTicket(ticket.key, { state: 'waiting_human' });
+  ticketTo(repo, ticket.key, 'waiting_human');
   return insertAsk(core, { ticket: ticket.key, runId: run.id, type: a.type, title: a.title, body: a.body ?? '', options, kind: 'agent', subject: null }, `persona:${run.persona}`);
 }
 
@@ -70,8 +72,8 @@ export function raise(
 export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string): void {
   const { repo } = core.deps;
   core.dropTimers(run.id);
-  repo.updateRun(run.id, { state: 'waiting_gate', proof, summary, gateAt: core.deps.clock.now() });
-  repo.updateTicket(ticket.key, { state: 'waiting_human' });
+  runTo(repo, run.id, 'waiting_gate', { proof, summary, gateAt: core.deps.clock.now() });
+  ticketTo(repo, ticket.key, 'waiting_human');
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'gate.wait', reason: stage.id });
   insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body: summary, options: [], kind: 'gate', subject: null }, 'daemon');
 }
@@ -80,8 +82,8 @@ export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Sta
 export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage: Stage): void {
   const { repo } = core.deps;
   const body = stage.instructions === undefined ? '' : ticket.config!.prompts[stage.instructions]!;
-  repo.updateRun(run.id, { state: 'waiting_gate' });
-  repo.updateTicket(ticket.key, { state: 'waiting_human' });
+  runTo(repo, run.id, 'waiting_gate');
+  ticketTo(repo, ticket.key, 'waiting_human');
   insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'task', title: `${stage.id} to do`, body, options: [], kind: 'human_stage', subject: null }, 'daemon');
 }
 
@@ -133,7 +135,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
  * `ask.apply` is logged with the run's new state (see `logApplied`).
  */
 export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun, stage: Stage, ask: Ask): Promise<void> {
-  core.deps.repo.updateTicket(ticket.key, { state: 'active' });
+  ticketTo(core.deps.repo, ticket.key, 'active');
   const reason = ask.note ?? ask.answer!;
   if (ask.type === 'task') {
     if (ask.answer === 'pass') return passByHuman(core, ticket, run, stage, 'verified', reason, ask);
@@ -212,7 +214,7 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
     return restartStage(core, ticket, run, 'pane gone when the answer came', text);
   }
   if (stopped) repo.updateRun(run.id, { round: 1, lastOutput: null });
-  repo.updateTicket(ticket.key, { state: 'active' });
+  ticketTo(repo, ticket.key, 'active');
   core.startTimer(run.id, stopped ? ask.body : null);
   delivered();
   try {

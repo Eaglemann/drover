@@ -313,8 +313,8 @@ test('ticket close removes the clean worktrees of a finished ticket, keeps dirty
   const { repo, herdr } = await withStartedTicket();
   const [api, web] = repo.worktreesFor('SHOP-1');
   expect(await run('ticket', 'close', 'SHOP-1')).toMatchObject({ code: 1, err: 'error: cannot close ticket SHOP-1: it is active\n' });
-  repo.updateRun(liveRun(repo).id, { state: 'passed', endedAt: 0 });
-  repo.updateTicket('SHOP-1', { state: 'done' });
+  repo.setRunState(liveRun(repo).id, 'passed', { endedAt: 0 });
+  repo.setTicketState('SHOP-1', 'done');
   herdr.markDirty(web!.workspaceId);
   const first = await run('ticket', 'close', 'SHOP-1');
   expect(first).toEqual({ code: 0, err: '', out: `SHOP-1 closed\n  api  removed\n  web  kept: it has uncommitted changes (${web!.path})\n` });

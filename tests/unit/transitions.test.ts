@@ -1,0 +1,81 @@
+import { expect, test } from 'bun:test';
+import { readdirSync, readFileSync } from 'node:fs';
+import { RUN_TRANSITIONS, runTo, TICKET_TRANSITIONS, ticketTo } from '../../src/engine/transitions';
+import { openDb } from '../../src/store/db';
+import { Repo } from '../../src/store/repo';
+import type { RunState, TicketState } from '../../src/types';
+
+const TICKET_STATES = Object.keys(TICKET_TRANSITIONS) as TicketState[];
+const RUN_STATES = Object.keys(RUN_TRANSITIONS) as RunState[];
+
+function repoWithTicket(state: TicketState): Repo {
+  const r = new Repo(openDb(':memory:'));
+  r.insertTicket({ key: 'S-1', project: 'shop', title: 't', state, stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0 });
+  return r;
+}
+
+function repoWithRun(state: RunState): { r: Repo; id: number } {
+  const r = repoWithTicket('active');
+  const run = r.insertRun({
+    ticket: 'S-1', stageId: 'build', n: 1, round: 1, persona: 'm', paneId: null, state, proof: null, summary: null, lastOutput: null,
+    startedAt: 0, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null,
+  });
+  return { r, id: run.id };
+}
+
+test.each(Object.entries(TICKET_TRANSITIONS))('ticket %s', (from, allowed) => {
+  for (const to of TICKET_STATES) {
+    const r = repoWithTicket(from as TicketState);
+    if (to === from || allowed.includes(to)) {
+      ticketTo(r, 'S-1', to);
+      expect(r.getTicket('S-1')!.state).toBe(to);
+    } else expect(() => ticketTo(r, 'S-1', to)).toThrow(`ticket S-1: ${from} -> ${to}`);
+  }
+});
+
+test.each(Object.entries(RUN_TRANSITIONS))('run %s', (from, allowed) => {
+  for (const to of RUN_STATES) {
+    const { r, id } = repoWithRun(from as RunState);
+    if (to === from || allowed.includes(to)) {
+      runTo(r, id, to);
+      expect(r.getRun(id)!.state).toBe(to);
+    } else expect(() => runTo(r, id, to)).toThrow(`run ${id}: ${from} -> ${to}`);
+  }
+});
+
+test('a move writes the patch with the state; a move to the same state only applies the patch', () => {
+  const r = repoWithTicket('queued');
+  ticketTo(r, 'S-1', 'active', { stageId: 'build' });
+  expect(r.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build' });
+  ticketTo(r, 'S-1', 'active', { stageId: 'review' });
+  expect(r.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'review' });
+  const { r: rr, id } = repoWithRun('working');
+  runTo(rr, id, 'passed', { summary: 'ok', endedAt: 5 });
+  expect(rr.getRun(id)).toMatchObject({ state: 'passed', summary: 'ok', endedAt: 5 });
+});
+
+test('an illegal move writes nothing, patch included', () => {
+  const r = repoWithTicket('done');
+  expect(() => ticketTo(r, 'S-1', 'active', { stageId: 'x' })).toThrow('ticket S-1: done -> active');
+  expect(r.getTicket('S-1')).toMatchObject({ state: 'done', stageId: null });
+  const { r: rr, id } = repoWithRun('passed');
+  expect(() => runTo(rr, id, 'waiting_gate', { summary: 'x' })).toThrow(`run ${id}: passed -> waiting_gate`);
+  expect(rr.getRun(id)).toMatchObject({ state: 'passed', summary: null });
+});
+
+test('updateTicket and updateRun never write the state', () => {
+  const r = repoWithTicket('queued');
+  r.updateTicket('S-1', { stageId: 'build', state: 'done' } as any);
+  expect(r.getTicket('S-1')).toMatchObject({ state: 'queued', stageId: 'build' });
+  const { r: rr, id } = repoWithRun('working');
+  rr.updateRun(id, { round: 2, state: 'passed' } as any);
+  expect(rr.getRun(id)).toMatchObject({ state: 'working', round: 2 });
+});
+
+test('state is written nowhere else', () => {
+  for (const f of readdirSync('src/engine').filter(f => f !== 'transitions.ts')) {
+    const text = readFileSync(`src/engine/${f}`, 'utf8');
+    expect(text).not.toMatch(/setTicketState|setRunState/);
+    expect(text).not.toMatch(/update(Ticket|Run)\([^)]*\bstate:/);
+  }
+});

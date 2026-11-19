@@ -1,0 +1,43 @@
+import type { Repo } from '../store/repo';
+import type { RunState, StageRun, Ticket, TicketState } from '../types';
+import { EngineError } from './errors';
+
+/*
+ * The legal state moves of tickets and runs, and the only place that writes a state: every ticket
+ * and run state change goes through `ticketTo` or `runTo`.
+ */
+
+export const TICKET_TRANSITIONS: Record<TicketState, readonly TicketState[]> = {
+  new: ['queued', 'cancelled'],
+  queued: ['active', 'waiting_human', 'paused', 'failed', 'cancelled'],
+  active: ['queued', 'waiting_human', 'paused', 'done', 'failed', 'cancelled'],
+  waiting_human: ['active', 'queued', 'paused', 'failed', 'cancelled'],
+  paused: ['active', 'queued', 'waiting_human', 'failed', 'cancelled'],
+  failed: ['active', 'cancelled'],
+  done: [], cancelled: [],
+};
+
+export const RUN_TRANSITIONS: Record<RunState, readonly RunState[]> = {
+  starting: ['working', 'waiting_gate', 'failed', 'interrupted'],
+  working: ['checking', 'waiting_gate', 'passed', 'rejected', 'failed', 'interrupted'],
+  checking: ['working', 'waiting_gate', 'passed', 'failed', 'interrupted'],
+  waiting_gate: ['passed', 'rejected', 'failed', 'interrupted'],
+  passed: [], rejected: [], failed: [], interrupted: [],
+};
+
+/**
+ * Moves the ticket to `to`, writing `patch` in the same statement. A move to the state it already
+ * has only applies the patch; a move not in the table throws and writes nothing.
+ */
+export function ticketTo(repo: Repo, key: string, to: TicketState, patch: Omit<Partial<Ticket>, 'key' | 'state'> = {}): void {
+  const from = repo.getTicket(key)!.state;
+  if (from !== to && !TICKET_TRANSITIONS[from].includes(to)) throw new EngineError('illegal_transition', `ticket ${key}: ${from} -> ${to}`);
+  repo.setTicketState(key, to, patch);
+}
+
+/** As `ticketTo`, for a stage run. */
+export function runTo(repo: Repo, id: number, to: RunState, patch: Omit<Partial<StageRun>, 'id' | 'state'> = {}): void {
+  const from = repo.getRun(id)!.state;
+  if (from !== to && !RUN_TRANSITIONS[from].includes(to)) throw new EngineError('illegal_transition', `run ${id}: ${from} -> ${to}`);
+  repo.setRunState(id, to, patch);
+}

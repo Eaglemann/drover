@@ -283,7 +283,7 @@ test('scheduling goes on past a ticket whose activation fails', async () => {
   const { engine, herdr, repo, projectRoot } = await setup();
   await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
   await engine.addTicket({ project: 'shop', key: 'SHOP-2', title: 'T', body: 'B' });
-  repo.updateTicket('SHOP-1', { state: 'queued', config: loadProject(projectRoot) });
+  repo.setTicketState('SHOP-1', 'queued', { config: loadProject(projectRoot) });
   herdr.failNext('createWorktree');
   await engine.startTicket('SHOP-2');
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
@@ -295,7 +295,7 @@ test('activation does not create a worktree twice for a repo', async () => {
   await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
   failSecond(herdr, 'createWorktree');
   await engine.startTicket('SHOP-1');
-  repo.updateTicket('SHOP-1', { state: 'queued' });
+  repo.setTicketState('SHOP-1', 'queued');
   await engine.addProject(projectRoot);
   const created = herdr.calls.filter(c => c.method === 'createWorktree').map(c => c.args[0] as string);
   expect(created.filter(p => p.endsWith('/api')).length).toBe(1);

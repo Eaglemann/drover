@@ -1,33 +1,14 @@
 import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
-import type { Actor, Ask, ProjectConfig, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
-import type { EngineDeps } from './engine';
+import type { Ask, ProjectConfig, RunState, StageRun, Ticket, TicketState } from '../types';
 import { logApplied } from './asks';
+import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
+import { runTo, ticketTo } from './transitions';
 import { createWorktrees, type Removal, removeWorktree } from './worktrees';
-
-/** What the ask and ticket-command operations use of the engine; all of it runs inside the engine's queue. */
-export interface Core {
-  deps: EngineDeps;
-  ticket(key: string): Ticket;
-  stage(ticket: Ticket, id: string): Stage;
-  snapshot(): Promise<PaneInfo[] | null>; // every pane herdr has, or null when it cannot be read (logged on change)
-  // The run's pane as the snapshot shows it, while it is the ticket's own (ownership.ts) and still on
-  // the terminal first seen for the run (`terminalId`); undefined when it is gone.
-  runPane(ticket: Ticket, run: StageRun, panes: PaneInfo[]): PaneInfo | undefined;
-  foreign: Set<string>; // `<ticket> <paneId>` of panes already logged as `pane.foreign` by this engine (ownership.ts)
-  startTimer(runId: number, feedback?: string | null): void; // the round timer, from now
-  dropTimers(runId: number): void; // round, quiet and pre-check timers
-  startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void>;
-  // `answered`: the gate or human-stage ask this carries out; its `ask.apply` is logged with the run's new state.
-  passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask): Promise<void>;
-  rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void>;
-  failRun(ticket: Ticket, run: StageRun, e: unknown): void;
-  advance(ticket: Ticket, stage: Stage): Promise<void>; // after `stage` passed: the next stage, or done
-}
 
 const OPEN_RUN: RunState[] = ['starting', 'working', 'checking', 'waiting_gate'];
 
@@ -128,7 +109,7 @@ function supersede(core: Core, ticketKey: string, which: (ask: Ask) => boolean, 
 export function endRun(core: Core, run: StageRun, why: string): void {
   const { repo, clock } = core.deps;
   core.dropTimers(run.id);
-  repo.updateRun(run.id, { state: 'interrupted', endedAt: clock.now() });
+  runTo(repo, run.id, 'interrupted', { endedAt: clock.now() });
   supersede(core, run.ticket, ask => ask.runId === run.id, why);
 }
 
@@ -136,7 +117,7 @@ export function endRun(core: Core, run: StageRun, why: string): void {
 export async function restartStage(core: Core, ticket: Ticket, run: StageRun, why: string, feedback?: string): Promise<void> {
   const { repo } = core.deps;
   endRun(core, run, why);
-  repo.updateTicket(ticket.key, { state: 'active' });
+  ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.restart', reason: why });
   await core.startStage(ticket, core.stage(ticket, run.stageId), feedback);
 }
@@ -150,7 +131,7 @@ export function pause(core: Core, ticket: Ticket, answered?: Ask): void {
   requireState(ticket, ['queued', 'active', 'waiting_human'], 'pause');
   const run = openRun(repo, ticket.key);
   if (run) core.dropTimers(run.id);
-  repo.updateTicket(ticket.key, { state: 'paused' });
+  ticketTo(repo, ticket.key, 'paused');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.pause' });
   if (answered) logApplied(repo, answered);
 }
@@ -171,7 +152,7 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.resume' });
   if (!run) return park(repo, ticket.key);
   if (run.state === 'waiting_gate' || repo.openAsks().some(a => a.runId === run.id)) {
-    repo.updateTicket(ticket.key, { state: 'waiting_human' });
+    ticketTo(repo, ticket.key, 'waiting_human');
     return;
   }
   if (!undelivered(repo, run)) {
@@ -197,7 +178,7 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   if (run) endRun(core, run, 'ticket cancelled');
   supersede(core, ticket.key, () => true, 'ticket cancelled');
   discardPendingFeedback(ticket.key);
-  repo.updateTicket(ticket.key, { state: 'cancelled' });
+  ticketTo(repo, ticket.key, 'cancelled');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
   if (answered) logApplied(repo, answered);
   await closeLeftPanes(core, ticket.key);
@@ -242,7 +223,7 @@ export async function move(core: Core, ticket: Ticket, stageId: string): Promise
     try {
       await createWorktrees(core.deps, ticket);
     } catch (e) {
-      repo.updateTicket(ticket.key, { state: 'failed' });
+      ticketTo(repo, ticket.key, 'failed');
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
       if (!(e instanceof HerdrError)) throw e;
       throw new EngineError('herdr_failed', `cannot create the worktrees of ticket ${ticket.key}: ${message(e)}`);
@@ -252,7 +233,7 @@ export async function move(core: Core, ticket: Ticket, stageId: string): Promise
   if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, `ticket moved to ${stageId}`);
   discardPendingFeedback(ticket.key);
-  repo.updateTicket(ticket.key, { state: 'active' });
+  ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });
   await core.startStage(ticket, stage);
 }

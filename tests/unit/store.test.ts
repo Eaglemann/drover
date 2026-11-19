@@ -13,7 +13,7 @@ test('ticket round trip keeps config snapshot as JSON', () => {
   const r = repo();
   r.insertTicket({ ...ticket, config: { name: 'shop' } as any });
   expect(r.getTicket('SHOP-1')!.config!.name).toBe('shop');
-  r.updateTicket('SHOP-1', { state: 'queued' });
+  r.setTicketState('SHOP-1', 'queued');
   expect(r.getTicket('SHOP-1')!.state).toBe('queued');
 });
 test('duplicate ticket key throws', () => {
@@ -24,7 +24,7 @@ test('runByPane returns only live runs', () => {
   const r = repo(); r.insertTicket(ticket);
   const run = r.insertRun({ ticket: 'SHOP-1', stageId: 'build', n: 1, round: 1, persona: 'm', paneId: 'w1:p2', state: 'working', proof: null, summary: null, lastOutput: null, startedAt: 1, endedAt: null, ...runExtras });
   expect(r.runByPane('w1:p2')!.id).toBe(run.id);
-  r.updateRun(run.id, { state: 'passed' });
+  r.setRunState(run.id, 'passed');
   expect(r.runByPane('w1:p2')).toBeNull();
 });
 test('asks open then answered', () => {

@@ -229,7 +229,7 @@ test('with refuseRealAgents, a stored non-dry ticket with a claude persona fails
   writeFileSync(`${projectRoot}/personas/planner.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou plan.\n');
   await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
   // As an older state directory might hold it: started without --dry, before the daemon checked.
-  repo.updateTicket('SHOP-1', { config: loadProject(projectRoot), dry: false, state: 'queued' });
+  repo.setTicketState('SHOP-1', 'queued', { config: loadProject(projectRoot), dry: false });
   const guarded = new Engine({ repo, herdr, clock: clockAt(), runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, refuseRealAgents: true });
   await guarded.tick();
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');

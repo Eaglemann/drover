@@ -8,11 +8,13 @@ import {
   unapplied, undeliveredAnswer,
 } from './asks';
 import { CHECK_PGID, killRecordedCheck } from './check';
-import { cancel, closeLeftPanes, closePane, type Core, openRun, pause, promptRun, restartStage } from './control';
+import { cancel, closeLeftPanes, closePane, openRun, pause, promptRun, restartStage } from './control';
+import type { Core } from './core';
 import { message } from './errors';
 import { runDir } from './folder';
 import { present } from './ownership';
 import { discardPendingFeedback, park, pendingFeedback, slotFree, undelivered } from './schedule';
+import { runTo, ticketTo } from './transitions';
 import { handleMissing, worktreeAsks } from './worktree-recovery';
 import { removeWorktree } from './worktrees';
 
@@ -149,7 +151,7 @@ export async function settle(core: Core, ticket: Ticket, seen: Seen | null, sent
   const run = openRun(repo, ticket.key);
   if (!run) {
     if (ticket.state === 'queued') return;
-    if (ticket.state !== 'active') repo.updateTicket(ticket.key, { state: 'active' });
+    if (ticket.state !== 'active') ticketTo(repo, ticket.key, 'active');
     return continueTicket(core, ticket, sentence);
   }
   if (run.state === 'waiting_gate') return settleGate(core, ticket, run);
@@ -189,7 +191,7 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
       log(core, ticket.key, 'recover.resume', `run ${run.id}: no slot, parked`);
       return park(repo, ticket.key);
     }
-    repo.updateTicket(ticket.key, { state: 'active' });
+    ticketTo(repo, ticket.key, 'active');
     log(core, ticket.key, 'recover.resume', `run ${run.id}`);
   }
   if (run.state === 'working' && first) await nudge(core, ticket, run, panes);
@@ -209,8 +211,8 @@ function raiseStop(core: Core, ticket: Ticket, run: StageRun, cause: string, bod
   const { repo } = core.deps;
   const stage = core.stage(ticket, run.stageId);
   core.dropTimers(run.id);
-  repo.updateRun(run.id, action === 'recover.stop' ? { state: 'working', stops: run.stops + 1, stopCause: cause } : { state: 'working' });
-  repo.updateTicket(ticket.key, { state: 'waiting_human' });
+  runTo(repo, run.id, 'working', action === 'recover.stop' ? { stops: run.stops + 1, stopCause: cause } : {});
+  ticketTo(repo, ticket.key, 'waiting_human');
   log(core, ticket.key, action, reason);
   insertAsk(core, {
     ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body, options: [...STOP_OPTIONS],
@@ -251,7 +253,7 @@ async function settleGate(core: Core, ticket: Ticket, run: StageRun): Promise<vo
 /**
  * A ticket with no open run, active: the daemon died between a run's end and what follows, and the
  * latest run says where. Passed on the ticket's stage: on as the pass would have gone (its pane
- * closed, the next stage or done), unless the stage's gate was never answered, which is held again.
+ * closed, the next stage or done); a gated run passes only through its gate's answer.
  * Rejected to another stage: that stage, with the summary as feedback. Otherwise the ticket's stage
  * starts, with `sentence` and, after an interrupted run of it, that run's feedback (see `feedbackAfter`),
  * or after a run of it rejected back to itself, that run's summary.
@@ -262,10 +264,6 @@ async function continueTicket(core: Core, ticket: Ticket, sentence?: string): Pr
   const last = repo.runsFor(ticket.key).at(-1);
   if (last?.stageId === stage.id && last.state === 'passed') {
     discardPendingFeedback(ticket.key); // a pass carries no feedback forward
-    if (stage.gate === 'human' && last.persona !== null && repo.lastAnsweredAsk(last.id)?.type !== 'approve') {
-      log(core, ticket.key, 'recover.advance', `${stage.id} passed, its gate not answered`);
-      return holdAtGate(core, ticket, last, stage, last.proof ?? 'reported', last.summary ?? '');
-    }
     log(core, ticket.key, 'recover.advance', `${stage.id} passed`);
     if (last.paneId) await closePane(core, ticket.key, last.paneId);
     return core.advance(ticket, stage);

@@ -387,7 +387,7 @@ test('recovery closes neither a starting run\'s pane nor a passed run\'s pane wh
   // A run still starting: its pane would be closed, since what runs in it is unknown.
   let env = await atStage('SHOP-1', 'build');
   let run = liveRun(env.repo);
-  env.repo.updateRun(run.id, { state: 'starting' });
+  env.repo.setRunState(run.id, 'starting');
   env.herdr.killPane(run.paneId!);
   env.herdr.recyclePane(run.paneId!);
   let engine = await restarted(env);
@@ -399,7 +399,7 @@ test('recovery closes neither a starting run\'s pane nor a passed run\'s pane wh
   // A pass recorded, the daemon dead before closing the pane and going on.
   env = await atStage('SHOP-1', 'build');
   run = liveRun(env.repo);
-  env.repo.updateRun(run.id, { state: 'passed', summary: 'ok', endedAt: 0 });
+  env.repo.setRunState(run.id, 'passed', { summary: 'ok', endedAt: 0 });
   env.herdr.killPane(run.paneId!);
   env.herdr.recyclePane(run.paneId!);
   engine = await restarted(env);

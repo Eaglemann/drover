@@ -1,0 +1,23 @@
+import type { PaneInfo } from '../herdr/driver';
+import type { Actor, Ask, Proof, Stage, StageRun, Ticket } from '../types';
+import type { EngineDeps } from './engine';
+
+/** What the ask and ticket-command operations use of the engine; all of it runs inside the engine's queue. */
+export interface Core {
+  deps: EngineDeps;
+  ticket(key: string): Ticket;
+  stage(ticket: Ticket, id: string): Stage;
+  snapshot(): Promise<PaneInfo[] | null>; // every pane herdr has, or null when it cannot be read (logged on change)
+  // The run's pane as the snapshot shows it, while it is the ticket's own (ownership.ts) and still on
+  // the terminal first seen for the run (`terminalId`); undefined when it is gone.
+  runPane(ticket: Ticket, run: StageRun, panes: PaneInfo[]): PaneInfo | undefined;
+  foreign: Set<string>; // `<ticket> <paneId>` of panes already logged as `pane.foreign` by this engine (ownership.ts)
+  startTimer(runId: number, feedback?: string | null): void; // the round timer, from now
+  dropTimers(runId: number): void; // round, quiet and pre-check timers
+  startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void>;
+  // `answered`: the gate or human-stage ask this carries out; its `ask.apply` is logged with the run's new state.
+  passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask): Promise<void>;
+  rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void>;
+  failRun(ticket: Ticket, run: StageRun, e: unknown): void;
+  advance(ticket: Ticket, stage: Stage): Promise<void>; // after `stage` passed: the next stage, or done
+}

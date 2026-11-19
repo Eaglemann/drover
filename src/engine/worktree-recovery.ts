@@ -3,9 +3,11 @@ import { HerdrError, type WorktreeInfo } from '../herdr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, StageRun, Ticket, Worktree } from '../types';
 import { insertAsk, logApplied, unapplied } from './asks';
-import { cancel, type Core, endRun } from './control';
+import { cancel, endRun } from './control';
+import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { hasOpenAsk, settle } from './recovery';
+import { ticketTo } from './transitions';
 
 /*
  * Worktrees whose workspace is gone from herdr, found by reconciliation (recovery.ts): the human is
@@ -60,7 +62,7 @@ function askForWorktrees(core: Core, ticket: Ticket, fresh: Worktree[]): void {
     endRun(core, run, 'a worktree is missing');
     log(core, ticket.key, 'recover.interrupt', `run ${run.id}: a worktree is missing`);
   }
-  if (ticket.state !== 'paused' && ticket.state !== 'failed') repo.updateTicket(ticket.key, { state: 'waiting_human' });
+  if (ticket.state !== 'paused' && ticket.state !== 'failed') ticketTo(repo, ticket.key, 'waiting_human');
   for (const wt of fresh) {
     const ask = insertAsk(core, {
       ticket: ticket.key, runId: null, type: 'approve', title: `worktree for ${wt.repo} is missing`,
@@ -77,7 +79,7 @@ export const missingWorktreeOpen = (repo: Repo, key: string): boolean =>
 
 /** A stage that would start an agent while a worktree is missing: nothing starts, the ticket waits on the human. */
 export function holdForWorktree(repo: Repo, key: string): void {
-  repo.updateTicket(key, { state: 'waiting_human' });
+  ticketTo(repo, key, 'waiting_human');
   repo.log({ ticket: key, actor: 'daemon', action: 'ticket.hold', reason: 'a worktree is missing' });
 }
 
@@ -105,7 +107,7 @@ export async function answerMissingWorktree(core: Core, ticket: Ticket, ask: Ask
     created = existsSync(wt.path) ? await herdr.openWorktree(wt.path) : await herdr.createWorktree(ticket.config!.repos[name]!, wt.branch);
   } catch (e) {
     logApplied(repo, ask);
-    repo.updateTicket(ticket.key, { state: 'failed' });
+    ticketTo(repo, ticket.key, 'failed');
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
     askForWorktrees(core, core.ticket(ticket.key), [wt]);
     if (!(e instanceof HerdrError)) throw e;

@@ -183,7 +183,7 @@ test('a check result arriving after the ticket left active is discarded', async 
   const { engine, repo } = await atStage('SHOP-1', 'build', runner);
   const run = liveRun(repo);
   await engine.agentDone({ runId: run.id }, pass);
-  repo.updateTicket('SHOP-1', { state: 'paused' });
+  repo.setTicketState('SHOP-1', 'paused');
   release();
   await engine.idle();
   expect(repo.getRun(run.id)).toMatchObject({ state: 'checking', proof: null });

@@ -4,8 +4,10 @@ import { ticketDir } from '../paths';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, StageRun, Ticket } from '../types';
 import { deliver } from './asks';
-import { type Core, restartStage } from './control';
+import { restartStage } from './control';
+import type { Core } from './core';
 import { message } from './errors';
+import { ticketTo } from './transitions';
 import { holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { createWorktrees } from './worktrees';
 
@@ -30,7 +32,7 @@ export function slotFree(repo: Repo, ticket: Ticket): boolean {
 
 /** The ticket waits for a slot, at `stageId` when given. */
 export function park(repo: Repo, key: string, stageId?: string): void {
-  repo.updateTicket(key, { state: 'queued' });
+  ticketTo(repo, key, 'queued');
   repo.queueTicket(key, stageId);
   repo.log({ ticket: key, actor: 'daemon', action: 'ticket.queue', reason: stageId });
 }
@@ -84,7 +86,7 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
   const run = runs.filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
   if (!run) {
     if (!runs.length) await createWorktrees(core.deps, ticket);
-    repo.updateTicket(ticket.key, { state: 'active' });
+    ticketTo(repo, ticket.key, 'active');
     const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
     await core.startStage(ticket, stage, pendingFeedback(ticket.key, stage.id)); // which drops the file with the run recorded
     return;
@@ -93,7 +95,7 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
   if (ask) return deliver(core, ticket, run, ask);
   const panes = await core.snapshot();
   if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone while waiting for a slot');
-  repo.updateTicket(ticket.key, { state: 'active' });
+  ticketTo(repo, ticket.key, 'active');
   core.startTimer(run.id);
 }
 
@@ -116,7 +118,7 @@ export async function schedule(core: Core): Promise<void> {
     try {
       await proceed(core, ticket);
     } catch (e) {
-      repo.updateTicket(ticket.key, { state: 'failed' });
+      ticketTo(repo, ticket.key, 'failed');
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
     }
   }

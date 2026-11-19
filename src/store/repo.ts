@@ -3,12 +3,13 @@ import type { Actor, Ask, Grant, LogEntry, RunState, StageRun, Ticket, TicketSta
 
 type Row = Record<string, any>;
 
+// `state` is not among the columns a patch writes: only setTicketState and setRunState write it.
 const TICKET_COLS = {
-  project: 'project', title: 'title', state: 'state', stageId: 'stage_id', dry: 'dry', config: 'config_json',
+  project: 'project', title: 'title', stageId: 'stage_id', dry: 'dry', config: 'config_json',
   queuedSeq: 'queued_seq', budgetGrants: 'budget_grants',
 };
 const RUN_COLS = {
-  ticket: 'ticket', stageId: 'stage_id', n: 'n', round: 'round', persona: 'persona', paneId: 'pane_id', state: 'state',
+  ticket: 'ticket', stageId: 'stage_id', n: 'n', round: 'round', persona: 'persona', paneId: 'pane_id',
   proof: 'proof', summary: 'summary', lastOutput: 'last_output', startedAt: 'started_at', endedAt: 'ended_at',
   terminalId: 'terminal_id', gateAt: 'gate_at', stops: 'stops', stopCause: 'stop_cause', transcript: 'transcript',
   tokens: 'tokens', cacheTokens: 'cache_tokens',
@@ -98,8 +99,12 @@ export class Repo {
       : this.all(`SELECT ${cols} FROM tickets WHERE project = ? ORDER BY created_at, key`, project);
     return rows as { key: string; project: string; state: TicketState; queuedSeq: number | null }[];
   }
-  updateTicket(key: string, patch: Partial<Ticket>): void {
+  updateTicket(key: string, patch: Omit<Partial<Ticket>, 'state'>): void {
     this.patch('tickets', 'key', key, TICKET_COLS, patch);
+  }
+  /** Writes the state and the patch in one statement. Only engine/transitions.ts calls it (and tests building a state). */
+  setTicketState(key: string, state: TicketState, patch: Omit<Partial<Ticket>, 'state'> = {}): void {
+    this.patch('tickets', 'key', key, { ...TICKET_COLS, state: 'state' }, { ...patch, state });
   }
   /** Puts the ticket last in the queue order (and at `stageId`, when given); its state is the caller's. */
   queueTicket(key: string, stageId?: string): void {
@@ -120,8 +125,12 @@ export class Repo {
     const r = this.one('SELECT * FROM stage_runs WHERE id = ?', id);
     return r && toRun(r);
   }
-  updateRun(id: number, patch: Partial<StageRun>): void {
+  updateRun(id: number, patch: Omit<Partial<StageRun>, 'state'>): void {
     this.patch('stage_runs', 'id', id, RUN_COLS, patch);
+  }
+  /** Writes the state and the patch in one statement. Only engine/transitions.ts calls it (and tests building a state). */
+  setRunState(id: number, state: RunState, patch: Omit<Partial<StageRun>, 'state'> = {}): void {
+    this.patch('stage_runs', 'id', id, { ...RUN_COLS, state: 'state' }, { ...patch, state });
   }
   runsFor(ticket: string): StageRun[] {
     return this.all('SELECT * FROM stage_runs WHERE ticket = ? ORDER BY id', ticket).map(toRun);

@@ -8,8 +8,9 @@ import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, Stage
 import { answer, holdAtGate, insertAsk, logApplied, raise, STOP_OPTIONS, startHumanStage } from './asks';
 import { CHECK_PGID, type CheckRunner, normalise } from './check';
 import {
-  cancel, close, closeLeftPanes, closePane, type CloseReport, type Core, endRun, fakeRun, findRun, move, pause, promptRun, resume,
+  cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, pause, promptRun, resume,
 } from './control';
+import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
@@ -17,6 +18,7 @@ import { buildPrompt } from './prompt';
 import { ours, panesOf, present } from './ownership';
 import { interrupt, notReconciled, reconcile } from './recovery';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
+import { runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { orderedWorktrees, pruneWorktrees } from './worktrees';
 
@@ -299,7 +301,7 @@ export class Engine {
       // worktree is back.
       if (e instanceof WorktreesMissing) {
         endRun(this.core, run, 'a worktree is missing');
-        repo.updateTicket(ticket.key, { state: 'waiting_human' });
+        ticketTo(repo, ticket.key, 'waiting_human');
         repo.log({ ticket: ticket.key, actor: 'daemon', action: 'recover.interrupt', reason: `run ${run.id}: a worktree is missing` });
         return handleMissing(this.core, this.ticket(ticket.key), e.missing);
       }
@@ -346,7 +348,7 @@ export class Engine {
       const stagePrompt = stage.prompt === undefined ? '' : config.prompts[stage.prompt]!;
       await herdr.prompt(paneId, buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: dir, worktrees, feedback }));
     }
-    repo.updateRun(run.id, { state: 'working' });
+    runTo(repo, run.id, 'working');
     this.timers.start(run.id, this.deps.clock.now());
   }
 
@@ -357,7 +359,7 @@ export class Engine {
   private async afterReportedPass(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor): Promise<void> {
     if (!stage.check) return this.passOrGate(ticket, run, stage, 'reported', summary, actor);
     const { repo, clock } = this.deps;
-    repo.updateRun(run.id, { state: 'checking', summary });
+    runTo(repo, run.id, 'checking', { summary });
     this.checkWaits.set(run.id, clock.now());
     const panes = await this.snapshot();
     await this.considerCheck(ticket, repo.getRun(run.id)!, stage, panes ? this.runPane(ticket, run, panes)?.status : 'working');
@@ -438,7 +440,7 @@ export class Engine {
     repo.updateRun(run.id, { lastOutput: output });
     if (output === run.lastOutput) return this.stopStage(ticket, run, stage, 'no progress', failure.output);
     if (run.round >= stage.maxAttempts) return this.stopStage(ticket, run, stage, 'rounds used up', failure.output);
-    repo.updateRun(run.id, { round: run.round + 1, state: 'working' });
+    runTo(repo, run.id, 'working', { round: run.round + 1 });
     this.timers.start(run.id, clock.now(), failure.output);
     try {
       await promptRun(this.core, ticket, run, `The check failed in ${failure.repo}:\n${failure.output}\nFix it, then run drover done again.`);
@@ -455,8 +457,8 @@ export class Engine {
   private stopStage(ticket: Ticket, run: StageRun, stage: Stage, cause: string, body: string): void {
     const { repo } = this.deps;
     this.timers.drop(run.id);
-    repo.updateRun(run.id, { state: 'working', stops: run.stops + 1, stopCause: cause });
-    repo.updateTicket(ticket.key, { state: 'waiting_human' });
+    runTo(repo, run.id, 'working', { stops: run.stops + 1, stopCause: cause });
+    ticketTo(repo, ticket.key, 'waiting_human');
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
     insertAsk(this.core, {
       ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body, options: [...STOP_OPTIONS],
@@ -549,8 +551,8 @@ export class Engine {
   private failRun(ticket: Ticket, run: StageRun, e: unknown): void {
     const { repo, clock } = this.deps;
     this.timers.drop(run.id);
-    repo.updateRun(run.id, { state: 'failed', endedAt: clock.now() });
-    repo.updateTicket(ticket.key, { state: 'failed' });
+    runTo(repo, run.id, 'failed', { endedAt: clock.now() });
+    ticketTo(repo, ticket.key, 'failed');
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.fail', reason: message(e) });
   }
 
@@ -567,7 +569,7 @@ export class Engine {
     const intakeRepos = stage.id === 'intake' ? this.intakeRepos(dir) : null; // read first: a bad file changes nothing
     writeResult(dir, { status: 'pass', summary, proof, rounds: run.round });
     this.timers.drop(run.id);
-    repo.updateRun(run.id, { state: 'passed', proof, summary, endedAt: clock.now() });
+    runTo(repo, run.id, 'passed', { proof, summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.pass', reason: summary });
     if (answered) logApplied(repo, answered);
     if (run.paneId) await closePane(this.core, ticket.key, run.paneId);
@@ -580,7 +582,7 @@ export class Engine {
     const { repo, clock } = this.deps;
     writeResult(runDir(ticket.key, run.n, stage.id), { status: 'reject', summary, proof: null, rounds: run.round });
     this.timers.drop(run.id);
-    repo.updateRun(run.id, { state: 'rejected', summary, endedAt: clock.now() });
+    runTo(repo, run.id, 'rejected', { summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.reject', reason: summary });
     if (answered) logApplied(repo, answered);
     await this.startStage(ticket, this.stage(ticket, stage.onReject ?? stage.id), summary);
@@ -590,7 +592,7 @@ export class Engine {
     const stages = ticket.config!.stages;
     const next = stages[stages.findIndex(s => s.id === stage.id) + 1];
     if (next) return this.startStage(ticket, next);
-    this.deps.repo.updateTicket(ticket.key, { state: 'done' });
+    ticketTo(this.deps.repo, ticket.key, 'done');
     this.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.done' });
     await closeLeftPanes(this.core, ticket.key);
   }

@@ -72,8 +72,8 @@ test('queue order follows queuedSeq', async () => {
   repo.queueTicket('S-6'); // S-6 goes to the back of the line, behind S-7: only the store says so
   emptyLog(repo);
   // Two slots free at once: the scheduler, at the end of the next operation, takes both in queue order.
-  repo.updateTicket('S-1', { state: 'waiting_human' });
-  repo.updateTicket('S-2', { state: 'waiting_human' });
+  repo.setTicketState('S-1', 'waiting_human');
+  repo.setTicketState('S-2', 'waiting_human');
   await env.engine.tick();
   await env.engine.idle();
   const first = (key: string) => repo.runsFor(key)[0]!.id;
@@ -83,7 +83,7 @@ test('queue order follows queuedSeq', async () => {
 test('a stop asked again keeps its cause and is counted once', async () => {
   const env = await atStage('S-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateTicket('S-1', { state: 'waiting_human' });
+  env.repo.setTicketState('S-1', 'waiting_human');
   env.repo.updateRun(run.id, { stops: 1, stopCause: 'timed out' }); // the daemon died before storing its ask
   let engine = await restarted(env);
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ runId: run.id, kind: 'stopped_stage', title: 'build stopped: timed out' });
