@@ -1,0 +1,219 @@
+#!/usr/bin/env bun
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { call } from '../daemon/client';
+import { readLockPid } from '../daemon/lock';
+import { RpcError } from '../daemon/protocol';
+import { stateDir } from '../paths';
+import type { Ask } from '../types';
+import { askLine, logLine, showText, type TicketRow, ticketLine } from './format';
+
+export interface IO { out(s: string): unknown; err(s: string): unknown }
+
+class Usage extends Error {}
+
+type Values = Record<string, any>;
+type Result = { data: unknown; text: string; code?: number };
+interface Cmd {
+  usage: string;
+  args: number;
+  options?: Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>;
+  run(pos: string[], v: Values): Promise<Result>;
+}
+
+const need = (v: Values, flag: string): string => v[flag] ?? (() => { throw new Usage(`missing --${flag}`); })();
+const num = (s: string, what: string): number => (/^\d+$/.test(s) ? Number(s) : (() => { throw new Usage(`${what} must be a number`); })());
+
+function readBody(file: string | undefined): string {
+  if (file === undefined) return '';
+  try {
+    return readFileSync(file === '-' ? 0 : file, 'utf8');
+  } catch {
+    throw new Usage(`cannot read ${file}`);
+  }
+}
+
+/** The run a `done` or `ask` belongs to: `--run`, else the herdr pane the command runs in. */
+function caller(v: Values): { runId: number } | { paneId: string } {
+  if (v.run !== undefined) return { runId: num(v.run, '--run') };
+  const paneId = process.env.HERDR_PANE_ID;
+  if (!paneId) throw new Usage('run this inside a drover agent pane, or pass --run');
+  return { paneId };
+}
+
+const ticketCmd = (usage: string, method: string, past: string, args = 1): Cmd => ({
+  usage, args, run: async ([key]) => (await call(method, { key }), { data: { ok: true }, text: `${key} ${past}` }),
+});
+
+async function status(): Promise<Result> {
+  try {
+    await call('ping', {}, { autoStart: false });
+  } catch (e) {
+    if (e instanceof RpcError && e.code === 'daemon_unavailable') return { data: { running: false }, text: 'not running', code: 1 };
+    throw e;
+  }
+  const pid = readLockPid(stateDir());
+  return { data: { running: true, pid }, text: `running (pid ${pid})` };
+}
+
+const commands: Record<string, Cmd> = {
+  'project add': {
+    usage: 'project add <path>', args: 1,
+    run: async ([path]) => {
+      const p = await call<{ name: string }>('project.add', { path: resolve(path!) });
+      return { data: p, text: `project ${p.name} added` };
+    },
+  },
+  'project list': {
+    usage: 'project list', args: 0,
+    run: async () => {
+      const ps = await call<{ name: string; path: string }[]>('project.list', {});
+      return { data: ps, text: ps.map(p => `${p.name}  ${p.path}`).join('\n') };
+    },
+  },
+  'daemon ensure': {
+    usage: 'daemon ensure', args: 0,
+    run: async () => {
+      await call('ping', {});
+      return status();
+    },
+  },
+  'daemon status': { usage: 'daemon status', args: 0, run: status },
+  'daemon stop': {
+    usage: 'daemon stop', args: 0,
+    run: async () => {
+      try {
+        await call('daemon.stop', {}, { autoStart: false });
+      } catch (e) {
+        if (e instanceof RpcError && e.code === 'daemon_unavailable') return { data: { running: false }, text: 'not running' };
+        throw e;
+      }
+      return { data: { ok: true }, text: 'stopped' };
+    },
+  },
+  'ticket add': {
+    usage: 'ticket add <key> --project <p> --title <t> [--body-file <f>]', args: 1,
+    options: { project: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' } },
+    run: async ([key], v) => {
+      const project = need(v, 'project'), title = need(v, 'title');
+      const t = await call('ticket.add', { project, key, title, body: readBody(v['body-file']) });
+      return { data: t, text: `${key} added` };
+    },
+  },
+  'ticket start': {
+    usage: 'ticket start <key> [--dry]', args: 1, options: { dry: { type: 'boolean' } },
+    run: async ([key], v) => (await call('ticket.start', { key, dry: v.dry === true }), { data: { ok: true }, text: `${key} started` }),
+  },
+  'ticket list': {
+    usage: 'ticket list', args: 0,
+    run: async () => {
+      const ts = await call<TicketRow[]>('ticket.list', {});
+      return { data: ts, text: ts.map(ticketLine).join('\n') };
+    },
+  },
+  'ticket show': {
+    usage: 'ticket show <key>', args: 1,
+    run: async ([key]) => {
+      const s = await call<Parameters<typeof showText>[0]>('ticket.show', { key });
+      return { data: s, text: showText(s) };
+    },
+  },
+  'ticket pause': ticketCmd('ticket pause <key>', 'ticket.pause', 'paused'),
+  'ticket resume': ticketCmd('ticket resume <key>', 'ticket.resume', 'resumed'),
+  'ticket cancel': ticketCmd('ticket cancel <key>', 'ticket.cancel', 'cancelled'),
+  'ticket move': {
+    usage: 'ticket move <key> <stage>', args: 2,
+    run: async ([key, stage]) => (await call('ticket.move', { key, stage }), { data: { ok: true }, text: `${key} moved to ${stage}` }),
+  },
+  inbox: {
+    usage: 'inbox', args: 0,
+    run: async () => {
+      const asks = await call<Ask[]>('inbox', {});
+      return { data: asks, text: asks.map(askLine).join('\n') };
+    },
+  },
+  answer: {
+    usage: 'answer <ask-id> <answer> [--note <text>]', args: 2, options: { note: { type: 'string' } },
+    run: async ([id, answer], v) => {
+      await call('ask.answer', { id: num(id!, 'ask-id'), answer, note: v.note });
+      return { data: { ok: true }, text: `ask ${id} answered` };
+    },
+  },
+  accept: {
+    usage: 'accept <ask-id>', args: 1,
+    run: async ([id]) => {
+      const n = num(id!, 'ask-id');
+      const ask = (await call<Ask[]>('inbox', {})).find(a => a.id === n);
+      if (!ask) throw new RpcError('unknown_ask', `no open ask ${n}`);
+      if (ask.type !== 'approve' && ask.type !== 'task') throw new Usage('accept only applies to approve and task asks');
+      await call('ask.answer', { id: n, answer: ask.type === 'approve' ? 'approve' : 'pass' });
+      return { data: { ok: true }, text: `ask ${n} answered` };
+    },
+  },
+  log: {
+    usage: 'log <ticket>', args: 1,
+    run: async ([ticket]) => {
+      const es = await call<Parameters<typeof logLine>[0][]>('log', { ticket });
+      return { data: es, text: es.map(logLine).join('\n') };
+    },
+  },
+  done: {
+    usage: 'done --status pass|reject --summary <text> [--artifact <path>] [--run <id>]', args: 0,
+    options: { status: { type: 'string' }, summary: { type: 'string' }, artifact: { type: 'string' }, run: { type: 'string' } },
+    run: async (_, v) => {
+      const status = need(v, 'status'), summary = need(v, 'summary');
+      if (status !== 'pass' && status !== 'reject') throw new Usage('--status must be pass or reject');
+      const who = caller(v);
+      await call('agent.done', { ...who, status, summary, artifact: v.artifact });
+      return { data: { ok: true }, text: 'done recorded' };
+    },
+  },
+  ask: {
+    usage: 'ask --type approve|question|task|choice --title <t> [--body-file <f>] [--option <o>]... [--run <id>]', args: 0,
+    options: {
+      type: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' },
+      option: { type: 'string', multiple: true }, run: { type: 'string' },
+    },
+    run: async (_, v) => {
+      const type = need(v, 'type'), title = need(v, 'title');
+      if (!['approve', 'question', 'task', 'choice'].includes(type)) throw new Usage('--type must be approve, question, task or choice');
+      const who = caller(v);
+      const a = await call<Ask>('agent.ask', { ...who, type, title, body: readBody(v['body-file']), options: v.option });
+      return { data: a, text: `ask ${a.id} raised. Stop here and wait; the answer will arrive as a prompt.` };
+    },
+  },
+};
+
+const defaultIO: IO = { out: s => process.stdout.write(s), err: s => process.stderr.write(s) };
+
+export async function main(argv: string[], io: IO = defaultIO): Promise<number> {
+  const name = Object.hasOwn(commands, `${argv[0]} ${argv[1]}`) ? `${argv[0]} ${argv[1]}` : argv[0];
+  const cmd = name !== undefined && Object.hasOwn(commands, name) ? commands[name] : undefined;
+  try {
+    if (!cmd) throw new Usage(`unknown command${argv.length ? `: ${argv.slice(0, 2).join(' ')}` : ''}; commands: ${Object.values(commands).map(c => c.usage).join(' | ')}`);
+    let parsed;
+    try {
+      parsed = parseArgs({
+        args: argv.slice(name!.split(' ').length), allowPositionals: true,
+        options: { json: { type: 'boolean' }, ...cmd.options },
+      });
+    } catch (e) {
+      throw new Usage(`${(e as Error).message}\nusage: drover ${cmd.usage}`);
+    }
+    if (parsed.positionals.length !== cmd.args) throw new Usage(`usage: drover ${cmd.usage}`);
+    const r = await cmd.run(parsed.positionals, parsed.values);
+    if (parsed.values.json) io.out(`${JSON.stringify(r.data)}\n`);
+    else if (r.text) io.out(`${r.text}\n`);
+    return r.code ?? 0;
+  } catch (e) {
+    if (e instanceof Usage) {
+      io.err(`error: ${e.message}\n`);
+      return 2;
+    }
+    io.err(`error: ${e instanceof Error ? e.message : String(e)}\n`);
+    return 1;
+  }
+}
+
+if (import.meta.main) process.exit(await main(process.argv.slice(2)));
