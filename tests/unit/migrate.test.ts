@@ -85,21 +85,69 @@ test('a version 1 store is migrated and keeps its rows', () => {
   expect(r.grantsForTicket('S-1')).toEqual([]);
 });
 
-test('an agent approve ask before the gate on the same run stays the agent\'s', () => {
-  const file = tmpFile();
+/** A v1 store with ticket S-1 and the given runs ([id, stage, n, persona]), asks ([id, runId, type, answer]) and log entries. */
+function seedSmall(file: string, runs: [number, string, number, string | null][], asks: [number, number, string, string | null][], entries: [string, string][]): void {
   const db = v1(file);
-  db.run(`INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at) VALUES ('S-1', 'shop', 't', 'waiting_human', 'spec', 0, NULL, 1)`);
-  db.run(`INSERT INTO stage_runs (id, ticket, stage_id, n, round, persona, pane_id, state, proof, summary, last_output, started_at, ended_at) VALUES (1, 'S-1', 'spec', 1, 1, 'planner', NULL, 'waiting_gate', NULL, NULL, NULL, 1, NULL)`);
-  const ask = `INSERT INTO asks (id, ticket, run_id, type, title, body, options_json, state, answer, note, created_at, answered_at) VALUES (?, 'S-1', 1, 'approve', ?, '', '[]', ?, ?, NULL, 1, NULL)`;
-  db.run(ask, [1, 'may I drop the table?', 'answered', 'approve']);
-  db.run(ask, [2, 'spec ready', 'open', null]);
-  for (const [action, reason] of [['stage.start', 'spec run 1'], ['ask.deliver', '1'], ['gate.wait', 'spec']]) {
-    db.run(`INSERT INTO log (ts, ticket, actor, action, reason, source) VALUES (5, 'S-1', 'daemon', ?, ?, NULL)`, [action!, reason!]);
+  db.run(`INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at) VALUES ('S-1', 'shop', 't', 'waiting_human', NULL, 0, NULL, 1)`);
+  for (const [id, stage, n, persona] of runs) {
+    db.run(`INSERT INTO stage_runs (id, ticket, stage_id, n, round, persona, pane_id, state, proof, summary, last_output, started_at, ended_at) VALUES (?, 'S-1', ?, ?, 1, ?, NULL, 'working', NULL, NULL, NULL, 1, NULL)`, [id, stage, n, persona]);
+  }
+  for (const [id, runId, type, answer] of asks) {
+    db.run(`INSERT INTO asks (id, ticket, run_id, type, title, body, options_json, state, answer, note, created_at, answered_at) VALUES (?, 'S-1', ?, ?, 'x', '', '[]', ?, ?, NULL, 1, NULL)`, [id, runId, type, answer === null ? 'open' : 'answered', answer]);
+  }
+  for (const [action, reason] of entries) {
+    db.run(`INSERT INTO log (ts, ticket, actor, action, reason, source) VALUES (5, 'S-1', 'daemon', ?, ?, NULL)`, [action, reason]);
   }
   db.close();
+}
+
+test('an agent\'s own approve on a run that reached its gate stays the agent\'s', () => {
+  const file = tmpFile();
+  seedSmall(file,
+    [[1, 'spec', 1, 'planner'], [2, 'build', 2, 'maker']],
+    // Run 1: the agent's approve, delivered, then the gate's own ask. Run 2: the agent's approve, delivered,
+    // is the run's last ask: the daemon stopped after gate.wait and before the gate's ask was stored.
+    [[1, 1, 'approve', 'approve'], [2, 1, 'approve', null], [3, 2, 'approve', 'approve']],
+    [['stage.start', 'spec run 1'], ['ask.deliver', '1'], ['gate.wait', 'spec'],
+     ['stage.start', 'build run 2'], ['ask.deliver', '3'], ['gate.wait', 'build']]);
   const r = new Repo(openDb(file));
   expect(r.getAsk(1)).toMatchObject({ kind: 'agent', deliveredAt: 5 });
   expect(r.getAsk(2)!.kind).toBe('gate');
+  expect(r.getAsk(3)).toMatchObject({ kind: 'agent', deliveredAt: 5, appliedAt: null });
+  expect(r.getRun(2)!.gateAt).toBe(5);
+});
+
+test('a run\'s entries end where the ticket\'s next run starts', () => {
+  const file = tmpFile();
+  seedSmall(file,
+    [[1, 'build', 1, 'maker'], [2, 'build', 2, 'maker'], [3, 'review', 3, 'critic']],
+    [[1, 1, 'approve', 'approve'], [2, 2, 'approve', null]],
+    // Run 1 stops twice, the second time by recovery, and is restarted; only run 2 reaches its gate.
+    [['stage.start', 'build run 1'], ['stage.stop', 'no progress'], ['recover.stop', 'run 1: daemon restarted'],
+     ['stage.start', 'build run 2'], ['gate.wait', 'build'],
+     ['stage.start', 'review run 3'], ['stage.stop', 'timed out']]);
+  const r = new Repo(openDb(file));
+  expect(r.getRun(1)).toMatchObject({ gateAt: null, stops: 2, stopCause: 'interrupted' });
+  expect(r.getRun(2)).toMatchObject({ gateAt: 5, stops: 0, stopCause: null });
+  expect(r.getRun(3)).toMatchObject({ gateAt: null, stops: 1, stopCause: 'timed out' });
+  expect(r.getAsk(1)!.kind).toBe('agent');
+  expect(r.getAsk(2)!.kind).toBe('gate');
+});
+
+test('queueTicket on a migrated store comes after the migrated tickets', () => {
+  const file = tmpFile(); seedV1(file);
+  const r = new Repo(openDb(file));
+  r.insertTicket({ key: 'S-2', project: 'shop', title: 't', state: 'new', stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0 });
+  r.queueTicket('S-2');
+  expect(r.getTicket('S-2')!.queuedSeq).toBeGreaterThan(r.getTicket('S-1')!.queuedSeq!);
+});
+
+test('a store at version 0 with tables is refused with a clear message', () => {
+  const file = tmpFile();
+  const db = v1(file); db.run('PRAGMA user_version = 0'); db.close();
+  expect(() => openDb(file)).toThrow('this drover state has schema 0, which no migration reads');
+  const after = new Database(file);
+  expect(after.query('PRAGMA user_version').get()).toEqual({ user_version: 0 });
 });
 
 test('migrating twice changes nothing', () => {

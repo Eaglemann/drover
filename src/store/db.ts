@@ -106,10 +106,11 @@ CREATE INDEX idx_grants_run ON grants (run_id, state);
     const tsOf = (action: string) => of(ask.ticket, action).filter(e => e.reason === String(ask.id)).at(-1)?.ts ?? null;
     const recover = of(ask.ticket, 'recover.ask').find(e => e.reason?.startsWith(`${ask.id}:`));
     const run = runs.find(r => r.id === ask.run_id);
-    // A gate's ask is the last one on its run: an agent's own approve may come before it on the same run.
+    // A gate's ask is the last one on its run and never delivered (as `gateAsk` in recovery.ts): an agent's
+    // own approve may come before it, or be the last one when the daemon stopped before the gate's ask was stored.
     const kind = recover ? 'missing_worktree'
       : ask.type === 'task' && run && run.persona === null ? 'human_stage'
-      : ask.type === 'approve' && run && reachedGate.has(run.id) && lastAsk.get(run.id) === ask.id ? 'gate'
+      : ask.type === 'approve' && run && reachedGate.has(run.id) && lastAsk.get(run.id) === ask.id && tsOf('ask.deliver') === null ? 'gate'
       : ask.type === 'choice' && JSON.stringify(JSON.parse(ask.options_json)) === stopOptions ? 'stopped_stage'
       : 'agent';
     const subject = recover ? recover.reason!.slice(`${ask.id}:`.length) : null;
@@ -139,10 +140,19 @@ export function openDb(path: string): Database {
   db.run('PRAGMA journal_mode=WAL');
   const fresh = !db.query(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tickets'`).get();
   if (!fresh && version === SCHEMA_VERSION) return db;
-  db.transaction(() => {
-    if (fresh) db.exec(SCHEMA);
-    else for (let v = version; v < SCHEMA_VERSION; v++) MIGRATIONS[v]!(db);
-    db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-  })();
+  try {
+    db.transaction(() => {
+      if (fresh) db.exec(SCHEMA);
+      else for (let v = version; v < SCHEMA_VERSION; v++) {
+        const migrate = MIGRATIONS[v];
+        if (!migrate) throw new Error(`this drover state has schema ${v}, which no migration reads; this one reads 1 to ${SCHEMA_VERSION}`);
+        migrate(db);
+      }
+      db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    })();
+  } catch (e) {
+    db.close();
+    throw e;
+  }
   return db;
 }
