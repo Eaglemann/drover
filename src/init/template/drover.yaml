@@ -1,0 +1,56 @@
+# drover project file. `drover project add <this folder>` registers it.
+name: my-project
+
+# Your repos: name -> path. Relative paths are relative to this folder.
+# At least one repo is required before the project loads.
+repos: {}
+#  api: ../my-api
+#  web: ~/work/my-web
+
+# Branch name for each ticket, in every repo. {key} is the ticket key, {slug} comes from the title.
+branch: "feat/{key}-{slug}"
+
+# Caps on parallel work.
+limits:
+  max_active_tickets: 5   # tickets running at once in this project
+  max_agents: 8           # agents running at once in this project
+  tokens_per_ticket: 2000000
+
+# The flow. A ticket moves through these stages in order.
+#   owner         a persona from personas/, or `human`
+#   prompt        what the owner is told (instructions: the text shown to a human owner)
+#   check         a command per repo, run in the worktree; it must exit 0 for the stage to pass
+#   gate: human   after the stage passes, you must approve before the ticket moves on
+#   on_reject     the stage the ticket returns to when this one rejects
+#   max_attempts  rounds before the ticket pauses and asks you (default 3)
+#   timeout       minutes of agent work per round (default 60)
+stages:
+  - id: intake
+    owner: planner
+    prompt: prompts/intake.md
+
+  - id: spec
+    owner: planner
+    prompt: prompts/spec.md
+    gate: human
+
+  - id: build
+    owner: minimalist
+    prompt: prompts/build.md
+    # check: {api: "just test"}   # keys must match the repo names above
+    max_attempts: 3
+
+  - id: review
+    owner: skeptic
+    prompt: prompts/review.md
+    on_reject: build
+
+  - id: test
+    owner: human
+    instructions: prompts/manual-test.md
+    on_reject: build
+
+  - id: pr
+    owner: planner
+    prompt: prompts/pr.md
+    gate: human

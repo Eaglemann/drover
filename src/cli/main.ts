@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { call } from '../daemon/client';
 import { lockPath, readLockPid } from '../daemon/lock';
 import { RpcError } from '../daemon/protocol';
+import { InitRefused, initProject } from '../init/init';
 import { stateDir } from '../paths';
 import type { Ask } from '../types';
 import { askLine, logLine, plain, projectLine, showText, type TicketRow, ticketLine } from './format';
@@ -18,6 +19,7 @@ type Result = { data: unknown; text: string; code?: number };
 interface Cmd {
   usage: string;
   args: number;
+  optionalArg?: boolean;
   options?: Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>;
   run(pos: string[], v: Values, io: IO): Promise<Result>;
 }
@@ -59,6 +61,30 @@ async function status(): Promise<Result> {
 }
 
 const commands: Record<string, Cmd> = {
+  init: {
+    usage: 'init [dir]', args: 1, optionalArg: true,
+    run: async ([dirArg]) => {
+      const dir = dirArg ?? '.';
+      let r;
+      try {
+        r = initProject(dir);
+      } catch (e) {
+        if (e instanceof InitRefused) throw new RpcError('exists', e.message);
+        throw e;
+      }
+      return {
+        data: r,
+        text: [
+          `drover project initialised in ${dir}`,
+          'next:',
+          `  1. edit ${dir}/drover.yaml and list your repos under \`repos:\``,
+          `  2. drover project add ${dir}`,
+          `  3. drover ticket add DEMO-1 --project ${r.name} --title "First ticket"`,
+          '  4. drover ticket start DEMO-1 --dry',
+        ].join('\n'),
+      };
+    },
+  },
   'project add': {
     usage: 'project add <path>', args: 1,
     run: async ([path]) => {
@@ -209,7 +235,7 @@ export async function main(argv: string[], io: IO = defaultIO): Promise<number> 
     } catch (e) {
       throw new Usage(`${(e as Error).message}\nusage: drover ${cmd.usage}`);
     }
-    if (parsed.positionals.length !== cmd.args) throw new Usage(`usage: drover ${cmd.usage}`);
+    if (parsed.positionals.length !== cmd.args && !(cmd.optionalArg && parsed.positionals.length === 0)) throw new Usage(`usage: drover ${cmd.usage}`);
     const r = await cmd.run(parsed.positionals, parsed.values, io);
     if (parsed.values.json) io.out(`${JSON.stringify(r.data)}\n`);
     else if (r.text) io.out(`${r.text}\n`);
