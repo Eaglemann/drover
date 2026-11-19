@@ -1,0 +1,111 @@
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ticketDir } from '../paths';
+import type { Repo } from '../store/repo';
+import type { Ask, RunState, StageRun, Ticket } from '../types';
+import { deliver } from './asks';
+import type { Core } from './control';
+import { message } from './errors';
+import { createWorktrees } from './worktrees';
+
+/*
+ * Per-project limits. A ticket uses a slot while it is `active`; an agent is live while its run has a
+ * persona, is starting, working or checking, and its ticket is active. A ticket that needs a slot
+ * and cannot have one is parked in `queued`, its stageId kept. `schedule` continues parked tickets
+ * first come, first served (by their latest `ticket.queue`), from what the store alone says.
+ */
+
+const LIVE: RunState[] = ['starting', 'working', 'checking'];
+
+const pendingFile = (key: string): string => join(ticketDir(key), 'pending-feedback.md');
+
+/** Whether the project has room for `ticket` to be active with a live agent; its own slot and agent are not counted. */
+export function slotFree(repo: Repo, ticket: Ticket): boolean {
+  const { maxActiveTickets, maxAgents } = ticket.config!.limits;
+  const others = new Set(repo.listTickets(ticket.project).filter(t => t.state === 'active' && t.key !== ticket.key).map(t => t.key));
+  const agents = repo.liveRuns().filter(r => r.persona !== null && others.has(r.ticket)).length;
+  return others.size < maxActiveTickets && agents < maxAgents;
+}
+
+/** The ticket waits for a slot, at `stageId` when given. */
+export function park(repo: Repo, key: string, stageId?: string): void {
+  repo.updateTicket(key, stageId === undefined ? { state: 'queued' } : { state: 'queued', stageId });
+  repo.log({ ticket: key, actor: 'daemon', action: 'ticket.queue', reason: stageId });
+}
+
+/** A stage that needs an agent and has no slot: the ticket waits at it, its feedback kept in the ticket folder. */
+export function parkAtStage(repo: Repo, ticket: Ticket, stageId: string, feedback?: string): void {
+  if (feedback !== undefined) writeFileSync(pendingFile(ticket.key), feedback);
+  park(repo, ticket.key, stageId);
+}
+
+/** An answer whose run cannot work on yet: it is delivered when the ticket gets a slot. */
+export function deferAnswer(repo: Repo, ticket: Ticket, ask: Ask): void {
+  repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.defer', reason: String(ask.id) });
+  park(repo, ticket.key);
+}
+
+export function discardPendingFeedback(key: string): void {
+  rmSync(pendingFile(key), { force: true });
+}
+
+function takePendingFeedback(key: string): string | undefined {
+  if (!existsSync(pendingFile(key))) return undefined;
+  const feedback = readFileSync(pendingFile(key), 'utf8');
+  discardPendingFeedback(key);
+  return feedback;
+}
+
+/** The run's latest answered ask, when it was deferred and not delivered since. */
+function undelivered(repo: Repo, run: StageRun): Ask | null {
+  const ask = repo.lastAnsweredAsk(run.id);
+  if (!ask) return null;
+  const deferred = repo.lastLogId(run.ticket, 'ask.defer', String(ask.id));
+  return deferred !== null && deferred > (repo.lastLogId(run.ticket, 'ask.deliver', String(ask.id)) ?? 0) ? ask : null;
+}
+
+/**
+ * Continues a ticket that has a slot, from the store: one never started is activated (worktrees,
+ * then its stage); one without a live run starts its stage with any pending feedback; a live run gets
+ * its undelivered answer, or else just its round timer back.
+ */
+export async function proceed(core: Core, ticket: Ticket): Promise<void> {
+  const { repo } = core.deps;
+  const runs = repo.runsFor(ticket.key);
+  const run = runs.filter(r => LIVE.includes(r.state)).at(-1);
+  if (!run) {
+    if (!runs.length) await createWorktrees(core.deps, ticket);
+    repo.updateTicket(ticket.key, { state: 'active' });
+    const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
+    return core.startStage(ticket, stage, takePendingFeedback(ticket.key));
+  }
+  const ask = undelivered(repo, run);
+  if (ask) return deliver(core, ticket, run, ask);
+  repo.updateTicket(ticket.key, { state: 'active' });
+  core.startTimer(run.id);
+}
+
+/**
+ * Continues queued tickets while their project has room, oldest `ticket.queue` first; a project
+ * that is full stops taking tickets, the others go on. One that cannot be continued fails alone.
+ */
+export async function schedule(core: Core): Promise<void> {
+  const { repo } = core.deps;
+  const queued = repo.listTickets().filter(t => t.state === 'queued')
+    .map(t => ({ t, at: repo.lastLogId(t.key, 'ticket.queue') ?? 0 }))
+    .sort((a, b) => a.at - b.at);
+  const full = new Set<string>();
+  for (const { t: ticket } of queued) {
+    if (full.has(ticket.project)) continue;
+    if (!slotFree(repo, ticket)) {
+      full.add(ticket.project);
+      continue;
+    }
+    try {
+      await proceed(core, ticket);
+    } catch (e) {
+      repo.updateTicket(ticket.key, { state: 'failed' });
+      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
+    }
+  }
+}

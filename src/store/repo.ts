@@ -109,6 +109,10 @@ export class Repo {
   openAsks(): Ask[] {
     return this.all(`SELECT * FROM asks WHERE state = 'open' ORDER BY id`).map(toAsk);
   }
+  lastAnsweredAsk(runId: number): Ask | null {
+    const r = this.one(`SELECT * FROM asks WHERE run_id = ? AND state = 'answered' ORDER BY id DESC LIMIT 1`, runId);
+    return r && toAsk(r);
+  }
   answerAsk(id: number, answer: string, note: string | null): void {
     this.db.query(`UPDATE asks SET state = 'answered', answer = ?, note = ?, answered_at = ? WHERE id = ?`)
       .run(answer, note, Date.now(), id);
@@ -134,5 +138,12 @@ export class Repo {
   }
   logFor(ticket: string): LogEntry[] {
     return this.all('SELECT * FROM log WHERE ticket = ? ORDER BY id', ticket) as LogEntry[];
+  }
+  /** The id of the ticket's latest log entry with this action (and reason, when given). */
+  lastLogId(ticket: string, action: string, reason?: string): number | null {
+    const r = reason === undefined
+      ? this.one('SELECT MAX(id) AS id FROM log WHERE ticket = ? AND action = ?', ticket, action)
+      : this.one('SELECT MAX(id) AS id FROM log WHERE ticket = ? AND action = ? AND reason = ?', ticket, action, reason);
+    return r?.id ?? null;
   }
 }

@@ -46,6 +46,13 @@ export async function setup(overrides: Record<string, unknown> = {}, runCheck: C
   return { engine, herdr, repo, projectRoot, clock };
 }
 
+/** Another temp copy of the fixture, for a second project on the same engine; removed at teardown. */
+export function tempProject(overrides: Record<string, unknown> = {}): string {
+  const root = writeTempProject(overrides);
+  dirs.push(root);
+  return root;
+}
+
 export async function started(key: string, overrides: Record<string, unknown> = {}, runCheck?: CheckRunner) {
   const env = await setup(overrides, runCheck);
   await env.engine.addTicket({ project: 'shop', key, title: `Ticket ${key}`, body: 'Body' });

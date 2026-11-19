@@ -12,7 +12,8 @@ import { EngineError, message } from './errors';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
 import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
 import { buildPrompt } from './prompt';
-import { createWorktrees, orderedWorktrees, pruneWorktrees } from './worktrees';
+import { park, parkAtStage, schedule, slotFree } from './schedule';
+import { orderedWorktrees, pruneWorktrees } from './worktrees';
 
 export interface Clock { now(): number }
 export interface EngineDeps { repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runId: number) => string }
@@ -29,6 +30,7 @@ const CHECK_WAIT_MS = 60_000;
  *
  * Ticket: new -> queued -> active -> done | failed; active <-> waiting_human while an ask is open
  * (a stopped stage, an agent's ask, a gate, a human-owned stage); paused and cancelled by the human.
+ * A ticket that needs a slot when its project has none free goes back to queued (see schedule.ts).
  * Run: starting -> working -> passed | rejected; a stage with a check goes working -> checking ->
  * passed, or back to working for another round; a gate holds a passing run in waiting_gate. A run
  * fails when herdr cannot launch or prompt it, and is interrupted when moved, cancelled or restarted.
@@ -101,8 +103,9 @@ export class Engine {
       if (unsupported.length) {
         throw new EngineError('unsupported_flow', `ticket ${key} uses what this version cannot run: ${unsupported.join(', ')}`);
       }
-      repo.updateTicket(key, { config, state: 'queued', dry: opts.dry ?? false });
+      repo.updateTicket(key, { config, dry: opts.dry ?? false });
       repo.log({ ticket: key, actor: 'human', action: 'ticket.start' });
+      park(repo, key);
     });
   }
 
@@ -169,38 +172,22 @@ export class Engine {
       try {
         return await op();
       } finally {
-        await this.schedule().catch(e => console.error('drover: scheduling failed:', e));
+        await schedule(this.core).catch(e => console.error('drover: scheduling failed:', e));
       }
     });
     this.queue = result.catch(() => {});
     return result;
   }
 
-  /** Activates queued tickets; one that cannot be activated fails alone. Task 8 adds the limits here. */
-  private async schedule(): Promise<void> {
-    const { repo } = this.deps;
-    for (const ticket of repo.listTickets()) {
-      if (ticket.state !== 'queued') continue;
-      try {
-        await this.activate(ticket);
-      } catch (e) {
-        repo.updateTicket(ticket.key, { state: 'failed' });
-        repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
-      }
-    }
-  }
-
-  private async activate(ticket: Ticket): Promise<void> {
-    await createWorktrees(this.deps, ticket);
-    this.deps.repo.updateTicket(ticket.key, { state: 'active' });
-    await this.startStage(ticket, ticket.config!.stages[0]!);
-  }
-
   // ---- stages ----
 
-  /** Opens run n of the ticket for `stage`; `feedback` is the rejecter's summary when sent back. */
+  /**
+   * Opens run n of the ticket for `stage`; `feedback` is the rejecter's summary when sent back. A stage
+   * that needs an agent while the project has no slot parks the ticket at it instead.
+   */
   private async startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void> {
     const { repo, clock } = this.deps;
+    if (stage.owner !== 'human' && !slotFree(repo, ticket)) return parkAtStage(repo, ticket, stage.id, feedback);
     const n = repo.runsFor(ticket.key).length + 1;
     const dir = runDir(ticket.key, n, stage.id);
     if (feedback !== undefined) writeFileSync(join(dir, 'feedback.md'), `${feedback}\n`);

@@ -1,6 +1,7 @@
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
 import { cancel, closePane, type Core, findRun, pause, restartStage } from './control';
 import { EngineError } from './errors';
+import { deferAnswer, slotFree } from './schedule';
 
 export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
 
@@ -101,15 +102,12 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
       repo.updateTicket(ticket.key, { state: 'active' });
       if (a.answer === 'pass') return passByHuman(core, ticket, run, stage, 'verified', note ?? a.answer);
       return core.rejectRun(ticket, run, stage, note ?? a.answer, 'human');
-    case 'stopped_stage': {
+    case 'stopped_stage':
       if (a.answer === 'take over') return pause(core, ticket);
       if (a.answer === 'cancel') return cancel(core, ticket);
-      repo.updateRun(run.id, { round: 1, lastOutput: null });
-      const last = ask.body === '' ? '' : `\nThe last output was:\n${ask.body}`;
-      return backToWork(core, ticket, run, `You have ${stage.maxAttempts} more rounds.${last}\nWhen you are finished, run drover done.`, ask.body);
-    }
+      return backToWork(core, ticket, run, repo.getAsk(ask.id)!);
     case 'agent':
-      return backToWork(core, ticket, run, `Answer to "${ask.title}": ${a.answer}${note === null ? '' : `\nNote: ${note}`}`);
+      return backToWork(core, ticket, run, repo.getAsk(ask.id)!);
   }
 }
 
@@ -122,16 +120,30 @@ async function passByHuman(core: Core, ticket: Ticket, run: StageRun, stage: Sta
   }
 }
 
+/** The same run works on once the ticket has a slot; until then the answer waits undelivered (see schedule.ts). */
+async function backToWork(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
+  if (slotFree(core.deps.repo, ticket)) return deliver(core, ticket, run, ask);
+  deferAnswer(core.deps.repo, ticket, ask);
+}
+
 /**
- * The same run works on: the ticket is active, its round timer starts now and `text` goes to its
- * pane. When the pane is gone the stage starts again with `text` as feedback.
+ * Delivers an answered ask (an agent's own, or `more rounds` on a stopped stage, which also resets
+ * its rounds) to the run's pane: the ticket is active and the round timer starts now. When the pane
+ * is gone the stage starts again with the text as feedback. The caller has made sure of a slot.
  */
-async function backToWork(core: Core, ticket: Ticket, run: StageRun, text: string, timerFeedback: string | null = null): Promise<void> {
+export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
   const { repo, herdr } = core.deps;
+  const stopped = kindOf(ask, run) === 'stopped_stage';
+  const last = ask.body === '' ? '' : `\nThe last output was:\n${ask.body}`;
+  const text = stopped
+    ? `You have ${core.stage(ticket, run.stageId).maxAttempts} more rounds.${last}\nWhen you are finished, run drover done.`
+    : `Answer to "${ask.title}": ${ask.answer}${ask.note === null ? '' : `\nNote: ${ask.note}`}`;
+  repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.deliver', reason: String(ask.id) });
   const panes = await core.panes(ticket.key);
   if (panes && !panes.has(run.paneId!)) return restartStage(core, ticket, run, 'pane gone when the answer came', text);
+  if (stopped) repo.updateRun(run.id, { round: 1, lastOutput: null });
   repo.updateTicket(ticket.key, { state: 'active' });
-  core.startTimer(run.id, timerFeedback);
+  core.startTimer(run.id, stopped ? ask.body : null);
   try {
     await herdr.prompt(run.paneId!, text);
   } catch (e) {

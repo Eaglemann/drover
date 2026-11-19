@@ -3,6 +3,7 @@ import type { Repo } from '../store/repo';
 import type { Actor, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
 import type { EngineDeps } from './engine';
 import { EngineError, message } from './errors';
+import { discardPendingFeedback, park, proceed, slotFree } from './schedule';
 import { createWorktrees, removeWorktree } from './worktrees';
 
 /** What the ask and ticket-command operations use of the engine; all of it runs inside the engine's queue. */
@@ -75,7 +76,7 @@ export async function restartStage(core: Core, ticket: Ticket, run: StageRun, wh
 /** Stops the ticket's timers; panes and open asks stay as they are. */
 export function pause(core: Core, ticket: Ticket): void {
   const { repo } = core.deps;
-  requireState(ticket, ['active', 'waiting_human'], 'pause');
+  requireState(ticket, ['queued', 'active', 'waiting_human'], 'pause');
   const run = openRun(repo, ticket.key);
   if (run) core.dropTimers(run.id);
   repo.updateTicket(ticket.key, { state: 'paused' });
@@ -85,13 +86,15 @@ export function pause(core: Core, ticket: Ticket): void {
 /**
  * Back to the open run. A run with an open ask, or waiting at a gate, waits on the human again; the
  * answer copes with a pane that is gone. Otherwise the agent works on in its pane with a fresh round
- * count, or, when the pane is gone, the stage starts again.
+ * count (and any answer it was not given yet) once there is a slot, or, when the pane is gone, the
+ * stage starts again. A ticket paused without an open run was waiting for a slot and waits again.
  */
 export async function resume(core: Core, ticket: Ticket): Promise<void> {
   const { repo } = core.deps;
   requireState(ticket, ['paused'], 'resume');
-  const run = openRun(repo, ticket.key)!;
+  const run = openRun(repo, ticket.key);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.resume' });
+  if (!run) return park(repo, ticket.key);
   if (run.state === 'waiting_gate' || repo.openAsks().some(a => a.runId === run.id)) {
     repo.updateTicket(ticket.key, { state: 'waiting_human' });
     return;
@@ -99,8 +102,8 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   const panes = await core.panes(ticket.key);
   if (panes && !panes.has(run.paneId!)) return restartStage(core, ticket, run, 'pane gone at resume');
   repo.updateRun(run.id, { round: 1, lastOutput: null });
-  repo.updateTicket(ticket.key, { state: 'active' });
-  core.startTimer(run.id);
+  if (slotFree(repo, ticket)) await proceed(core, ticket);
+  else park(repo, ticket.key);
 }
 
 /** Closes the ticket's panes, ends the open run, then removes the worktrees herdr reports clean. */
@@ -108,6 +111,7 @@ export async function cancel(core: Core, ticket: Ticket): Promise<void> {
   const { repo } = core.deps;
   requireState(ticket, ['new', 'queued', 'active', 'waiting_human', 'paused', 'failed'], 'cancel');
   await closeLeftPanes(core, ticket.key);
+  discardPendingFeedback(ticket.key);
   const run = openRun(repo, ticket.key);
   if (run) endRun(core, run, 'ticket cancelled');
   repo.updateTicket(ticket.key, { state: 'cancelled' });
@@ -121,7 +125,7 @@ export async function cancel(core: Core, ticket: Ticket): Promise<void> {
  */
 export async function move(core: Core, ticket: Ticket, stageId: string): Promise<void> {
   const { repo } = core.deps;
-  requireState(ticket, ['active', 'waiting_human', 'paused', 'failed'], 'move');
+  requireState(ticket, ['queued', 'active', 'waiting_human', 'paused', 'failed'], 'move');
   const stage = core.stage(ticket, stageId);
   // A ticket without runs failed while its worktrees were being created; one with runs may have been pruned at intake.
   if (!repo.runsFor(ticket.key).length) {
@@ -137,6 +141,7 @@ export async function move(core: Core, ticket: Ticket, stageId: string): Promise
   const run = openRun(repo, ticket.key);
   if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, `ticket moved to ${stageId}`);
+  discardPendingFeedback(ticket.key);
   repo.updateTicket(ticket.key, { state: 'active' });
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });
   await core.startStage(ticket, stage);
