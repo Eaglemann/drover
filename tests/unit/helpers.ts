@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { runDir } from '../../src/engine/folder';
 import { MockHerdr } from '../../src/herdr/mock';
@@ -15,8 +16,23 @@ const savedStateDir = process.env.DROVER_STATE_DIR;
 
 export const clockAt = (t = 0) => ({ t, now() { return this.t; } });
 
+export type ScriptedChecks = CheckRunner & { calls: { command: string; cwd: string }[] };
+
+/** Answers successive calls from `script` (`fail:<output>` exits 1 with that output, `pass` exits 0), then exits 0. */
+export function checks(script: string[] = []): ScriptedChecks {
+  const calls: { command: string; cwd: string }[] = [];
+  const runner: CheckRunner = async (command, cwd) => {
+    calls.push({ command, cwd });
+    const step = script[calls.length - 1] ?? 'pass';
+    return step.startsWith('fail:')
+      ? { code: 1, output: step.slice('fail:'.length), timedOut: false }
+      : { code: 0, output: '', timedOut: false };
+  };
+  return Object.assign(runner, { calls });
+}
+
 /** Engine on a temp copy of the fixture (top-level drover.yaml keys replaced by `overrides`), project added. */
-export async function setup(overrides: Record<string, unknown> = {}) {
+export async function setup(overrides: Record<string, unknown> = {}, runCheck: CheckRunner = checks()) {
   const projectRoot = writeTempProject(overrides);
   const stateDir = mkdtempSync(join(tmpdir(), 'drover-state-'));
   dirs.push(projectRoot, stateDir);
@@ -25,25 +41,24 @@ export async function setup(overrides: Record<string, unknown> = {}) {
   herdrs.push(herdr);
   const repo = new Repo(openDb(':memory:'));
   const clock = clockAt();
-  const engine = new Engine({
-    repo, herdr, clock,
-    runCheck: async () => { throw new Error('runCheck is not used yet'); },
-    fakeAgentCommand: runId => `fake --run ${runId}`,
-  });
+  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: runId => `fake --run ${runId}` });
   await engine.addProject(projectRoot);
   return { engine, herdr, repo, projectRoot, clock };
 }
 
-export async function started(key: string, overrides: Record<string, unknown> = {}) {
-  const env = await setup(overrides);
+export async function started(key: string, overrides: Record<string, unknown> = {}, runCheck?: CheckRunner) {
+  const env = await setup(overrides, runCheck);
   await env.engine.addTicket({ project: 'shop', key, title: `Ticket ${key}`, body: 'Body' });
   await env.engine.startTicket(key);
   return env;
 }
 
-/** Start a ticket and pass each earlier stage's run until the ticket is at `stageId`. */
-export async function atStage(key: string, stageId: string) {
-  const env = await started(key);
+/**
+ * Start a ticket and pass each earlier stage's run until the ticket is at `stageId`. Fake agents'
+ * panes never show `working`, so a stage with a check is checked at once by `runCheck`.
+ */
+export async function atStage(key: string, stageId: string, runCheck?: CheckRunner, overrides: Record<string, unknown> = {}) {
+  const env = await started(key, overrides, runCheck);
   for (let ticket = env.repo.getTicket(key)!; ticket.stageId !== stageId; ticket = env.repo.getTicket(key)!) {
     if (ticket.state !== 'active') throw new Error(`ticket ${key} is ${ticket.state} before reaching ${stageId}`);
     await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'ok' });

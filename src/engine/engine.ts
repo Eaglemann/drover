@@ -1,12 +1,13 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadProject, unsupportedFields } from '../config/project';
-import type { HerdrDriver } from '../herdr/driver';
+import type { AgentStatus, HerdrDriver } from '../herdr/driver';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Actor, ProjectConfig, Proof, Stage, StageRun, Ticket } from '../types';
-import type { CheckRunner } from './check';
+import { type CheckRunner, normalise } from './check';
 import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
+import { RoundTimers, runStageCheck } from './loop';
 import { buildPrompt } from './prompt';
 import { createWorktrees, orderedWorktrees, pruneWorktrees } from './worktrees';
 
@@ -28,14 +29,16 @@ const message = (e: unknown): string => (e instanceof Error ? e.message : String
  * The ticket state machine. Every public method is one operation on a single promise queue, so no
  * two state changes interleave; each operation ends with `schedule()`, even when it threw.
  *
- * Ticket: new -> queued -> active -> done | failed.  Run: starting -> working -> passed | rejected,
- * or starting -> failed when herdr cannot launch the agent.
+ * Ticket: new -> queued -> active -> done | failed, or active -> waiting_human when a stage stops.
+ * Run: starting -> working -> passed | rejected; a stage with a check goes working -> checking ->
+ * passed, or back to working for another round. A run fails when herdr cannot launch or prompt it.
  *
  * A herdr failure never rejects an operation that did not cause it and never leaves a ticket
  * active without a live run: the affected ticket is marked failed instead.
  */
 export class Engine {
   private queue: Promise<unknown> = Promise.resolve();
+  private timers = new RoundTimers();
 
   constructor(private deps: EngineDeps) {}
 
@@ -94,6 +97,16 @@ export class Engine {
       if (r.status === 'reject') await this.rejectRun(ticket, run, stage, r.summary, actor);
       else await this.afterReportedPass(ticket, run, stage, r.summary, actor);
     });
+  }
+
+  /** Evaluates round and quiet-agent timers against `clock.now()`, and runs checks that were waiting. */
+  tick(): Promise<void> {
+    return this.enqueue(() => this.review());
+  }
+
+  /** herdr reported a change: re-reads its panes, the same evaluation as `tick`. */
+  herdrChanged(): Promise<void> {
+    return this.enqueue(() => this.review());
   }
 
   /** Resolves once every queued operation, including ones queued meanwhile, has finished. */
@@ -158,9 +171,7 @@ export class Engine {
       await this.launchAgent(ticket, run, stage, dir, feedback);
     } catch (e) {
       // Not rethrown: the operation that led here (a done, or activation) has already succeeded.
-      repo.updateRun(run.id, { state: 'failed', endedAt: clock.now() });
-      repo.updateTicket(ticket.key, { state: 'failed' });
-      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.fail', reason: message(e) });
+      this.failRun(ticket, run, e);
     }
   }
 
@@ -180,6 +191,7 @@ export class Engine {
       await herdr.prompt(paneId, buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: dir, worktrees, feedback }));
     }
     repo.updateRun(run.id, { state: 'working' });
+    this.timers.start(run.id, this.deps.clock.now());
   }
 
   /** An `owner: human` stage. For now it passes at once; Task 7 raises a task ask here instead. */
@@ -188,11 +200,99 @@ export class Engine {
   }
 
   /**
-   * The agent reported pass. This decides what happens next: Task 6 runs `stage.check` here and
-   * Task 7 raises the `gate: human` ask; until then the report alone passes the stage.
+   * The agent reported pass. Without a check the report passes the stage. With one the run waits
+   * in `checking` until herdr stops showing the agent as working, then is checked. Task 7 raises
+   * the `gate: human` ask here.
    */
   private async afterReportedPass(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor): Promise<void> {
-    await this.passRun(ticket, run, stage, 'reported', summary, actor);
+    if (!stage.check) return this.passRun(ticket, run, stage, 'reported', summary, actor);
+    this.deps.repo.updateRun(run.id, { state: 'checking', summary });
+    const panes = await this.panes(ticket.key);
+    if (panes && panes.get(run.paneId!) !== 'working') await this.check(ticket, this.deps.repo.getRun(run.id)!, stage);
+  }
+
+  /**
+   * Checks a run in `checking`. All pass: the stage passes as verified. A failure with the same
+   * output as the last round stops for no progress; at `maxAttempts` it stops for rounds; otherwise
+   * the output goes to the same pane and a new round starts.
+   */
+  private async check(ticket: Ticket, run: StageRun, stage: Stage): Promise<void> {
+    const { repo, herdr, clock } = this.deps;
+    const failure = await runStageCheck(this.deps, ticket, stage);
+    if (!failure) return this.passRun(ticket, run, stage, 'verified', run.summary ?? '', `persona:${run.persona}`);
+    const output = normalise(failure.output);
+    repo.updateRun(run.id, { lastOutput: output });
+    if (output === run.lastOutput) return this.stopStage(ticket, run, stage, 'no progress', failure.output);
+    if (run.round >= stage.maxAttempts) return this.stopStage(ticket, run, stage, 'rounds used up', failure.output);
+    repo.updateRun(run.id, { round: run.round + 1, state: 'working' });
+    this.timers.start(run.id, clock.now());
+    try {
+      await herdr.prompt(run.paneId!, `The check failed in ${failure.repo}:\n${failure.output}\nFix it, then run drover done again.`);
+    } catch (e) {
+      this.failRun(ticket, run, e);
+    }
+  }
+
+  /** The run stays `working` with its pane open; the human chooses what follows (Task 7). */
+  private stopStage(ticket: Ticket, run: StageRun, stage: Stage, cause: string, body: string): void {
+    const { repo } = this.deps;
+    this.timers.drop(run.id);
+    repo.updateRun(run.id, { state: 'working' });
+    repo.updateTicket(ticket.key, { state: 'waiting_human' });
+    repo.insertAsk({
+      ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body,
+      options: ['more rounds', 'take over', 'cancel'],
+    });
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
+  }
+
+  /** One herdr snapshot against every live run of an active ticket: waiting checks run, working runs' timers fire. */
+  private async review(): Promise<void> {
+    const { repo, clock } = this.deps;
+    const panes = await this.panes(null);
+    if (!panes) return;
+    for (const run of repo.liveRuns()) {
+      const ticket = this.ticket(run.ticket);
+      if (ticket.state !== 'active' || !run.paneId) continue;
+      const stage = this.stage(ticket, run.stageId);
+      const status = panes.get(run.paneId);
+      if (run.state === 'checking') {
+        if (status !== 'working') await this.check(ticket, run, stage);
+      } else if (run.state === 'working') {
+        const verdict = this.timers.observe(run.id, status, clock.now(), stage.timeoutMin * 60_000);
+        if (verdict === 'nudge') await this.nudge(ticket, run);
+        if (verdict === 'stop') this.stopStage(ticket, run, stage, 'timed out', run.lastOutput ?? '');
+      }
+    }
+  }
+
+  private async nudge(ticket: Ticket, run: StageRun): Promise<void> {
+    const n = this.timers.minutes(run.id, this.deps.clock.now());
+    try {
+      await this.deps.herdr.prompt(run.paneId!,
+        `You have been working for ${n} minutes. If you are finished, run drover done. If you are stuck, run drover ask.`);
+    } catch (e) {
+      return this.failRun(ticket, run, e);
+    }
+    this.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.nudge', reason: `${n} minutes into round ${run.round}` });
+  }
+
+  /** Pane statuses by pane id, or null when herdr cannot be read (logged; the caller retries on the next tick). */
+  private async panes(ticketKey: string | null): Promise<Map<string, AgentStatus> | null> {
+    try {
+      return new Map((await this.deps.herdr.snapshot()).map(p => [p.paneId, p.status]));
+    } catch (e) {
+      this.deps.repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `snapshot: ${message(e)}` });
+      return null;
+    }
+  }
+
+  private failRun(ticket: Ticket, run: StageRun, e: unknown): void {
+    const { repo, clock } = this.deps;
+    this.timers.drop(run.id);
+    repo.updateRun(run.id, { state: 'failed', endedAt: clock.now() });
+    repo.updateTicket(ticket.key, { state: 'failed' });
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.fail', reason: message(e) });
   }
 
   /** Records the pass first; closing the pane and pruning are best-effort and never stop the advance. */
@@ -201,6 +301,7 @@ export class Engine {
     const dir = runDir(ticket.key, run.n, stage.id);
     const intakeRepos = stage.id === 'intake' ? this.intakeRepos(dir) : null; // read first: a bad file changes nothing
     writeResult(dir, { status: 'pass', summary, proof, rounds: run.round });
+    this.timers.drop(run.id);
     repo.updateRun(run.id, { state: 'passed', proof, summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.pass', reason: summary });
     if (run.paneId) {
@@ -218,6 +319,7 @@ export class Engine {
   private async rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor): Promise<void> {
     const { repo, clock } = this.deps;
     writeResult(runDir(ticket.key, run.n, stage.id), { status: 'reject', summary, proof: null, rounds: run.round });
+    this.timers.drop(run.id);
     repo.updateRun(run.id, { state: 'rejected', summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.reject', reason: summary });
     await this.startStage(ticket, this.stage(ticket, stage.onReject ?? stage.id), summary);
