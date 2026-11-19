@@ -46,6 +46,7 @@ async function main(): Promise<void> {
       clearInterval(timer);
       await server.close(); // stops accepting, drops connections, removes the socket
       await Promise.race([engine.idle().catch(logError), new Promise(r => setTimeout(r, 5000))]);
+      (herdr as { close?: () => void }).close?.(); // the real driver's event connection
       db.close();
       lock.release();
       process.exit(0);

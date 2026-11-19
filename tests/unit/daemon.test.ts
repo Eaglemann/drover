@@ -8,6 +8,7 @@ import { startServer } from '../../src/daemon/server';
 import { HerdrError } from '../../src/herdr/driver';
 import { createHerdr } from '../../src/herdr/index';
 import { MockHerdr } from '../../src/herdr/mock';
+import { RealHerdr } from '../../src/herdr/real';
 import { liveRun, teardown } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
@@ -254,7 +255,7 @@ test('createHerdr picks the mock only when asked', async () => {
   process.env.DROVER_HERDR = 'mock';
   expect(createHerdr()).toBeInstanceOf(MockHerdr);
   delete process.env.DROVER_HERDR;
-  expect(() => createHerdr()).toThrow(HerdrError);
+  expect(createHerdr()).toBeInstanceOf(RealHerdr);
 });
 
 test('second daemon on the same state dir exits 1 with one line', async () => {
@@ -271,18 +272,39 @@ test('second daemon on the same state dir exits 1 with one line', async () => {
   }
 });
 
-test('a daemon whose herdr is not available prints one error line, frees the lock and exits 1', async () => {
+/** A directory with a stub `herdr` whose `status --json` reports `server`; first on PATH, it keeps tests away from any real herdr. */
+function stubHerdr(server: object): string {
+  const bin = mkdtempSync('/tmp/drv-');
+  writeFileSync(join(bin, 'herdr'), `#!/bin/sh\necho '${JSON.stringify({ server })}'\n`, { mode: 0o755 });
+  return bin;
+}
+
+/** Starts a daemon on the real driver against a stub herdr; returns its exit code, stderr and whether the lock is gone. */
+async function daemonAgainst(server: object) {
   const dir = mkdtempSync('/tmp/drv-');
+  const bin = stubHerdr(server);
   try {
-    const env: Record<string, string | undefined> = { ...process.env, DROVER_STATE_DIR: dir };
+    const env: Record<string, string | undefined> = { ...process.env, DROVER_STATE_DIR: dir, PATH: `${bin}:${process.env.PATH}` };
     delete env.DROVER_HERDR;
+    delete env.DROVER_HERDR_SESSION;
     const p = Bun.spawn(['bun', MAIN], { env, stderr: 'pipe' });
-    expect(await p.exited).toBe(1);
-    expect((await new Response(p.stderr).text()).trim()).toBe('error: the real herdr driver is not built yet');
-    expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
+    return { code: await p.exited, stderr: (await new Response(p.stderr).text()).trim(), lockGone: !existsSync(join(dir, 'daemon.lock')) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
   }
+}
+
+test('a daemon whose herdr is not running prints one line, frees the lock and exits 1', async () => {
+  expect(await daemonAgainst({ running: false })).toEqual({
+    code: 1, stderr: 'error: herdr is not running (start it with: herdr)', lockGone: true,
+  });
+});
+
+test('a daemon whose herdr speaks an unsupported protocol prints one line, frees the lock and exits 1', async () => {
+  expect(await daemonAgainst({ running: true, protocol: 99 })).toEqual({
+    code: 1, stderr: 'error: herdr protocol 99 is not supported by this drover (supports: 22)', lockGone: true,
+  });
 });
 
 /** A fresh state dir with a mock-herdr daemon wanted; the daemon the test starts is killed whatever happens. */
@@ -329,13 +351,24 @@ test('a stale socket file and a lock holding a dead pid do not stop auto-start',
 }), 15000);
 
 test('a failed auto-start reports daemon_unavailable promptly and leaves no process', () => withFreshDir(async dir => {
-  const started = Date.now();
-  await expect(call('ping', {})).rejects.toMatchObject({ code: 'daemon_unavailable', message: expect.stringContaining('daemon.log') });
-  expect(Date.now() - started).toBeLessThan(4000);
-  expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
-  expect(readFileSync(join(dir, 'daemon.log'), 'utf8')).toContain('error: the real herdr driver is not built yet');
-  await Bun.sleep(100);
-  expect(daemonPids().filter(p => !before.has(p))).toEqual([]);
+  const bin = stubHerdr({ running: false });
+  const path = process.env.PATH;
+  const session = process.env.DROVER_HERDR_SESSION;
+  process.env.PATH = `${bin}:${path}`; // the auto-started daemon inherits it
+  delete process.env.DROVER_HERDR_SESSION;
+  try {
+    const started = Date.now();
+    await expect(call('ping', {})).rejects.toMatchObject({ code: 'daemon_unavailable', message: expect.stringContaining('daemon.log') });
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
+    expect(readFileSync(join(dir, 'daemon.log'), 'utf8')).toContain('error: herdr is not running (start it with: herdr)');
+    await Bun.sleep(100);
+    expect(daemonPids().filter(p => !before.has(p))).toEqual([]);
+  } finally {
+    process.env.PATH = path;
+    if (session !== undefined) process.env.DROVER_HERDR_SESSION = session;
+    rmSync(bin, { recursive: true, force: true });
+  }
 }, false), 15000);
 
 test('a daemon that never answers makes the call time out', async () => {

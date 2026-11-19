@@ -1,8 +1,9 @@
-import { type HerdrDriver, HerdrError } from './driver';
+import type { HerdrDriver } from './driver';
 import { MockHerdr } from './mock';
+import { RealHerdr } from './real';
 
 /** The one place that picks a herdr driver. */
 export function createHerdr(): HerdrDriver {
   if (process.env.DROVER_HERDR === 'mock') return new MockHerdr();
-  throw new HerdrError('not_running', 'the real herdr driver is not built yet');
+  return new RealHerdr({ session: process.env.DROVER_HERDR_SESSION });
 }
