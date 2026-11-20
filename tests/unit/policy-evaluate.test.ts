@@ -166,7 +166,7 @@ test('a search from a folder above drover\'s files is a search of them', () => {
   expect(call('claude', 'Glob', { pattern: '../OTHER/*', path: ticketDir })).toMatchObject({ reason: 'hard' });
   expect(call('claude', 'Grep', { pattern: 'x' }, policy({ secretFiles: [] })).decision).toBe('allow');
   expect(call('claude', 'Grep', { pattern: 'x' })).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^secrets: /) }); // the worktree holds a .env
-  expect(call('claude', 'Grep', { pattern: 'x', path: 'src' }).decision).toBe('allow');
+  expect(call('claude', 'Grep', { pattern: 'x', path: `${wt}/src` }).decision).toBe('allow');
   expect(call('claude', 'Glob', { pattern: 'src/**/*.ts' }).decision).toBe('allow');
 });
 
@@ -270,8 +270,8 @@ test('unknown tools are hard denied; AskUserQuestion points to drover ask', () =
   for (const name of ['Read', 'Write', 'Edit', 'Glob', 'Grep', 'TodoWrite', 'web_search', 'mcp__github__merge', 'shell', 'local_shell', 'view_image', ''])
     expect(call('codex', name, { command: 'ls', file_path: `${wt}/src/a.ts` })).toMatchObject({ reason: 'hard' });
   for (const agent of ['fake', 'opencode', 'cursor', 'Claude', '', undefined, null, 1]) {
-    expect(actionsOf(agent as 'claude', 'Bash', { command: 'ls' }, wt)).toEqual([{ kind: 'tool', name: 'Bash' }]);
-    expect(actionsOf(agent as 'claude', 'TodoWrite', {}, wt)).toEqual([{ kind: 'tool', name: 'TodoWrite' }]);
+    expect(actionsOf(agent as 'claude', 'Bash', { command: 'ls' }, wt)).toMatchObject([{ kind: 'tool', name: 'Bash' }]);
+    expect(actionsOf(agent as 'claude', 'TodoWrite', {}, wt)).toMatchObject([{ kind: 'tool', name: 'TodoWrite' }]);
   }
   expect(evaluate(policy(), { kind: 'tool', name: 'x'.repeat(5000) }).decision).toBe('deny');
   expect(evaluate(policy(), { kind: 'nothing' } as unknown as Action)).toMatchObject({ reason: 'hard' });
@@ -284,10 +284,10 @@ test('the tools that change nothing are allowed, also for a persona with no powe
   }
   expect(actionsOf('codex', 'update_plan', { plan: [] }, wt)).toEqual([]);
   expect(call('claude', 'TodoWrite', { todos: [] }, policy({ can: [] })).decision).toBe('allow');
-  expect(actionsOf('claude', 'TodoWrite', null, wt)).toEqual([{ kind: 'tool', name: 'TodoWrite' }]);
+  expect(actionsOf('claude', 'TodoWrite', null, wt)).toMatchObject([{ kind: 'tool', name: 'TodoWrite' }]);
 });
 
-test('input of the wrong shape is a tool action, which is denied', () => expect(actionsOf('claude', 'Bash', { cmd: 1 }, wt)).toEqual([{ kind: 'tool', name: 'Bash' }]));
+test('input of the wrong shape is a tool action, which is denied', () => expect(actionsOf('claude', 'Bash', { cmd: 1 }, wt)).toMatchObject([{ kind: 'tool', name: 'Bash' }]));
 
 test('empty, malformed and oversized hook input is denied', () => {
   const big = `echo ${'a'.repeat(1024 * 1024)}`;
@@ -312,15 +312,15 @@ test('empty, malformed and oversized hook input is denied', () => {
     ['codex', 'apply_patch', { input: '*** Begin Patch\n*** Update File: src/a.ts\n*** End Patch' }],
   ];
   for (const [agent, tool, input] of cases) {
-    expect(actionsOf(agent, tool, input, wt)).toEqual([{ kind: 'tool', name: tool }]);
+    expect(actionsOf(agent, tool, input, wt)).toMatchObject([{ kind: 'tool', name: tool }]);
     expect(call(agent, tool, input)).toMatchObject({ decision: 'deny', reason: 'hard' });
   }
   // a working directory that is missing or not absolute: nothing relative can be placed
   for (const cwd of ['', 'wt', './', undefined, null, 7, `${wt}\0`]) {
-    expect(actionsOf('claude', 'Read', { file_path: `${wt}/src/a.ts` }, cwd as string)).toEqual([{ kind: 'tool', name: 'Read' }]);
-    expect(actionsOf('claude', 'Bash', { command: 'ls' }, cwd as string)).toEqual([{ kind: 'tool', name: 'Bash' }]);
+    expect(actionsOf('claude', 'Read', { file_path: `${wt}/src/a.ts` }, cwd as string)).toMatchObject([{ kind: 'tool', name: 'Read' }]);
+    expect(actionsOf('claude', 'Bash', { command: 'ls' }, cwd as string)).toMatchObject([{ kind: 'tool', name: 'Bash' }]);
   }
-  for (const name of [undefined, null, 7, {}, ['Bash']]) expect(actionsOf('claude', name as unknown as string, { command: 'ls' }, wt)).toEqual([{ kind: 'tool', name: '' }]);
+  for (const name of [undefined, null, 7, {}, ['Bash']]) expect(actionsOf('claude', name as unknown as string, { command: 'ls' }, wt)).toMatchObject([{ kind: 'tool', name: '' }]);
   for (const command of [big, 'ls\0', 7, null, undefined, ['ls']]) expect(evaluate(policy(), { kind: 'shell', command } as Action)).toMatchObject({ decision: 'deny', reason: 'hard' });
   // actions built by hand, as the diff check does, with a path that cannot be judged
   for (const path of ['', 'src/a.ts', './x', `${wt}/a\0b`, 7, null, undefined, {}]) {
@@ -486,7 +486,7 @@ test('no spelling of a path leaves the worktree unseen', () => {
     expect(call('codex', 'apply_patch', { command: `*** Begin Patch\n*** Add File: ${rel}\n+x\n*** End Patch` }, p, cwd)).toMatchObject({ reason: 'fence', repo: null });
   }
   // a loop of links leads nowhere that can be judged
-  expect(actionsOf('claude', 'Write', { file_path: `${wt}/src/loop-a/x`, content: '' }, wt)).toEqual([{ kind: 'tool', name: 'Write' }]);
+  expect(actionsOf('claude', 'Write', { file_path: `${wt}/src/loop-a/x`, content: '' }, wt)).toMatchObject([{ kind: 'tool', name: 'Write' }]);
   expect(call('claude', 'Read', { file_path: `${wt}/src/loop-a` })).toMatchObject({ reason: 'hard' });
   // and every spelling of a place inside is that place
   for (const [cwd, path] of [[wt, `${wt}/src/a.ts`], [wt, `${unreal(wt)}/src/a.ts`], [wt, `${wt}//src/./a.ts`], [wt, `${wt}/src/deep/../a.ts`], [wt, `${wt}/src/deep/er/../../a.ts`],
@@ -634,12 +634,13 @@ test('the hook input of each claude tool becomes the actions the table names', (
   expect(actionsOf('claude', 'Bash', { command: 'ls', description: 'x', timeout: 5, run_in_background: true }, wt)).toEqual([{ kind: 'shell', command: 'ls' }]);
   expect(actionsOf('claude', 'Monitor', { command: 'tail -f log' }, wt)).toEqual([{ kind: 'shell', command: 'tail -f log' }]);
   expect(actionsOf('claude', 'Grep', { pattern: 'x' }, wt)).toEqual([{ kind: 'read', path: wt, search: '**' }]);
-  expect(actionsOf('claude', 'Grep', { pattern: 'x', path: 'src', glob: '*.ts' }, wt)).toEqual([{ kind: 'read', path: `${wt}/src`, search: '*.ts' }, { kind: 'read', path: `${wt}/src/*.ts` }]);
+  expect(actionsOf('claude', 'Grep', { pattern: 'x', path: `${wt}/src`, glob: '*.ts' }, wt)).toEqual([{ kind: 'read', path: `${wt}/src`, search: '*.ts' }, { kind: 'read', path: `${wt}/src/*.ts` }]);
   // a brace list is several patterns (Minor 3)
-  expect(actionsOf('claude', 'Glob', { pattern: '{src,../state}/**' }, wt).map(a => (a as { path: string }).path)).toEqual([wt, `${root}/state/**`, `${wt}/src/**`]);
+  expect(actionsOf('claude', 'Glob', { pattern: '{src,lib}/**' }, wt).map(a => (a as { path: string }).path)).toEqual([wt, `${wt}/lib/**`, `${wt}/src/**`]);
+  expect(actionsOf('claude', 'Glob', { pattern: '{src,../state}/**' }, wt)).toMatchObject([{ kind: 'tool', name: 'Glob' }]);   // 9b: `path` names the folder, a pattern does not climb
   expect(call('claude', 'Glob', { pattern: '{src,../state}/**' })).toMatchObject({ reason: 'hard' });
-  expect(actionsOf('claude', 'Glob', { pattern: `{${Array.from({ length: 70 }, (_, i) => i).join(',')}}` }, wt)).toEqual([{ kind: 'tool', name: 'Glob' }]);
-  expect(actionsOf('claude', 'Grep', { pattern: 'x', path: `${wt}/src`, glob: `${wt}/lib/*.ts` }, wt)).toContainEqual({ kind: 'read', path: `${wt}/lib/*.ts` });
+  expect(actionsOf('claude', 'Glob', { pattern: `{${Array.from({ length: 70 }, (_, i) => i).join(',')}}` }, wt)).toMatchObject([{ kind: 'tool', name: 'Glob' }]);
+  expect(actionsOf('claude', 'Grep', { pattern: 'x', path: `${wt}/src`, glob: `${wt}/lib/*.ts` }, wt)).toMatchObject([{ kind: 'tool', name: 'Grep' }]);   // 9b: a name filter is no path
   expect(actionsOf('claude', 'Glob', { pattern: '**/*.ts' }, unreal(wt))).toEqual([{ kind: 'read', path: wt, list: true }, { kind: 'read', path: `${wt}/**/*.ts`, list: true }]);
   expect(actionsOf('claude', 'Glob', { pattern: '*.ts', path: `${unreal(wt)}/src` }, wt)).toEqual([{ kind: 'read', path: `${wt}/src`, list: true }, { kind: 'read', path: `${wt}/src/*.ts`, list: true }]);
   expect(actionsOf('claude', 'LSP', { operation: 'hover' }, wt)).toEqual([{ kind: 'read', path: wt }]);

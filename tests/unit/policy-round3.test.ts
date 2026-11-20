@@ -619,7 +619,7 @@ test('one call is quick and asks the file system a bounded number of times, what
     expect(used).toBeLessThanOrEqual(before + 4);
   }
   expect(evaluate(who.builder!, { kind: 'shell', command: `cat ${'a/'.repeat(40)}x` })).toEqual({ decision: 'allow' });   // 64 parts is the limit, counted from the root
-  expect(actionsOf('claude', 'Read', { file_path: `${wt}/${'a/'.repeat(70)}x` }, wt)).toEqual([{ kind: 'tool', name: 'Read' }]);
+  expect(actionsOf('claude', 'Read', { file_path: `${wt}/${'a/'.repeat(70)}x` }, wt)).toMatchObject([{ kind: 'tool', name: 'Read' }]);
   expect(evaluate(who.builder!, { kind: 'read', path: `${wt}/${'a/'.repeat(70)}x` })).toMatchObject({ reason: 'hard' });
 });
 
@@ -640,6 +640,6 @@ test('a place drover does not look into costs no lookup: a file tool is refused 
     expect(evaluate(who.builder!, { kind: 'shell', command: `rm -rf ${path}` })).toMatchObject({ reason: 'never_auto', title: `delete-outside: rm -rf ${path}` });
   }
   // a `..` in such a place hides where it leads
-  expect(actionsOf('claude', 'Read', { file_path: '/Volumes/x/../y' }, wt)).toEqual([{ kind: 'tool', name: 'Read' }]);
+  expect(actionsOf('claude', 'Read', { file_path: '/Volumes/x/../y' }, wt)).toMatchObject([{ kind: 'tool', name: 'Read' }]);
   expect(evaluate(who.reader!, { kind: 'shell', command: 'cat /Volumes/x/../y' })).toMatchObject({ reason: 'hard' });
 });

@@ -63,8 +63,14 @@ function runsOrWrites(word: string, git: boolean): boolean {
 }
 
 /** Whether `rg`, `grep` and the like go down into folders, by their options. */
-export const deep = (args: string[]): boolean => args.some((w, at) => /^-[A-Za-z]*[rR]/.test(w) || w === '--recursive' || w === '--dereference-recursive'
-  || /^(-d|--directories=)recurse$/.test(w) || ((w === '-d' || w === '--directories') && args[at + 1] === 'recurse'));
+export const deep = (args: string[]): boolean => args.some((w, at) => {
+  if (/^-[A-Za-z]*[rR]/.test(w)) return true;
+  // GNU programs take a long option, and the value of `--directories`, cut short as far as it stays unlike any other
+  const [name = '', value] = w.startsWith('--') ? w.split('=') : w.startsWith('-d') ? ['--directories', w.length > 2 ? w.slice(2) : undefined] : [];
+  if (name.length >= 5 && ('--recursive'.startsWith(name) || '--dereference-recursive'.startsWith(name))) return true;
+  const how = value ?? args[at + 1] ?? '';
+  return name.length >= 5 && '--directories'.startsWith(name) && how !== '' && 'recurse'.startsWith(how);
+});
 export const operands = (args: string[]): string[] => {
   const end = args.indexOf('--');
   return [...args.slice(0, end < 0 ? args.length : end).filter(w => !w.startsWith('-')), ...(end < 0 ? [] : args.slice(end + 1))];
@@ -127,6 +133,9 @@ export function simpleClass(s: Simple, harmless: (target: string) => boolean = (
   // setting the clock; temp files where it is told
   if (first === 'date' && (args.some(w => /^(-s|--set)/.test(w)) || (args.some((w, at) => /^\d{8,}(\.\d\d)?$/.test(w) && args[at - 1] !== '-r') && !args.some(w => /^-[a-zA-Z]*j/.test(w))))) return 'exec';
   if (first === 'sort' && args.some(w => /^(-[a-zA-Z]*T|--temporary-directory)/.test(w))) return 'exec';
+  // the files to read are named in a file; a file type made up on the spot is no name filter anybody can check
+  if ((first === 'sort' || first === 'wc') && args.some(w => w.length >= 4 && '--files0-from'.startsWith(w.split('=')[0]!))) return 'exec';
+  if (first === 'rg' && args.some(w => w.startsWith('--type-add') || w.startsWith('--type-clear'))) return 'exec';
   if (!READ.has(first) || dumpsEnv(first, args)) return 'exec';
   if (first === 'find' && args.some(w => FIND_ACTS.includes(w))) return 'exec';
   if (Object.hasOwn(SHORT_WRITES, first) && args.some(w => SHORT_WRITES[first]!.test(w))) return 'exec';

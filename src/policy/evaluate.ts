@@ -4,28 +4,35 @@
  *
  * What the hook does for a shell command, and what it does not. Three hostile reviews showed that
  * reading the text of a shell line cannot be made a wall, for any persona. So a shell command
- * (`Bash`) is screened here and contained by the agent's sandbox. A persona without write powers
- * is launched in a sandbox that cannot write the worktrees, has no network and, under Claude Code,
- * cannot read the daemon-only files or the secret files: whatever its line says, it changes
- * nothing outside its run directory and sends nothing anywhere. What this policy still does, for
- * every persona: it refuses or asks about what is written plainly (a push, a deploy, a deletion
- * outside, a secret or one of drover's files by name), keeps a persona without `run_tests` to the
- * read class as far as text can tell, answers quickly, and claims no more than that. The task
- * report lists what it does not see and what stops each of those.
+ * (`Bash`) is screened here and contained by the agent's sandbox: no network, and writes only in
+ * the worktrees and the run directory. Under Claude Code a persona without write powers is given a
+ * sandbox that cannot write the worktrees either; under Codex its sandbox can, and the check of
+ * the diff after the stage is what stops a change there. Reads are another matter: Codex's
+ * sandbox denies none, and Claude Code's denies only what the launch settings name (the
+ * read-deny rules, Task 15). For a shell read that gets past this screening the policy relies on
+ * those rules for: other tickets' folders, `<ticket>/scopes/**`, the database, the key, and the
+ * secret files in the worktrees and under the home folder. Where a rule is missing, such a read
+ * succeeds and stays on the machine. What this policy still does, for every persona: it refuses
+ * or asks about what is written plainly (a push, a deploy, a deletion outside, a secret or one of
+ * drover's files by name), keeps a persona without `run_tests` to the read class as far as text
+ * can tell, answers quickly, and claims no more than that. The task report lists what it does not
+ * see and what stops each of those.
  *
  * The file tools are another matter and are judged exactly, for every persona: `Read`, `Write`,
  * `Edit`, `NotebookEdit`, `Grep`, `Glob` and `apply_patch` are not held by the shell's sandbox
- * under Claude Code. Every path they name is judged by its real path, with no shortcut for a
- * spelling: a path that starts where drover does not look (another volume, `/proc`, a second name
- * for the disk) is refused, not guessed at.
+ * under Claude Code. Their arguments are judged as the tool will use them, or refused: a path is
+ * taken by its real path, and a spelling the agent's program would first have to tidy (a `~`,
+ * spaces around it, a control character, a list in a name filter) is refused, not imitated. A
+ * path that starts where drover does not look (another volume, `/proc`, a second name for the
+ * disk) is refused too.
  *
  * One call asks the file system at most `MAX_LOOKUPS` times (see `lookups` in actions.ts); a call
- * over that, a path with more than 64 parts, or a command naming more than 4000 path parts in
- * all, is denied before the work is done.
+ * over that, a path with more than 64 parts, a command naming more than 4000 path parts or 32
+ * wildcard words, or a patch of more than 1 MiB or 2000 files, is denied before the work is done.
  */
 import { basename, dirname, join } from 'node:path';
 import type { AgentKind, Power } from '../types';
-import { type Action, actionKey, findUnder, inside, kindOf, looksInto, lookups, MAX_COMMAND, Over, real, realNearest, realPaths } from './actions';
+import { type Action, actionKey, findUnder, inside, kindOf, looksInto, lookups, MAX_COMMAND, Over, patchActions, real, realNearest, realPaths } from './actions';
 import { fold, globBase, matches } from './glob';
 import { neverAuto, type SecretFile } from './never';
 import { classify, parse } from './shell';
@@ -80,13 +87,24 @@ function spells(text: string, dirs: string[], except: string[]): boolean {
 
 /** The verdict on a tool call: every action it yields must be allowed. This is what a hook calls. */
 export function evaluateAll(p: RunPolicy, actions: Action[]): Verdict {
-  return lookups(roots(p), () => {
+  return bounded(p, () => {
     const verdicts = actions.map(a => evaluate(p, a));
     return verdicts.find(v => v.decision === 'deny') ?? verdicts.find(v => v.decision === 'allow' && v.uses !== undefined) ?? { decision: 'allow' };
   });
 }
 
+/** One call of the policy: over its lookups, wherever that shows, it is a denial. */
+function bounded(p: RunPolicy, fn: () => Verdict): Verdict {
+  try {
+    return lookups(roots(p), fn);
+  } catch (e) {
+    if (!(e instanceof Over)) throw e;
+    return hard('drover does not judge a call that names this many paths, or a path this deep. Name fewer files, by shorter paths.');
+  }
+}
+
 const roots = (p: RunPolicy): string[] => [p.stateDir, p.ticketDir, p.runDir, p.projectRoot, p.cwd, ...p.worktrees.map(w => w.path)];
+const UNPLACED = (path: string, under: string): string => `That path is under a location drover does not resolve: ${path.slice(0, 80)}. Use the file's path under ${under} or your home folder.`;
 
 /**
  * Decides one action of one stage run. Every folder of the policy is compared by its real path, and
@@ -94,14 +112,7 @@ const roots = (p: RunPolicy): string[] => [p.stateDir, p.ticketDir, p.runDir, p.
  * symlink both the link and where it leads are judged.
  */
 export function evaluate(p: RunPolicy, a: Action): Verdict {
-  return lookups(roots(p), () => {
-    try {
-      return judge(p, a);
-    } catch (e) {
-      if (!(e instanceof Over)) throw e;
-      return hard('drover does not judge a call that names this many paths, or a path this deep. Name fewer files, by shorter paths.');
-    }
-  });
+  return bounded(p, () => judge(p, a));
 }
 
 function judge(p: RunPolicy, a: Action): Verdict {
@@ -113,7 +124,8 @@ function judge(p: RunPolicy, a: Action): Verdict {
   const state = real(p.stateDir);
   const ticket = real(p.ticketDir);
   const run = real(p.runDir);
-  const cwd = real(p.cwd);
+  // a call may name the folder it runs in (Codex `workdir`): that is then where its relative paths start, judged like a `cd` below
+  const cwd = real(a.kind === 'shell' && a.cwd !== undefined ? a.cwd : p.cwd);
   const worktrees = p.worktrees.map(w => ({ repo: w.repo, path: real(w.path) }));
   const never = { cwd, worktrees: worktrees.map(w => w.path), runDir: run, projectRoot: p.projectRoot, extra: p.neverAutoExtra, secretFiles: p.secretFiles, ticketDir: ticket };
   const ownRun = dirname(run) === ticket ? /^(\d+)-/.exec(basename(run)) : null;
@@ -170,12 +182,14 @@ function judge(p: RunPolicy, a: Action): Verdict {
   /** A read or a write of one real path. */
   const judgeFile = (file: Extract<Action, { kind: 'read' | 'write' }>, path: string): Verdict => {
     // A file tool is not held by the shell's sandbox: no path under a second name for the disk, and none whose start drover cannot place.
-    if (!looksInto(path)) return hard(`That path is under a location drover does not resolve: ${path.slice(0, 80)}. Use the file's path under ${worktrees[0]?.path ?? cwd} or your home folder.`);
+    if (!looksInto(path)) return hard(UNPLACED(path, worktrees[0]?.path ?? cwd));
     // git runs what a `.git` folder's config names, wherever the folder lies: a file tool makes or changes none, the run directory included
     if (file.kind === 'write' && fold(path).split('/').includes('.git')) return hard(`drover does not let a file tool write inside a .git folder: ${path.slice(0, 80)}`);
     const mine = ownFiles(path, file.kind === 'write', file.kind === 'read' && (file.search !== undefined || file.list === true));
-    if (mine) return mine === 'allow' ? { decision: 'allow' } : own(path);
     const judged = { ...file, path };
+    // The run directory is the agent's to write, but not as a place for files an agent program reads its orders from.
+    if (mine === 'allow' && file.kind === 'write' && neverAuto(judged, never) === 'config') return hard(`drover does not let a file tool write an agent or project config file in the run directory: ${path.slice(0, 80)}`);
+    if (mine) return mine === 'allow' ? { decision: 'allow' } : own(path);
     const key = actionKey(judged);
     if (p.grants.includes(key)) return { decision: 'allow', uses: key };
     const subject = path.length > 80 ? `…${path.slice(-79)}` : path;
@@ -201,13 +215,19 @@ function judge(p: RunPolicy, a: Action): Verdict {
     return verdicts.find(v => v.decision === 'deny') ?? verdicts[0]!;
   }
   if (a.kind === 'tool') {
+    if (typeof a.why === 'string') return hard(a.why);
     return hard(a.name === 'AskUserQuestion'
       ? `Ask through drover instead: ${p.cli} ask --type question|choice --title "<short>".`
       : `drover does not allow the ${String(a.name).slice(0, 80)} tool.`);
   }
   if (a.kind !== 'shell') return hard('drover does not know this kind of action.');
 
+  if (a.cwd !== undefined) {
+    if (!looksInto(cwd)) return hard(UNPLACED(cwd, worktrees[0]?.path ?? run));
+    if (ownFiles(cwd, false, false) === 'deny') return own(cwd);
+  }
   const parsed = parse(a.command, p.cli, cwd, run);
+  if (a.cwd !== undefined) parsed.cds.push(cwd);
   const alone = `Run ${p.cli} done or ${p.cli} ask alone, with its arguments in plain single or double quotes: no $(...), backticks, redirection or second`
     + ` command. Long text goes in a file in your run directory: done --summary-file <file>, ask --body-file <file>.`;
   if (parsed.cls === 'drover') {
@@ -262,6 +282,16 @@ function judge(p: RunPolicy, a: Action): Verdict {
     }
   }
 
+  // A patch typed as a shell command (`apply_patch <<'EOF'`), which Codex applies as one: every file it names is judged as the patch tool's would
+  // be, and then the line as the shell command it is.
+  for (const c of parsed.commands) {
+    if (c.name !== 'apply_patch' && c.name !== 'applypatch') continue;
+    const body = c.fed ?? c.args.find(w => w.includes('*** '));
+    if (c.vague || c.fedVague || body === undefined) return hard('drover could not read that as a patch. Give apply_patch its patch as one literal here-document or argument.');
+    const denied = patchActions(body, c.bases[0] ?? cwd).map(w => judge(p, w)).find(v => v.decision === 'deny');
+    if (denied) return denied;
+  }
+
   const key = actionKey(a);
   if (p.grants.includes(key)) return { decision: 'allow', uses: key };
   const subject = a.command.trim().slice(0, 80);
@@ -296,6 +326,10 @@ function judge(p: RunPolicy, a: Action): Verdict {
     };
     const found = findUnder(dir, asks);
     if (found !== null && found !== dir) return judgeWrite(found, key, subject, false, true);
+    // too large to look through: taken to hold one
+    const worktree = worktreeOf(dir, true);
+    const category = Object.keys(p.askFirst)[0];
+    if (found === dir && worktree && category !== undefined) return { decision: 'deny', reason: 'ask_first', key, category, repo: worktree.repo, path: dir.slice(worktree.path.length + 1) || '.' };
   }
   return { decision: 'allow' };
 }

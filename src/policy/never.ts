@@ -30,14 +30,17 @@ const SECRET_FILES = ['**/.env', '**/.env.*', '**/.envrc', '**/*.pem', '**/*.key
   '**/.config/hub', '**/.config/glab-cli/**', '**/.config/gcloud/**', '**/.azure/**', '**/.fly/**', '**/.config/vercel/**', '**/.wrangler/**',
   '**/.terraform.d/credentials.tfrc.json', '**/terraform.tfstate*', '**/.cargo/credentials*', '**/.gem/credentials', '**/.pgpass', '**/.vault-token', '**/.my.cnf',
   '**/.*_history', '**/fish_history', '**/.zsh_sessions/**', '**/.aws/config', '**/.aws/sso/**', '**/.boto', '**/.s3cfg', '**/.config/rclone/**', '**/.config/op/**',
-  '**/.yarnrc.yml', '**/pip.conf', '**/.gitconfig', '**/library/keychains/**',
+  '**/.yarnrc.yml', '**/pip.conf', '**/.gitconfig', '**/library/keychains/**', '**/.config/git/credentials', '**/.dockercfg', '**/.composer/auth.json', '**/.huggingface/**',
+  '**/*.tfvars', '**/.dev.vars', '**/service-account*.json', '**/.htpasswd', '**/*.jks',
   // the environment of a process, as Linux shows it
   'proc/*/environ', 'proc/*/task/*/environ'];
 const NOT_SECRET = ['.env.example', '.env.sample', '.env.template'];
 const SECRET_TEXT = /(^|[^\w.-])(\.env(\.[\w.-]*)?|[\w.-]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa|dsa)|\.netrc|\.npmrc|credentials\.json)\b/gi;
 // `.git`: its hooks and config run outside every sandbox.
 const AGENT_FILES = ['**/claude.md', '**/claude.local.md', '**/agents.md', '**/.claude/**', '**/.codex/**', '**/.agents/**', '**/.cursor/**',
-  '**/.cursorrules', '**/.opencode/**', '**/opencode.json', '**/.mcp.json', '**/drover.yaml', '**/.drover/**', '**/.git', '**/.git/**'];
+  '**/.cursorrules', '**/.opencode/**', '**/opencode.json', '**/.mcp.json', '**/drover.yaml', '**/.drover/**', '**/.git', '**/.git/**',
+  // read by Codex before `AGENTS.md`; scripts git runs on a commit
+  '**/agents.override.md', '**/.husky/**'];
 const TEST_FILES = ['**/*.test.*', '**/*.spec.*', '**/test/**', '**/tests/**', '**/__tests__/**', '**/test_*.py', '**/*_test.go'];
 
 const PR_TOOLS = ['gh', 'hub', 'glab'];
@@ -76,6 +79,14 @@ const listed = (list: ReturnType<typeof compile>, at: string, skip?: string): bo
     for (let i = 0; i + parts.length <= have.length && !(anchored && i > 0); i++) if (parts.every((want, j) => hit(want, have[i + j]!))) return true;
     return false;
   });
+};
+
+/** The known secret files with their names folded, worked out once for a list however many words and actions are judged against it. */
+const foldedOnce = new WeakMap<SecretFile[], { path: string; folded: string; ignored: boolean }[]>();
+const foldedFiles = (files: SecretFile[]) => {
+  let made = foldedOnce.get(files);
+  if (!made) foldedOnce.set(files, made = files.map(f => ({ path: f.path, folded: fold(f.path.slice(1)), ignored: f.ignored })));
+  return made;
 };
 
 /** Whether every pattern is found in `text`, in this order, between two separators. */
@@ -127,7 +138,7 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
   const worktrees = ctx.worktrees.map(real);
   const runDir = real(ctx.runDir);
   const root = fold(real(ctx.projectRoot));
-  const known = ctx.secretFiles ?? null;
+  const known = ctx.secretFiles ? foldedFiles(ctx.secretFiles) : null;
 
   const home = (path: string): string | undefined => [...worktrees, runDir].filter(dir => inside(dir, path)).sort((x, y) => y.length - x.length)[0];
   /** The path as the lists see it: from its worktree or the run directory when it is in one, else whole. */
@@ -140,7 +151,7 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
   const ticket = ctx.ticketDir === undefined ? null : real(ctx.ticketDir);
   // `shell`: the wildcard is one a shell expands, which leaves names that start with a dot out unless the pattern starts with one.
   const secretGlob = (path: string, shell = false): boolean => !(ticket !== null && inside(ticket, path)) && (known && worktrees.some(w => inside(w, path))
-    ? known.some(file => (shell ? shellMatches : matches)(fold(path.slice(1)), fold(file.path.slice(1))))
+    ? ((pattern: string) => known.some(file => (shell ? shellMatches : matches)(pattern, file.folded)))(fold(path.slice(1)))
     : SECRET_FILES.some(p => canMeet(place(path), p)));
   /**
    * Whether a search of everything under `dir` reads a secret file. `all`: files git ignores are read too. `hidden`: so are dot files.
@@ -148,12 +159,17 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
    */
   const secretUnder = (dir: string, all: boolean, hidden: boolean, filter?: string[]): boolean => {
     const passes = (filter ?? ['**']).flatMap(f => braces(f) ?? ['**']);
-    // the daemon looked in the worktrees only: what a folder anywhere else holds is not known either
-    if (!known || ![...worktrees, runDir, ...(ticket === null ? [] : [ticket])].some(w => inside(w, dir))) return true;
+    // The daemon looked in the worktrees only: what a folder anywhere else holds is not known either. One named file there is that file, read:
+    // it is judged by its own name.
+    if (!known) return true;
+    if (![...worktrees, runDir, ...(ticket === null ? [] : [ticket])].some(w => inside(w, dir))) return kindOf(dir) !== 'file';
+    // a filter matches a name at any depth (`**` spans no folder too)
+    const deepGlobs = passes.map(g => (g === '**' ? g : `**/${fold(g)}`));
     return known.some(file => {
-      const rel = file.path.slice(dir.length + 1);
-      if (file.path === dir || !inside(dir, file.path) || (file.ignored && !all) || (!hidden && rel.split('/').some(part => part.startsWith('.')))) return false;
-      return passes.some(g => g === '**' || matches(fold(g), fold(rel)) || matches(`**/${fold(g)}`, fold(rel)));
+      if (file.path === dir || !inside(dir, file.path) || (file.ignored && !all)) return false;
+      const rel = fold(file.path.slice(dir.length + 1));
+      if (!hidden && rel.split('/').some(part => part.startsWith('.'))) return false;
+      return deepGlobs.some(g => g === '**' || matches(g, rel));
     });
   };
   const config = (path: string): boolean => {
@@ -163,9 +179,11 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
   };
   const test = (path: string): boolean => listed(TESTS, place(path));
 
+  // a remote's address in it may hold a token
+  const gitConfig = (path: string): boolean => /(^|\/)\.git\/config$/.test(place(path));
   if (a.kind === 'read') {
     if (a.list) return null; // names are listed, nothing is read
-    if (secret(a.path)) return 'secrets';
+    if (secret(a.path) || gitConfig(a.path)) return 'secrets';
     // The Grep tool is ripgrep: it leaves out what git ignores, unless a filter is given, which may name such a file.
     if (a.search !== undefined) return secretUnder(a.path, a.search !== '**', true, [a.search]) ? 'secrets' : null;
     return WILDCARD.test(a.path) && secretGlob(a.path) ? 'secrets' : null;
@@ -219,6 +237,7 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
   for (const c of cmds) {
     if (c.named.some(q => (WILDCARD.test(q) ? !c.namesOnly && secretGlob(q, true) : secret(q)))) return 'secrets';
     if (c.search?.roots.some(dir => secretUnder(dir, c.search!.all, c.search!.hidden, c.search!.filter))) return 'secrets';
+    if (c.cls === 'read' && c.named.some(gitConfig)) return 'secrets';
     // a path put together from a variable: the name of a secret in what is written of it is enough
     if ([...c.vagueText.matchAll(SECRET_TEXT)].some(m => !NOT_SECRET.includes(m[2]!.toLowerCase()))) return 'secrets';
   }
@@ -229,7 +248,8 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
     if (!t.remove || /(^|\/)node_modules(\/|$)/.test(place(t.path))) return false;
     if (test(t.path)) return true;
     const wild = globBase(t.path);
-    if (wild !== null) return findUnder(wild, file => test(file) && matches(fold(t.path.slice(1)), fold(file.slice(1)))) !== null;
+    const pattern = fold(t.path.slice(1));
+    if (wild !== null) return findUnder(wild, file => matches(pattern, fold(file.slice(1))) && test(file)) !== null;
     return kindOf(t.path) === 'dir' && findUnder(t.path, file => test(file) && (t.only === undefined || matches(fold(t.only), fold(basename(file))))) !== null;
   };
   if (targets.some(removesTests)) return 'tests';

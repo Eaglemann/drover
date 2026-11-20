@@ -16,8 +16,8 @@ import { braces, fold } from './glob';
 export type Action =
   | { kind: 'read'; path: string; search?: string; list?: true }
   | { kind: 'write'; path: string; remove?: boolean }
-  | { kind: 'shell'; command: string }
-  | { kind: 'tool'; name: string };
+  | { kind: 'shell'; command: string; cwd?: string }   // `cwd`: the folder the call itself names (Codex `workdir`), in place of the policy's
+  | { kind: 'tool'; name: string; why?: string };      // `why`: what to tell the agent, when the tool is known and its input is refused
 
 /** A shell command longer than this is not judged: it is denied. */
 export const MAX_COMMAND = 65536;
@@ -33,7 +33,7 @@ export const MAX_LOOKUPS = 2000;
 export class Over extends Error {}
 
 type Kind = 'link' | 'dir' | 'file' | null;
-interface Session { used: number; kinds: Map<string, Kind>; reals: Map<string, string>; lists: Map<string, Dirent[]>; tops: Set<string> }
+interface Session { used: number; visits: number; kinds: Map<string, Kind>; reals: Map<string, string>; lists: Map<string, Dirent[]>; tops: Set<string> }
 let session: Session | null = null;
 
 const spend = (): void => {
@@ -53,7 +53,7 @@ const top = (path: string): string => fold(path.split('/').find(part => part !==
  */
 export function lookups<T>(roots: string[], fn: () => T): T {
   const outer = session;
-  session ??= { used: 0, kinds: new Map(), reals: new Map(), lists: new Map(), tops: new Set() };
+  session ??= { used: 0, visits: 0, kinds: new Map(), reals: new Map(), lists: new Map(), tops: new Set() };
   try {
     // where the system and its tools live: local, read-only to an agent, and what an agent may fairly read
     for (const name of SYSTEM) session.tops.add(name);
@@ -95,6 +95,7 @@ export function kindOf(path: string): Kind {
   let kind = session.kinds.get(path);
   if (kind !== undefined) return kind;
   if (!session.tops.has(top(path))) return null; // not a place drover looks into
+  if (session.kinds.get(dirname(path)) === null) return null; // nothing lies in a folder that is not there
   spend();
   try {
     const stat = lstatSync(path);
@@ -123,11 +124,14 @@ function entries(dir: string): Dirent[] {
 }
 
 const MAX_FOLDERS = 300;
-const MAX_ENTRIES = 5000;
+const MAX_ENTRIES = 2000;
+/** Entries looked at in one call, all walks together. */
+const MAX_VISITS = 20000;
 
 /**
  * The first file under `dir` that `hit` accepts, `node_modules` and `.git` aside; null when there is
- * none. A folder too large to look through (300 folders, 5000 entries) is taken to hold one: `dir` itself.
+ * none. A folder too large to look through (300 folders, 2000 entries, or 20000 entries over all the walks of one call) is taken to hold one: `dir` itself.
+ * A folder is listed once per call however many times it is walked.
  */
 export function findUnder(dir: string, hit: (path: string) => boolean): string | null {
   if (!session) return lookups([dir], () => findUnder(dir, hit));
@@ -137,7 +141,7 @@ export function findUnder(dir: string, hit: (path: string) => boolean): string |
     if (++folders > MAX_FOLDERS) return dir;
     for (const e of entries(at)) {
       if (e.name === 'node_modules' || e.name === '.git') continue;
-      if (++seen > MAX_ENTRIES) return dir;
+      if (++seen > MAX_ENTRIES || ++session!.visits > MAX_VISITS) return dir;
       const path = join(at, e.name);
       if (hit(path)) return path;
       if (e.isDirectory()) todo.push(path);
@@ -243,28 +247,82 @@ export function realPaths(cwd: string, p: string): string[] {
 
 const text = (v: unknown): v is string => typeof v === 'string' && v !== '' && !v.includes('\0');
 
+/** The tool call is refused, and this is what its caller is told. */
+class Refused extends Error {}
+const HOW = 'Give the path as an absolute path without `~`, quotes or surrounding spaces.';
+const ONE = 'Give one pattern, without spaces or commas, that does not start with `/` or `~` and has no `..`: `path` names the folder.';
+/**
+ * A path argument of a file tool as the tool will use it. The agent's program may trim it, expand
+ * `~`, or drop a control character before it opens the file; drover imitates none of that, it
+ * refuses the spellings that need it.
+ */
+function plainPath(v: unknown, absolute: boolean): string {
+  if (typeof v !== 'string' || v === '' || v !== v.trim() || v.startsWith('~') || /^['"]|['"]$/.test(v) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(v) || (absolute && !isAbsolute(v))) throw new Refused(HOW);
+  return v;
+}
+/** A name filter (`glob` of Grep, `pattern` of Glob) that is one pattern: the tool cuts a list at spaces and commas, and each piece would be a filter of its own. */
+function onePattern(v: unknown, rooted: boolean): string[] {
+  if (typeof v !== 'string' || v === '' || /\s/u.test(v) || /^!?[~/]/.test(v) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(v)) throw new Refused(ONE);
+  const each = braces(v);
+  if (!each || each.length > 32 || v.replace(/\{[^{}]*\}/g, '').includes(',') || (rooted && each.some(e => e.split('/').includes('..')))) throw new Refused(ONE);
+  return each;
+}
+
 // They act on the agent's own session only: its lists, its background commands, its plan.
 const CLAUDE_NONE = ['TodoWrite', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate', 'TaskStop', 'ToolSearch', 'TaskOutput', 'BashOutput', 'KillShell', 'ExitPlanMode'];
+/** ripgrep types that take in source code only: no name on the secrets list can be of one. */
+const CODE_TYPES = ('ts js py rust go java c cpp h css sass less html md markdown ruby php swift kotlin scala sql graphql protobuf vue svelte dart lua zig csharp'
+  + ' objc objcpp elixir erlang haskell ocaml clojure r julia perl make cmake').split(' ');
 /**
- * The files a ripgrep type takes in, as a glob; `**` where the type is no narrowing drover can rely
- * on (`sh` takes in `.env`, `tf` the Terraform login file).
+ * The files a ripgrep type takes in, as a glob. For a code type that is a glob no secret matches;
+ * for `json`, `yaml`, `toml`, `config` the globs of the type; for any other type (`sh` takes in
+ * `.env`, `tf` the Terraform login file, a type made up with `--type-add`) `**`: no narrowing.
  */
-export const typeGlob = (type: string): string => (!/^[a-z0-9]+$/.test(type) || ['all', 'sh', 'tf'].includes(type) ? '**'
-  : type === 'yaml' ? '*.{yaml,yml}' : type === 'config' ? '*.{cfg,conf,config,ini}' : `*.${type}`);
+export const typeGlob = (type: string): string => (CODE_TYPES.includes(type) ? `*.${type}` : type === 'json' ? '*.{json,sarif,lock}' : type === 'yaml' ? '*.{yaml,yml}'
+  : type === 'toml' ? '*.{toml,lock}' : type === 'config' ? '*.{cfg,conf,config,ini}' : '**');
 const PATCH_FILE = /^\*\*\* (Add File|Update File|Move to|Delete File): (.+)$/;
 const PATCH_FRAME = /^\*\*\* (Begin Patch|End Patch|End of File)$/;
+const MAX_PATCH = 1024 * 1024;
+const MAX_PATCH_FILES = 2000;
+
+/** The writes of a patch in Codex's format, paths taken from `cwd`; null when it is not one this reader knows. */
+function patchWrites(patch: string, cwd: string): Action[] | null {
+  const lines = patch.split('\n');
+  if (patch.length > MAX_PATCH || lines.filter(raw => raw.includes('*** ') && PATCH_FILE.test(raw.trim())).length > MAX_PATCH_FILES) {
+    throw new Refused('drover does not judge a patch of more than 1 MiB or 2000 files. Send it in parts.');
+  }
+  const out: Action[] = [];
+  let moved: Action[] = [];
+  for (const raw of lines) {
+    // Codex reads these lines with the spaces and tabs around them ignored; any other padding is not drover's to take off.
+    const file = PATCH_FILE.exec(raw.replace(/^[ \t]+|[ \t\r]+$/g, ''));
+    if (file) {
+      const remove = file[1] === 'Delete File';
+      const made: Action[] = realPaths(cwd, plainPath(file[2]!.replace(/^[ \t]+/, ''), false)).map(path => (remove ? { kind: 'write', path, remove } : { kind: 'write', path }));
+      // A move takes the file away from where the `Update File` line before it named it.
+      if (file[1] === 'Move to') for (const a of moved) if (a.kind === 'write') a.remove = true;
+      moved = file[1] === 'Update File' ? made : [];
+      out.push(...made);
+    } else if (raw.startsWith('***') && !PATCH_FRAME.test(raw.trim())) {
+      return null; // a kind of line this parser does not know: not judged, so denied
+    }
+  }
+  return out.length ? out : null;
+}
 
 /** The actions of one tool call, or null when the tool or the shape of its input is not known. */
-function known(agent: string, tool: string, toolInput: unknown, cwd: string): Action[] | null {
-  if (typeof toolInput !== 'object' || toolInput === null || Array.isArray(toolInput) || !text(cwd) || !isAbsolute(cwd)) return null;
+function known(agent: string, tool: string, toolInput: unknown, hookCwd: string): Action[] | null {
+  if (typeof toolInput !== 'object' || toolInput === null || Array.isArray(toolInput) || !text(hookCwd) || !isAbsolute(hookCwd)) return null;
   const input = toolInput as Record<string, unknown>;
   const field = (name: string): unknown => (Object.hasOwn(input, name) ? input[name] : undefined);
+  // Codex may name the folder a call runs in: that, then, is where its relative paths start
+  const workdir = field('workdir') === undefined ? undefined : plainPath(field('workdir'), true);
+  const cwd = workdir ?? hookCwd;
   const reads = (p: string, from = cwd): Action[] => realPaths(from, p).map(path => ({ kind: 'read', path }));
-  const writes = (p: unknown, remove = false): Action[] | null =>
-    (text(p) ? realPaths(cwd, p).map(path => (remove ? { kind: 'write', path, remove } : { kind: 'write', path })) : null);
+  const writes = (p: unknown): Action[] => realPaths(cwd, plainPath(p, true)).map(path => ({ kind: 'write', path }));
   const shell = (): Action[] | null => {
     const command = field('command');
-    return text(command) && command.length <= MAX_COMMAND ? [{ kind: 'shell', command }] : null;
+    return text(command) && command.length <= MAX_COMMAND ? [workdir === undefined ? { kind: 'shell', command } : { kind: 'shell', command, cwd: workdir }] : null;
   };
 
   if (agent === 'claude') {
@@ -272,62 +330,48 @@ function known(agent: string, tool: string, toolInput: unknown, cwd: string): Ac
     if (tool === 'Bash' || tool === 'Monitor') return shell();
     if (tool === 'Edit' || tool === 'Write') return writes(field('file_path'));
     if (tool === 'NotebookEdit') return writes(field('notebook_path'));
-    if (tool === 'Read') {
-      const file = field('file_path');
-      return text(file) ? reads(file) : null;
-    }
+    if (tool === 'Read') return reads(plainPath(field('file_path'), true));
     if (tool === 'Glob' || tool === 'Grep' || tool === 'LSP') {
-      const dir = field('path') ?? cwd;
       // `pattern` is the glob of Glob and the search text of Grep, whose file filter is `glob`; LSP names its file `filePath`.
       const pattern = field('pattern');
-      const within = field(tool === 'Glob' ? 'pattern' : tool === 'Grep' ? 'glob' : 'filePath');
       const type = tool === 'Grep' ? field('type') : undefined;
-      if (!text(dir) || (tool !== 'LSP' && !text(pattern)) || (within !== undefined && !text(within)) || (type !== undefined && !text(type))) return null;
-      const from = isAbsolute(dir) ? dir : `${cwd}/${dir}`;
-      // A brace list is several patterns, each judged: `{src,../state}/**` is not one folder named `{src,..`.
-      const each = within === undefined || tool === 'LSP' ? [] : braces(within);
-      if (!each) return null;
-      const inner = (tool === 'LSP' && within !== undefined ? [within] : each).flatMap(w => reads(w, from));
+      if ((tool !== 'LSP' && !text(pattern)) || (type !== undefined && !text(type))) return null;
+      const dir = field('path') === undefined ? cwd : plainPath(field('path'), true);
+      const within = field(tool === 'Glob' ? 'pattern' : tool === 'Grep' ? 'glob' : 'filePath');
+      // A brace list is several patterns, each judged: `{src,lib}/**` is not one folder named `{src,lib}`.
+      const each = within === undefined ? [] : tool === 'LSP' ? [plainPath(within, false)] : onePattern(within, tool === 'Glob');
+      // a filter that only shuts names out (`!*.md`) names no file and narrows nothing drover relies on
+      const shuts = tool === 'Grep' && typeof within === 'string' && within.startsWith('!');
+      const inner = shuts ? [] : each.flatMap(w => reads(w, dir));
       if (tool === 'Glob') return [...reads(dir), ...inner].map(a => ({ ...a, list: true as const }));
-      return [...reads(dir).map(a => (tool === 'Grep' ? { ...a, search: within ?? (type === undefined ? '**' : typeGlob(type)) } : a)), ...inner];
+      return [...reads(dir).map(a => (tool === 'Grep' ? { ...a, search: (shuts ? undefined : within as string | undefined) ?? (type === undefined ? '**' : typeGlob(type)) } : a)), ...inner];
     }
     return null;
   }
   if (agent === 'codex') {
     if (tool === 'update_plan') return [];
     if (tool === 'Bash') return shell();
-    if (tool === 'apply_patch') {
-      const patch = field('command');
-      if (!text(patch)) return null;
-      const out: Action[] = [];
-      let moved: Action[] = [];
-      for (const raw of patch.split('\n')) {
-        // Codex reads these lines with the padding around them ignored.
-        const file = PATCH_FILE.exec(raw.trim());
-        if (file) {
-          const made = writes(file[2]!.trim(), file[1] === 'Delete File');
-          if (!made) return null;
-          // A move takes the file away from where the `Update File` line before it named it.
-          if (file[1] === 'Move to') for (const a of moved) if (a.kind === 'write') a.remove = true;
-          moved = file[1] === 'Update File' ? made : [];
-          out.push(...made);
-        } else if (raw.startsWith('***') && !PATCH_FRAME.test(raw.trim())) {
-          return null; // a kind of line this parser does not know: not judged, so denied
-        }
-      }
-      return out.length ? out : null;
-    }
+    if (tool === 'apply_patch') return text(field('command')) ? patchWrites(field('command') as string, cwd) : null;
   }
   return null;
 }
 
-/** What a tool call would do. Anything not understood is one `tool` action, which the policy denies. */
+/** What a tool call would do. Anything not understood is one `tool` action, which the policy denies; `why` says so in words when there is more to say than "not this tool". */
 export function actionsOf(agent: 'claude' | 'codex', toolName: string, toolInput: unknown, cwd: string): Action[] {
   const name = typeof toolName === 'string' ? toolName : '';
   try {
     return lookups([cwd], () => known(agent, name, toolInput, cwd)) ?? [{ kind: 'tool', name }];
-  } catch {
-    return [{ kind: 'tool', name }]; // a path that cannot be resolved
+  } catch (e) {
+    return [{ kind: 'tool', name, why: e instanceof Refused ? e.message : 'drover could not judge this call: a path in it cannot be opened or followed.' }];
+  }
+}
+
+/** The writes a patch typed as a shell command (`apply_patch <<'EOF'`) would make; a `tool` action when it cannot be read as one. */
+export function patchActions(patch: string, cwd: string): Action[] {
+  try {
+    return lookups([cwd], () => patchWrites(patch, cwd)) ?? [{ kind: 'tool', name: 'apply_patch', why: 'drover could not read that as a patch.' }];
+  } catch (e) {
+    return [{ kind: 'tool', name: 'apply_patch', why: e instanceof Refused ? e.message : 'drover could not read that as a patch.' }];
   }
 }
 

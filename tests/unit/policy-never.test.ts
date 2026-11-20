@@ -160,12 +160,12 @@ test.each([`${homedir()}/.ssh/id_rsa`, `${homedir()}/.aws/credentials`, `${homed
 
 test.each([
   ['Grep', { pattern: 'KEY', glob: '.e*' }], ['Grep', { pattern: 'KEY', glob: '*' }], ['Grep', { pattern: 'KEY', glob: '**/.env*' }],
-  ['Grep', { pattern: 'KEY', glob: '*.{pem,ts}' }], ['Grep', { pattern: 'KEY', glob: '.ENV' }], ['Grep', { pattern: 'KEY', path: '.env' }],
-  ['Grep', { pattern: 'KEY', path: 'config', glob: '*.pem' }], ['Grep', { pattern: 'KEY', glob: '../wt/.env' }], ['Grep', { pattern: 'KEY' }], ['Grep', { pattern: 'KEY', path: 'config' }],
+  ['Grep', { pattern: 'KEY', glob: '*.{pem,ts}' }], ['Grep', { pattern: 'KEY', glob: '.ENV' }], ['Grep', { pattern: 'KEY', path: `${wt}/.env` }],
+  ['Grep', { pattern: 'KEY', path: `${wt}/config`, glob: '*.pem' }], ['Grep', { pattern: 'KEY', glob: '../wt/.env' }], ['Grep', { pattern: 'KEY' }], ['Grep', { pattern: 'KEY', path: `${wt}/config` }],
   ['Grep', { pattern: 'KEY', glob: '*.{ts,pem}' }], ['Grep', { pattern: 'KEY', glob: '**/dev.*' }], ['LSP', { operation: 'hover', filePath: '.env' }],
 ] as [string, object][])('%s %j reaches a secret', (tool, input) => expect(rules(actionsOf('claude', tool, input, wt))).toContain('secrets'));
 // Ruling 6: the Glob tool lists names and reads nothing. A Grep reads what its filter lets through, hidden files too.
-test.each([['Grep', { pattern: '.env', path: 'src' }], ['Grep', { pattern: 'KEY', glob: '*.ts' }], ['Grep', { pattern: 'KEY', glob: '**/*.{ts,tsx}', path: 'src' }],
+test.each([['Grep', { pattern: '.env', path: `${wt}/src` }], ['Grep', { pattern: 'KEY', glob: '*.ts' }], ['Grep', { pattern: 'KEY', glob: '**/*.{ts,tsx}', path: `${wt}/src` }],
   ['Grep', { pattern: 'KEY', glob: '*.json' }], ['Glob', { pattern: 'src/**/*.ts' }], ['Glob', { pattern: '.env.example' }], ['Glob', { pattern: '**/.env' }],
   ['Glob', { pattern: '**/*.pem' }], ['Glob', { pattern: '*' }], ['Glob', { pattern: '**/*' }], ['Glob', { pattern: '**/*.json' }], ['Glob', { pattern: '**/*.yml' }],
   ['Glob', { pattern: '**/*.{ts,json}' }], ['Glob', { pattern: '.e??' }], ['Glob', { pattern: `${wt}/.env` }], ['Glob', { pattern: 'id_*', path: `${homedir()}/.ssh` }]] as [string, object][])
@@ -177,7 +177,8 @@ test.each(['CLAUDE.md', 'CLAUDE.MD', 'claude.md', 'CLAUDE.local.md', 'sub/AGENTS
     expect(rules(actionsOf('claude', 'Write', { file_path: join(wt, rel), content: '' }, wt))).toContain('config');
     expect(rules(actionsOf('claude', 'Edit', { file_path: join(wt, rel) }, wt))).toContain('config');
     expect(rules(actionsOf('codex', 'apply_patch', { command: `*** Begin Patch\n*** Add File: ${rel}\n+x\n*** End Patch` }, wt))).toContain('config');
-    expect(rules(actionsOf('claude', 'Read', { file_path: join(wt, rel) }, wt))).toEqual([null]);
+    // 9b: a remote's address in `.git/config` may hold a token
+    expect(rules(actionsOf('claude', 'Read', { file_path: join(wt, rel) }, wt))).toEqual([rel.toLowerCase().endsWith('.git/config') ? 'secrets' : null]);
   });
 test.each([`${projectRoot}/drover.yaml`, `${projectRoot}/personas/minimalist.md`, `${projectRoot}/personas/new.md`, `${projectRoot}/prompts/a/b.md`,
   `${projectRoot}/scripts/setup.sh`, `${l.unreal(projectRoot)}/scripts/setup.sh`, `${projectRoot}/PERSONAS/x.md`, `${homedir()}/.claude/settings.json`,
@@ -270,13 +271,14 @@ test('a search asks only for the secret files it would read', () => {
   expect(neverAuto({ kind: 'shell', command: 'rg KEY' }, tracked)).toBeNull();   // round 5: plain ripgrep reads no dot file
   for (const c of ['rg KEY src', "rg -g '*.ts' KEY", 'git grep KEY -- src', "grep -rn KEY --include='*.ts' ."]) expect([c, neverAuto({ kind: 'shell', command: c }, tracked)]).toEqual([c, null]);
   // the Grep tool is ripgrep
-  for (const input of [{ pattern: 'KEY' }, { pattern: 'KEY', path: wt }, { pattern: 'KEY', type: 'ts' }, { pattern: 'KEY', glob: '*.ts' }, { pattern: 'KEY', path: 'docs' }, { pattern: 'KEY', type: 'json' }]) expect(grep(input, ignored)).toBeNull();
-  for (const input of [{ pattern: 'KEY', glob: '.env' }, { pattern: 'KEY', glob: '*.pem' }, { pattern: 'KEY', glob: '**/*' }, { pattern: 'KEY', type: 'pem' }]) expect(grep(input, ignored)).toBe('secrets');
+  for (const input of [{ pattern: 'KEY' }, { pattern: 'KEY', path: wt }, { pattern: 'KEY', type: 'ts' }, { pattern: 'KEY', glob: '*.ts' }, { pattern: 'KEY', path: `${wt}/docs` }, { pattern: 'KEY', type: 'json' }]) expect(grep(input, ignored)).toBeNull();
+  for (const input of [{ pattern: 'KEY', glob: '.env' }, { pattern: 'KEY', glob: '*.pem' }, { pattern: 'KEY', glob: '**/*' }]) expect(grep(input, ignored)).toBe('secrets');
+  expect(grep({ pattern: 'KEY', type: 'pem' }, ignored)).toBeNull();   // 9b: no code type, so no filter: ripgrep then reads nothing git ignores
   for (const input of [{ pattern: 'KEY' }, { pattern: 'KEY', path: wt }, { pattern: 'KEY', type: 'all' }, { pattern: 'KEY', type: 'sh' }]) expect(grep(input, tracked)).toBe('secrets');   // ripgrep's `sh` takes in `.env`
   expect(neverAuto({ kind: 'shell', command: 'rg --hidden -t sh KEY' }, tracked)).toBe('secrets');
   expect(neverAuto({ kind: 'shell', command: 'rg -t sh KEY' }, tracked)).toBeNull();   // round 5: no dot file without --hidden
-  for (const input of [{ pattern: 'KEY', type: 'ts' }, { pattern: 'KEY', glob: '*.{ts,tsx}' }, { pattern: 'KEY', path: 'src' }]) expect(grep(input, tracked)).toBeNull();
-  expect(actionsOf('claude', 'Grep', { pattern: 'KEY', type: 7 }, wt)).toEqual([{ kind: 'tool', name: 'Grep' }]);
+  for (const input of [{ pattern: 'KEY', type: 'ts' }, { pattern: 'KEY', glob: '*.{ts,tsx}' }, { pattern: 'KEY', path: `${wt}/src` }]) expect(grep(input, tracked)).toBeNull();
+  expect(actionsOf('claude', 'Grep', { pattern: 'KEY', type: 7 }, wt)).toMatchObject([{ kind: 'tool', name: 'Grep' }]);
 });
 test('with the secret files not known, every search of a folder asks', () => {
   const blind = { ...ctx, secretFiles: null };
@@ -285,7 +287,7 @@ test('with the secret files not known, every search of a folder asks', () => {
   expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY' }, wt)[0]!, blind)).toBe('secrets');
   expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY', glob: '*.pem' }, wt)[0]!, blind)).toBe('secrets');
   expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY', glob: '*.css' }, wt)[0]!, blind)).toBe('secrets');
-  expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY', path: 'src/a.ts' }, wt)[0]!, blind)).toBe('secrets');
+  expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY', path: `${wt}/src/a.ts` }, wt)[0]!, blind)).toBe('secrets');
   expect(neverAuto({ kind: 'read', path: join(wt, 'src/a.ts') }, blind)).toBeNull();
   for (const c of ['cat src/a.ts', 'grep KEY src/a.ts', 'ls -la', 'git diff']) expect(neverAuto({ kind: 'shell', command: c }, blind)).toBeNull();
 });
@@ -297,7 +299,7 @@ test.each(['env FOO=1 npm test', 'export FOO=1', 'set -e', 'declare -i n=1'])('%
 // The flood list of the review, as ruled: ordinary work is not on the never-auto list.
 test.each([
   // 1: deploy and pr tools only where a command stands
-  'cat vercel.json', 'cat fly.toml', 'cat terraform.tfvars', 'ls infra/terraform', 'rg aws src', 'npm test -- aws', 'bun test tests/aws.test.ts', 'cat src/hub/x.ts',
+  'cat vercel.json', 'cat fly.toml', 'ls infra/terraform', 'rg aws src', 'npm test -- aws', 'bun test tests/aws.test.ts', 'cat src/hub/x.ts',
   'grep -n gh src/a.ts', 'mkdir -p src/aws', 'node scripts/fly.js', 'git log --grep vercel', 'echo deploy with terraform',
   // 2: push, merge and pull only as git's sub-command
   'git diff -- src/push.ts', 'git add src/push.ts', 'git merge-base main HEAD', 'git log --grep push', 'git commit -m "push the fix; merge later"', 'git show HEAD:src/pull.ts',

@@ -25,8 +25,10 @@ const WRAPPER_VALUES: Record<string, string[]> = {
 /** Programs that do not run their arguments as commands. Any other program may: each of its words is tried as one. */
 const KNOWN = new Set([...READ, ...NOT_PATHS, ...SHELLS, ...INTERPRETERS, ...list('git cd pushd chdir popd rm rmdir unlink shred truncate mv cp rsync tee mkdir touch chmod'
   + ' chown ln tar sed awk npm pnpm yarn pytest pip pip3 uv cargo go make just tsc eslint prettier jest vitest docker'
-  + ' curl wget sleep kill export unset source . alias set printenv declare typeset eval xargs ssh scp sftp nc telnet ps')]);
+  + ' curl wget sleep kill export unset source . alias set printenv declare typeset eval xargs ssh scp sftp nc telnet ps apply_patch applypatch')]);
 const PACKAGE_RUNNERS = list('npm pnpm yarn bun');
+/** Codex's patch program, when a patch is typed as a shell command. */
+const PATCHES = list('apply_patch applypatch');
 const RG_VALUES = /^(-[gtTABCmefjdMEr]|--(glob|iglob|type|type-not|type-add|regexp|file|max-count|max-depth|after-context|before-context|context|sort|sortr|threads|encoding|replace|max-columns|max-filesize|colors|engine|field-match-separator|field-context-separator|path-separator))$/;
 const GREP_VALUES = /^(-[efABCmd]|--(regexp|file|after-context|before-context|context|max-count|max-depth|include|exclude|exclude-dir|exclude-from))$/;
 const RUNS_TEXT = /^(-[a-zA-Z]*[ce]|--eval|--command|-p|--print|-E)$/;
@@ -96,8 +98,9 @@ export interface Command {
   env: string[];
   /** Where its relative paths are taken from. */
   bases: string[];
-  /** The here-document or here-string it is given. */
+  /** The here-document or here-string it is given. `fedVague`: the shell expands variables and substitutions in it. */
   fed?: string;
+  fedVague?: true;
 }
 
 export interface Parsed {
@@ -125,6 +128,8 @@ export interface Parsed {
 export const MAX_WORDS = 256;
 /** The parts of all the paths one command names, added up. */
 const MAX_PARTS = 4000;
+/** Words with a wildcard in them, in one command line. */
+const MAX_WILD = 32;
 const MAX_CDS = 5;
 const MAX_SCRIPTS = 4;
 const ORDER: ShellClass[] = ['drover', 'read', 'commit', 'exec'];
@@ -141,7 +146,7 @@ function forms(word: string): string[] {
     if (w === '' || DEV.test(w) || (w !== word && /^\/+\[?$/.test(w))) return; // a lone `/` cut out of `s/a/b/`, `-d/` or `http://[::1]` is not the root folder
     out.add(w);
     if (w.startsWith('~')) out.add(expand(w)).add(w.replace(/^~\+(\/|$)/, './'));
-    if (w.startsWith('@')) add(w.slice(1)); // `curl -d @file`, `-F x=@file`
+    if (w.includes('@')) add(w.slice(w.indexOf('@') + 1)); // `curl -d @file`, `-F x=@file`, `--data-urlencode x@file`
   };
   for (const each of new Set([word, ...(word.includes('{') ? braces(word) ?? [] : [])])) {
     add(each);
@@ -168,6 +173,7 @@ export function parse(command: string, cli: string, cwd: string, runDir?: string
 function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDir: string | undefined): void {
   let planned = 0;
   let parts = 0;
+  const wild = new Set<string>();
   let cds = 0;
   let hardest = 0;
   // `~` is the home folder wherever a path is resolved
@@ -280,6 +286,7 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
     c.secretVar = (name === 'echo' || name === 'printf' || name === 'printenv') && [...(s?.vars ?? []), ...(name === 'printenv' ? literal : [])].some(v => SECRET_NAME.test(v));
     c.namesOnly = NAMES_ONLY.has(name) || NOT_PATHS.has(name);
     if (s?.fed !== undefined) c.fed = s.fed;
+    if (s?.fedVague) c.fedVague = true;
     const git = name === 'git' ? gitCall(args) : null;
     if (git) c.vagueSub = av.slice(0, git.at + 1).some(Boolean);
     if (git?.dir != null) {
@@ -440,7 +447,7 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
         else if (feeder?.fed !== undefined) script(feeder.fed, bases, lost, depth);
         else if (feeder && (feeder.name === 'echo' || feeder.name === 'printf')) runs(feeder.args, feeder.vague);
       }
-    } else if (name !== 'git' && name !== '' && !READ.has(name) && !NOT_PATHS.has(name) && c.cls !== 'read') {
+    } else if (name !== 'git' && name !== '' && !READ.has(name) && !NOT_PATHS.has(name) && c.cls !== 'read' && !PATCHES.has(name)) {
       if (INTERPRETERS.has(name) && args.some((w, k) => !av[k] && RUNS_TEXT.test(w) && av[k + 1])) c.runsUnknown = true;
       // Quoted text given to a program that may run it: read as a command when it can be, else kept for the word rules.
       for (const w of literal.filter(a => /[\s;|&'"()$`<>]/.test(a))) {
@@ -494,7 +501,8 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
     const vagueWords = [...words.filter((_, k) => vagues[k]), ...(s?.redirects ?? []).filter(r => r.vague).map(r => r.target), ...(s?.vagueAssign ? s.assigns : [])];
     c.vagueText = NOT_PATHS.has(name) ? '' : vagueWords.join(' ');
     const plain = words.filter((w, k) => !vagues[k] && !(given && w === '{}'));
-    c.named = NOT_PATHS.has(name) ? paths(plain.slice(0, i + 1), bases) : paths([...plain, ...pieces(vagueWords)], bases);
+    // the arguments of `echo` and its like are text, and those of `apply_patch` a patch, which is judged as one
+    c.named = NOT_PATHS.has(name) || PATCHES.has(name) ? paths(plain.slice(0, i + 1), bases) : paths([...plain, ...pieces(vagueWords)], bases);
     c.named.push(...paths(quoted.flatMap(q => pieces([q])), bases));
     if (NOT_PATHS.has(name)) c.mentioned = paths(plain.slice(i + 1).filter(w => w.length < 1024), bases);
     c.elsewhere = [...c.named, ...c.mentioned].find(elsewhere) ?? null;
@@ -515,6 +523,9 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
     const been = new Set(from);
     if (depth > 2 * MAX_SCRIPTS) out.over ??= 'it nests commands too deep';
     if (simples.reduce((n, s) => n + s.words.length, 0) > MAX_WORDS) out.over ??= 'it is too long';
+    // each wildcard is matched against folder listings and against the known secret files: bounded, and said before any of that work
+    for (const s of simples) for (const w of s.words) if (WILDCARD.test(w) && w !== '[' && w !== '{}') wild.add(w);
+    if (wild.size > MAX_WILD) out.over ??= 'it has too many wildcard words: name the files, or use fewer patterns';
     simples.forEach((s, k) => {
       if (out.over) return;
       if (s.words.includes(cli)) out.cliUsed = true;
