@@ -10,7 +10,7 @@
  * the record that a request was handled: one that has an answer is not carried out again. The agent's
  * command removes its own request once it has read the answer.
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, opendirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { RpcError } from '../daemon/protocol';
@@ -31,6 +31,8 @@ export const responseFile = (ctl: string, id: string): string => join(ctl, 'res'
 
 export type AgentMethod = 'done' | 'ask' | 'context' | 'hook';
 export type AgentResponse = { result: unknown } | { error: { code: string; message: string } };
+/** The SHA-256 of a request's text: what binds an answer to the request it answers. */
+export const digestOf = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 export interface AgentRequest { method: string; params: Record<string, unknown> }
 
 const POLL_MS = 25;
@@ -48,13 +50,20 @@ export const quote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 /**
  * One request, and its answer. The request is written under a temporary name and renamed, so the
  * daemon never sees half of it, and removed once its answer was read. It stays where it is when no
- * answer comes (`timeout`), and a daemon that starts later still carries it out; with `drop` it is
- * removed then, for a request that is worth nothing late (a hook's).
+ * answer comes (`timeout`), and a daemon that starts later still carries it out.
+ *
+ * `bound` is for a request whose answer lets something happen outside the agent's sandbox (a hook's).
+ * The request lies in `.rpc`, which the agent can write, until the daemon reads it: anything running
+ * in the sandbox can put another text in its place. So the answer is taken only when it carries the
+ * digest of exactly the text written here (the daemon puts the digest of the text it read and judged
+ * into its answer, in a directory no agent can write); any other answer is refused (`unbound`). Such
+ * a request is also worth nothing late: it is removed when no answer comes.
  */
-export async function agentCall<T>(runDir: string, ctl: string, method: AgentMethod, params: object, timeoutMs: number, drop = false): Promise<T> {
+export async function agentCall<T>(runDir: string, ctl: string, method: AgentMethod, params: object, timeoutMs: number, bound = false): Promise<T> {
   const id = randomBytes(8).toString('hex');
   const request = join(requestDir(runDir), id);
-  writeFileSync(`${request}.tmp`, JSON.stringify({ method, params }));
+  const sent = JSON.stringify({ method, params });
+  writeFileSync(`${request}.tmp`, sent);
   renameSync(`${request}.tmp`, `${request}.json`);
   for (const deadline = Date.now() + timeoutMs; ; await new Promise(r => setTimeout(r, POLL_MS))) {
     let text: string | undefined;
@@ -62,9 +71,10 @@ export async function agentCall<T>(runDir: string, ctl: string, method: AgentMet
       text = readFileSync(responseFile(ctl, id), 'utf8');
     } catch { /* not answered yet */ }
     const over = text === undefined && Date.now() >= deadline;
-    if (text !== undefined || (over && drop)) rmSync(`${request}.json`, { force: true }); // the daemon removes nothing here
+    if (text !== undefined || (over && bound)) rmSync(`${request}.json`, { force: true }); // the daemon removes nothing here
     if (text !== undefined) {
-      const res = JSON.parse(text) as AgentResponse;
+      const res = JSON.parse(text) as AgentResponse & { digest?: unknown };
+      if (bound && res.digest !== digestOf(sent)) throw new RpcError('unbound', 'the answer is not for the request that was sent');
       if ('error' in res) throw new RpcError(res.error.code, res.error.message);
       return res.result as T;
     }
@@ -82,6 +92,8 @@ export function channelOk(runDir: string): boolean {
   return ownDir(runDir) && ownDir(requestDir(runDir));
 }
 
+export interface Waiting { id: string; request: AgentRequest | null; digest: string | null }
+
 function parse(text: string | null): AgentRequest | null {
   if (text === null) return null;
   try {
@@ -98,10 +110,11 @@ function parse(text: string | null): AgentRequest | null {
  * left alone. `request` is null for what cannot be read as one (not a regular file, over 4 MiB, not
  * JSON, not `{method: string, params: object}`). Nothing at all unless `channelOk`, before and after.
  * An id `skip` answers true for is neither read nor given: the caller's requests in flight and those
- * already answered, which stay in the directory until the agent's command removes them.
+ * already answered, which stay in the directory until the agent's command removes them. `digest` is
+ * of the text read, the very text `request` was parsed from (null when none could be read).
  */
-export function pending(runDir: string, skip: (id: string) => boolean = () => false): { id: string; request: AgentRequest | null }[] {
-  const out: { id: string; request: AgentRequest | null }[] = [];
+export function pending(runDir: string, skip: (id: string) => boolean = () => false): Waiting[] {
+  const out: Waiting[] = [];
   if (!channelOk(runDir)) return out;
   try {
     const rpc = join(realpathSync(runDir), '.rpc');
@@ -113,7 +126,8 @@ export function pending(runDir: string, skip: (id: string) => boolean = () => fa
         const [id, ext, ...more] = entry.name.split('.');
         if (ext !== 'json' || more.length || !ID.test(id!)) continue;
         if (skip(id!)) continue;
-        out.push({ id: id!, request: parse(readRegular(join(rpc, entry.name), MAX_REQUEST)) });
+        const text = readRegular(join(rpc, entry.name), MAX_REQUEST);
+        out.push({ id: id!, request: parse(text), digest: text === null ? null : digestOf(text) });
       }
     } finally {
       dir.closeSync();
@@ -131,12 +145,13 @@ export const answered = (ctl: string, id: string): boolean => ID.test(id) && exi
 /**
  * Answers request `id` of the run whose control directory is `ctl`: writes `<ctl>/res/<id>.json`,
  * through a temporary file. The first answer to an id stands. Nothing in the run directory is touched.
+ * `digest` is that of the request text this answers (`pending`): see `agentCall`.
  */
-export function respond(ctl: string, id: string, response: AgentResponse): void {
+export function respond(ctl: string, id: string, response: AgentResponse, digest?: string | null): void {
   if (!ID.test(id) || answered(ctl, id)) return;
   const tmp = join(ctl, 'res', `${id}.tmp`);
   mkdirSync(join(ctl, 'res'), { recursive: true, mode: 0o700 }); // also for a run started before control directories existed
-  writeFileSync(tmp, JSON.stringify(response));
+  writeFileSync(tmp, JSON.stringify(typeof digest === 'string' ? { ...response, digest } : response));
   renameSync(tmp, responseFile(ctl, id));
 }
 
@@ -145,17 +160,34 @@ const HOOK = resolve(import.meta.dir, 'hook.ts');
 export const HOOK_FAILED = 'drover: the policy check could not be made (the hook failed); the action is denied.';
 
 /**
- * The hook command an agent's settings name, with the agent kind as its one argument. Claude Code and
- * Codex run it outside the agent's sandbox, from the agent's working directory and with their own
- * environment, so it takes nothing from either: it changes to the run's control directory (bun runs
- * the preload of a `bunfig.toml` it finds in the working directory, and reads `.env` there) and
- * clears the environment before it starts hook.ts, and the run it speaks for is written here, by the
- * daemon. Whatever goes wrong ends as a denial both agents take: exit 2 with the reason on stderr.
+ * The hook command of a run, a shell script the daemon writes (`hookPath`). Claude Code and Codex run
+ * hooks outside the agent's sandbox, from the agent's working directory and with their own
+ * environment, and this must take nothing from either: bun runs the preload of a `bunfig.toml` it
+ * finds in the working directory and reads `.env` there, and a shell obeys its environment before
+ * its first line (imported functions named like `cd` or `[`, `SHELLOPTS=xtrace` with a `PS4` that
+ * runs a command). So the agents are configured with `hookArgv`, which starts the script's shell
+ * from an empty environment; the script changes to the run's control directory, starts hook.ts with
+ * an empty environment again, and names the run it speaks for itself. Whatever goes wrong ends as a
+ * denial both agents take: exit 2 with the reason on stderr.
+ *
+ * Started directly instead, the script's `-p` makes bash (as `sh`) ignore functions, `SHELLOPTS`,
+ * `ENV` and `BASH_ENV` from the environment; a `sh` that has no `-p` refuses to start, which is exit 2.
  */
 export function hookScript(runDir: string, ctl: string, paths: { bun: string; hook: string }): string {
-  return `#!/bin/sh\ncd ${quote(ctl)} && /usr/bin/env -i ${quote(paths.bun)} ${quote(paths.hook)} "$1" ${quote(runDir)} ${quote(ctl)}\ncode=$?\n`
+  return `#!/bin/sh -p\ncd ${quote(ctl)} && /usr/bin/env -i ${quote(paths.bun)} ${quote(paths.hook)} "$1" ${quote(runDir)} ${quote(ctl)}\ncode=$?\n`
     + `[ "$code" -eq 0 ] && exit 0\n[ "$code" -eq 2 ] || echo ${quote(HOOK_FAILED)} >&2\nexit 2\n`;
 }
+
+/**
+ * The exact command an agent's hook settings must name for the run whose directory is `runDir`: no
+ * shell in between, each element one argument. `/usr/bin/env -i` is the only program that runs in the
+ * caller's environment, and it does nothing with it but drop it: the shell that reads the script
+ * starts with no variable at all, so no function, option, `IFS`, `PATH` or startup file of the
+ * caller's exists for it, and every program the script names is an absolute path or a builtin. What
+ * stays outside this command's reach is what the system does before `env` itself runs (a library
+ * the dynamic loader is told to insert, where the system honours that for `/usr/bin/env`).
+ */
+export const hookArgv = (runDir: string, agent: 'claude' | 'codex'): string[] => ['/usr/bin/env', '-i', '/bin/sh', hookPath(runDir), agent];
 
 /**
  * What a run needs before its agent starts: the control directory with `res` (0700), `.rpc` in the

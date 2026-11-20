@@ -7,7 +7,7 @@ import type { Core } from './core';
 import { EngineError } from './errors';
 import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
-import { applyGrant, requestLine, unasked } from './grants';
+import { applyGrant, marked, requestLine, unasked } from './grants';
 import { sendPrompt } from './pending';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { hasOpenAsk, interrupt, notReconciled } from './recovery';
@@ -89,7 +89,8 @@ export function insertAsk(core: Core, a: Omit<Ask, 'id' | 'state' | 'answer' | '
  * An agent's ask: stored at once, the ticket waits on the human and the run's timers stop. An
  * `approve` ask raised while the run has requests for important changes that no ask carries yet
  * (`unasked`: recorded by the daemon when its hook denied them) is of kind `grant` and carries them:
- * its body starts with one line per request, and approving it grants those and nothing else.
+ * its body starts with one line per request, the agent's own text follows marked line by line
+ * (`marked`), and approving it grants those requests and nothing else.
  */
 export function raise(
   core: Core, ref: { runId: number }, a: { type: AskType; title: string; body?: string; options?: string[] },
@@ -106,7 +107,7 @@ export function raise(
   const options = a.type === 'choice' ? a.options ?? [] : [];
   if (a.type === 'choice' && (options.length < 2 || options.length > 4)) throw new EngineError('bad_ask', 'a choice needs 2 to 4 options');
   const requests = a.type === 'approve' ? unasked(repo, run.id) : [];
-  const body = requests.length ? `${requests.map(requestLine).join('\n')}\n\n${a.body ?? ''}` : a.body ?? '';
+  const body = requests.length ? `${requests.map(requestLine).join('\n')}\n\n${marked(a.body ?? '')}` : a.body ?? '';
   core.dropTimers(run.id);
   let ask!: Ask;
   repo.atomically(() => {

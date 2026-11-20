@@ -1,14 +1,13 @@
-import { lstatSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { readdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
 import { type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, respond, runsDir } from '../agents/channel';
 import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
 import { runPath } from '../engine/folder';
-import { type GrantDetail, unasked, unraised } from '../engine/grants';
+import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
 import { orderedWorktrees } from '../engine/worktrees';
 import { ticketDir } from '../paths';
-import { inside, real } from '../policy/actions';
 import { policyFor } from '../policy/run-policy';
 import { widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
@@ -42,33 +41,19 @@ const TOO_MANY = 'too many important changes are waiting for an ask. Raise the a
 const SPENT = 'the approval for this action was used by another call. Try it again; it will be asked about.';
 const MAX_SHOWN = 4096;
 const MAX_SHOWN_LINES = 60;
+const MAX_TITLE = 200;
 const MAX_UNASKED = 20;
 const MAX_QUEUED = 16; // hook calls of one run waiting for their turn; one over is denied
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
 /**
  * What a grant ask shows of the call: the tool and exactly the action an approval covers (the grant's
- * key), every line marked `| ` so nothing in it passes for drover's own text; null when that is more
+ * key), every line marked `| ` (`marked`) so nothing in it passes for drover's own text; null when that is more
  * than a human can be shown whole. The text is the agent's: it goes into the ask, never to a pane.
  */
 function shown(tool: string, key: string): string | null {
-  const lines = `tool: ${tool.slice(0, 80)}\n${key}`.split(/\r\n|\r|\n/).map(l => `| ${l}`);
-  return lines.length > MAX_SHOWN_LINES || Buffer.byteLength(lines.join('\n')) > MAX_SHOWN ? null : lines.join('\n');
-}
-
-/**
- * Keeps the transcript path the agent's hook input names, once per run: a regular file whose real
- * path is under the agent's own session folder. A hook request is a file the agent can write by hand:
- * anything else (another place, a link, a FIFO) is ignored.
- */
-function keepTranscript(repo: Repo, run: StageRun, agent: 'claude' | 'codex', path: unknown): void {
-  if (run.transcript !== null || typeof path !== 'string' || !isAbsolute(path) || path.length > 4096) return;
-  try {
-    const root = realpathSync(join(process.env.HOME || homedir(), agent === 'claude' ? '.claude/projects' : '.codex/sessions'));
-    if (!lstatSync(path).isFile()) return;
-    const file = realpathSync(path);
-    if (file !== root && inside(root, file)) repo.updateRun(run.id, { transcript: file });
-  } catch { /* not there: nothing is kept */ }
+  const text = marked(`tool: ${tool.slice(0, 80)}\n${key}`);
+  return text.split('\n').length > MAX_SHOWN_LINES || Buffer.byteLength(text) > MAX_SHOWN ? null : text;
 }
 
 /**
@@ -111,20 +96,20 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   if ((agent !== 'claude' && agent !== 'codex') || params.agent !== agent || typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
     return denied(UNREADABLE, `run ${called.id}`, 'request');
   }
-  keepTranscript(repo, at.run, agent, payload.transcript_path);
   const tool = typeof payload.tool_name === 'string' ? payload.tool_name : '';
   const overBudget = repo.openAsks().some(a => a.ticket === at.ticket.key && a.kind === 'budget'); // Task 13: the token total
   const base = policyFor(deps, at.ticket, at.run, overBudget);
-  const cwd = typeof payload.cwd === 'string' && isAbsolute(payload.cwd) ? real(payload.cwd) : base.cwd;
-  const judged = await deps.judge.judge({
-    agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: { ...base, cwd }, owner: ticketDir(at.ticket.key),
-  });
+  // Nothing here follows a path the agent gave: its working directory and its transcript are looked at by the judge, off this thread.
+  const transcript = at.run.transcript === null
+    ? { path: payload.transcript_path, under: join(process.env.HOME || homedir(), agent === 'claude' ? '.claude/projects' : '.codex/sessions') } : undefined;
+  const judged = await deps.judge.judge({ agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: base, owner: ticketDir(at.ticket.key), transcript });
 
   // The store may have changed while the call was judged: everything below reads it again and writes in one step.
   const now = live();
   if (!now) return notLive();
   const { run, ticket } = now;
   if ('failed' in judged) return denied(judged.failed === 'busy' ? BUSY : NOT_JUDGED, tool, judged.failed);
+  if (judged.transcript !== null && run.transcript === null) repo.updateRun(run.id, { transcript: judged.transcript }); // once per run
   const v = judged.verdict;
   if (v.decision === 'allow') {
     const granted = repo.grantsForRun(run.id).filter(g => g.state === 'granted');
@@ -152,12 +137,16 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   if (file && widenProblem(file)) return denied(BAD_NAME, v.key, v.reason);
   const tried = shown(tool, v.key);
   if (tried === null) return denied(TOO_LONG, v.key, v.reason);
-  const title = v.title.replace(UNPRINTABLE, ' ');
+  const title = v.title.replace(UNPRINTABLE, ' ').slice(0, MAX_TITLE);
   const grants = file ? `Approve adds this to the ticket's scope fence, for the rest of the ticket: ${file.repo}:${file.path}`
     : 'Approve allows exactly this action once, in this stage run.';
   const body = `${run.persona} in ${run.stageId} tried this, and was denied. ${grants}\n${tried}`;
   const grant = insert(file ? 'file' : 'once', { title, body, ...file });
-  void deps.engine.raiseGrantAsk(run.id, grant.id, title, body).catch(e => console.error(`drover: raising the ask of grant ${grant.id} failed: ${message(e)}`));
+  void deps.engine.raiseGrantAsk(run.id, grant.id, title, body).catch(e => {
+    // No ask will come: the grant must not stay on its way, or the run is told to wait for good.
+    repo.updateGrant(grant.id, { state: 'rejected' });
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'grant.drop', reason: `grant ${grant.id}: its ask could not be raised: ${message(e)}` });
+  });
   return denied(`this needs a human's approval, and an ask was raised: "${title}". Stop here and wait; you will be told the answer.`, v.key, v.reason);
 }
 
@@ -218,7 +207,7 @@ export function startAgentChannel(
   const ended = new Map<number, number>(); // run id -> when its control directory was first seen without a live run
   const unremoved = new Set<number>(); // control directories whose removal failed, logged once
 
-  async function answer(run: StageRun, id: string, request: AgentRequest | null): Promise<void> {
+  async function answer(run: StageRun, id: string, request: AgentRequest | null, digest: string | null): Promise<void> {
     const fail = (code: string, text: string): AgentResponse => ({ error: { code, message: text } });
     const handler = request && Object.hasOwn(handlers, request.method) ? handlers[request.method as AgentMethod] : undefined;
     let response: AgentResponse;
@@ -236,7 +225,8 @@ export function startAgentChannel(
         }
       }
     }
-    respond(ctlDir(run.id), id, response);
+    // A hook's answer carries the digest of the text that was read and judged (`agentCall`, bound); `done` and `ask` answers are as they were.
+    respond(ctlDir(run.id), id, response, request?.method === 'hook' && 'result' in response ? digest : null);
   }
 
   /** Removes what ended runs left in `<state>/runs`; see above. */
@@ -277,10 +267,10 @@ export function startAgentChannel(
           continue;
         }
         const ctl = ctlDir(run.id);
-        for (const { id, request } of pending(dir, id => busy.has(`${run.id}/${id}`) || answered(ctl, id))) {
+        for (const { id, request, digest } of pending(dir, id => busy.has(`${run.id}/${id}`) || answered(ctl, id))) {
           const key = `${run.id}/${id}`;
           // An answer that could not be written leaves its request marked: it was carried out, and is not again.
-          const job = answer(run, id, request)
+          const job = answer(run, id, request, digest)
             .then(() => void busy.delete(key), e => console.error(`drover: answering a request of run ${run.id} failed: ${message(e)}`));
           busy.set(key, job);
           jobs.push(job);

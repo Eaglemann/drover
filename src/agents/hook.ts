@@ -1,13 +1,14 @@
 /**
  * The hook Claude Code and Codex call before a tool runs (`PreToolUse`) and when they would ask for
  * a permission (`PermissionRequest`): `bun hook.ts <claude|codex> <runDir> <ctl>`, started through
- * the run's hook command (`hookScript` in channel.ts), which fixes all three arguments, the working
- * directory and an empty environment.
+ * the run's hook command (`hookArgv`, `hookScript` in channel.ts), which fixes all three arguments,
+ * the working directory and an empty environment.
  *
  * It runs outside the agent's sandbox with the user's full access, so it does nothing but this: read
  * one JSON object from stdin (bounded in size and time), hand it to the daemon as one request of the
  * run's channel, wait for the answer (bounded), print the decision in the shape the agent expects and
- * exit. It judges nothing itself, reads no key, starts no daemon. Whatever goes wrong is a denial:
+ * exit. The answer counts only when it carries the digest of exactly the request written here
+ * (`agentCall`, bound): a request swapped in the agent-writable `.rpc` gets its allow for nothing. It judges nothing itself, reads no key, starts no daemon. Whatever goes wrong is a denial:
  * in the event's own shape with exit 0 when the event is known, else on stderr with exit 2, which
  * both agents take as a denial of either event.
  */
@@ -86,7 +87,8 @@ async function main(): Promise<never> {
     answer = await agentCall(runDir, ctl, 'hook', { agent, payload }, Math.max(0, limit - (Date.now() - started)), true);
   } catch (e) {
     const code = (e as { code?: unknown }).code;
-    return deny(code === 'timeout' ? 'no answer from the drover daemon' : 'the request to the drover daemon failed');
+    return deny(code === 'timeout' ? 'no answer from the drover daemon'
+      : code === 'unbound' ? 'the answer is not for the request that was sent' : 'the request to the drover daemon failed');
   }
   const d = (typeof answer === 'object' && answer !== null ? answer : {}) as { decision?: unknown; message?: unknown };
   if (d.decision === 'allow') return end(output(agent, event, { decision: 'allow' }), 0);

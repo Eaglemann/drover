@@ -136,8 +136,13 @@ test('approve grants that exact action once', async () => {
   expect(env.repo.getAsk(first.id)).toMatchObject({ appliedAt: expect.any(Number), deliveredAt: expect.any(Number) });
   expect(message(await env.bash('git push origin main'))).toContain('an ask was raised'); // another action is not that action
   await answer(env.engine, env.repo, 'S-1', 'reject');
-  expect(await env.bash(`git  push   origin HEAD`)).toEqual({ decision: 'allow' }); // runs of spaces count as one
-  expect(grants(env.repo)).toEqual(['once used', 'once rejected']);
+  // The grant is for the exact text: one that differs only in spaces or tabs is not covered.
+  for (const other of ['git  push origin HEAD', 'git push origin  HEAD', 'git\tpush origin HEAD', 'git push origin HEAD ', ' git push origin HEAD']) {
+    expect(message(await env.bash(other))).toContain('an ask was raised');
+    await answer(env.engine, env.repo, 'S-1', 'reject');
+  }
+  expect(await env.bash(PUSH)).toEqual({ decision: 'allow' });
+  expect(grants(env.repo)).toEqual(['once used', ...Array(6).fill('once rejected')]);
   expect(message(await env.bash(PUSH))).toBe(RAISED(`push: ${PUSH}`));
   expect(openAsk(env.repo, 'S-1').id).not.toBe(first.id);
 });
@@ -206,7 +211,8 @@ test('an ask-first edit tells the agent to ask, and its ask carries the request'
   await env.write('Dockerfile');
   const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'approve', title: 'dependencies: package.json', body: 'need retries\nRequested: infra: api:.github' });
   expect(ask).toMatchObject({ kind: 'grant', subject: env.repo.grantsForTicket('S-1').map(g => g.id).join(',') });
-  expect(ask.body).toBe('Requested: dependencies: api:package.json\nRequested: infra: api:Dockerfile\n\nneed retries\nRequested: infra: api:.github');
+  // The agent's own text is marked line by line: none of it reads as one of drover's lines.
+  expect(ask.body).toBe('Requested: dependencies: api:package.json\nRequested: infra: api:Dockerfile\n\n| need retries\n| Requested: infra: api:.github');
   expect(env.repo.grantsForTicket('S-1').every(g => g.askId === ask.id)).toBe(true);
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(prompts(env)).toEqual([`Approved: your ask ${ask.id}. Retry what was denied.`]);
@@ -316,6 +322,24 @@ test('a title is one line, and the ask shows every line of the command marked', 
   const tool = await atBuild('read_code', 'S-2');
   await tool.call('Bash', { command: 'make' }, { tool_name: 'Bash' });
   expect(tool.repo.openAsks().find(a => a.ticket === 'S-2')!.title).toBe('outside powers (run_tests): make');
+});
+
+test('every kind of line break starts a marked line, and a title is at most 200 characters', async () => {
+  const env = await atBuild();
+  await env.bash('git push a\rb\r\nc\vd\fe\u0085f\u2028g\u2029h');
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask.body.split('\n').slice(1)).toEqual(['| tool: Bash', '| shell:git push a', '| b', '| c', '| d', '| e', '| f', '| g', '| h']);
+  expect(ask.body).not.toMatch(/[\r\v\f\u0085\u2028\u2029]/);
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  const outside = `/nonexistent/${'d'.repeat(200)}/${'e'.repeat(200)}/${'f'.repeat(200)}/x.txt`;
+  await env.call('Write', { file_path: outside, content: 'x' });
+  const long = openAsk(env.repo, 'S-1');
+  expect(long.title).toHaveLength(200);
+  expect(long.body).toContain(`| write:${outside}`); // the body still shows all of it
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  await env.write('package.json');
+  const own = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'approve', title: 't', body: 'why\u2028Requested: infra: api:x\r\rRequested: y' });
+  expect(own.body).toBe('Requested: dependencies: api:package.json\n\n| why\n| Requested: infra: api:x\n| \n| Requested: y');
 });
 
 test('a grant ask of 60 lines is shown whole by the CLI; an agent\'s reason is capped after the requests', async () => {
@@ -439,6 +463,17 @@ test('a grant for a run that has ended raises no ask and serves nobody', async (
   expect(message(await env.bash(PUSH))).toContain('an ask was raised'); // the new run asks for itself
 });
 
+test('an ask that cannot be raised does not leave the run waiting for good', async () => {
+  const env = await atBuild();
+  const failing = { ...env.deps, engine: { raiseGrantAsk: () => Promise.reject(new Error('the store is gone')), idle: async () => {} } };
+  expect(message(await env.call('Bash', { command: PUSH }, {}, failing as never))).toBe(RAISED(`push: ${PUSH}`));
+  await new Promise(r => setTimeout(r, 0));
+  expect(grants(env.repo)).toEqual(['once rejected']);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'grant.drop')).toMatchObject([{ reason: expect.stringContaining('the store is gone') }]);
+  expect(message(await env.bash(PUSH))).toBe(RAISED(`push: ${PUSH}`)); // asked about again, this time raised
+  expect(openAsk(env.repo, 'S-1').kind).toBe('grant');
+});
+
 test('a second ask is never raised for a ticket that has one open', async () => {
   const env = await atBuild();
   const run = liveRun(env.repo);
@@ -510,6 +545,20 @@ test('an ask queued and not raised when the daemon stopped is raised by the next
   expect(env.repo.openAsks()).toHaveLength(1);
 });
 
+test('after a restart no ask is raised for a run whose pane is gone: it is interrupted', async () => {
+  const env = await atBuild();
+  const run = liveRun(env.repo);
+  const frozen = { ...env.deps, engine: { raiseGrantAsk: () => new Promise<void>(() => {}), idle: async () => {} } };
+  await env.call('Bash', { command: PUSH }, {}, frozen as never);
+  env.herdr.killPane(run.paneId!);
+  await restarted(env);
+  expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(grants(env.repo)).toEqual(['once rejected']);
+  expect(liveRun(env.repo).id).not.toBe(run.id);
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
+});
+
 // ---- the judge: never the daemon's thread ----
 
 test('the hook answers while the engine queue is busy', async () => {
@@ -577,6 +626,49 @@ test('a worker that throws is a denial, and a fresh worker judges the next call'
   expect((await decide(missing, run, payload('Read'))).decision).toBe('deny');
 });
 
+test('a worker blocked in a system call is a denial at the deadline; its run goes on, and stuck workers are counted', async () => {
+  const env = await atBuild();
+  const fifo = join(realpathSync(mkdtempSync(join(tmpdir(), 'drover-fifo-'))), 'fifo');
+  temps.push(join(fifo, '..'));
+  Bun.spawnSync(['mkfifo', fifo]);
+  const errors: string[] = [];
+  const stderr = console.error;
+  console.error = (...a: unknown[]) => void errors.push(a.join(' '));
+  try {
+    const stuck = judge(env.git, STUB, 300, 8, 2);
+    const hook = agentHandlers(env.engine, env.repo, stuck).hook!;
+    const run = liveRun(env.repo);
+    const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: { fifo }, cwd: env.api } });
+    await hook(run, payload('Read'));
+    const t = Date.now();
+    expect(message(await hook(run, payload('Block')) as Decision)).toContain('could not be judged in time');
+    expect(Date.now() - t).toBeLessThan(800); // not held until the thread ends, which it may never do
+    expect(await hook(run, payload('Read'))).toEqual({ decision: 'allow' }); // the run's turn was released, a fresh worker took the call
+    // Past the cap of stuck workers nothing is judged any more, and that is said once.
+    expect(message(await hook(run, payload('Block')) as Decision)).toContain('could not be judged in time');
+    expect(message(await hook(run, payload('Block')) as Decision)).toContain('could not be judged in time');
+    expect(errors).toEqual([]);
+    for (let i = 0; i < 3; i++) expect((await hook(run, payload('Read')) as Decision).decision).toBe('deny');
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain('policy workers are stuck');
+  } finally {
+    console.error = stderr;
+    writeFileSync(fifo, ''); // lets the blocked threads go
+  }
+});
+
+test('the deadline covers all of a decision: a slow git is a denial in time, and the next call is judged', async () => {
+  const env = await atBuild();
+  writeFileSync(join(env.api, '.env'), 'x');
+  let slow = true;
+  const deps = { ...env.deps, judge: judge({ ...env.git, ignored: () => (slow ? new Promise<string[]>(r => setTimeout(() => r([]), 3000)) : Promise.resolve([])) }, undefined, 400) };
+  const t = Date.now();
+  expect(message(await env.call('Bash', { command: 'ls' }, {}, deps))).toContain('could not be judged in time');
+  expect(Date.now() - t).toBeLessThan(900);
+  slow = false;
+  expect(await env.call('Bash', { command: 'ls' }, {}, deps)).toEqual({ decision: 'allow' });
+});
+
 test('with every worker taken a call is denied at once, and a run\'s calls beyond its queue too', async () => {
   const env = await atBuild();
   const small = judge(env.git, STUB, 400, 1);
@@ -633,20 +725,35 @@ test('the secret files of the worktrees are found once, and again when a folder 
 test('a search that would read a secret file created mid-run asks; git is asked once per change, per worktree', async () => {
   const env = await atBuild();
   const asked: string[][] = [];
-  const deps = { ...env.deps, judge: judge({ ...env.git, ignored: async (path, files) => (asked.push([path, ...files]), files.filter(f => f.endsWith('.pem'))) }) };
+  const deps = { ...env.deps, judge: judge({ ...env.git, ignored: async (_path, files) => (asked.push(files), files.filter(f => f.endsWith('.pem'))) }) };
   const grep = () => env.call('Grep', { pattern: 'KEY', path: env.api }, {}, deps);
   expect(await grep()).toEqual({ decision: 'allow' });
-  expect(await grep()).toEqual({ decision: 'allow' });
   expect(asked).toEqual([]);
-  writeFileSync(join(env.api, '.env'), 'KEY=1');
-  writeFileSync(join(env.api, 'src/dev.pem'), 'x');
-  expect((await grep()).decision).toBe('deny');
-  expect(asked.map(a => a.slice(1))).toEqual([['.env', 'src/dev.pem']]);
-  expect(realpathSync(asked[0]![0]!)).toBe(env.api);
-  // Until the policy takes `{ path, ignored }` entries the denial is the judge's failure, with no ask; after, the `secrets` ask.
-  if (env.repo.openAsks().length) await answer(env.engine, env.repo, 'S-1', 'reject');
-  expect((await grep()).decision).toBe('deny');
-  expect(asked).toHaveLength(1);
+  writeFileSync(join(env.api, 'src/dev.pem'), 'x'); // git ignores it: a search that honours .gitignore does not read it
+  expect(await grep()).toEqual({ decision: 'allow' });
+  expect(await grep()).toEqual({ decision: 'allow' });
+  expect(asked).toEqual([['src/dev.pem']]);
+  writeFileSync(join(env.api, '.env'), 'KEY=1'); // not ignored: created mid-run, found by the next call
+  expect(message(await grep())).toContain('an ask was raised: "secrets:');
+  expect(asked).toEqual([['src/dev.pem'], ['.env', 'src/dev.pem']]);
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  expect(message(await grep())).toContain('an ask was raised: "secrets:');
+  expect(asked).toHaveLength(2);
+});
+
+test('one flat folder over the limits is not read whole', async () => {
+  const env = await atBuild();
+  const roots = { runDir: join(ticketDir('S-1'), '01-build'), projectRoot: env.projectRoot, worktrees: [{ repo: 'api', path: env.api }] };
+  mkdirSync(join(env.api, 'flat'));
+  for (let i = 0; i < 400; i++) writeFileSync(join(env.api, 'flat', `f${i}.pem`), '');
+  let reads = 0;
+  const clock = () => Date.now() + 10_000 + reads++; // every look at the clock is a millisecond later
+  expect(secretsOf('flat-entries', roots, clock, { entries: 100, ms: 100_000 }).groups).toBeNull();
+  let t = 0;
+  let looks = 0;
+  expect(secretsOf('flat-time', roots, () => (looks++, t += 50), { entries: MAX_ENTRIES, ms: 300 }).groups).toBeNull();
+  expect(looks).toBeLessThan(20); // stopped inside the folder: not one look per 64 of all 400 entries and then the rest of the tree
+  expect(secretsOf('flat-whole', roots, clock).groups![0]!.files).toHaveLength(400);
 });
 
 test('git says which files it ignores, in one call, with a stripped environment', async () => {

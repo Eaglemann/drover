@@ -3,12 +3,14 @@
  * kept per ticket, so a hook decision does not walk again. Which file is a secret is asked of the
  * policy itself (`neverAuto` on a read of it): the list of names lives there only.
  *
- * Kept fresh by folder modification times: every call looks at each folder once (`lstat`) and reads
- * again only those that changed since they were read, so a `.env` an agent or one of its programs
- * creates mid-run is found by the next call. Runs in the judge's worker thread (judge-worker.ts),
+ * Kept fresh by folder change times: every call looks at each folder once (`lstat`) and reads again
+ * only those whose `ctime` changed since they were read (the time of the last change to the folder,
+ * which no program can set back, as it can `mtime`), so a `.env` an agent or one of its programs
+ * creates mid-run is found by the next call. A tree of more than MAX_ENTRIES entries stays unknown
+ * for as long as it is that large (looked at again once a minute): every recursive search in it asks. Runs in the judge's worker thread (judge-worker.ts),
  * never in the daemon's own: what it walks is the agent's to shape.
  */
-import { lstatSync, readdirSync } from 'node:fs';
+import { lstatSync, opendirSync } from 'node:fs';
 import { join } from 'node:path';
 import { real } from '../policy/actions';
 import { neverAuto } from '../policy/never';
@@ -25,7 +27,7 @@ const RACY_MS = 2000;
 /** After a walk found more than MAX_ENTRIES, the ticket's files stay unknown this long without another walk. */
 const TOO_LARGE_MS = 60_000;
 
-interface Folder { mtime: number; at: number; entries: number; secrets: string[]; ignores: string[]; folders: string[] }
+interface Folder { changed: number; at: number; entries: number; secrets: string[]; ignores: string[]; folders: string[] }
 interface Kept { folders: Map<string, Folder>; tooLargeUntil: number }
 
 const kept = new Map<string, Kept>();
@@ -61,29 +63,45 @@ export function secretsOf(owner: string, roots: Roots, now = Date.now, limits = 
     const files: string[] = [];
     for (const todo = [w.real]; todo.length;) {
       const dir = todo.pop()!;
-      let mtime: number;
+      let changed: number;
       try {
         const st = lstatSync(dir);
         if (!st.isDirectory()) continue;
-        mtime = st.mtimeMs;
+        changed = st.ctimeMs;
       } catch {
         continue; // gone since its parent was read
       }
       let f = state.folders.get(dir);
-      if (!f || f.mtime !== mtime || f.at - mtime < RACY_MS) {
-        f = { mtime, at: now(), entries: 0, secrets: [], ignores: [], folders: [] };
+      if (!f || f.changed !== changed || f.at - changed < RACY_MS) {
+        f = { changed, at: now(), entries: 0, secrets: [], ignores: [], folders: [] };
+        let whole = true;
         try {
-          for (const e of readdirSync(dir, { withFileTypes: true })) {
-            f.entries++;
-            const path = join(dir, e.name);
-            if (e.isDirectory()) {
-              if (!SKIPPED.includes(e.name)) f.folders.push(path);
-            } else {
-              if (e.name === '.gitignore') f.ignores.push(path);
-              if (isSecret(path)) f.secrets.push(path);
+          const open = opendirSync(dir);
+          try {
+            // One flat folder may hold more than the limits allow: they are kept entry by entry.
+            for (let e = open.readSync(); e; e = open.readSync()) {
+              f.entries++;
+              if (entries + f.entries > limits.entries || (f.entries % 64 === 0 && now() - started > limits.ms)) {
+                whole = false;
+                break;
+              }
+              const path = join(dir, e.name);
+              if (e.isDirectory()) {
+                if (!SKIPPED.includes(e.name)) f.folders.push(path);
+              } else {
+                if (e.name === '.gitignore') f.ignores.push(path);
+                if (isSecret(path)) f.secrets.push(path);
+              }
             }
+          } finally {
+            open.closeSync();
           }
         } catch { /* cannot be read: nothing in it is known, and a search cannot read it either */ }
+        if (!whole) {
+          for (const [k, v] of next) state.folders.set(k, v); // what was read whole is kept
+          if (entries + f.entries > limits.entries) state.tooLargeUntil = now() + TOO_LARGE_MS;
+          return { groups: null, version: '' };
+        }
       }
       next.set(dir, f);
       entries += f.entries + 1;

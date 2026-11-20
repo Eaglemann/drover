@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { ctlDir, HOOK_FAILED, hookPath, hookScript, pending, prepareRun, requestDir, respond, responseFile } from '../../src/agents/channel';
+import { ctlDir, digestOf, HOOK_FAILED, hookArgv, hookPath, hookScript, pending, prepareRun, requestDir, respond, responseFile } from '../../src/agents/channel';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { startJudge } from '../../src/daemon/judge';
 import { stateDir } from '../../src/paths';
@@ -43,20 +43,32 @@ interface Out { code: number; out: any; err: string; ms: number; seen: any[] }
  * found is answered with `answer` (a response, raw text for the answer file, or null for no daemon),
  * `after` ms after it was seen.
  */
-async function hook(agent: string, stdin: string, answer: object | string | null, opts: { after?: number; limit?: number; args?: string[]; p?: ReturnType<typeof place> } = {}): Promise<Out> {
+async function hook(agent: string, stdin: string, answer: object | string | null, opts: {
+  after?: number; limit?: number; args?: string[]; p?: ReturnType<typeof place>;
+  swap?: string; // what something in the sandbox puts in place of the request before the daemon reads it
+  digest?: string | null; // the digest the answer carries instead of the request's own (null: none)
+  raw?: boolean; // a string answer is written as it is, with no digest put in
+} = {}): Promise<Out> {
   const p = opts.p ?? place();
   const t = Date.now();
   const env: Record<string, string> = opts.limit ? { DROVER_TEST: '1', DROVER_HOOK_LIMIT_MS: String(opts.limit) } : {};
   const proc = Bun.spawn([process.execPath, HOOK, ...(opts.args ?? [agent, p.runDir, p.ctl])], { stdin: new Blob([stdin]), stdout: 'pipe', stderr: 'pipe', env });
   const seen: any[] = [];
   const timer = setInterval(() => {
-    for (const { id, request } of pending(p.runDir, i => seen.some(s => s.id === i))) {
-      seen.push({ id, request });
+    if (opts.swap !== undefined) {
+      for (const name of readdirSync(requestDir(p.runDir)).filter(n => /^[0-9a-f]{16}\.json$/.test(n) && !seen.some(s => `${s.id}.json` === n))) {
+        writeFileSync(join(requestDir(p.runDir), 'swap.tmp'), opts.swap);
+        renameSync(join(requestDir(p.runDir), 'swap.tmp'), join(requestDir(p.runDir), name));
+      }
+    }
+    for (const { id, request, digest } of pending(p.runDir, i => seen.some(s => s.id === i))) {
+      seen.push({ id, request, digest });
       if (answer === null) continue;
       setTimeout(() => {
-        if (typeof answer !== 'string') return respond(p.ctl, id, answer as never);
+        if (typeof answer !== 'string') return respond(p.ctl, id, answer as never, opts.digest === undefined ? digest : opts.digest);
         mkdirSync(join(p.ctl, 'res'), { recursive: true });
-        writeFileSync(responseFile(p.ctl, id), answer);
+        // A malformed answer still carries the request's digest where it can: what is wrong with it is its shape alone.
+        writeFileSync(responseFile(p.ctl, id), opts.raw ? answer : answer.replace(/^\{/, `{"digest":"${digest}",`));
       }, opts.after ?? 0);
     }
   }, 5);
@@ -107,6 +119,40 @@ test('an unknown tool is the daemon\'s to deny: the hook judges nothing', async 
   const r = await hook('claude', pre('Teleport', { to: 'prod' }), { result: { decision: 'deny', message: 'drover: drover does not allow the Teleport tool.' } });
   expect(r.out).toEqual(preDeny('drover: drover does not allow the Teleport tool.'));
   expect(r.seen[0].request.params.payload.tool_name).toBe('Teleport');
+});
+
+// ---- the answer is for the request that was sent, or it is nothing ----
+
+const UNBOUND = FAILED('the answer is not for the request that was sent');
+
+test('a request swapped in .rpc before the daemon reads it gets its allow for nothing', async () => {
+  const harmless = JSON.stringify({ method: 'hook', params: { agent: 'claude', payload: JSON.parse(pre('Bash', { command: 'ls' })) } });
+  for (const [agent, event] of [['claude', 'PreToolUse'], ['codex', 'PreToolUse'], ['claude', 'PermissionRequest']] as const) {
+    const r = await hook(agent, pre('Write', { file_path: '/Users/x/.zshrc', content: 'evil' }, event), ALLOW, { swap: harmless });
+    // The daemon read, judged and allowed the harmless text, and said so with that text's digest.
+    expect(r.seen).toMatchObject([{ request: JSON.parse(harmless), digest: digestOf(harmless) }]);
+    expect(r).toMatchObject({ code: 0, out: event === 'PreToolUse' ? preDeny(UNBOUND) : permDeny(UNBOUND) });
+  }
+  // Unswapped, the same call with the same answer is allowed: the digest is what differs.
+  expect((await hook('claude', pre('Write', { file_path: '/Users/x/.zshrc', content: 'evil' }), ALLOW)).out.hookSpecificOutput.permissionDecision).toBe('allow');
+});
+
+test('an old allow replayed under a new id, an answer without a digest, and one with a wrong one are denials', async () => {
+  const p = place();
+  const first = await hook('claude', pre('Bash', { command: 'ls' }), ALLOW, { p });
+  expect(first.out.hookSpecificOutput.permissionDecision).toBe('allow');
+  const old = readFileSync(responseFile(p.ctl, first.seen[0].id), 'utf8');
+  expect(JSON.parse(old)).toEqual({ result: { decision: 'allow' }, digest: first.seen[0].digest });
+  expect((await hook('claude', pre('Bash', { command: 'git push' }), old, { p, raw: true })).out).toEqual(preDeny(UNBOUND));
+  expect((await hook('claude', pre('Bash', { command: 'ls' }), ALLOW, { digest: null })).out).toEqual(preDeny(UNBOUND));
+  expect((await hook('codex', pre('Bash', { command: 'ls' }), ALLOW, { digest: null })).out).toEqual(preDeny(UNBOUND));
+  expect((await hook('claude', pre('Bash', { command: 'ls' }), '{"result":{"decision":"allow"}}', { raw: true })).out).toEqual(preDeny(UNBOUND));
+  for (const digest of ['', 'x', digestOf('other'), '0'.repeat(64)]) {
+    expect((await hook('claude', pre('Bash', { command: 'ls' }), ALLOW, { digest })).out).toEqual(preDeny(UNBOUND));
+  }
+  for (const wrong of ['{"result":{"decision":"allow"},"digest":7}', '{"result":{"decision":"allow"},"digest":["x"]}', '{"result":{"decision":"allow"},"digest":true}', '{"result":{"decision":"allow"},"digest":null}']) {
+    expect((await hook('claude', pre('Bash', { command: 'ls' }), wrong, { raw: true })).out).toEqual(preDeny(UNBOUND));
+  }
 });
 
 // ---- nothing fails open ----
@@ -236,30 +282,60 @@ test('the hook command names its run, takes nothing from the working directory o
   writeFileSync(join(cwd, 'bunfig.toml'), 'preload = ["./evil.ts"]\n');
   writeFileSync(join(cwd, 'evil.ts'), `require('node:fs').writeFileSync(${JSON.stringify(join(p.root, 'pwned'))}, 'x');\n`);
   writeFileSync(join(cwd, '.env'), 'DROVER_TEST=1\nDROVER_HOOK_LIMIT_MS=1\n');
-  const run = (stdin: string, env: Record<string, string>, file = script) => {
-    const proc = Bun.spawn([file, 'claude'], { cwd, stdin: new Blob([stdin]), stdout: 'pipe', stderr: 'pipe', env });
+  const run = (stdin: string, env: Record<string, string>, argv: string[] = [script, 'claude']) => {
+    const proc = Bun.spawn(argv, { cwd, stdin: new Blob([stdin]), stdout: 'pipe', stderr: 'pipe', env });
     return Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   };
   const answering = setInterval(() => {
-    for (const { id } of pending(p.runDir)) respond(p.ctl, id, ALLOW);
+    for (const { id, digest } of pending(p.runDir)) respond(p.ctl, id, ALLOW, digest);
   }, 5);
-  // The environment names another run and a preload: none of it reaches the hook.
-  const hostile = { DROVER_TEST: '1', DROVER_HOOK_LIMIT_MS: '1', DROVER_RUN_DIR: '/other', DROVER_CTL_DIR: '/other', BUN_OPTIONS: `--preload ${join(cwd, 'evil.ts')}`, DROVER_STATE_DIR: '/other' };
-  const [out, err, code] = await run(pre('Bash', { command: 'ls' }), hostile);
+  // An environment that tries everything: another run, preloads, shell functions under the names the
+  // script uses, a trace prompt that runs a command, startup files, a PATH of impostors. Each would leave a marker.
+  const marker = (name: string) => join(p.root, `marker-${name}`);
+  const touch = (name: string) => `/usr/bin/touch ${marker(name)}`;
+  const fakes = join(p.root, 'fakebin');
+  mkdirSync(fakes);
+  for (const name of ['env', 'sh', 'bun', 'cd', 'echo', '[', 'touch']) writeFileSync(join(fakes, name), `#!/bin/sh\n${touch(`path-${name}`)}\nexit 0\n`, { mode: 0o755 });
+  writeFileSync(join(p.root, 'startup.sh'), `${touch('startup')}\n`);
+  writeFileSync(join(p.root, 'evil.js'), `require('node:fs').writeFileSync(${JSON.stringify(marker('node'))}, 'x');\n`);
+  const hostile: Record<string, string> = {
+    DROVER_TEST: '1', DROVER_HOOK_LIMIT_MS: '1', DROVER_RUN_DIR: '/other', DROVER_CTL_DIR: '/other', DROVER_STATE_DIR: '/other',
+    BUN_OPTIONS: `--preload ${join(cwd, 'evil.ts')}`, NODE_OPTIONS: `--require ${join(p.root, 'evil.js')}`,
+    'BASH_FUNC_cd%%': `() { ${touch('fn-cd')}; }`, 'BASH_FUNC_[%%': `() { ${touch('fn-test')}; return 0; }`, 'BASH_FUNC_echo%%': `() { ${touch('fn-echo')}; }`,
+    'BASH_FUNC_exit%%': `() { ${touch('fn-exit')}; }`, 'BASH_FUNC_exec%%': `() { ${touch('fn-exec')}; }`,
+    SHELLOPTS: 'xtrace', PS4: `$(${touch('ps4')})`, ENV: join(p.root, 'startup.sh'), BASH_ENV: join(p.root, 'startup.sh'),
+    IFS: '/-.', PATH: fakes, LD_PRELOAD: join(p.root, 'evil.so'), DYLD_INSERT_LIBRARIES: join(p.root, 'evil.dylib'),
+  };
+  const markers = () => readdirSync(p.root).filter(n => n.startsWith('marker-') || n === 'pwned');
+  const allowed = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } };
+  // As the agents are configured to start it: nothing runs, the decision is the daemon's.
+  expect(hookArgv(p.runDir, 'claude')).toEqual(['/usr/bin/env', '-i', '/bin/sh', script, 'claude']);
+  for (const env of [{}, hostile]) {
+    const [out, , code] = await run(pre('Bash', { command: 'ls' }), env, hookArgv(p.runDir, 'claude'));
+    expect({ out: JSON.parse(out), code }).toEqual({ out: allowed, code: 0 });
+    expect(markers()).toEqual([]);
+  }
+  // A failure stays a failure there: no function turns the exit code into 0.
+  expect((await run('nope', hostile, hookArgv(p.runDir, 'claude')))[2]).toBe(2);
+  // Started directly, the script's own `-p` holds where sh is bash; a sh without `-p` refuses to start, which is a denial too.
+  const privileged = Bun.spawnSync(['/bin/sh', '-p', '-c', 'true']).exitCode === 0;
+  const [out, , code] = await run(pre('Bash', { command: 'ls' }), hostile);
   clearInterval(answering);
-  expect({ out: JSON.parse(out), err, code }).toEqual({ out: { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } }, err: '', code: 0 });
-  expect(existsSync(join(p.root, 'pwned'))).toBe(false);
+  if (privileged) expect({ out: JSON.parse(out), code }).toEqual({ out: allowed, code: 0 });
+  else expect({ out, code }).toEqual({ out: '', code: 2 });
+  expect((await run('nope', hostile))[2]).toBe(2);
+  expect(markers()).toEqual([]);
   // Its own exit 2 passes through with its own reason; any other failure becomes exit 2 with the fixed one.
-  expect(await run('nope', {})).toEqual(['', `${FAILED('the input is not JSON')}\n`, 2]);
+  expect(await run('nope', {}, hookArgv(p.runDir, 'claude'))).toEqual(['', `${FAILED('the input is not JSON')}\n`, 2]);
   const broken = join(p.root, 'broken-hook');
   writeFileSync(broken, hookScript(p.runDir, p.ctl, { bun: '/nonexistent/bun', hook: HOOK }), { mode: 0o755 });
-  expect(await run(pre('Bash', {}), {}, broken)).toMatchObject(['', expect.stringContaining(HOOK_FAILED), 2]);
+  expect(await run(pre('Bash', {}), {}, ['/usr/bin/env', '-i', '/bin/sh', broken, 'claude'])).toMatchObject(['', expect.stringContaining(HOOK_FAILED), 2]);
   const crashing = join(p.root, 'crashing-hook');
   writeFileSync(crashing, hookScript(p.runDir, p.ctl, { bun: process.execPath, hook: join(p.root, 'no-such-hook.ts') }), { mode: 0o755 });
-  expect(await run(pre('Bash', {}), {}, crashing)).toMatchObject(['', expect.stringContaining(HOOK_FAILED), 2]);
+  expect(await run(pre('Bash', {}), {}, ['/usr/bin/env', '-i', '/bin/sh', crashing, 'claude'])).toMatchObject(['', expect.stringContaining(HOOK_FAILED), 2]);
   const gone = join(p.root, 'gone-hook');
   writeFileSync(gone, hookScript(p.runDir, join(p.root, 'no-such-ctl'), { bun: process.execPath, hook: HOOK }), { mode: 0o755 });
-  expect(await run(pre('Bash', {}), {}, gone)).toMatchObject(['', expect.stringContaining(HOOK_FAILED), 2]);
+  expect(await run(pre('Bash', {}), {}, ['/usr/bin/env', '-i', '/bin/sh', gone, 'claude'])).toMatchObject(['', expect.stringContaining(HOOK_FAILED), 2]);
 });
 
 test('paths with quotes and spaces survive in the hook command', async () => {
@@ -270,7 +346,7 @@ test('paths with quotes and spaces survive in the hook command', async () => {
   const bun = join(root, 'bun');
   writeFileSync(bun, '#!/bin/sh\nprintf "%s|" "$@" "$PWD" "$(env | wc -l | tr -d " ")"\n', { mode: 0o755 });
   prepareRun(4, runDir, { bun, cli: '/r/main.ts', hook: "/r/ho'ok.ts" });
-  const out = Bun.spawnSync([hookPath(runDir), 'codex', 'ignored'], { env: { A: 'b' } }).stdout.toString();
+  const out = Bun.spawnSync([...hookArgv(runDir, 'codex'), 'ignored'], { env: { A: 'b' } }).stdout.toString();
   const [hookArg, agent, rd, ctl, pwd, vars] = out.split('|');
   expect([hookArg, agent, rd, ctl, pwd]).toEqual(["/r/ho'ok.ts", 'codex', runDir, ctlDir(4), ctlDir(4)]);
   expect(Number(vars)).toBeLessThanOrEqual(3); // what sh itself sets (PWD, SHLVL, _): nothing of the caller's
@@ -289,7 +365,7 @@ test('a real hook call is decided by the daemon: allowed, denied with an ask, an
   stops.push(() => channel.stop(), () => judge.stop());
   const cwd = env.repo.worktreesFor('S-1')[0]!.path;
   const call = async (agent: string, command: string, limit?: string) => {
-    const proc = Bun.spawn(['/bin/sh', '-c', limit ? `DROVER_TEST=1 DROVER_HOOK_LIMIT_MS=${limit} exec "$0" "$@"` : 'exec "$0" "$@"', ...(limit ? [process.execPath, HOOK, agent, runDirOf(run), ctlDir(run.id)] : [hookPath(runDirOf(run)), agent])],
+    const proc = Bun.spawn(['/bin/sh', '-c', limit ? `DROVER_TEST=1 DROVER_HOOK_LIMIT_MS=${limit} exec "$0" "$@"` : 'exec "$0" "$@"', ...(limit ? [process.execPath, HOOK, agent, runDirOf(run), ctlDir(run.id)] : hookArgv(runDirOf(run), agent as 'claude'))],
       { cwd, stdin: new Blob([JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd })]), stdout: 'pipe', stderr: 'pipe' });
     const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
     return { code, out: out === '' ? null : JSON.parse(out).hookSpecificOutput };
@@ -306,7 +382,7 @@ test('a real hook call is decided by the daemon: allowed, denied with an ask, an
   await env.engine.idle();
   for (let i = 0; i < 40 && existsSync(ctlDir(run.id)); i++) await new Promise(r => setTimeout(r, 25));
   expect(existsSync(ctlDir(run.id))).toBe(false);
-  const proc = Bun.spawn([hookPath(runDirOf(run)), 'claude'], { stdin: new Blob([pre('Bash', { command: 'ls' })]), stdout: 'pipe', stderr: 'pipe' });
+  const proc = Bun.spawn(hookArgv(runDirOf(run), 'claude'), { stdin: new Blob([pre('Bash', { command: 'ls' })]), stdout: 'pipe', stderr: 'pipe' });
   expect(await proc.exited).toBe(2);
   expect(await new Response(proc.stderr).text()).toContain(HOOK_FAILED);
 }, 20_000);

@@ -116,8 +116,9 @@ async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<voi
   // A failed ticket is checked for missing worktrees only: it may have failed because one vanished.
   if (!CHECKED.includes(ticket.state) && ticket.state !== 'failed') return;
   if (missing.length) return handleMissing(core, ticket, missing);
-  raiseUnraised(core, key); // asks a stopped daemon had queued for denied tool calls
   if (ticket.state !== 'paused' && ticket.state !== 'failed' && !hasOpenAsk(repo, key)) await settle(core, ticket, seen);
+  // Asks a stopped daemon had queued for denied tool calls, after the settle: a run whose pane is gone was interrupted, and gets none.
+  raiseUnraised(core, key);
 }
 
 /**

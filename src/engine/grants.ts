@@ -31,6 +31,13 @@ export const unasked = (repo: Repo, runId: number): Grant[] => waiting(repo, run
 /** The run's pending grants whose ask the daemon has still to raise (`raiseGrant` is queued, or was when a daemon stopped). */
 export const unraised = (repo: Repo, runId: number): Grant[] => waiting(repo, runId).filter(g => detailOf(g).category === undefined);
 
+/**
+ * Text that is not drover's own, as an ask shows it: every line marked `| `. A line ends wherever the
+ * CLI's body lines or its cleaning of a line would end one (CR, LF, CRLF, VT, FF, U+0085, U+2028,
+ * U+2029), so no part of the text stands on a line without its mark.
+ */
+export const marked = (text: string): string => text.split(/\r\n|[\r\n\v\f\u0085\u2028\u2029]/).map(l => `| ${l}`).join('\n');
+
 /** The line an agent's approve ask shows for a request it carries. */
 export const requestLine = (g: Grant): string => {
   const d = detailOf(g);
