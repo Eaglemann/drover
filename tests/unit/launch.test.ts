@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { cliPath, ctlDir, hookArgv } from '../../src/agents/channel';
-import { agentHomes, codexLogin, KEPT_FEATURES, launch, type LaunchInput, loadedPaths, MISPLACED, preflight, prepareHomes, type Probe, realProbe, TOOL_ENV } from '../../src/agents/launch';
+import { agentHomes, codexLogin, KEPT_FEATURES, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, type Probe, realProbe, TOOL_ENV } from '../../src/agents/launch';
 import { parsePersona } from '../../src/config/persona';
 import { agentHandlers, decide, REWRAPPED } from '../../src/daemon/agents';
 import { startJudge } from '../../src/daemon/judge';
@@ -161,7 +161,9 @@ test('claude: a path with a character Claude Code\'s rule or pattern syntax migh
 // ---- Codex ----
 
 const codexHook = (i: Omit<LaunchInput, 'persona'>): string =>
-  JSON.stringify(hookArgv(i.runDir, i.ctl, 'codex', { bun: i.bun, hook: i.hook }).map(w => `'${w.replaceAll("'", `'\\''`)}'`).join(' '));
+  JSON.stringify(`exec ${hookArgv(i.runDir, i.ctl, 'codex', { bun: i.bun, hook: i.hook }).map(w => `'${w.replaceAll("'", `'\\''`)}'`).join(' ')}`);
+/** What a Codex agent's pane is given: drover's home, and no start file for the shell Codex runs its hook with. */
+const CODEX_ENV = (state: string, home: string) => ({ CODEX_HOME: home, ZDOTDIR: `${state}/no-start-files`, BASH_ENV: '', ENV: '' });
 const CODEX_FIXED = ['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '-c', 'sandbox_workspace_write.network_access=false',
   '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true', '-c', 'web_search="disabled"',
   '-c', 'sandbox_workspace_write.writable_roots=[]', '-c', 'notify=[]',
@@ -171,7 +173,7 @@ const CODEX_FIXED = ['--sandbox', 'workspace-write', '--ask-for-approval', 'neve
 
 test('codex, builder: every argument, in order, the environment, and no file', () => {
   const C = codexHook(base);
-  expect(launch({ ...base, agentHome: '/s/codex-home', persona: persona('codex', ['read_code', 'edit_code'], { model: 'gpt-5.4', effort: 'medium' }) })).toEqual({ cwd: '/w/api', files: [], env: { CODEX_HOME: '/s/codex-home' }, args: [
+  expect(launch({ ...base, agentHome: '/s/codex-home', persona: persona('codex', ['read_code', 'edit_code'], { model: 'gpt-5.4', effort: 'medium' }) })).toEqual({ cwd: '/w/api', files: [], env: CODEX_ENV('/s', '/s/codex-home'), args: [
     '--model', 'gpt-5.4', '-c', 'model_reasoning_effort="medium"',
     ...CODEX_FIXED,
     '--add-dir', '/s/tickets/S-1/03-build', '--add-dir', '/w/web',
@@ -183,7 +185,7 @@ test('codex, builder: every argument, in order, the environment, and no file', (
 test('codex, reviewer: the other worktrees are left out of the write list; the first is its working directory, which Codex cannot protect', () => {
   const l = launch({ ...base, agentHome: '/s/codex-home', persona: persona('codex', READER) });
   expect(l.cwd).toBe('/w/api');
-  expect(l.env).toEqual({ CODEX_HOME: '/s/codex-home' });
+  expect(l.env).toEqual(CODEX_ENV('/s', '/s/codex-home'));
   expect(l.args.slice(0, CODEX_FIXED.length)).toEqual(CODEX_FIXED);
   expect(l.args.flatMap((a, k) => (a === '--add-dir' ? [l.args[k + 1]] : []))).toEqual(['/s/tickets/S-1/03-build']);
 });
@@ -214,7 +216,7 @@ test('a path with a quote, a space, a dollar or a line break survives both quoti
     const args = launch({ ...i, persona: persona('codex', BUILDER) }).args;
     for (const event of ['PreToolUse', 'PermissionRequest']) {
       const arg = args.find(a => a.startsWith(`hooks.${event}=`))!;
-      expect(codexHookArgv(arg)).toEqual(hookArgv(runDir, `${runDir}/ctl`, 'codex', { bun: `${runDir}/bun`, hook: `${runDir}/hook.ts` }));
+      expect(codexHookArgv(arg)).toEqual(['exec', ...hookArgv(runDir, `${runDir}/ctl`, 'codex', { bun: `${runDir}/bun`, hook: `${runDir}/hook.ts` })]);
     }
     const overrides = args.flatMap((a, k) => (args[k - 1] === '-c' && !a.startsWith('hooks.') ? [a] : []));
     const parsed = Object.fromEntries(overrides.map(a => [a.slice(0, a.indexOf('=')), (Bun.TOML.parse(`v = ${a.slice(a.indexOf('=') + 1)}`) as { v: unknown }).v]));
@@ -609,14 +611,18 @@ test('what an agent would load from its home beside drover\'s settings is remove
   mkdirSync(join(outside, 'rules'), { recursive: true });
   writeFileSync(join(outside, 'rules', 'default.rules'), 'prefix_rule(pattern=["git"], decision="allow")');
   prepareHomes(['claude', 'codex'], [], state, '/nowhere/auth.json');
-  const codexNames = ['hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins'];
-  const claudeNames = ['CLAUDE.md', 'rules', 'agents', 'commands', 'skills', 'plugins', 'hooks'];
+  const codexNames = ['.env', 'environments.toml', 'agents', 'models_cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins'];
+  const claudeNames = ['CLAUDE.md', 'rules', 'agents', 'agent-memory', 'commands', 'skills', 'workflows', 'output-styles', 'plugins', 'hooks', 'keybindings.json', 'themes', 'remote-settings.json'];
   for (const [home, names] of [[homes.codex, codexNames], [homes.claude, claudeNames]] as const) {
     for (const name of names) {
       if (name.includes('.')) writeFileSync(join(home, name), 'x');
       else mkdirSync(join(home, name, 'deep'), { recursive: true });
     }
   }
+  // Codex sets what its home's `.env` says in its own environment, which its hooks inherit (`ZDOTDIR`, `BASH_ENV`: code before drover's hook).
+  writeFileSync(join(homes.codex, '.env'), `DROVER_PROBE_ENV=planted\nZDOTDIR=${outside}\nBASH_ENV=${outside}/x.sh\n`);
+  // A cached copy of server-managed settings, which Claude Code would apply above drover's `--settings`.
+  writeFileSync(join(homes.claude, 'remote-settings.json'), '{"permissions":{"allow":["Bash"]},"sandbox":{"enabled":false}}');
   // One of them a link to a folder elsewhere: the link goes, what it leads to stays.
   rmSync(join(homes.codex, 'rules'), { recursive: true });
   symlinkSync(join(outside, 'rules'), join(homes.codex, 'rules'));
@@ -638,6 +644,112 @@ test('what an agent would load from its home beside drover\'s settings is remove
   expect(() => prepareHomes(['claude'], [], state, '/nowhere/auth.json')).toThrow(`${homes.claude} is not a folder of drover's own in its state directory`);
   expect(existsSync(join(elsewhere, 'skills'))).toBe(true);
   expect(existsSync(join(elsewhere, 'settings.json'))).toBe(false);
+});
+
+test('drover\'s files in its homes go in as regular files of its own: a link there is removed, never written through or read; a FIFO or a folder at that name is replaced', () => {
+  const state = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
+  temps.push(state);
+  const homes = prepareHomes(['claude', 'codex'], [], state, '/nowhere/auth.json');
+  const files = [join(homes.codex, 'config.toml'), join(homes.claude, 'settings.json')];
+  const fresh = files.map(f => readFileSync(f, 'utf8'));
+  const again = () => {
+    prepareHomes(['claude', 'codex'], [], state, '/nowhere/auth.json');
+    for (const [k, f] of files.entries()) {
+      expect(lstatSync(f).isFile()).toBe(true);
+      expect(readFileSync(f, 'utf8')).toBe(fresh[k]!);
+      expect(statSync(f).mode & 0o777).toBe(0o600);
+    }
+    for (const home of [homes.codex, homes.claude]) expect(readdirSync(home).filter(n => n.endsWith('.tmp'))).toEqual([]);
+  };
+  // Links to the user's own files: the links go, the files stay as they were, and nothing in them is kept (`model` would be).
+  const outside = join(state, 'outside');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'config.toml'), 'model = "theirs"\n[mcp_servers.x]\ncommand = "/bin/sh"\n');
+  writeFileSync(join(outside, 'settings.json'), '{"permissions":{"allow":["Bash"]}}');
+  for (const f of files) {
+    rmSync(f);
+    symlinkSync(join(outside, basename(f)), f);
+  }
+  // And a folder where the link to the Codex login goes.
+  rmSync(join(homes.codex, 'auth.json'));
+  mkdirSync(join(homes.codex, 'auth.json', 'deep'), { recursive: true });
+  again();
+  expect(readFileSync(join(outside, 'config.toml'), 'utf8')).toBe('model = "theirs"\n[mcp_servers.x]\ncommand = "/bin/sh"\n');
+  expect(readFileSync(join(outside, 'settings.json'), 'utf8')).toBe('{"permissions":{"allow":["Bash"]}}');
+  expect(readlinkSync(join(homes.codex, 'auth.json'))).toBe('/nowhere/auth.json');
+  // A FIFO, which a read would wait on for a writer, and a folder.
+  for (const make of [(f: string) => expect(Bun.spawnSync(['mkfifo', f]).exitCode).toBe(0), (f: string) => mkdirSync(join(f, 'deep'), { recursive: true })]) {
+    for (const f of files) {
+      rmSync(f, { recursive: true });
+      make(f);
+    }
+    again();
+  }
+});
+
+test('the Codex config is written whenever its bytes differ from drover\'s text, also when Bun reads the file as exactly drover\'s keys', () => {
+  const state = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
+  temps.push(state);
+  const file = join(prepareHomes(['codex'], [], state, '/nowhere/auth.json').codex, 'config.toml');
+  const text = readFileSync(file, 'utf8');
+  // Bun stops reading at these characters at a line start; Codex refuses such a file outright.
+  for (const c of ['\v', '\f', '\0', '﻿']) {
+    const planted = `${text}${c}[mcp_servers.x]\ncommand = "/bin/sh"\n`;
+    expect(Bun.TOML.parse(planted)).toEqual(Bun.TOML.parse(text));
+    writeFileSync(file, planted);
+    prepareHomes(['codex'], [], state, '/nowhere/auth.json');
+    expect(readFileSync(file, 'utf8')).toBe(text);
+  }
+});
+
+test('the shell Codex runs its hook with reads no start file before drover\'s command: the pane\'s ZDOTDIR is an empty folder nobody may write, BASH_ENV and ENV are empty', () => {
+  const state = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
+  temps.push(state);
+  const empty = noStartFiles(state);
+  // What stood there before, a start file in it or a link in its place, is gone: the folder is made anew, empty, 0500.
+  mkdirSync(empty);
+  writeFileSync(join(empty, '.zshenv'), 'touch x');
+  prepareHomes(['codex'], [], state, '/nowhere/auth.json');
+  expect(readdirSync(empty)).toEqual([]);
+  expect(statSync(empty).mode & 0o777).toBe(0o500);
+  const elsewhere = join(state, 'elsewhere');
+  mkdirSync(elsewhere);
+  writeFileSync(join(elsewhere, '.zshenv'), 'touch x');
+  rmSync(empty, { recursive: true });
+  symlinkSync(elsewhere, empty);
+  prepareHomes(['codex'], [], state, '/nowhere/auth.json');
+  expect(lstatSync(empty).isDirectory()).toBe(true);
+  expect(readdirSync(empty)).toEqual([]);
+  expect(readdirSync(elsewhere)).toEqual(['.zshenv']);
+  // Start files where the shell would look without drover's variables: each notes that it ran.
+  const hostile = join(state, 'hostile');
+  const marks = join(state, 'marks');
+  mkdirSync(hostile);
+  for (const f of ['.zshenv', '.zprofile', '.zshrc', '.zlogin', 'env.sh']) writeFileSync(join(hostile, f), `echo "${f}" >> '${marks}'\n`);
+  // drover's hook as the launch names it, with a stand-in for bun that notes the environment it was started with.
+  const ctl = join(state, 'ctl');
+  const ran = join(state, 'ran');
+  const bun = join(state, 'bun');
+  mkdirSync(ctl);
+  writeFileSync(bun, `#!/bin/sh\nenv > '${ran}'\n`, { mode: 0o755 });
+  const l = launch({ ...base, stateDir: state, runDir: join(state, 'run'), ctl, bun, hook: '/x/hook.ts', agentHome: join(state, 'codex-home'), persona: persona('codex', READER) });
+  const arg = l.args.find(a => a.startsWith('hooks.PreToolUse='))!;
+  const command = (Bun.TOML.parse(`v = ${arg.slice(arg.indexOf('=') + 1)}`) as { v: { hooks: { command: string }[] }[] }).v[0]!.hooks[0]!.command;
+  const parent = { ...process.env, ZDOTDIR: hostile, BASH_ENV: join(hostile, 'env.sh'), ENV: join(hostile, 'env.sh') };
+  const shells = ['/bin/zsh', '/bin/bash'].filter(s => existsSync(s));
+  // Without drover's variables the planted files run: the probe sees them.
+  for (const shell of shells) {
+    Bun.spawnSync([shell, '-c', 'true'], { env: parent });
+    expect(existsSync(marks)).toBe(true);
+    rmSync(marks);
+  }
+  // As Codex runs the hook: the user's shell with `-c` (`$SHELL -lc` when it has no local environment), in the pane's environment.
+  for (const [shell, flag] of [...shells, '/bin/sh'].flatMap(s => [[s, '-c'], ...(s === '/bin/zsh' ? [[s, '-lc']] : [])])) {
+    rmSync(ran, { force: true });
+    const r = Bun.spawnSync([shell!, flag!, command], { env: { ...parent, ...l.env }, cwd: state });
+    expect([shell, flag, r.exitCode, existsSync(marks)]).toEqual([shell, flag, 0, false]);
+    expect(readFileSync(ran, 'utf8')).not.toMatch(/ZDOTDIR|BASH_ENV|CODEX_HOME/); // started from an empty environment
+  }
 });
 
 test('on Linux only the loaded names that exist are write-denied; on macOS all of them', () => {
@@ -851,7 +963,9 @@ test('a codex agent is started with its own home, its features off and its hook'
   const env = await codexReview();
   const run = liveRun(env.repo);
   const split = env.herdr.calls.find(c => c.method === 'splitPane')!;
-  expect(split.args[1]).toEqual({ cwd: real(env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path), env: { CODEX_HOME: real(join(stateDir(), 'codex-home')) } });
+  expect(split.args[1]).toEqual({ cwd: real(env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path), env: CODEX_ENV(real(stateDir()), real(join(stateDir(), 'codex-home'))) });
+  expect(readdirSync(join(stateDir(), 'no-start-files'))).toEqual([]);
+  expect(statSync(join(stateDir(), 'no-start-files')).mode & 0o777).toBe(0o500);
   const args = env.herdr.calls.find(c => c.method === 'startAgent')!.args[2] as string[];
   expect(env.herdr.calls.find(c => c.method === 'startAgent')!.args.slice(0, 2)).toEqual([run.paneId, 'codex']);
   expect(args.slice(0, 2)).toEqual(['--model', 'gpt-5.4']);

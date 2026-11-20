@@ -40,12 +40,17 @@
  * from an allow-list at every launch), no extra writable root or notify program whatever a config
  * layer says, tool commands given a short list of variables. Its
  * sandbox denies no read, and cannot write-protect its working directory. Its hook command is a
- * string Codex hands to the user's shell; until a real session shows that shell reaches drover's hook
- * with nothing of the worktree read first, Codex personas hold read-only powers (persona.ts).
+ * string Codex hands to the user's shell (the account's shell from the user database, with `-c`;
+ * `$SHELL -lc` when it has no local environment: core/src/session/mod.rs `build_hooks_for_config`,
+ * hooks/src/engine/command_runner.rs), whose first command is `exec` of drover's; the pane's
+ * variables leave that shell no start file to read first (`ZDOTDIR`, `BASH_ENV`, `ENV`). Until a real
+ * session shows that shell reaches drover's hook with nothing of the worktree read first, Codex
+ * personas hold read-only powers (persona.ts).
  */
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
+import { readRegular, writeAtomic } from '../engine/folder';
 import type { GitReader } from '../engine/git';
 import { stateDir } from '../paths';
 import { braces } from '../policy/glob';
@@ -230,11 +235,13 @@ function claude(i: LaunchInput, writable: boolean): Launch {
 
 function codex(i: LaunchInput, writable: boolean): Launch {
   const [first, ...others] = i.worktrees.map(w => w.path);
-  // One string, which Codex hands to a shell: each word single-quoted, then the whole as a TOML string (JSON's escapes are TOML's).
-  const command = JSON.stringify(hookArgv(i.runDir, i.ctl, 'codex', { bun: i.bun, hook: i.hook }).map(quote).join(' '));
+  // One string, which Codex hands to the user's shell (`<shell> -c`): `exec` of drover's command first, each word single-quoted,
+  // then the whole as a TOML string (JSON's escapes are TOML's).
+  const command = JSON.stringify(`exec ${hookArgv(i.runDir, i.ctl, 'codex', { bun: i.bun, hook: i.hook }).map(quote).join(' ')}`);
   const hooks = (event: string): string[] => ['-c', `hooks.${event}=[{matcher="*",hooks=[{type="command",command=${command},timeout=15}]}]`];
   return {
-    cwd: first!, env: { CODEX_HOME: i.agentHome }, files: [],
+    // What a shell reads before that command: zsh `$ZDOTDIR/.zshenv` (an empty folder of drover's), bash `$BASH_ENV`, sh `$ENV` (none).
+    cwd: first!, env: { CODEX_HOME: i.agentHome, ZDOTDIR: noStartFiles(i.stateDir), BASH_ENV: '', ENV: '' }, files: [],
     args: [
       ...(i.persona.model === undefined ? [] : ['--model', i.persona.model]),
       ...(i.persona.effort === undefined ? [] : ['-c', `model_reasoning_effort=${JSON.stringify(i.persona.effort)}`]),
@@ -264,6 +271,8 @@ export function launch(input: LaunchInput): Launch {
 
 export interface Homes { claude: string; codex: string }
 export const agentHomes = (state: string = stateDir()): Homes => ({ claude: join(state, 'claude-home'), codex: join(state, 'codex-home') });
+/** The `ZDOTDIR` of a Codex agent's pane: an empty folder of drover's, which nobody may write (0500), so zsh reads no start file of the user's or anyone's. */
+export const noStartFiles = (state: string = stateDir()): string => join(state, 'no-start-files');
 
 /** Where the user's own Codex keeps its login when it keeps it in a file. */
 export const codexLogin = (): string => join(homedir(), '.codex', 'auth.json');
@@ -278,28 +287,47 @@ const CODEX_KEPT = new Map<string, (v: unknown) => boolean>([
   ...['notice', 'tui', 'tool_suggest'].map(k => [k, isTable] as const),
 ]);
 /**
- * What Codex loads as instructions, rules, hooks, skills or plugins from its home, and Claude Code
- * from its configuration folder, beside the settings file. drover writes none of them; any found is
- * removed before an agent of that kind starts.
+ * What Codex loads from its home beside `config.toml` and `auth.json`, and Claude Code from its
+ * configuration folder beside `settings.json`, `.claude.json` and its session records. drover writes
+ * none of them; any found is removed before an agent of that kind starts. Codex 0.145: `.env` (into
+ * its own environment, which its hooks inherit: arg0/src/lib.rs `load_dotenv`), `environments.toml`
+ * (where and through which program commands run: exec-server/src/environment_toml.rs), `agents`
+ * (subagent roles: core/src/config/agent_roles.rs), `models_cache.json` (model metadata, tools among
+ * it, fetched again when missing), instructions, command rules, hooks, skills, prompts, plugins.
+ * Claude Code 2.1.328 (the `claude-directory` page): instructions, rules, subagents and their
+ * memory, commands, skills, workflows, output styles, plugins, hooks, key bindings, themes, and
+ * `remote-settings.json`, a cached copy of server-managed settings it fetches again.
  */
 const FOREIGN = {
-  codex: ['hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins'],
-  claude: ['CLAUDE.md', 'rules', 'agents', 'commands', 'skills', 'plugins', 'hooks'],
+  codex: ['.env', 'environments.toml', 'agents', 'models_cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins'],
+  claude: ['CLAUDE.md', 'rules', 'agents', 'agent-memory', 'commands', 'skills', 'workflows', 'output-styles', 'plugins', 'hooks', 'keybindings.json', 'themes', 'remote-settings.json'],
 };
+const MAX_CONFIG = 1024 * 1024;
+
+/**
+ * Writes one of drover's files in its homes, private: whatever stands at `file` and is not a regular
+ * file (a link, a FIFO, a folder) is removed first, never followed or read; the text goes into a new
+ * file under a name nobody can guess and is renamed into place.
+ */
+function putFile(file: string, text: string): void {
+  if (lstatSync(file, { throwIfNoEntry: false })?.isFile() === false) rmSync(file, { recursive: true, force: true });
+  writeAtomic(file, text, 0o600);
+}
 
 /**
  * Makes drover's home for the agent kinds in `kinds` (0700, in the state directory: daemon-only, in no
  * sandbox write list) and returns, as `removed`, the paths it took out of them (`FOREIGN`). A home that
  * is not a folder of its own in the state directory (a link, say) is refused: nothing is written or
- * removed through it. Claude Code's holds an empty `settings.json`, written again each time; Claude
- * Code itself keeps its login, its trust records and its session records there. Codex's holds a
- * `config.toml` of drover's and `auth.json` as a link to the user's own login file (`login`), so no
- * secret is copied; a regular file found there (Codex wrote one) is kept, mode 0600. The `config.toml`
- * is rebuilt each time from an allow-list: drover's `cli_auth_credentials_store` and `trust_level =
- * "untrusted"` for every path in `projects` (a ticket's worktrees), so Codex skips a project's own
- * `.codex/` settings, hooks and rules; from the file found, `CODEX_KEPT` and the `trust_level` of other
- * folders, but an `untrusted` one whose folder is gone. It is written only when that differs from what
- * is there; a file Bun cannot read is replaced by drover's keys alone.
+ * removed through it. Every file drover writes there is written by `putFile`. Claude Code's holds an
+ * empty `settings.json`, written again each time; Claude Code itself keeps its login, its trust
+ * records and its session records there. Codex's holds a `config.toml` of drover's and `auth.json` as
+ * a link to the user's own login file (`login`), so no secret is copied; a regular file found there
+ * (Codex wrote one) is kept, mode 0600. The `config.toml` is rebuilt each time from an allow-list:
+ * drover's `cli_auth_credentials_store` and `trust_level = "untrusted"` for every path in `projects` (a
+ * ticket's worktrees), so Codex skips a project's own `.codex/` settings, hooks and rules; from the
+ * file found, if it is a regular file Bun reads as TOML, `CODEX_KEPT` and the `trust_level` of other
+ * folders, but an `untrusted` one whose folder is gone. It is written whenever its bytes differ from
+ * that text. For Codex also the empty folder `noStartFiles`, made anew each time.
  */
 export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state: string = stateDir(), login: string = codexLogin()): Homes & { removed: string[] } {
   const homes = agentHomes(state);
@@ -317,19 +345,26 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
   };
   if (kinds.includes('claude')) {
     make(homes.claude, 'claude');
-    writeFileSync(join(homes.claude, 'settings.json'), '{}\n', { mode: 0o600 });
+    putFile(join(homes.claude, 'settings.json'), '{}\n');
   }
   if (!kinds.includes('codex')) return { ...homes, removed };
   make(homes.codex, 'codex');
+  const empty = noStartFiles(state);
+  if (lstatSync(empty, { throwIfNoEntry: false })?.isDirectory()) chmodSync(empty, 0o700);
+  rmSync(empty, { recursive: true, force: true }); // a link is removed, not what it leads to
+  mkdirSync(empty, { mode: 0o500 });
   const file = join(homes.codex, 'config.toml');
+  const found = lstatSync(file, { throwIfNoEntry: false })?.isFile() ? readRegular(file, MAX_CONFIG) : null;
   let had: Table | null = null;
   try {
-    had = Bun.TOML.parse(readFileSync(file, 'utf8')) as Table;
-  } catch { /* none yet, or no TOML Bun reads: written anew */ }
+    had = found === null ? null : (Bun.TOML.parse(found) as Table);
+  } catch { /* no TOML Bun reads: drover's keys alone */ }
   const MARK = { trust_level: 'untrusted' };
+  // In the order found, so that a launch that changes nothing writes the same bytes.
   const marks = Object.entries(isTable(had?.projects) ? had.projects : {}).flatMap(([p, v]) => {
+    if (projects.includes(p)) return [[p, MARK] as const];
     const level = isTable(v) ? v.trust_level : undefined;
-    const keep = (level === 'trusted' || level === 'untrusted') && !projects.includes(p) && (level === 'trusted' || existsSync(p));
+    const keep = (level === 'trusted' || level === 'untrusted') && (level === 'trusted' || existsSync(p));
     return keep ? [[p, { trust_level: level }] as const] : [];
   });
   const want: Table = {
@@ -338,14 +373,13 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
     projects: Object.fromEntries([...marks, ...projects.map(p => [p, MARK] as const)]),
   };
   if (!Object.keys(want.projects as Table).length) delete want.projects;
-  if (had === null || !Bun.deepEquals(had, want)) {
-    writeFileSync(file, `# Written by drover for the Codex agents it starts; not your own Codex settings. Rebuilt at every launch: only notices, model and display choices and other folders' trust levels are kept.\n${toml(want)}`, { mode: 0o600 });
-  }
+  const text = `# Written by drover for the Codex agents it starts; not your own Codex settings. Rebuilt at every launch: only notices, model and display choices and other folders' trust levels are kept.\n${toml(want)}`;
+  if (found !== text) putFile(file, text);
   const link = join(homes.codex, 'auth.json');
   const st = lstatSync(link, { throwIfNoEntry: false });
   if (st?.isFile()) chmodSync(link, 0o600);
   else if (!st?.isSymbolicLink() || readlinkSync(link) !== login) {
-    rmSync(link, { force: true });
+    rmSync(link, { recursive: true, force: true });
     symlinkSync(login, link);
   }
   return { ...homes, removed };

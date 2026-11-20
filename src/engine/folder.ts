@@ -74,13 +74,14 @@ export function ownDir(dir: string): boolean {
  * Writes `file` whole: into a new file under a name nobody can guess, then renamed over `file`. A
  * link at `file` is replaced, never written through, and nothing is written when the directory itself
  * is a link to another (`ownDir`). The daemon writes only in the ticket folder outside the run
- * directories (`resultFile`, `feedbackFile`, the repo and worktree lists).
+ * directories (`resultFile`, `feedbackFile`, the repo and worktree lists) and in its agents' homes
+ * (launch.ts). `mode`: the new file's, 0666 less the umask when not given.
  */
-export function writeAtomic(file: string, text: string): void {
+export function writeAtomic(file: string, text: string, mode?: number): void {
   if (!ownDir(dirname(file))) throw new Error(`${dirname(file)} is not a directory of its own`);
   const tmp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
   try {
-    writeFileSync(tmp, text, { flag: 'wx' });
+    writeFileSync(tmp, text, { flag: 'wx', mode });
     renameSync(tmp, file);
   } catch (e) {
     rmSync(tmp, { force: true });
