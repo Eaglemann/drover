@@ -29,8 +29,12 @@ const MAX_COUNTED = 2_000_000; // past the cap the walk only counts, up to here,
 export const SLICE_MS = 40;
 const BATCH = 256; // names judged in one go, with the policy's folders resolved once for all of them
 
-/** Per worktree path, its watched files (paths from its top) with their fingerprints; or why they are not known. */
-export type Watched = { files: Record<string, Record<string, string>> } | { unseen: string };
+/**
+ * Per worktree path, its watched files (paths from its top) with their fingerprints, and the folders
+ * in it that could not be read (`blocked`, paths from its top: no permission, mostly); or why the
+ * files are not known at all.
+ */
+export type Watched = { files: Record<string, Record<string, string>>; blocked: Record<string, string[]> } | { unseen: string };
 export interface Limits { until?: number; signal?: AbortSignal; entries?: number }
 
 export const neverCtx = (p: RunPolicy): NeverContext => ({ cwd: p.cwd, worktrees: p.worktrees.map(w => w.path), runDir: p.runDir, projectRoot: p.projectRoot, extra: [] });
@@ -128,6 +132,7 @@ export async function watchedFiles(policy: RunPolicy, hookDirs: string[], limits
   };
   let entries = 0;
   const found: { root: string; real: string; files: string[] }[] = [];
+  const blocked: Record<string, string[]> = {};
   try {
     for (const w of policy.worktrees) {
       const top = real(w.path);
@@ -140,11 +145,17 @@ export async function watchedFiles(policy: RunPolicy, hookDirs: string[], limits
       };
       for (const todo = [top]; todo.length;) {
         const dir = todo.pop()!;
+        // A folder that cannot be opened or read (mode 000, say) is written down and the walk goes on: what is in it is not known.
+        const shut = (e: unknown): void => {
+          if (e instanceof Stopped) throw e;
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') (blocked[w.path] ??= []).push(dir.slice(top.length + 1) || '.');
+        };
         let open: Dir;
         try {
           open = opendirSync(dir);
-        } catch {
-          continue; // gone, or not to be read: git cannot read it either
+        } catch (e) {
+          shut(e);
+          continue;
         }
         try {
           for (let e = open.readSync(); e; e = open.readSync()) {
@@ -156,6 +167,8 @@ export async function watchedFiles(policy: RunPolicy, hookDirs: string[], limits
             if (batch.length >= BATCH) judge();
             if (entries % 64 === 0) await breathe();
           }
+        } catch (e) {
+          shut(e);
         } finally {
           open.closeSync();
         }
@@ -185,5 +198,5 @@ export async function watchedFiles(policy: RunPolicy, hookDirs: string[], limits
     if (!(e instanceof Stopped)) throw e;
     return { unseen: 'comparing the secret, agent and hook files did not finish in its time' };
   }
-  return { files };
+  return { files, blocked };
 }

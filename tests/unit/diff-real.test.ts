@@ -8,7 +8,7 @@ import { ticketDir } from '../../src/paths';
 import { readApproved } from '../../src/policy/scope';
 import type { Repo } from '../../src/store/repo';
 import { watchedFiles } from '../../src/engine/stage-diff';
-import { answer, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 import { layout } from './helpers-policy';
 import { isolate, ran, restore, sh, tmp, trap, write } from './helpers-git';
 
@@ -182,7 +182,7 @@ test('a reviewer that edits a file is held to it, against the committed tree', a
   expect(openAsk(env.repo, 'S-1').body).toStartWith('power: api:src/a.ts: outside powers (edit_code): ');
 });
 
-test('a refused commit: the hook\'s output reaches the agent as a note, the work stays, the next pass commits', async () => {
+test('a refused commit: the hook\'s output reaches a fresh agent as a note, the work stays, its pass commits', async () => {
   const env = await real('build');
   const { api, main } = env;
   const run = liveRun(env.repo);
@@ -191,16 +191,19 @@ test('a refused commit: the hook\'s output reaches the agent as a note, the work
   chmodSync(hook, 0o755);
   write(api, { 'src/a.ts': 'export const a = 2;\n' });
   await done(env);
-  expect(liveRun(env.repo)).toMatchObject({ id: run.id, state: 'working', round: 2 });
+  expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
+  const next = liveRun(env.repo);
+  expect(next).toMatchObject({ stageId: 'build', state: 'working', round: 2 });
   const file = join(ticketDir('S-1'), 'notes', '03-01-commit-output.txt');
   expect(readFileSync(file, 'utf8')).toContain('lint: NOPE');
-  expect(env.herdr.prompts(run.paneId!).at(-1)).toBe(`The commit was refused in api. Its output is in ${file}. Fix what it reports, then run ${cliPath(run.id)} done again. Do not commit yourself.`);
+  expect(readFileSync(feedbackPath(next), 'utf8')).toBe(`The commit of the previous attempt was refused in api. Its output is in ${file}. Fix what it reports, then report again. Do not commit yourself.\n`);
+  expect((await env.herdr.snapshot()).some(p => p.paneId === run.paneId)).toBe(false); // the first agent's pane was closed before git ran the hook
   expect(sh(api, 'log', '-1', '--format=%s')).toBe('init\n');
   expect(readFileSync(join(api, 'src/a.ts'), 'utf8')).toBe('export const a = 2;\n');
   rmSync(hook);
   await done(env);
   expect(sh(api, 'log', '-1', '--format=%s')).toBe('S-1: build\n');
-  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'passed', round: 2 });
+  expect(env.repo.getRun(next.id)).toMatchObject({ state: 'passed', round: 2 });
 });
 
 test('no program the repository or the worktree names runs while a stage\'s diff is checked', async () => {
@@ -400,9 +403,10 @@ test('fingerprinting watched files is capped and gives the daemon\'s thread back
 
 // ---- fix round 2 ----
 
-test('a repository planted after the judgement, while the gate waits: the commit is refused and the diff judged again', async () => {
+test('a repository planted after the judgement, while the gate waits: nothing is committed, and the fresh agent\'s diff shows it', async () => {
   const env = await setupGated();
   const { api } = env;
+  const first = liveRun(env.repo);
   const marker = join(tmp('drover-real-marker-'), 'ran');
   const evil = trap(join(tmp('drover-real-bin-'), 'evil'), marker);
   const hook = join(env.main.api, '.git/hooks/pre-commit');
@@ -415,13 +419,16 @@ test('a repository planted after the judgement, while the gate waits: the commit
   write(api, { '.env': 'TOKEN=1\n' }); // and a secret git ignores
   rmSync(marker, { force: true });
   await answer(env.engine, env.repo, 'S-1', 'approve');
-  const lines = openAsk(env.repo, 'S-1').body.split('\n');
-  expect(lines).toContain(`never_auto: api:sub/.git: ${REPOSITORY} (cannot be approved)`);
-  expect(lines.some(l => l.startsWith('never_auto: api:.env: secrets: '))).toBe(true);
   expect(env.repo.logFor('S-1').filter(e => e.action === 'commit.fail').map(e => e.reason)).toEqual(['api: the worktree changed after it was judged']);
   expect(sh(api, '-c', 'core.fsmonitor=false', 'log', '-1', '--format=%s')).toBe('sub\n');
   expect(ran(marker)).toBe(false);
-  expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', state: 'checking', round: 1 }); // no round of the agent's was spent
+  expect(env.repo.getRun(first.id)!.state).toBe('interrupted');
+  expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', state: 'working', round: 2 });
+  await done(env);
+  const lines = openAsk(env.repo, 'S-1').body.split('\n');
+  expect(lines).toContain(`never_auto: api:sub/.git: ${REPOSITORY} (cannot be approved)`);
+  expect(lines.some(l => l.startsWith('never_auto: api:.env: secrets: '))).toBe(true);
+  expect(ran(marker)).toBe(false);
 });
 
 test('a repository in a folder git ignores is a tool\'s checkout, not a finding; in a tracked or new folder it is one', async () => {
@@ -440,4 +447,55 @@ test('a repository in a folder git ignores is a tool\'s checkout, not a finding;
   repo(join(api, 'src/mine'));
   await done(env);
   expect(openAsk(env.repo, 'S-1').body.split('\n')).toContain(`never_auto: api:src/mine/.git: ${REPOSITORY} (cannot be approved)`);
+});
+
+// ---- fix round 3 ----
+
+test('a folder that cannot be read is one finding of its own, by name, next to whatever else is found', async () => {
+  const env = await real('build');
+  const { api } = env;
+  write(api, { 'src/locked/x.ts': 'x\n', 'src/deep/inner/y.ts': 'y\n', 'lib/x.ts': 'x\n' });
+  try {
+    chmodSync(join(api, 'src/locked'), 0o000);
+    chmodSync(join(api, 'src/deep/inner'), 0o000);
+    await done(env);
+    const ask = openAsk(env.repo, 'S-1');
+    expect(ask).toMatchObject({ kind: 'diff', type: 'choice', options: ['look again', 'reject', 'cancel'] });
+    const lines = ask.body.split('\n');
+    const shut = lines.filter(l => l.includes('cannot be read'));
+    expect(shut).toHaveLength(1);
+    expect(shut[0]).toMatch(/^fence: api:\.: a folder in the worktree cannot be read: (src\/locked, src\/deep\/inner|src\/deep\/inner, src\/locked)(; git could not take in the worktree with it there)?\. Restore its permissions or remove it \(cannot be approved\)$/);
+    expect(lines.some(l => l.includes('could not be read'))).toBe(false); // never the general sentence
+    // The human restored the permissions: look again goes on, and the rest of the diff is judged as ever.
+    chmodSync(join(api, 'src/locked'), 0o755);
+    chmodSync(join(api, 'src/deep/inner'), 0o755);
+    await answer(env.engine, env.repo, 'S-1', 'look again');
+    expect(openAsk(env.repo, 'S-1').body.split('\n')).toEqual(['fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts', 'fence: api:lib: new top-level folder lib']);
+  } finally {
+    for (const dir of ['src/locked', 'src/deep/inner']) chmodSync(join(api, dir), 0o755);
+  }
+});
+
+test('a folder that could not be read when the stage started does not stop the launch, and is reported at its end', async () => {
+  const env = await real('spec');
+  const { api } = env;
+  writeFileSync(join(runDirOf(liveRun(env.repo)), 'scope.json'), JSON.stringify({ fence: { api: ['src'], web: ['.'] }, important: [] }));
+  mkdirSync(join(api, 'src/locked'));
+  try {
+    chmodSync(join(api, 'src/locked'), 0o000); // there before build's base is taken
+    await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
+    await env.engine.idle();
+    const first = openAsk(env.repo, 'S-1'); // the spec stage's own diff check
+    expect(first.body).toContain('a folder in the worktree cannot be read: src/locked');
+    chmodSync(join(api, 'src/locked'), 0o755);
+    await answer(env.engine, env.repo, 'S-1', 'look again');
+    await answer(env.engine, env.repo, 'S-1', 'approve'); // the spec gate
+    expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', state: 'working' });
+    expect(env.repo.logFor('S-1').some(e => e.action === 'base.error')).toBe(false);
+    chmodSync(join(api, 'src/locked'), 0o000); // again, during build
+    await done(env);
+    expect(openAsk(env.repo, 'S-1').body).toContain('a folder in the worktree cannot be read: src/locked');
+  } finally {
+    chmodSync(join(api, 'src/locked'), 0o755);
+  }
 });

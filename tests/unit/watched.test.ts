@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gitEntry, MAX_ENTRIES, watchedFiles } from '../../src/engine/watched';
 import { isolate, restore, sh, tmp, write } from './helpers-git';
@@ -94,4 +94,21 @@ test('a repository is fingerprinted by its head (packed or not), its config and 
   sh(dir, 'config', 'core.fsmonitor', '/tmp/other');
   expect(gitEntry(join(other, '.git'))).not.toBe(file);
   expect(gitEntry(join(other, 'none', '.git'))).toBe('none');
+});
+
+test('a folder that cannot be read is written down and the walk goes on', async () => {
+  const L = layout();
+  const shut = ['src/locked', 'deep/a/b'];
+  try {
+    for (const dir of shut) {
+      L.file(join(L.wt, dir, '.env'));
+      chmodSync(join(L.wt, dir), 0o000);
+    }
+    const found = await watchedFiles(L.policy(), []);
+    expect('files' in found && found.blocked[L.wt]!.sort()).toEqual(['deep/a/b', 'src/locked']);
+    expect('files' in found && Object.keys(found.files[L.wt]!).sort()).toEqual(['.env', '.git', 'CLAUDE.md', 'config/dev.pem']); // the rest is listed
+  } finally {
+    for (const dir of shut) chmodSync(join(L.wt, dir), 0o755);
+    L.remove();
+  }
 });

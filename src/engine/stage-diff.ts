@@ -15,7 +15,7 @@
  */
 import { lstatSync, mkdirSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { cliPath, ctlDir } from '../agents/channel';
+import { ctlDir } from '../agents/channel';
 import { SKIPPED } from '../daemon/secrets';
 import { ticketDir } from '../paths';
 import { inside, real } from '../policy/actions';
@@ -26,14 +26,14 @@ import { policyFor } from '../policy/run-policy';
 import { widen } from '../policy/scope';
 import type { Actor, Ask, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import { backToWork, holdAtGate, insertAsk, logApplied, unapplied } from './asks';
-import { CHECK_PGID } from './check';
+import { CHECK_PGID, normalise } from './check';
 import { type Job, rootGone } from './commands';
-import { cancel } from './control';
+import { cancel, closePane, restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
-import { keepFile, ownDir, readKept, runPath } from './folder';
+import { keepFile, note, ownDir, readKept, runPath } from './folder';
 import type { Change, Checkout, Facts } from './git';
-import { failedRound, stopStage } from './rounds';
+import { stopStage } from './rounds';
 import { runTo, ticketTo } from './transitions';
 import { gitEntry, isGitEntry, neverCtx, watchedFiles as look } from './watched';
 import { orderedWorktrees } from './worktrees';
@@ -42,7 +42,7 @@ import { orderedWorktrees } from './worktrees';
  * A worktree at one moment: its tree, what git ignores in it, and its watched files with a fingerprint
  * each (null: not known, and `unwatched` says why). `dir` tells a folder made anew.
  */
-interface State { tree: string | null; ignored: string[]; watched: Record<string, string> | null; unwatched?: string; dir: string }
+interface State { tree: string | null; ignored: string[]; watched: Record<string, string> | null; unwatched?: string; blocked?: string[]; dir: string }
 interface Base extends State { head: string | null; setupDone: boolean }
 /** `hooked`: per repo, the tree a commit hook made of the judged one, whose difference the open ask is about. */
 interface Rec { base: Record<string, Base>; end?: Record<string, State>; asked?: Violation[]; hooked?: Record<string, string> }
@@ -140,6 +140,7 @@ async function survey(core: Core, ticket: Ticket, run: StageRun, worktrees: Work
       submodules = shot?.submodules ?? [];
     }
     // Repositories inside the worktree: its own `.git`, and what stands where each submodule's checkout goes (the walk skips some folders).
+    if ('files' in watched) state.blocked = watched.blocked[wt.path] ?? [];
     if ('files' in watched) state.watched = withRepositories(wt, watched.files[wt.path] ?? {}, submodules.map(sub => `${sub}/.git`));
   }
   return seen;
@@ -206,14 +207,14 @@ function changed(base: Record<string, string>, end: Record<string, string>): Cha
 }
 
 const NO_DIFF: StageDiff = {
-  runId: 0, changes: [], added: [], merges: 0, headMoved: false, branch: null, readable: false, baseTops: [], ignored: [], watched: [], unseen: null, hooksPath: null,
+  runId: 0, changes: [], added: [], merges: 0, headMoved: false, branch: null, readable: false, baseTops: [], ignored: [], watched: [], unseen: null, blocked: [], hooksPath: null,
 };
 
 /** One worktree's diff from its base to what `now` shows; not `readable` when any part of it could not be read. */
 async function compare(core: Core, run: StageRun, policy: RunPolicy, wt: Worktree, main: string, base: Base | undefined, now: Seen): Promise<StageDiff> {
   const { git } = core.deps;
   const { co, facts, state } = now;
-  const diff: StageDiff = { ...NO_DIFF, runId: run.id, branch: facts?.branch ?? null };
+  const diff: StageDiff = { ...NO_DIFF, runId: run.id, branch: facts?.branch ?? null, blocked: state.blocked ?? [] };
   // What is known of repositories inside the worktree is said also when the rest cannot be read: one of them is the usual cause.
   // (Not as removed, though, when the worktree could not be taken in: the submodule paths are then simply not known.)
   let watched = base?.watched && state.watched ? changed(base.watched, state.watched).filter(c => state.tree !== null || !(c.status === 'D' && isGitEntry(c.path))) : [];
@@ -275,13 +276,12 @@ function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job<F
 /**
  * The stage's condition holds (its check passed, or it has none): its diff is read, outside the
  * queue, and judged (`applyDiff`). The proof is kept on the run, which stays `checking`: a daemon
- * that stops meanwhile goes on from here without running the check again. `again`: this is the one
- * new judgement after the worktree changed under a commit.
+ * that stops meanwhile goes on from here without running the check again.
  */
-export function diffCheck(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, again = false): void {
+export function diffCheck(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string): void {
   core.deps.repo.updateRun(run.id, { proof, summary });
   if (core.hasCheck(run.id)) return;
-  core.startJob(run.id, diffJob(core, ticket, run, stage), found => applyDiff(core, run.id, run.round, found, again));
+  core.startJob(run.id, diffJob(core, ticket, run, stage), found => applyDiff(core, run.id, run.round, found));
 }
 
 /** One ask of kind `diff` for `all`: at most 100 at a time, its subject their keys; when one cannot be approved, the answers are look again, reject and cancel. */
@@ -304,6 +304,9 @@ function raise(core: Core, ticket: Ticket, run: StageRun, title: string, all: Vi
   });
 }
 
+const gateApproved = (core: Core, run: StageRun): boolean =>
+  core.deps.repo.asksFor(run.id).some(a => a.kind === 'gate' && a.answer === 'approve' && a.appliedAt !== null);
+
 const granted = (core: Core, ticket: Ticket): string[] =>
   core.deps.repo.grantsForTicket(ticket.key).filter(g => g.state === 'granted' && g.key.startsWith('diff:')).map(g => g.key);
 
@@ -314,7 +317,7 @@ const granted = (core: Core, ticket: Ticket): string[] =>
  * finding: the end state is kept as accepted and the stage goes on, to its gate or to its commit and
  * pass. Findings: the run stays `checking`, the ticket waits on the human, and one ask lists them (`raise`).
  */
-async function applyDiff(core: Core, runId: number, round: number, found: Found | null, again: boolean): Promise<void> {
+async function applyDiff(core: Core, runId: number, round: number, found: Found | null): Promise<void> {
   const { repo } = core.deps;
   const run = repo.getRun(runId)!;
   const ticket = core.ticket(run.ticket);
@@ -336,8 +339,10 @@ async function applyDiff(core: Core, runId: number, round: number, found: Found 
     writeRec(ticket, run, { base: rec.base, end: Object.fromEntries(worktrees.flatMap(wt => (found[wt.repo] ? [[wt.repo, found[wt.repo]!.end]] : []))) });
     const proof = run.proof ?? 'reported';
     const summary = run.summary ?? '';
-    if (stage.gate === 'human') return holdAtGate(core, ticket, run, stage, proof, summary);
-    return await finishStage(core, ticket, run, stage, proof, summary, `persona:${run.persona}`, undefined, again);
+    // A gate that was approved on this run stays approved: its commit is being carried on (see `finishStage`).
+    const approved = gateApproved(core, run);
+    if (stage.gate === 'human' && !approved) return holdAtGate(core, ticket, run, stage, proof, summary);
+    return await finishStage(core, ticket, run, stage, proof, summary, approved ? 'human' : `persona:${run.persona}`);
   } catch (e) {
     core.failRun(ticket, run, e);
   }
@@ -476,18 +481,71 @@ async function hookDelta(core: Core, run: StageRun, policy: RunPolicy, wt: Workt
   return { ...diff, readable: true, changes, added, baseTops: tops };
 }
 
+/** Runs whose pane could not be confirmed closed for their commit, and since when (memory only: a new daemon starts the wait anew). */
+const closing = new WeakMap<Core, Map<number, number>>();
+const CLOSE_TRIES = 5;
+const CLOSE_WAIT_MS = 200;
+
 /**
- * The stage passed its check, its diff check and its gate: for a persona holding `commit` the daemon
- * commits what was judged, outside the queue, and the run passes once that is applied; any other run
- * passes at once and commits nothing. `answered`: the gate's ask this carries out.
+ * The stage passed its check, its diff check and its gate. A run whose persona does not hold `commit`
+ * passes at once and commits nothing. For one that does, the daemon commits what was judged, and no
+ * agent runs meanwhile: the order is close the agent's pane, confirm from a fresh snapshot that it is
+ * gone, look once more at what no tree holds (`before` in `commitJob`), commit, pass. So nothing the
+ * agent's own process does can land between that last look and the hooks git runs. (A process the
+ * agent detached from its pane survives it, inside the agent's sandbox: see the README.)
+ *
+ * `answered`: the gate's ask this carries out. For a committing persona the approval is recorded now
+ * and the run is `checking` again, so a daemon that stops meanwhile goes on to the commit, not back to
+ * the gate (`gateApproved`).
+ *
+ * A pane that cannot be confirmed gone (herdr unreadable, the close failed): nothing is committed,
+ * the run stays `checking` with its pane, and the next tick comes back here through the diff check;
+ * after the stage's timeout the stage stops for the human.
  */
 export async function finishStage(
-  core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask, again = false,
+  core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask,
 ): Promise<void> {
+  const { repo, clock } = core.deps;
   const persona = run.persona === null ? undefined : ticket.config!.personas[run.persona];
   if (!persona?.can.includes('commit')) return pass(core, ticket, run, stage, proof, summary, actor, answered);
   if (core.hasCheck(run.id)) return; // its commit is in flight: a reconcile came back here
-  core.startJob(run.id, commitJob(core, ticket, run, stage), done => applyCommit(core, run.id, done, { proof, summary, actor, answered, again }));
+  if (answered && unapplied(repo.getAsk(answered.id)!)) {
+    repo.atomically(() => {
+      if (run.state === 'waiting_gate') runTo(repo, run.id, 'checking');
+      logApplied(repo, answered);
+    });
+  }
+  const waits = closing.get(core) ?? closing.set(core, new Map()).get(core)!;
+  if (run.paneId !== null) {
+    await closePane(core, ticket.key, run.paneId);
+    let gone = false;
+    for (let tries = 0; tries < CLOSE_TRIES && !gone; tries++) {
+      if (tries) await Bun.sleep(CLOSE_WAIT_MS);
+      const panes = await core.snapshot();
+      gone = panes !== null && core.runPane(ticket, run, panes) === undefined;
+    }
+    if (!gone) {
+      const since = waits.get(run.id) ?? waits.set(run.id, clock.now()).get(run.id)!;
+      if (clock.now() - since <= stage.timeoutMin * 60_000) return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.wait', reason: `run ${run.id}: its pane could not be confirmed closed; nothing is committed while it may be open` });
+      waits.delete(run.id);
+      return stopStage(core, ticket, repo.getRun(run.id)!, stage, 'its pane could not be closed for the commit', '');
+    }
+    repo.updateRun(run.id, { paneId: null }); // closed by the daemon, for the commit: no review takes it for a pane that vanished
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.closed', reason: `run ${run.id}: its agent's pane is closed and gone` });
+  }
+  waits.delete(run.id);
+  core.startJob(run.id, commitJob(core, ticket, run, stage), done => applyCommit(core, run.id, done, { proof, summary, actor }));
+}
+
+/**
+ * A `checking` run whose pane the daemon closed for its commit (`paneId` null) and that has no commit
+ * in flight: a daemon stopped between the close and the pass. Recovery goes on with the commit, which
+ * commits nothing twice (a tree already committed is found committed).
+ */
+export async function resumeCommit(core: Core, ticket: Ticket, run: StageRun): Promise<boolean> {
+  if (run.state !== 'checking' || run.paneId !== null || run.proof === null || run.persona === null || ticket.state !== 'active') return false;
+  await finishStage(core, ticket, run, core.stage(ticket, run.stageId), run.proof, run.summary ?? '', gateApproved(core, run) ? 'human' : `persona:${run.persona}`);
+  return true;
 }
 
 /**
@@ -506,23 +564,36 @@ async function pass(core: Core, ticket: Ticket, run: StageRun, stage: Stage, pro
 }
 
 /**
+ * The agent of `run` is gone (its pane was closed for the commit), so what went wrong at the commit
+ * goes to a fresh agent: the stage starts again with `sentence` and the note holding `output` as its
+ * feedback, as a round (the new run carries the count on). The same `key` and output as the last
+ * time stops for no progress, the last round for rounds used up, the output then in the stop ask.
+ */
+async function sendBack(core: Core, ticket: Ticket, run: StageRun, stage: Stage, f: { key: string; output: string; why: string; sentence(file: string): string }): Promise<void> {
+  const { repo } = core.deps;
+  const output = `${f.key}\n${normalise(f.output)}`;
+  if (output === run.lastOutput) return stopStage(core, ticket, run, stage, 'no progress', f.output);
+  if (run.round >= stage.maxAttempts) return stopStage(core, ticket, run, stage, 'rounds used up', f.output);
+  await restartStage(core, ticket, run, f.why, f.sentence(note(ticket.key, run.n, 'commit-output', f.output)));
+  const next = repo.runsFor(ticket.key).at(-1);
+  if (next && next.id !== run.id && next.stageId === stage.id) repo.updateRun(next.id, { round: run.round + 1, lastOutput: output });
+}
+
+/**
  * The commits, applied inside the queue. Each one made is logged (`stage.commit`) and becomes its
- * worktree's accepted end, whatever follows. All made, or nothing to commit: the run passes. A
- * worktree that no longer was what the diff check judged (its tree, or what no tree holds: `before`
- * in `commitJob`): nothing was committed there and the diff is judged again, once; a second time is a
- * failure like any other. A failure never passes and loses nothing: nothing is reset or stashed,
- * git's output goes to a note, and the agent is sent back as for a failed check round (`failedRound`:
- * the same output twice stops for no progress, the last round for rounds used up, the output then in
- * the stop ask for the human). A gate that was approved is over with the failure and is asked again
- * after the next reported pass.
+ * worktree's accepted end, whatever follows. All made, or nothing to commit: the run passes.
+ *
+ * A failure never passes and loses nothing: nothing is reset or stashed. The run's agent is gone by
+ * now, so the stage starts again with a fresh one (`sendBack`): for a commit git refused, with git's
+ * output in a note; for a worktree that no longer was what the diff check judged (its tree, or what
+ * no tree holds: `before` in `commitJob`), with a sentence saying so, and its diff is judged again at
+ * that agent's reported pass. A gate that was approved belonged to the run that ended.
  *
  * A commit a hook changed (`commit.differs`): what the hook changed is judged here, at once, by the
  * same `checkDiff`, as the hook's doing (no persona's powers are held against it). No finding: the
  * committed tree is the stage's end. Findings: one ask lists them, before anything else goes on.
  */
-async function applyCommit(
-  core: Core, runId: number, done: Made | null, c: { proof: Proof; summary: string; actor: Actor; answered?: Ask; again: boolean },
-): Promise<void> {
+async function applyCommit(core: Core, runId: number, done: Made | null, c: { proof: Proof; summary: string; actor: Actor }): Promise<void> {
   const { repo } = core.deps;
   const run = repo.getRun(runId)!;
   const ticket = core.ticket(run.ticket);
@@ -545,27 +616,25 @@ async function applyCommit(
     } else if (rec?.end?.[m.repo]) rec.end[m.repo]!.tree = m.committed;
   }
   if (rec && done?.made.length) writeRec(ticket, run, rec);
-  if (!done || (run.state !== 'checking' && run.state !== 'waiting_gate') || ticket.state !== 'active') {
+  if (!done || run.state !== 'checking' || ticket.state !== 'active') {
     return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.discard', reason: `commit of run ${run.id}${done ? '' : ' (killed)'}: run is ${run.state}, ticket is ${ticket.state}` });
   }
   try {
     const stage = core.stage(ticket, run.stageId);
     if (done.gone !== undefined) return rootGone(core, ticket, run, done.gone);
     const { failed } = done;
-    if (!failed && !findings.length) return await pass(core, ticket, run, stage, c.proof, c.summary, c.actor, c.answered);
-    repo.atomically(() => {
-      if (run.state === 'waiting_gate') runTo(repo, run.id, 'checking');
-      if (c.answered && unapplied(repo.getAsk(c.answered.id)!)) logApplied(repo, c.answered);
-    });
-    const now = repo.getRun(run.id)!;
-    if (findings.length && rec) return raise(core, ticket, now, `${stage.id}: a commit hook made ${findings.length} change(s) that need your approval`, findings, { base: rec.base, end: rec.end, hooked });
-    if (!failed) return await pass(core, ticket, now, stage, c.proof, c.summary, c.actor);
+    if (findings.length && rec) return raise(core, ticket, run, `${stage.id}: a commit hook made ${findings.length} change(s) that need your approval`, findings, { base: rec.base, end: rec.end, hooked });
+    if (!failed) return await pass(core, ticket, run, stage, c.proof, c.summary, c.actor);
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.fail', reason: `${failed.repo}: ${failed.changed ? 'the worktree changed after it was judged' : 'refused'}` });
-    if (failed.changed && !c.again) return diffCheck(core, ticket, now, stage, c.proof, c.summary, true);
-    const output = failed.changed ? 'the worktree kept changing while it was being committed' : failed.output;
-    await failedRound(core, ticket, now, stage, {
-      key: `commit ${failed.repo}`, output, name: 'commit-output',
-      text: file => `The commit was refused in ${failed.repo}. Its output is in ${file}. Fix what it reports, then run ${cliPath(run.id)} done again. Do not commit yourself.`,
+    if (failed.changed) {
+      return await sendBack(core, ticket, run, stage, {
+        key: `changed ${failed.repo}`, output: failed.output || 'the files changed after they were judged', why: `the worktree for ${failed.repo} changed after it was judged`,
+        sentence: file => `Nothing was committed: the worktree for ${failed.repo} changed after the stage's changes were checked (what was seen is in ${file}). Leave nothing running that writes there, then report again. Do not commit yourself.`,
+      });
+    }
+    await sendBack(core, ticket, run, stage, {
+      key: `commit ${failed.repo}`, output: failed.output, why: `the commit was refused in ${failed.repo}`,
+      sentence: file => `The commit of the previous attempt was refused in ${failed.repo}. Its output is in ${file}. Fix what it reports, then report again. Do not commit yourself.`,
     });
   } catch (e) {
     core.failRun(ticket, run, e);

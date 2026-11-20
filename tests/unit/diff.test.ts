@@ -14,7 +14,7 @@ const { policy } = L;
 const wt = { repo: 'api', path: L.wt, branch: 'feat/S-1-x' };
 const d = (over: Partial<StageDiff>): StageDiff => ({
   runId: 1, changes: [], added: [], merges: 0, headMoved: false, branch: 'feat/S-1-x', readable: true, baseTops: ['src', 'lib', 'package.json', 'tests', 'docs', 'config'],
-  ignored: [], watched: [], unseen: null, hooksPath: null, ...over,
+  ignored: [], watched: [], unseen: null, blocked: [], hooksPath: null, ...over,
 });
 // A title shows the last 80 characters of a path: here the worktree's own path is written `<wt>`.
 const short = (detail: string): string => detail.replace(/(…|\/)\S*\/wt\//, '<wt>/');
@@ -281,4 +281,16 @@ test('two things wrong with one file under one rule are one finding that says bo
   const v = checkDiff(policy({ fence: { api: ['.'] } }), wt, d({ watched: [{ path: 'tools/hooks/.env', status: 'A', sha: 'aa' }], hooksPath: 'tools/hooks' }), []);
   expect(v).toHaveLength(1);
   expect(short(v[0]!.detail)).toBe('config: git runs the hooks in this folder when the stage is committed; secrets: <wt>/tools/hooks/.env');
+});
+
+test('folders that cannot be read: one finding naming the first five, with the rest of the diff', () => {
+  const blocked = ['a', 'b/c', 'd', 'e', 'f', 'g', 'h'];
+  expect(found({ blocked, changes: [{ path: 'lib/x.ts', status: 'A' }] })).toEqual([
+    ['fence', '.', 'a folder in the worktree cannot be read: a, b/c, d, e, f and 2 more. Restore its permissions or remove it', 'fixed'],
+    ['fence', 'lib/x.ts', 'edit outside the fence: api:lib/x.ts'],
+  ]);
+  // When git could not take the worktree in either, that is said in the same finding, not as the general one.
+  expect(found({ blocked: ['src/locked'], readable: false, unreadable: 'git could not take in the worktree as it is' })).toEqual([
+    ['fence', '.', 'a folder in the worktree cannot be read: src/locked; git could not take in the worktree with it there. Restore its permissions or remove it', 'fixed'],
+  ]);
 });

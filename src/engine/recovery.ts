@@ -17,7 +17,7 @@ import { scopeKept } from './gates';
 import { applyGrant, raiseUnraised } from './grants';
 import { present } from './ownership';
 import { sendPrompt } from './pending';
-import { answerDiff } from './stage-diff';
+import { answerDiff, resumeCommit } from './stage-diff';
 import { discardPendingFeedback, park, pendingFeedback, slotFree } from './schedule';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, worktreeAsks } from './worktree-recovery';
@@ -241,6 +241,7 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
     return raiseStop(core, ticket, run, stopCause, run.lastOutput ?? '', 'recover.reask', stopCause);
   }
   if (run.state === 'starting' && core.hasCheck(run.id)) return; // its setup, in flight in this engine, goes on
+  if (await resumeCommit(core, ticket, run)) return; // its pane was closed for its commit (stage-diff.ts): the commit goes on, no agent is restarted
   const there = core.runPane(ticket, run, panes) !== undefined;
   // A run still `starting` with its pane there may be one whose launch prompt waited for a dialog
   // to close (pending.ts): that prompt was in the old daemon's memory, so the run is restarted too.
