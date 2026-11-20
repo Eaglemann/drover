@@ -23,7 +23,7 @@ import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from '.
 import { carried, closeAwaited, closeWaitOver, diffCheck, recordBase, resumeCommit } from './stage-diff';
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
-import { lookFirst, startReal } from './launching';
+import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
 import { keptRepos, orderedWorktrees, pruneWorktrees, writeWorktreeList } from './worktrees';
 
 export interface Clock { now(): number }
@@ -199,15 +199,17 @@ export class Engine {
     this.unwired.add(run.id);
   }
 
-  /** A hook call showed the run's agent is not what drover started (daemon/agents.ts): the run and its ticket fail with `reason`, and its pane, still its own, is closed so it spends no more. */
+  /**
+   * A hook call showed the run's agent is not what drover started (daemon/agents.ts): the run and its ticket fail with `reason`, and its pane,
+   * still its own, is closed so it spends no more; marked on the run first, so a review closes it when that cannot be done now (`closeMisplaced`).
+   */
   failAgent(runId: number, reason: string): Promise<void> {
     return this.enqueue(async () => {
       const run = this.deps.repo.getRun(runId);
       if (!run || !LIVE_RUN_STATES.includes(run.state)) return;
-      const ticket = this.ticket(run.ticket);
-      this.failRun(ticket, run, new Error(reason));
-      const panes = run.paneId === null ? null : await this.snapshot();
-      if (panes && this.runPane(ticket, run, panes)) await closePane(this.core, ticket.key, run.paneId!, panes);
+      this.failRun(this.ticket(run.ticket), run, new Error(reason));
+      if (run.paneId !== null) this.deps.repo.updateRun(run.id, { stopCause: PANE_TO_CLOSE });
+      await closeMisplaced(this.core, await this.snapshot());
     });
   }
 
@@ -522,6 +524,7 @@ export class Engine {
   private async review(): Promise<void> {
     const { repo, clock } = this.deps;
     const panes = await this.snapshot();
+    await closeMisplaced(this.core, panes);
     const live = repo.liveRuns();
     this.prompts.keep(live.map(r => r.id));
     for (const run of live) {

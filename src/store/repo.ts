@@ -154,6 +154,10 @@ export class Repo {
   liveRuns(): StageRun[] {
     return this.all(`SELECT * FROM stage_runs WHERE ${LIVE} ORDER BY id`).map(toRun);
   }
+  /** Failed runs whose `stopCause` is `cause` and that still name a pane. */
+  failedWith(cause: string): StageRun[] {
+    return this.all(`SELECT * FROM stage_runs WHERE state = 'failed' AND stop_cause = ? AND pane_id IS NOT NULL ORDER BY id`, cause).map(toRun);
+  }
 
   insertAsk(a: Omit<Ask, 'id' | 'state' | 'answer' | 'note' | 'appliedAt' | 'deliveredAt' | 'deferredAt'>): Ask {
     const res = this.db.query(

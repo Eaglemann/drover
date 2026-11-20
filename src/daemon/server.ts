@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname } from 'node:path';
-import { kindsOf, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
+import { kindsOf, otherWorktrees, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
 import { ConfigError, loadProject, unsupportedFields } from '../config/project';
 import { budgetView } from '../engine/budget';
 import { EngineError } from '../engine/errors';
@@ -34,7 +34,7 @@ const int = (p: Params, name: string): number => (Number.isInteger(p[name]) ? p[
  * new, is unknown, or its flow cannot run at all, which the start itself says; a start that then finds
  * a flow with real agents refuses it (the state changed between the two reads). The agents' homes are
  * made first, so that what a refusal tells the human to run (a login for drover's Claude Code folder)
- * has its folder.
+ * has its folder; what was taken out of them is logged (`home.clean`).
  */
 async function vetRealAgents(probe: Probe, repo: Repo, key: string): Promise<string | undefined> {
   const ticket = repo.getTicket(key);
@@ -42,7 +42,9 @@ async function vetRealAgents(probe: Probe, repo: Repo, key: string): Promise<str
   if (!project) return undefined;
   const config = loadProject(project.path);
   if (unsupportedFields(config).length) return undefined;
-  const problems = await preflight(config, probe, stateDir(), prepareHomes(kindsOf(config)));
+  const homes = prepareHomes(kindsOf(config));
+  if (homes.removed.length) repo.log({ ticket: key, actor: 'daemon', action: 'home.clean', reason: homes.removed.join(', ') });
+  const problems = await preflight(config, probe, stateDir(), homes, otherWorktrees(repo, key));
   if (problems.length) throw new EngineError('preflight_failed', problems.join('; '));
   return JSON.stringify(config);
 }

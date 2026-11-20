@@ -7,7 +7,8 @@
  * once the agent's program is up and before it is told anything (`startReal`).
  */
 import { cliPath } from '../agents/channel';
-import { agentHomes, prepareHomes, prepareLaunch, realProbe } from '../agents/launch';
+import { agentHomes, otherWorktrees, prepareHomes, prepareLaunch, realProbe } from '../agents/launch';
+import type { PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
 import type { AgentKind, Stage, StageRun, Ticket, Worktree } from '../types';
 import { agentFileDrift, driftError } from './agent-files';
@@ -31,6 +32,11 @@ function current(core: Core, ticket: Ticket, run: StageRun, what: string): { tic
   return null;
 }
 
+/** What `prepareHomes` took out of an agent's home, said in the log. */
+function cleaned(core: Core, ticket: Ticket, removed: string[]): void {
+  if (removed.length) core.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'home.clean', reason: removed.join(', ') });
+}
+
 /**
  * The first look, before anything is started: no agent or config file differs from what is committed,
  * and for Codex the features it has on. `launch` goes on with those features; `failed` gets what
@@ -39,7 +45,7 @@ function current(core: Core, ticket: Ticket, run: StageRun, what: string): { tic
 export function lookFirst(
   core: Core, ticket: Ticket, run: StageRun, kind: AgentKind, launch: (t: Ticket, r: StageRun, features: string[]) => Promise<void>, failed: (t: Ticket, r: StageRun, e: unknown) => Promise<void>,
 ): void {
-  if (kind === 'claude' || kind === 'codex') prepareHomes([kind]);
+  if (kind === 'claude' || kind === 'codex') cleaned(core, ticket, prepareHomes([kind]).removed);
   const features = kind === 'codex' ? (core.deps.codexFeatures ?? realProbe.codexFeatures)(agentHomes().codex) : Promise.resolve([]);
   core.startJob(run.id, found(Promise.all([agentFileDrift(core, ticket, run), features])), async seen => {
     const at = seen && current(core, ticket, run, 'the look before the launch');
@@ -67,8 +73,8 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
   const { repo, herdr, git } = core.deps;
   const config = ticket.config!;
   const persona = config.personas[o.stage.owner!]!;
-  const others = repo.listTickets().filter(t => t.key !== ticket.key).flatMap(t => repo.worktreesFor(t.key).map(w => w.path));
-  const plan = await prepareLaunch({ persona, runId: run.id, runDir: o.dir, ticketDir: ticketDir(ticket.key), worktrees: o.worktrees, mains: config.repos, others, git, features: o.features });
+  const plan = await prepareLaunch({ persona, runId: run.id, runDir: o.dir, ticketDir: ticketDir(ticket.key), worktrees: o.worktrees, mains: config.repos, others: otherWorktrees(repo, ticket.key), git, features: o.features });
+  cleaned(core, ticket, plan.removed);
   const paneId = await herdr.splitPane(o.root, { cwd: plan.cwd, env: plan.env });
   repo.updateRun(run.id, { paneId });
   // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
@@ -96,4 +102,28 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
       core.failRun(at.ticket, at.run, e);
     }
   });
+}
+
+/** What `stopCause` holds on a run failed by `Engine.failAgent` while its pane is still to be closed. */
+export const PANE_TO_CLOSE = 'misplaced agent: its pane is to be closed';
+
+/**
+ * Closes the panes of runs failed because their agent was not what drover started (`Engine.failAgent`
+ * marks them `PANE_TO_CLOSE`), while each is still the run's own (ownership and the terminal recorded
+ * at launch): such an agent must not go on spending. Without a snapshot nothing is closed and the mark
+ * stays for the next review, in this daemon or the next. A pane gone, or no longer the run's, is not
+ * closed and its mark dropped; a close herdr refused is tried again.
+ */
+export async function closeMisplaced(core: Core, panes: PaneInfo[] | null): Promise<void> {
+  const { repo } = core.deps;
+  let seen = panes;
+  for (const run of repo.failedWith(PANE_TO_CLOSE)) {
+    if (!seen) return;
+    const ticket = core.ticket(run.ticket);
+    if (core.runPane(ticket, run, seen)) {
+      if (!(await closePane(core, ticket.key, run.paneId!, seen))) continue;
+      seen = await core.snapshot(); // what is left decides whether the next one is a workspace's last pane
+    }
+    repo.updateRun(run.id, { stopCause: null });
+  }
 }
