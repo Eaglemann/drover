@@ -217,7 +217,7 @@ const ROWS: [string, string, string][] = [
   ["tracked", "secrets", "rg --hidden TODO"],
   ["tracked", "secrets", "grep -rn foo ."],
   ["tracked", "secrets", "TOOL Grep {\"pattern\":\"x\",\"type\":\"sh\"}"],
-  ["tracked", "allow", "TOOL Grep {\"pattern\":\"x\",\"type\":\"ts\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\":\"x\",\"type\":\"ts\"}"],
   ["tracked", "allow", "TOOL Grep {\"pattern\":\"x\",\"glob\":\"*.ts\"}"],
   ["tracked", "allow", "grep -rn 'foo' --include='*.ts' ."],
   ["tracked", "allow", "rg -g '*.ts' foo"],

@@ -10,8 +10,7 @@ import { braces, fold, simplePattern } from './glob';
 
 /**
  * A read that is a search of everything under `path`, as the Grep tool makes it, carries one or more
- * of: `search`, a glob of drover's own (`**` is all, or the files of a type) where files git
- * ignores are skipped; `names`, patterns of the simple grammar (see `simplePattern`) that let a
+ * of: `search`, a glob of drover's own (`**` is all) where files git ignores are skipped; `names`, patterns of the simple grammar (see `simplePattern`) that let a
  * file in whether git ignores it or not; `wide`, a pattern drover does not read, so any file may
  * be let in. `list` on a read: names are listed, no content is read.
  */
@@ -322,24 +321,6 @@ function filters(v: unknown): Filters {
 
 // They act on the agent's own session only: its lists, its background commands, its plan.
 const CLAUDE_NONE = ['TodoWrite', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate', 'TaskStop', 'ToolSearch', 'TaskOutput', 'BashOutput', 'KillShell', 'ExitPlanMode'];
-/**
- * The files a ripgrep type takes in, for the types agents use: the globs `rg --type-list` of
- * ripgrep 15.1.0 prints for each, copied as they are (a `[chH]` class written out; names are
- * compared with case ignored anyway). A type narrows a search to these names, and the search is
- * then judged against the secret files that are there, like any filter of drover's own: nothing
- * is assumed about what a type cannot hold (`.env.ts` is a `ts` file). `java` is left out on
- * purpose, and so is every type not listed (`sh` takes in `.env`, `tf` the Terraform login file,
- * a type made up with `--type-add`): those are no filter.
- */
-const TYPE_GLOBS: Record<string, string> = {
-  ts: '*.{cts,mts,ts,tsx}', js: '*.{cjs,js,jsx,mjs,vue}', py: '*.{py,pyi}', rust: '*.rs', go: '*.go', c: '*.{c,h,c.in,h.in,cats}',
-  cpp: '*.{c,h,c.in,h.in,cpp,hpp,cpp.in,hpp.in,cxx,hxx,cxx.in,hxx.in,cc,cc.in,hh,hh.in,inl}', h: '*.{h,hh,hpp}', css: '*.{css,scss}', html: '*.{ejs,htm,html}',
-  md: '*.{markdown,md,mdown,mdwn,mdx,mkd,mkdn}', markdown: '*.{markdown,md,mdown,mdwn,mdx,mkd,mkdn}', kotlin: '*.{kt,kts}', php: '*.{php,php3,php4,php5,php7,php8,pht,phtml}',
-  sql: '*.{psql,sql}', swift: '*.swift', vue: '*.vue', svelte: '*.{svelte,svelte.ts}', ruby: '{*.gemspec,*.rake,*.rb,*.rbw,.irbrc,Gemfile,Rakefile,config.ru}',
-  json: '{*.json,*.sarif,composer.lock}', yaml: '*.{yaml,yml}', toml: '{*.toml,Cargo.lock}', config: '*.{cfg,conf,config,ini}',
-};
-/** The glob of a ripgrep type drover knows; `**` (no narrowing) for any other. */
-export const typeGlob = (type: string): string => (Object.hasOwn(TYPE_GLOBS, type) ? TYPE_GLOBS[type]! : '**');
 const PATCH_FILE = /^\*\*\* (Add File|Update File|Move to|Delete File): (.+)$/;
 /** The argument names that say where: on a tool that does not define one, drover does not guess what the tool makes of it. */
 const PLACES = ['file_path', 'notebook_path', 'path', 'filePath', 'file', 'dir', 'directory', 'cwd', 'workdir', 'root', 'target'];
@@ -418,9 +399,10 @@ function known(agent: string, tool: string, toolInput: unknown, hookCwd: string)
       if (tool === 'Glob') return [...reads(dir), ...inner].map(a => ({ ...a, list: true as const }));
       // (a pattern with a wildcard is judged for where it leads only: what it lets in is the search's to say, in one pass)
       const led = inner.map(a => (a.kind === 'read' && /[*?[{]/.test(a.path) ? { ...a, list: true as const } : a));
-      // One search of the folder: unfiltered (or narrowed by the type) where some reading of the filter lets every name in, by the simple
-      // patterns that let names in, and as the widest search where a pattern is one drover does not read.
-      const search = { ...(!f || f.open ? { search: type === undefined ? '**' : typeGlob(type) } : {}), ...(f?.names.length ? { names: f.names } : {}), ...(f?.wide ? { wide: true as const } : {}) };
+      // One search of the folder: unfiltered where some reading of the filter lets every name in, by the simple patterns that let names
+      // in, and as the widest search where a pattern is one drover does not read. `type` never narrows it: which names a type takes in
+      // is ripgrep's own table, and no type is safe by its name (`.env.ts` is a `ts` file).
+      const search = { ...(!f || f.open ? { search: '**' } : {}), ...(f?.names.length ? { names: f.names } : {}), ...(f?.wide ? { wide: true as const } : {}) };
       return [...reads(dir).map(a => ({ ...a, ...search })), ...led];
     }
     return null;

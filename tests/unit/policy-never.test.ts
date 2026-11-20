@@ -280,7 +280,14 @@ test('a search asks only for the secret files it would read', () => {
   for (const input of [{ pattern: 'KEY' }, { pattern: 'KEY', path: wt }, { pattern: 'KEY', type: 'all' }, { pattern: 'KEY', type: 'sh' }]) expect(grep(input, tracked)).toBe('secrets');   // ripgrep's `sh` takes in `.env`
   expect(neverAuto({ kind: 'shell', command: 'rg --hidden -t sh KEY' }, tracked)).toBe('secrets');
   expect(neverAuto({ kind: 'shell', command: 'rg -t sh KEY' }, tracked)).toBeNull();   // round 5: no dot file without --hidden
-  for (const input of [{ pattern: 'KEY', type: 'ts' }, { pattern: 'KEY', glob: '*.{ts,tsx}' }, { pattern: 'KEY', path: `${wt}/src` }]) expect(grep(input, tracked)).toBeNull();
+  for (const input of [{ pattern: 'KEY', glob: '*.{ts,tsx}' }, { pattern: 'KEY', path: `${wt}/src` }, { pattern: 'KEY', type: 'ts', path: `${wt}/src` }]) expect(grep(input, tracked)).toBeNull();
+  // a ripgrep type never narrows: with it or without, the search is the unfiltered one
+  for (const type of ['ts', 'java', 'json', 'nosuch']) {
+    expect(grep({ pattern: 'KEY', type }, tracked)).toBe('secrets');
+    expect(grep({ pattern: 'KEY', type }, ignored)).toBeNull();
+  }
+  expect(neverAuto({ kind: 'shell', command: 'rg --hidden -t ts KEY' }, tracked)).toBe('secrets');
+  expect(neverAuto({ kind: 'shell', command: 'rg -t ts KEY' }, ignored)).toBeNull();
   expect(actionsOf('claude', 'Grep', { pattern: 'KEY', type: 7 }, wt)).toMatchObject([{ kind: 'tool', name: 'Grep' }]);
 });
 test('with the secret files not known, every search of a folder asks', () => {

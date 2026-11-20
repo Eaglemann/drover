@@ -26,7 +26,8 @@
  * argument that says where on a tool that has no such argument. A name filter is trusted only as
  * far as every matcher reads it alike: patterns of letters, digits, `_ . - /`, `*` and plain
  * brace lists are matched here, against the secret files that are there; a filter with anything
- * else in it is taken as the widest search it could be, a negation narrows nothing, and a list is
+ * else in it is taken as the widest search it could be, a negation narrows nothing, a ripgrep
+ * `type` narrows nothing (which names it takes in is ripgrep's table, not drover's), and a list is
  * judged whole and piece by piece. A path that starts where drover does not look (another volume,
  * `/proc`, a second name for the disk) is refused too.
  *

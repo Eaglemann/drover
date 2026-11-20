@@ -7,7 +7,7 @@
  */
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { elsewhere, inside, kindOf, lookups, MAX_LOOKUPS, Over, realPaths, typeGlob } from './actions';
+import { elsewhere, inside, kindOf, lookups, MAX_LOOKUPS, Over, realPaths } from './actions';
 import { braces, WILDCARD } from './glob';
 import { CD, deep, DEV, dumpsEnv, gitCall, gitOption, INTERPRETERS, isDrover, list, loneVar, NAMES_ONLY, NOT_PATHS, operands, program, READ, REMOVERS, type ShellClass, SHELLS,
   simpleClass } from './shell-class';
@@ -478,15 +478,15 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
       const all = operands(own.filter((w, at) => !valued.test(own[at - 1] ?? '')));
       const where = args.some(w => /^(-e|-f|--regexp|--file)/.test(w)) || name === 'diff' || outside ? all : all.slice(1);
       const found = where.flatMap(w => resolve(w, bases));
-      // a name filter: `rg -g '*.ts'`, `rg -t ts`, `grep --include='*.ts'`. One that only shuts names out narrows nothing here.
+      // a name filter: `rg -g '*.ts'`, `grep --include='*.ts'`. One that only shuts names out narrows nothing here, and neither does a
+      // ripgrep type (`-t ts`): which names a type takes in is ripgrep's own table.
       const value = (w: string, at: number, short: string, long: string): string | null => (w === short || w === long ? own[at + 1] ?? '' : w.startsWith(`${long}=`) ? w.slice(long.length + 1)
         : short.length === 2 && w.startsWith(short) && w.length > 2 ? w.slice(2) : null); // `-tts`, `-g*.ts`: glued to the letter
       // what follows `--` in `git grep` are the files to look in: a wildcard there is a name filter
       const specs = git && own.includes('--') ? own.slice(own.indexOf('--') + 1).filter(w => WILDCARD.test(w)) : [];
       const filter = own.flatMap((w, at) => {
         const glob = name === 'rg' ? value(w, at, '-g', '--glob') ?? value(w, at, '-g', '--iglob') : name === 'grep' ? value(w, at, '--include', '--include') : null;
-        const type = name === 'rg' ? value(w, at, '-t', '--type') : null;
-        return [...(glob === null || glob.startsWith('!') ? [] : [glob]), ...(type === null || typeGlob(type) === '**' ? [] : [typeGlob(type)])];
+        return glob === null || glob.startsWith('!') ? [] : [glob];
       }).concat(specs);
       // ripgrep leaves out what git ignores, and dot files, unless told otherwise or given a glob, which overrides both. `git grep` reads tracked
       // files only, unless told to look at the rest (`--no-index`, `--untracked`, `--no-exclude-standard`).
