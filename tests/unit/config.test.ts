@@ -32,7 +32,8 @@ test('fixture loads with defaults applied', () => {
   expect(c.stages.map(s => s.id)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr']);
   expect(c.stages[0]!.maxAttempts).toBe(3);
   expect(c.stages[0]!.timeoutMin).toBe(60);
-  expect(c.limits).toEqual({ maxActiveTickets: 5, maxAgents: 8, tokensPerTicket: 2000000 });
+  expect(c.limits).toEqual({ maxActiveTickets: 5, maxAgents: 8, tokensPerTicket: 2000000, supervisorTokens: 2000000 });
+  expect(c.supervisor).toBeUndefined();
   expect(c.personas.planner!.agent).toBe('fake');
   expect(c.prompts['prompts/build.md']).toContain('build');
   expect(c.root).toBe(FIXTURE);
@@ -171,4 +172,23 @@ test('a persona file named human is refused: the name is the human owner', () =>
   const root = writeTempProject({});
   writeFileSync(join(root, 'personas/human.md'), '---\nagent: fake\ncan: []\n---\nx\n');
   expect(problemsOf(root).join('\n')).toMatch(/persona human: the name is reserved/);
+});
+
+test('supervisor_tokens defaults to 2,000,000 and takes a positive integer', () => {
+  expect(loadProject(FIXTURE).limits.supervisorTokens).toBe(2000000);
+  expect(loadProject(writeTempProject({ limits: { supervisor_tokens: 500 } })).limits.supervisorTokens).toBe(500);
+  expect(problemsOf(writeTempProject({ limits: { supervisor_tokens: 0 } }))).toContain('limits.supervisor_tokens must be a positive integer');
+});
+
+test('a supervisor that can edit is refused; one that holds only supervisor powers loads', () => {
+  const root = writeTempProject({ supervisor: 'boss' });
+  mkdirSync(join(root, 'personas'), { recursive: true });
+  writeFileSync(join(root, 'personas/boss.md'), '---\nagent: claude\ncan: [read_code, edit_code]\n---\nBoss.\n');
+  expect(problemsOf(root)).toContain('supervisor: persona boss may hold only read_code, nudge_agent, restart_agent, pause_ticket');
+  writeFileSync(join(root, 'personas/boss.md'), '---\nagent: claude\ncan: [read_code, nudge_agent, restart_agent, pause_ticket]\n---\nBoss.\n');
+  expect(loadProject(root).supervisor).toBe('boss');
+});
+
+test('the planner may not supervise: it holds comment and reject_stage', () => {
+  expect(problemsOf(writeTempProject({ supervisor: 'planner' }))).toContain('supervisor: persona planner may hold only read_code, nudge_agent, restart_agent, pause_ticket');
 });

@@ -1,16 +1,17 @@
 import { expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
-import { RUN_TRANSITIONS, runTo, TICKET_TRANSITIONS, ticketTo } from '../../src/engine/transitions';
+import { RUN_TRANSITIONS, runTo, TICKET_TRANSITIONS, TURN_TRANSITIONS, ticketTo, turnTo } from '../../src/engine/transitions';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
-import type { RunState, TicketState } from '../../src/types';
+import type { RunState, TicketState, TurnState } from '../../src/types';
 
 const TICKET_STATES = Object.keys(TICKET_TRANSITIONS) as TicketState[];
 const RUN_STATES = Object.keys(RUN_TRANSITIONS) as RunState[];
+const TURN_STATES = Object.keys(TURN_TRANSITIONS) as TurnState[];
 
 function repoWithTicket(state: TicketState): Repo {
   const r = new Repo(openDb(':memory:'));
-  r.insertTicket({ key: 'S-1', project: 'shop', title: 't', state, stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0 });
+  r.insertTicket({ key: 'S-1', project: 'shop', title: 't', state, stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false });
   return r;
 }
 
@@ -43,6 +44,25 @@ test.each(Object.entries(RUN_TRANSITIONS))('run %s', (from, allowed) => {
   }
 });
 
+function repoWithTurn(state: TurnState): { r: Repo; id: number } {
+  const r = new Repo(openDb(':memory:'));
+  const t = r.insertTurn({ project: 'shop', ticket: 'S-1', askId: 1, persona: 'd', paneId: null, terminalId: null, state, outcome: null, transcript: null, tokens: null, cacheTokens: null, startedAt: 0, endedAt: null });
+  return { r, id: t.id };
+}
+
+test.each(Object.entries(TURN_TRANSITIONS))('turn %s', (from, allowed) => {
+  for (const to of TURN_STATES) {
+    const { r, id } = repoWithTurn(from as TurnState);
+    if (to === from || allowed.includes(to)) {
+      turnTo(r, id, to, { tokens: 3 });
+      expect(r.getTurn(id)).toMatchObject({ state: to, tokens: 3 });
+    } else {
+      expect(() => turnTo(r, id, to, { tokens: 3 })).toThrow(`turn ${id}: ${from} -> ${to}`);
+      expect(r.getTurn(id)).toMatchObject({ state: from, tokens: null });
+    }
+  }
+});
+
 test('a move writes the patch with the state; a move to the same state only applies the patch', () => {
   const r = repoWithTicket('queued');
   ticketTo(r, 'S-1', 'active', { stageId: 'build' });
@@ -70,6 +90,16 @@ test('updateTicket and updateRun refuse a patch that carries a state, and write 
   const { r: rr, id } = repoWithRun('working');
   expect(() => rr.updateRun(id, { round: 2, state: 'passed' } as any)).toThrow('a patch cannot change the state');
   expect(rr.getRun(id)).toMatchObject({ state: 'working', round: 1 });
+});
+
+test('turn state is written nowhere else', () => {
+  for (const dir of ['src/engine', 'src/daemon']) {
+    for (const f of readdirSync(dir).filter(f => f !== 'transitions.ts')) {
+      const text = readFileSync(`${dir}/${f}`, 'utf8');
+      expect(text).not.toMatch(/setTurnState/);
+      expect(text).not.toMatch(/updateTurn\([^)]*\bstate:/);
+    }
+  }
 });
 
 test('state is written nowhere else', () => {

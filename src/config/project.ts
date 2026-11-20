@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { parse } from 'yaml';
 import type { ProjectConfig, Stage } from '../types';
-import { ConfigError, parsePersona } from './persona';
+import { ConfigError, parsePersona, SUPERVISOR_POWERS } from './persona';
 
 export { ConfigError, parsePersona };
 
@@ -70,7 +70,7 @@ export function loadProject(rootArg: string): ProjectConfig {
   if (raw.limits !== undefined && (typeof raw.limits !== 'object' || raw.limits === null || Array.isArray(raw.limits))) {
     problems.push('limits must be a mapping');
   } else {
-    for (const k of ['max_active_tickets', 'max_agents', 'tokens_per_ticket']) {
+    for (const k of ['max_active_tickets', 'max_agents', 'tokens_per_ticket', 'supervisor_tokens']) {
       const v = raw.limits?.[k];
       if (v !== undefined && !isPosInt(v)) problems.push(`limits.${k} must be a positive integer`);
     }
@@ -183,6 +183,8 @@ export function loadProject(rootArg: string): ProjectConfig {
 
   if (raw.supervisor !== undefined && !has(personas, raw.supervisor)) {
     problems.push(`supervisor: unknown persona ${raw.supervisor}`);
+  } else if (raw.supervisor !== undefined && personas[raw.supervisor]!.can.some(p => !SUPERVISOR_POWERS.includes(p))) {
+    problems.push(`supervisor: persona ${raw.supervisor} may hold only ${SUPERVISOR_POWERS.join(', ')}`);
   }
 
   if (problems.length) throw new ConfigError(`invalid project config:\n- ${problems.join('\n- ')}`, problems);
@@ -195,6 +197,7 @@ export function loadProject(rootArg: string): ProjectConfig {
       maxActiveTickets: lim.max_active_tickets ?? 5,
       maxAgents: lim.max_agents ?? 8,
       tokensPerTicket: lim.tokens_per_ticket ?? 2000000,
+      supervisorTokens: lim.supervisor_tokens ?? 2000000,
     },
     setup: raw.setup, neverAuto: raw.never_auto ?? [], askFirst: raw.ask_first ?? DEFAULT_ASK_FIRST,
     supervisor: raw.supervisor, stages, review: raw.review,

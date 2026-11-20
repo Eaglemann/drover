@@ -1,13 +1,27 @@
 import { Database } from 'bun:sqlite';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
+
+const SUPERVISOR_TABLES = `
+CREATE TABLE supervisor_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, ticket TEXT NOT NULL, ask_id INTEGER NOT NULL, persona TEXT NOT NULL,
+  pane_id TEXT, terminal_id TEXT, state TEXT NOT NULL, outcome TEXT, transcript TEXT, tokens INTEGER, cache_tokens INTEGER,
+  started_at INTEGER NOT NULL, ended_at INTEGER
+);
+CREATE INDEX idx_turns_ask ON supervisor_runs (ask_id);
+CREATE TABLE proposals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ask_id INTEGER NOT NULL, turn_id INTEGER NOT NULL, answer TEXT NOT NULL,
+  source TEXT NOT NULL, source_ok INTEGER NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE main_workspaces (repo_path TEXT PRIMARY KEY, workspace_id TEXT NOT NULL);
+`;
 
 const SCHEMA = `
-CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY, path TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY, path TEXT NOT NULL, auto INTEGER NOT NULL DEFAULT 0, supervisor_tokens INTEGER);
 CREATE TABLE IF NOT EXISTS tickets (
   key TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
   stage_id TEXT, dry INTEGER NOT NULL, config_json TEXT, created_at INTEGER NOT NULL,
-  queued_seq INTEGER, budget_grants INTEGER NOT NULL DEFAULT 0
+  queued_seq INTEGER, budget_grants INTEGER NOT NULL DEFAULT 0, auto INTEGER, taken_over INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS stage_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL, stage_id TEXT NOT NULL, n INTEGER NOT NULL,
@@ -37,6 +51,7 @@ CREATE TABLE IF NOT EXISTS grants (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL, run_id INTEGER NOT NULL, kind TEXT NOT NULL,
   key TEXT NOT NULL, detail TEXT NOT NULL, state TEXT NOT NULL, ask_id INTEGER, created_at INTEGER NOT NULL
 );
+${SUPERVISOR_TABLES}
 CREATE INDEX IF NOT EXISTS idx_log_ticket_action ON log (ticket, action);
 CREATE INDEX IF NOT EXISTS idx_runs_ticket ON stage_runs (ticket);
 CREATE INDEX IF NOT EXISTS idx_asks_run ON asks (run_id);
@@ -124,7 +139,17 @@ CREATE INDEX idx_grants_run ON grants (run_id, state);
   }
 }
 
-const MIGRATIONS: Record<number, (db: Database) => void> = { 1: toV2 };
+/** Version 3 adds autonomous mode and take over, the supervisor's turns and proposals, and the main-checkout workspaces. */
+function toV3(db: Database): void {
+  db.exec(`
+ALTER TABLE projects ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE projects ADD COLUMN supervisor_tokens INTEGER;
+ALTER TABLE tickets ADD COLUMN auto INTEGER;
+ALTER TABLE tickets ADD COLUMN taken_over INTEGER NOT NULL DEFAULT 0;
+${SUPERVISOR_TABLES}`);
+}
+
+const MIGRATIONS: Record<number, (db: Database) => void> = { 1: toV2, 2: toV3 };
 
 /**
  * Opens the store: a new one gets the current schema, an older one is migrated in one transaction,

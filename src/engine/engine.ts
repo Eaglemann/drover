@@ -137,7 +137,7 @@ export class Engine {
       createTicketFolder(input.key, input.title, input.body);
       const ticket: Ticket = {
         key: input.key, project: input.project, title: input.title, state: 'new', stageId: null, dry: false, config: null,
-        queuedSeq: null, budgetGrants: 0,
+        queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false,
       };
       repo.insertTicket(ticket);
       repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.add' });

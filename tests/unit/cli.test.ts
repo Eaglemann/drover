@@ -277,7 +277,7 @@ test('daemon status and stop', async () => {
 
 test('queued ticket with runs shows (slot)', async () => {
   const { repo } = await serve();
-  repo.insertTicket({ key: 'Q-1', project: 'shop', title: 't', state: 'queued', stageId: 'build', dry: false, config: null, queuedSeq: null, budgetGrants: 0 });
+  repo.insertTicket({ key: 'Q-1', project: 'shop', title: 't', state: 'queued', stageId: 'build', dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false });
   repo.insertRun({ ticket: 'Q-1', stageId: 'intake', n: 1, round: 1, persona: null, paneId: null, state: 'passed', proof: 'reported', summary: null, lastOutput: null, startedAt: 0, endedAt: 1, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null });
   expect((await run('ticket', 'list')).out).toBe('Q-1  queued (slot)  build\n');
 });
@@ -301,7 +301,7 @@ test('ticket show prints a block ask whole: the screen\'s last line and the answ
     id: 7, ticket: 'S-1', runId: 1, type: 'question', title: 'skeptic is blocked in review', body, options: [], state: 'open', answer: null, note: null,
     kind: 'block', subject: null, appliedAt: null, deliveredAt: null, deferredAt: null,
   } as const;
-  const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'waiting_human', stageId: 'review', dry: false, queuedSeq: null, budgetGrants: 0 } as const;
+  const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'waiting_human', stageId: 'review', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false } as const;
   const lines = showText({ ticket, runs: [], asks: [{ ...ask, options: [] }], worktrees: [], tokens: null, cacheTokens: null, budget: null }).split('\n');
   expect(lines.slice(-3)).toEqual(['    | s39', '    ', `    ${hint}`]);
   expect(lines).toContain('    | s0');
@@ -384,7 +384,7 @@ test('a log reason with control characters stays on one line', async () => {
 });
 
 test('ticket list cleans the key and stage of a ticket row', () => {
-  expect(ticketLine({ key: 'A\nB', project: 'p', title: 't', state: 'new', stageId: 'x\x1b[0m', dry: false, queuedSeq: null, budgetGrants: 0 })).toBe('A?B  new  x?[0m');
+  expect(ticketLine({ key: 'A\nB', project: 'p', title: 't', state: 'new', stageId: 'x\x1b[0m', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false })).toBe('A?B  new  x?[0m');
 });
 
 test('with --json an error is one JSON document on stdout, nothing on stderr', async () => {

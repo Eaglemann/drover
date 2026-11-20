@@ -1,12 +1,13 @@
 import type { Database } from 'bun:sqlite';
-import type { Actor, Ask, Grant, LogEntry, RunState, StageRun, Ticket, TicketState, Worktree } from '../types';
+import type { Actor, Ask, Grant, LogEntry, Proposal, RunState, StageRun, SupervisorRun, Ticket, TicketState, TurnState, Worktree } from '../types';
 
 type Row = Record<string, any>;
+type Project = { name: string; path: string; auto: boolean; supervisorTokens: number | null };
 
 // `state` is not among the columns a patch writes: only setTicketState and setRunState write it.
 const TICKET_COLS = {
   project: 'project', title: 'title', stageId: 'stage_id', dry: 'dry', config: 'config_json',
-  queuedSeq: 'queued_seq', budgetGrants: 'budget_grants',
+  queuedSeq: 'queued_seq', budgetGrants: 'budget_grants', auto: 'auto', takenOver: 'taken_over',
 };
 const RUN_COLS = {
   ticket: 'ticket', stageId: 'stage_id', n: 'n', round: 'round', persona: 'persona', paneId: 'pane_id',
@@ -14,6 +15,11 @@ const RUN_COLS = {
   terminalId: 'terminal_id', gateAt: 'gate_at', stops: 'stops', stopCause: 'stop_cause', transcript: 'transcript',
   tokens: 'tokens', cacheTokens: 'cache_tokens',
 };
+const TURN_COLS = {
+  project: 'project', ticket: 'ticket', askId: 'ask_id', persona: 'persona', paneId: 'pane_id', terminalId: 'terminal_id',
+  outcome: 'outcome', transcript: 'transcript', tokens: 'tokens', cacheTokens: 'cache_tokens', startedAt: 'started_at', endedAt: 'ended_at',
+};
+const PROPOSAL_COLS = { state: 'state' };
 const GRANT_COLS = { state: 'state', askId: 'ask_id' };
 /** A run whose agent may still be at work: it has not ended and is not waiting at a gate. */
 export const LIVE_RUN_STATES: readonly RunState[] = ['starting', 'working', 'checking'];
@@ -22,6 +28,7 @@ const LIVE = `state IN (${LIVE_RUN_STATES.map(s => `'${s}'`).join(',')})`;
 const toTicket = (r: Row): Ticket => ({
   key: r.key, project: r.project, title: r.title, state: r.state, stageId: r.stage_id,
   dry: !!r.dry, config: r.config_json === null ? null : JSON.parse(r.config_json), queuedSeq: r.queued_seq, budgetGrants: r.budget_grants,
+  auto: r.auto === null ? null : !!r.auto, takenOver: !!r.taken_over,
 });
 const toRun = (r: Row): StageRun => ({
   id: r.id, ticket: r.ticket, stageId: r.stage_id, n: r.n, round: r.round, persona: r.persona, paneId: r.pane_id,
@@ -29,6 +36,14 @@ const toRun = (r: Row): StageRun => ({
   terminalId: r.terminal_id, gateAt: r.gate_at, stops: r.stops, stopCause: r.stop_cause, transcript: r.transcript,
   tokens: r.tokens, cacheTokens: r.cache_tokens,
 });
+const toTurn = (r: Row): SupervisorRun => ({
+  id: r.id, project: r.project, ticket: r.ticket, askId: r.ask_id, persona: r.persona, paneId: r.pane_id, terminalId: r.terminal_id,
+  state: r.state, outcome: r.outcome, transcript: r.transcript, tokens: r.tokens, cacheTokens: r.cache_tokens, startedAt: r.started_at, endedAt: r.ended_at,
+});
+const toProposal = (r: Row): Proposal => ({
+  id: r.id, askId: r.ask_id, turnId: r.turn_id, answer: r.answer, source: r.source, sourceOk: !!r.source_ok, state: r.state,
+});
+const toProject = (r: Row): Project => ({ name: r.name, path: r.path, auto: !!r.auto, supervisorTokens: r.supervisor_tokens });
 const toAsk = (r: Row): Ask => ({
   id: r.id, ticket: r.ticket, runId: r.run_id, type: r.type, title: r.title, body: r.body,
   options: JSON.parse(r.options_json), state: r.state, answer: r.answer, note: r.note, kind: r.kind, subject: r.subject,
@@ -60,7 +75,8 @@ export class Repo {
     const keys = Object.keys(patch).filter(k => k in cols);
     if (!keys.length) return;
     const sets = keys.map(k => `${cols[k]} = ?`).join(', ');
-    const vals = keys.map(k => k === 'config' ? (patch[k] === null ? null : JSON.stringify(patch[k])) : k === 'dry' ? +patch[k] : patch[k]);
+    const vals = keys.map(k => k === 'config' ? (patch[k] === null ? null : JSON.stringify(patch[k]))
+      : k === 'dry' || k === 'takenOver' || k === 'auto' ? (patch[k] === null ? null : +patch[k]) : patch[k]);
     this.db.query(`UPDATE ${table} SET ${sets} WHERE ${idCol} = ?`).run(...vals, id);
   }
 
@@ -72,11 +88,18 @@ export class Repo {
   addProject(name: string, path: string): void {
     this.db.query('INSERT INTO projects (name, path) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET path = excluded.path').run(name, path);
   }
-  getProject(name: string): { name: string; path: string } | null {
-    return this.one('SELECT name, path FROM projects WHERE name = ?', name) as { name: string; path: string } | null;
+  getProject(name: string): Project | null {
+    const r = this.one('SELECT * FROM projects WHERE name = ?', name);
+    return r && toProject(r);
   }
-  listProjects(): { name: string; path: string }[] {
-    return this.all('SELECT name, path FROM projects ORDER BY name') as { name: string; path: string }[];
+  listProjects(): Project[] {
+    return this.all('SELECT * FROM projects ORDER BY name').map(toProject);
+  }
+  setProjectAuto(name: string, on: boolean): void {
+    this.db.query('UPDATE projects SET auto = ? WHERE name = ?').run(+on, name);
+  }
+  setSupervisorTokens(name: string, n: number): void {
+    this.db.query('UPDATE projects SET supervisor_tokens = ? WHERE name = ?').run(n, name);
   }
 
   /** Facts about this state directory itself, such as the herdr session it belongs to. */
@@ -88,8 +111,9 @@ export class Repo {
   }
 
   insertTicket(t: Ticket): void {
-    this.db.query('INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at, queued_seq, budget_grants) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(t.key, t.project, t.title, t.state, t.stageId, +t.dry, t.config === null ? null : JSON.stringify(t.config), Date.now(), t.queuedSeq, t.budgetGrants);
+    this.db.query('INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at, queued_seq, budget_grants, auto, taken_over) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(t.key, t.project, t.title, t.state, t.stageId, +t.dry, t.config === null ? null : JSON.stringify(t.config), Date.now(), t.queuedSeq, t.budgetGrants,
+        t.auto === null ? null : +t.auto, +t.takenOver);
   }
   getTicket(key: string): Ticket | null {
     const r = this.one('SELECT * FROM tickets WHERE key = ?', key);
@@ -204,6 +228,62 @@ export class Repo {
   }
   deleteWorktree(ticket: string, repo: string): void {
     this.db.query('DELETE FROM worktrees WHERE ticket = ? AND repo = ?').run(ticket, repo);
+  }
+
+  insertTurn(t: Omit<SupervisorRun, 'id'>): SupervisorRun {
+    const res = this.db.query(
+      `INSERT INTO supervisor_runs (project, ticket, ask_id, persona, pane_id, terminal_id, state, outcome, transcript, tokens, cache_tokens, started_at, ended_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(t.project, t.ticket, t.askId, t.persona, t.paneId, t.terminalId, t.state, t.outcome, t.transcript, t.tokens, t.cacheTokens, t.startedAt, t.endedAt);
+    return { ...t, id: Number(res.lastInsertRowid) };
+  }
+  getTurn(id: number): SupervisorRun | null {
+    const r = this.one('SELECT * FROM supervisor_runs WHERE id = ?', id);
+    return r && toTurn(r);
+  }
+  updateTurn(id: number, patch: Omit<Partial<SupervisorRun>, 'state'>): void {
+    refuseState(patch);
+    this.patch('supervisor_runs', 'id', id, TURN_COLS, patch);
+  }
+  /** Writes the state and the patch in one statement. Only engine/transitions.ts calls it (and tests building a state). */
+  setTurnState(id: number, state: TurnState, patch: Omit<Partial<SupervisorRun>, 'state'> = {}): void {
+    this.patch('supervisor_runs', 'id', id, { ...TURN_COLS, state: 'state' }, { ...patch, state });
+  }
+  liveTurns(): SupervisorRun[] {
+    return this.all(`SELECT * FROM supervisor_runs WHERE state IN ('starting', 'working') ORDER BY id`).map(toTurn);
+  }
+  turnsForAsk(askId: number): SupervisorRun[] {
+    return this.all('SELECT * FROM supervisor_runs WHERE ask_id = ? ORDER BY id', askId).map(toTurn);
+  }
+  turnsForProject(project: string): SupervisorRun[] {
+    return this.all('SELECT * FROM supervisor_runs WHERE project = ? ORDER BY id', project).map(toTurn);
+  }
+
+  insertProposal(p: Omit<Proposal, 'id'>): Proposal {
+    const res = this.db.query(
+      'INSERT INTO proposals (ask_id, turn_id, answer, source, source_ok, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(p.askId, p.turnId, p.answer, p.source, +p.sourceOk, p.state, Date.now());
+    return { ...p, id: Number(res.lastInsertRowid) };
+  }
+  /** The latest proposal for the ask. */
+  proposalFor(askId: number): Proposal | null {
+    const r = this.one('SELECT * FROM proposals WHERE ask_id = ? ORDER BY id DESC LIMIT 1', askId);
+    return r && toProposal(r);
+  }
+  updateProposal(id: number, patch: Partial<Pick<Proposal, 'state'>>): void {
+    this.patch('proposals', 'id', id, PROPOSAL_COLS, patch);
+  }
+
+  /** The workspace herdr opened for a repo's main checkout, remembered so it can be closed later. */
+  recordMainWorkspace(repoPath: string, workspaceId: string): void {
+    this.db.query('INSERT INTO main_workspaces (repo_path, workspace_id) VALUES (?, ?) ON CONFLICT(repo_path) DO UPDATE SET workspace_id = excluded.workspace_id')
+      .run(repoPath, workspaceId);
+  }
+  mainWorkspaces(): { repoPath: string; workspaceId: string }[] {
+    return this.all('SELECT repo_path AS repoPath, workspace_id AS workspaceId FROM main_workspaces ORDER BY repo_path') as { repoPath: string; workspaceId: string }[];
+  }
+  dropMainWorkspace(repoPath: string): void {
+    this.db.query('DELETE FROM main_workspaces WHERE repo_path = ?').run(repoPath);
   }
 
   insertGrant(g: Omit<Grant, 'id'>): Grant {

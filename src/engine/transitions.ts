@@ -1,5 +1,5 @@
 import type { Repo } from '../store/repo';
-import type { RunState, StageRun, Ticket, TicketState } from '../types';
+import type { RunState, StageRun, SupervisorRun, Ticket, TicketState, TurnState } from '../types';
 import { EngineError } from './errors';
 
 /*
@@ -26,6 +26,10 @@ export const RUN_TRANSITIONS: Record<RunState, readonly RunState[]> = {
   passed: [], rejected: [], failed: [], interrupted: [],
 };
 
+export const TURN_TRANSITIONS: Record<TurnState, readonly TurnState[]> = {
+  starting: ['working', 'ended'], working: ['ended'], ended: [],
+};
+
 /**
  * Moves the ticket to `to`, writing `patch` in the same statement. A move to the state it already
  * has only applies the patch; a move not in the table throws and writes nothing.
@@ -45,4 +49,11 @@ export function runTo(repo: Repo, id: number, to: RunState, patch: Omit<Partial<
   const from = repo.getRun(id)!.state;
   if (from !== to && !RUN_TRANSITIONS[from].includes(to)) throw new EngineError('illegal_transition', `run ${id}: ${from} -> ${to}`);
   repo.setRunState(id, to, to === 'working' ? { ...patch, gateAt: null } : patch);
+}
+
+/** As `ticketTo`, for a supervisor turn. */
+export function turnTo(repo: Repo, id: number, to: TurnState, patch: Omit<Partial<SupervisorRun>, 'id' | 'state'> = {}): void {
+  const from = repo.getTurn(id)!.state;
+  if (from !== to && !TURN_TRANSITIONS[from].includes(to)) throw new EngineError('illegal_transition', `turn ${id}: ${from} -> ${to}`);
+  repo.setTurnState(id, to, patch);
 }

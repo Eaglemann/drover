@@ -15,6 +15,10 @@ limits:
   max_active_tickets: 5   # tickets running at once in this project
   max_agents: 8           # agents running at once in this project
   tokens_per_ticket: 2000000
+  supervisor_tokens: 2000000   # tokens the supervisor may spend for this project
+
+# The persona that drafts answers to your inbox (personas/dispatcher.md); it reads, it never edits.
+supervisor: dispatcher
 
 # The flow. A ticket moves through these stages in order.
 #   owner         a persona from personas/, or `human`. A persona's file names its agent (claude, codex, opencode,

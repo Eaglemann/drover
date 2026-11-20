@@ -6,7 +6,7 @@ import { main } from '../../src/cli/main';
 import { loadProject } from '../../src/config/project';
 import { projectName } from '../../src/init/init';
 
-const FILES = ['drover.yaml', 'personas/planner.md', 'personas/minimalist.md', 'personas/skeptic.md',
+const FILES = ['drover.yaml', 'personas/planner.md', 'personas/minimalist.md', 'personas/skeptic.md', 'personas/dispatcher.md',
   'prompts/intake.md', 'prompts/spec.md', 'prompts/build.md', 'prompts/review.md', 'prompts/manual-test.md', 'prompts/pr.md'];
 
 const dirs: string[] = [];
@@ -64,9 +64,19 @@ test('the written project loads once it has one repo', async () => {
   addRepo(dir);
   const p = loadProject(dir);
   expect(p.stages.map(s => s.id)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr']);
-  expect(Object.keys(p.personas).sort()).toEqual(['minimalist', 'planner', 'skeptic']);
+  expect(Object.keys(p.personas).sort()).toEqual(['dispatcher', 'minimalist', 'planner', 'skeptic']);
   expect(p.personas.skeptic!.agent).toBe('codex');
   expect(p.stages.find(s => s.id === 'build')!.maxAttempts).toBe(3);
+});
+
+test('the template has a dispatcher supervisor', async () => {
+  const dir = tmp();
+  await run('init', dir);
+  addRepo(dir);
+  const p = loadProject(dir);
+  expect(p.supervisor).toBe('dispatcher');
+  expect(p.personas.dispatcher!.can).toEqual(['read_code', 'restart_agent', 'pause_ticket']);
+  expect(p.limits.supervisorTokens).toBe(2000000);
 });
 
 test('the project name comes from the directory name', async () => {
