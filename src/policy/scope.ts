@@ -8,11 +8,13 @@ import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { EngineError } from '../engine/errors';
 import { readKept, writeAtomic } from '../engine/folder';
+import { SUMMARY_HEADING } from '../engine/heading';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import { matches } from './glob';
 
-export interface Important { category: string; repo: string; files: string[]; why: string; approved?: 'spec' | 'later' }
+/** One important change: one file, as approvals are (an approval covers exactly that file). */
+export interface Important { category: string; repo: string; file: string; why: string; approved?: 'spec' | 'later' }
 export interface Scope { fence: Record<string, string[]>; important: Important[] }
 /**
  * The ticket's scope as approved. `widened` holds the fence paths `widen` added; `declared` is false
@@ -37,10 +39,19 @@ function pathProblem(p: unknown): string | null {
   if (p === '') return 'is empty';
   if (p.length > MAX_PATH) return `is over ${MAX_PATH} characters`;
   if (CONTROL.test(p)) return 'holds a control character';
+  if (p.trim() !== p) return 'starts or ends with a space';
+  if (p.includes(SUMMARY_HEADING)) return 'holds the gate\'s summary heading';
   if (p.startsWith('/') || p.startsWith('~')) return 'is not relative';
   if (p.split('/').includes('..')) return 'has a .. segment';
   return null;
 }
+
+/** Whether `why` is one line a gate can show: 1 to MAX_WHY characters, nothing that hides, reorders or breaks a line, no summary heading. */
+const goodWhy = (why: unknown): why is string =>
+  typeof why === 'string' && why.length >= 1 && why.length <= MAX_WHY && !CONTROL.test(why) && !why.includes(SUMMARY_HEADING);
+
+/** Whether two important changes are the same change: category, repo and file. */
+const sameChange = (a: Important, b: Important): boolean => a.category === b.category && a.repo === b.repo && a.file === b.file;
 
 /**
  * The scope the spec stage wrote, checked whole: every problem is listed, '; '-joined, in a
@@ -104,10 +115,11 @@ export function parseScope(text: string, ctx: { worktrees: Record<string, string
       if (own && checked.some(f => typeof f === 'string' && pathProblem(f) === null && (folder(f) || !own.some(p => matches(p, f))))) {
         problems.push(`${where}: each file must be a file, not a folder, that a ${category} pattern of ask_first matches`);
       }
-      if (typeof why !== 'string' || why.length < 1 || why.length > MAX_WHY || CONTROL.test(why)) {
-        problems.push(`${where}: why must be one line of 1 to ${MAX_WHY} characters`);
+      if (!goodWhy(why)) problems.push(`${where}: why must be one line of 1 to ${MAX_WHY} characters`);
+      for (const file of checked) {
+        const change = { category: category as string, repo: repo as string, file, why: why as string };
+        if (!important.some(i => sameChange(i, change))) important.push(change); // one entry per file, each once
       }
-      important.push({ category: category as string, repo: repo as string, files: checked, why: why as string });
     });
   }
   if (problems.length) throw refuse(problems);
@@ -124,12 +136,20 @@ function isDir(path: string): boolean {
 
 const approvedFile = (ticketKey: string): string => join(ticketDir(ticketKey), 'scope.json');
 
+/** Important changes as kept by the first version, one entry for several `files`, as one entry per file. */
+export function oneFileEach(list: (Important | (Omit<Important, 'file'> & { files: string[] }))[]): Important[] {
+  return list.flatMap(i => ('files' in i ? i.files.map(file => {
+    const { files: _, ...rest } = i;
+    return { ...rest, file };
+  }) : [i]));
+}
+
 /** The ticket's approved scope, as approved at the spec and widened since; null when it has none. */
 export function readApproved(ticketKey: string): Approved | null {
   const text = readKept(approvedFile(ticketKey));
   if (text === undefined) return null;
   const v = JSON.parse(text);
-  return { widened: {}, declared: true, ...v }; // a file from before `widened` and `declared` were kept
+  return { widened: {}, declared: true, ...v, important: oneFileEach(v.important) }; // `widened`, `declared`: kept since the second version
 }
 
 export function writeApproved(ticketKey: string, scope: Approved): void {
@@ -149,27 +169,40 @@ const addPaths = (to: Record<string, string[]>, repo: string, paths: string[]): 
  * a later spec can tell it from that default (`keptOf`).
  */
 export function widen(deps: { repo: Repo }, ticketKey: string, add: { repo: string; path: string; category?: string; why?: string }): void {
+  const problem = pathProblem(add.path);
+  if (problem) throw new EngineError('bad_widen', `cannot widen the scope: the path ${problem}`);
+  if (add.why !== undefined && !goodWhy(add.why)) throw new EngineError('bad_widen', `cannot widen the scope: why must be one line of 1 to ${MAX_WHY} characters`);
   const scope: Approved = readApproved(ticketKey) ?? {
     fence: Object.fromEntries(deps.repo.worktreesFor(ticketKey).map(w => [w.repo, ['.']])), important: [], widened: {}, declared: false,
   };
   addPaths(scope.fence, add.repo, [add.path]);
   addPaths(scope.widened, add.repo, [add.path]);
   if (add.category !== undefined) {
-    scope.important.push({ category: add.category, repo: add.repo, files: [add.path], why: add.why ?? 'approved during the ticket', approved: 'later' });
+    const change: Important = { category: add.category, repo: add.repo, file: add.path, why: add.why ?? 'approved during the ticket', approved: 'later' };
+    if (!scope.important.some(i => i.approved && sameChange(i, change))) scope.important.push(change);
   }
   writeApproved(ticketKey, scope);
 }
 
-/** `Important changes:` and one line per entry, or `- none`. */
+/*
+ * Gate text: a heading line holds only drover's words and config names (categories, repos) and, last,
+ * a why; each path stands alone on its own indented line. A name holding `, ` or `: ` cannot read as
+ * two entries, and no path or why can make a line of its own that looks like drover's.
+ */
+const pathLines = (paths: string[]): string[] => paths.map(p => `    ${p}`);
+
+/** `Important changes:` and, per change, `- <category> in <repo>: <why>` with its file on the next line; or `- none`. */
 export function importantText(list: Important[]): string {
-  const lines = list.map(i => `- ${i.category}: ${i.repo}: ${i.files.join(', ')}: ${i.why}`);
+  const lines = list.flatMap(i => [`- ${i.category} in ${i.repo}: ${i.why}`, ...pathLines([i.file])]);
   return ['Important changes:', ...(lines.length ? lines : ['- none'])].join('\n');
 }
 
-/** What the human reads at the spec gate: the important changes, then the fence per repo. */
+const fenceText = (groups: [string, string[]][]): string =>
+  ['Scope fence:', ...(groups.length ? groups.flatMap(([head, paths]) => [`- ${head}:`, ...pathLines(paths)]) : ['- none'])].join('\n');
+
+/** What the human reads at the spec gate: the important changes, then the fence per repo, one path per line. */
 export function scopeText(scope: Scope): string {
-  const fence = Object.entries(scope.fence).map(([repo, paths]) => `- ${repo}: ${paths.join(', ')}`);
-  return `${importantText(scope.important)}\n\nScope fence:\n${fence.join('\n')}`;
+  return `${importantText(scope.important)}\n\n${fenceText(Object.entries(scope.fence))}`;
 }
 
 /**
@@ -184,17 +217,39 @@ export function keptOf(earlier: Approved | null): Approved | null {
   return Object.keys(fence).length || important.length ? { fence, important, widened: earlier.widened, declared: true } : null;
 }
 
+/** Everything either keeps: fence paths, widened paths and important changes of both, each once. */
+export function union(a: Approved | null, b: Approved | null): Approved | null {
+  if (!a || !b) return a ?? b;
+  const out: Approved = { fence: {}, important: [...a.important], widened: {}, declared: true };
+  for (const s of [a, b]) {
+    for (const [repo, paths] of Object.entries(s.fence)) addPaths(out.fence, repo, paths);
+    for (const [repo, paths] of Object.entries(s.widened)) addPaths(out.widened, repo, paths);
+  }
+  out.important.push(...b.important.filter(i => !a.important.some(k => sameChange(k, i))));
+  return out;
+}
+
+/** The new spec's important changes without those it keeps already: each change is listed, and approved, once. */
+export const newChanges = (scope: Scope, kept: Approved | null): Scope =>
+  ({ ...scope, important: scope.important.filter(i => !(kept?.important ?? []).some(k => sameChange(k, i))) });
+
 /** The new spec's scope and what it keeps, as the ticket's scope; at a gate its own important changes are approved with it. */
 export function merge(scope: Scope, kept: Approved | null, gated: boolean): Approved {
   const fence: Record<string, string[]> = {};
   for (const [repo, paths] of [...Object.entries(scope.fence), ...Object.entries(kept?.fence ?? {})]) addPaths(fence, repo, paths);
-  const own = gated ? scope.important.map(i => ({ ...i, approved: 'spec' as const })) : scope.important;
+  const own = newChanges(scope, kept).important.map(i => (gated ? { ...i, approved: 'spec' as const } : i));
   return { fence, important: [...own, ...(kept?.important ?? [])], widened: kept?.widened ?? {}, declared: true };
 }
 
-/** What the spec gate shows after the new spec's own lists: what the ticket keeps, widened paths marked. */
+/** What the spec gate shows after the new spec's own lists: what the ticket keeps, widened paths in their own group per repo. */
 export function keptText(kept: Approved): string {
   const widened = (repo: string, p: string): boolean => Object.hasOwn(kept.widened, repo) && kept.widened[repo]!.includes(p);
-  const fence = Object.entries(kept.fence).map(([repo, paths]) => `- ${repo}: ${paths.map(p => (widened(repo, p) ? `${p} (widened)` : p)).join(', ')}`);
-  return `Approved earlier, kept:\n${importantText(kept.important)}\n\nScope fence:\n${fence.length ? fence.join('\n') : '- none'}`;
+  const groups: [string, string[]][] = [];
+  for (const [repo, paths] of Object.entries(kept.fence)) {
+    const declared = paths.filter(p => !widened(repo, p));
+    const later = paths.filter(p => widened(repo, p));
+    if (declared.length) groups.push([repo, declared]);
+    if (later.length) groups.push([`${repo}, widened during the ticket`, later]);
+  }
+  return `Approved earlier, kept:\n${importantText(kept.important)}\n\n${fenceText(groups)}`;
 }

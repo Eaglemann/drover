@@ -6,7 +6,7 @@ import { cliPath, ctlDir } from '../../src/agents/channel';
 import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { holdSpec } from '../../src/engine/gates';
-import { scopeText } from '../../src/policy/scope';
+import { readApproved, scopeText, widen } from '../../src/policy/scope';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
@@ -262,7 +262,7 @@ test('a reject recorded before the ticket moved goes to the onReject stage with 
 
 test('a gate held without its ask has the ask raised again', async () => {
   const env = await endedAt('spec', { state: 'waiting_gate', proof: 'reported' });
-  const scope = { fence: { api: ['src'] }, important: [{ category: 'dependencies', repo: 'api', files: ['package.json'], why: 'adds a library' }] };
+  const scope = { fence: { api: ['src'] }, important: [{ category: 'dependencies', repo: 'api', file: 'package.json', why: 'adds a library' }] };
   holdSpec(env.repo.getTicket('SHOP-1')!, env.run, scope); // kept at its pass, as `agentDone` does
   const runs = env.repo.runsFor('SHOP-1').length;
   const engine = await reconciled(env);
@@ -272,6 +272,29 @@ test('a gate held without its ask has the ask raised again', async () => {
   expect(openAsk(env.repo, 'SHOP-1').body).toBe(`${scopeText(scope)}\n\nSummary written by the agent:\nok`); // the kept copy, as first shown
   expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.gate']);
   await secondChangesNothing(env, engine);
+});
+
+test('an approval recorded between the spec pass and its gate is shown when recovery raises the gate, and kept by the approve', async () => { // Task 10 re-review
+  const env = await endedAt('spec', { state: 'waiting_gate', proof: 'reported' }); // passed; died before its gate ask was stored
+  holdSpec(env.repo.getTicket('SHOP-1')!, env.run, { fence: { api: ['src'] }, important: [] });
+  widen({ repo: env.repo }, 'SHOP-1', { repo: 'api', path: 'docs/x.md', category: 'architecture', why: 'approved at the spec diff check' });
+  const engine = await reconciled(env);
+  expect(openAsk(env.repo, 'SHOP-1').body).toBe([
+    'Important changes:\n- none\n\nScope fence:\n- api:\n    src',
+    'Approved earlier, kept:\nImportant changes:\n- architecture in api: approved at the spec diff check\n    docs/x.md',
+    'Scope fence:\n- api, widened during the ticket:\n    docs/x.md',
+    'Summary written by the agent:\nok',
+  ].join('\n\n'));
+  widen({ repo: env.repo }, 'SHOP-1', { repo: 'web', path: 'Dockerfile', category: 'infra', why: 'approved later still' }); // after the gate was raised
+  const again = await reconciled({ ...env, engine }); // a restart between the hold and the answer
+  await answer(again, env.repo, 'SHOP-1', 'approve');
+  expect(readApproved('SHOP-1')).toMatchObject({
+    fence: { api: ['src', 'docs/x.md'], web: ['Dockerfile'] },
+    important: [
+      { category: 'architecture', repo: 'api', file: 'docs/x.md', approved: 'later' },
+      { category: 'infra', repo: 'web', file: 'Dockerfile', approved: 'later' },
+    ],
+  });
 });
 
 test('a spec gate held without its ask and without a kept scope runs the spec again instead', async () => { // Task 10 review, Important 5

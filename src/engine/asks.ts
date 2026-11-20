@@ -141,7 +141,7 @@ export async function raiseBlock(core: Core, ticket: Ticket, run: StageRun, stag
  */
 export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string): void {
   const { repo } = core.deps;
-  const body = gateBody(ticket, run, stage, summary); // read before anything changes
+  const body = gateBody(ticket, run, stage, summary); // before any state changes (a spec gate freezes what it keeps here)
   core.dropTimers(run.id);
   runTo(repo, run.id, 'waiting_gate', { proof, summary, gateAt: core.deps.clock.now() });
   ticketTo(repo, ticket.key, 'waiting_human');

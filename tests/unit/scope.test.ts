@@ -31,7 +31,12 @@ const SCOPE = {
   fence: { api: ['src/webhooks', 'package.json'] },
   important: [{ category: 'dependencies', repo: 'api', files: ['package.json'], why: 'adds a retry library' }],
 };
-const SCOPE_TEXT = 'Important changes:\n- dependencies: api: package.json: adds a retry library\n\nScope fence:\n- api: src/webhooks, package.json';
+/** SCOPE as parsed and kept: one entry per file. */
+const CHANGE = { category: 'dependencies', repo: 'api', file: 'package.json', why: 'adds a retry library' };
+const PARSED = { fence: SCOPE.fence, important: [CHANGE] };
+const LATER = { category: 'infra', repo: 'web', file: 'Dockerfile', why: 'approved at the build diff check', approved: 'later' as const };
+const SCOPE_TEXT = 'Important changes:\n- dependencies in api: adds a retry library\n    package.json\n\nScope fence:\n- api:\n    src/webhooks\n    package.json';
+const BOTH_TEXT = 'Important changes:\n- dependencies in api: adds a retry library\n    package.json\n- infra in web: approved at the build diff check\n    Dockerfile';
 const SHOWN = `${SCOPE_TEXT}\n\n${HEADING}\n`;
 const SECRET = 'c0ffee'.repeat(10) + 'abcd';
 
@@ -58,8 +63,10 @@ function nothingChanged(repo: Repo, key: string, runId: number): void {
 
 test('a valid scope parses and drops approved', () => {
   const s = parseScope(JSON.stringify({ ...SCOPE, important: [{ ...SCOPE.important[0], approved: 'spec' }] }), ctx);
-  expect(s).toEqual(SCOPE);
+  expect(s).toEqual(PARSED);
   expect(s.important[0]!.approved).toBeUndefined();
+  const several = parseScope(JSON.stringify({ fence: { api: ['.'] }, important: [{ ...SCOPE.important[0], files: ['package.json', 'web/package.json', 'package.json'] }] }), ctx);
+  expect(several.important.map(i => i.file)).toEqual(['package.json', 'web/package.json']); // one entry per file, each once
 });
 
 test('every problem is listed at once, by place, with nothing the file holds', () => { // Review Focus 4
@@ -112,8 +119,8 @@ test('an important change names files its own category matches, and no folder', 
   mkdirSync(join(wt, 'db', 'migrations', 'v1'), { recursive: true });
   const local = { ...ctx, worktrees: { api: wt, web: '/nonexistent/web' } };
   const one = (category: string, files: string[]) => JSON.stringify({ fence: { api: ['src'] }, important: [{ category, repo: 'api', files, why: 'w' }] });
-  expect(parseScope(one('data_model', ['db/migrations/v1/001.sql']), local).important[0]!.files).toEqual(['db/migrations/v1/001.sql']);
-  expect(parseScope(one('dependencies', ['package.json', 'web/package.json']), local).important).toHaveLength(1);
+  expect(parseScope(one('data_model', ['db/migrations/v1/001.sql']), local).important[0]!.file).toBe('db/migrations/v1/001.sql');
+  expect(parseScope(one('dependencies', ['package.json', 'web/package.json']), local).important).toHaveLength(2); // one entry per file
   const cases: [string, string[]][] = [
     ['dependencies', ['src']], // a folder that matches no dependencies pattern: it would approve every ask-first file under it
     ['dependencies', ['package.json', 'db/schema.sql']], // a data_model file under dependencies
@@ -132,8 +139,14 @@ test('an important change names files its own category matches, and no folder', 
 });
 
 test('scopeText: important changes first, or none, then the fence per repo', () => {
-  expect(scopeText(SCOPE)).toBe(SCOPE_TEXT);
-  expect(scopeText({ fence: { api: ['.'], web: ['src'] }, important: [] })).toBe('Important changes:\n- none\n\nScope fence:\n- api: .\n- web: src');
+  expect(scopeText(PARSED)).toBe(SCOPE_TEXT);
+  expect(scopeText({ fence: { api: ['.'], web: ['src'] }, important: [] })).toBe('Important changes:\n- none\n\nScope fence:\n- api:\n    .\n- web:\n    src');
+});
+
+test('a path holding ", " or ": " stays one entry at the gate: one path per line', () => { // re-review: ambiguous gate text
+  const s = parseScope(JSON.stringify({ fence: { api: ['src, lib', 'a: b'] }, important: [{ category: 'dependencies', repo: 'api', files: ['x, y/package.json'], why: 'a: b, c' }] }), ctx);
+  expect(scopeText(s)).toBe('Important changes:\n- dependencies in api: a: b, c\n    x, y/package.json\n\nScope fence:\n- api:\n    src, lib\n    a: b');
+  for (const p of [' src', 'src ', `x/${HEADING}`]) expect(() => parseScope(JSON.stringify({ fence: { api: [p] }, important: [] }), ctx)).toThrow();
 });
 
 // ---- the spec stage ----
@@ -200,7 +213,7 @@ test('the gate shows the scope first and approving stores it', async () => {
   expect(openAsk(repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'spec ready', body: `${SHOWN}spec written` });
   expect(readApproved('S-1')).toBeNull(); // not before the human approves
   await answer(engine, repo, 'S-1', 'approve');
-  expect(readApproved('S-1')).toEqual(approvedAs({ fence: SCOPE.fence, important: [{ ...SCOPE.important[0], approved: 'spec' }] }));
+  expect(readApproved('S-1')).toEqual(approvedAs({ fence: SCOPE.fence, important: [{ ...CHANGE, approved: 'spec' }] }));
   expect(repo.getTicket('S-1')!.stageId).toBe('build');
 });
 
@@ -258,7 +271,7 @@ test('a spec rejected at its gate and passed again is approved as passed the sec
   await answer(engine, repo, 'S-1', 'reject', 'narrower');
   writeFileSync(scopeFile(repo), JSON.stringify({ fence: { api: ['src/webhooks'] }, important: [] }));
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'two' });
-  expect(openAsk(repo, 'S-1').body).toBe(`Important changes:\n- none\n\nScope fence:\n- api: src/webhooks\n\n${HEADING}\ntwo`); // nothing was approved the first time
+  expect(openAsk(repo, 'S-1').body).toBe(`Important changes:\n- none\n\nScope fence:\n- api:\n    src/webhooks\n\n${HEADING}\ntwo`); // nothing was approved the first time
   await answer(engine, repo, 'S-1', 'approve');
   expect(readApproved('S-1')).toEqual(approvedAs({ fence: { api: ['src/webhooks'] }, important: [] }));
 });
@@ -272,7 +285,7 @@ test('without a gate the fence is written at the pass and no important change is
   writeFileSync(scopeFile(repo), JSON.stringify(SCOPE));
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' });
   await engine.idle();
-  expect(readApproved('S-1')).toEqual(approvedAs(SCOPE));
+  expect(readApproved('S-1')).toEqual(approvedAs(PARSED));
   const policy = policyFor({ repo }, repo.getTicket('S-1')!, liveRun(repo), false);
   expect(policy.fence).toEqual(SCOPE.fence);
   expect(policy.approved).toEqual([]);
@@ -319,8 +332,8 @@ test('widen adds to the fence and records a later approval', async () => {
   expect(readApproved('S-1')).toEqual({
     fence: { api: ['src/webhooks', 'package.json', 'lib/a.ts'], web: ['Dockerfile'] },
     important: [
-      { ...SCOPE.important[0], approved: 'spec' },
-      { category: 'infra', repo: 'web', files: ['Dockerfile'], why: 'approved at the build diff check', approved: 'later' },
+      { ...CHANGE, approved: 'spec' },
+      LATER,
     ],
     widened: { api: ['lib/a.ts'], web: ['Dockerfile'] }, declared: true,
   });
@@ -366,7 +379,7 @@ test('the pr gate lists approved important changes', async () => {
   await toPrGate(env);
   expect(openAsk(repo, 'S-1')).toMatchObject({
     kind: 'gate', title: 'pr ready',
-    body: `Important changes:\n- dependencies: api: package.json: adds a retry library\n- infra: web: Dockerfile: approved at the build diff check\n\n${HEADING}\nready for review`,
+    body: `${BOTH_TEXT}\n\n${HEADING}\nready for review`,
   });
 });
 
@@ -407,17 +420,17 @@ test('a spec passed again keeps every approval of the ticket: shown under its ow
   writeFileSync(scopeFile(repo), JSON.stringify({ fence: { api: ['src/webhooks'] }, important: [] })); // narrower
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'narrower' });
   expect(openAsk(repo, 'S-1').body).toBe([
-    'Important changes:\n- none\n\nScope fence:\n- api: src/webhooks',
-    'Approved earlier, kept:\nImportant changes:\n- dependencies: api: package.json: adds a retry library\n- infra: web: Dockerfile: approved at the build diff check',
-    'Scope fence:\n- api: src/webhooks, package.json, lib/a.ts (widened)\n- web: Dockerfile (widened)',
+    'Important changes:\n- none\n\nScope fence:\n- api:\n    src/webhooks',
+    `Approved earlier, kept:\n${BOTH_TEXT}`,
+    'Scope fence:\n- api:\n    src/webhooks\n    package.json\n- api, widened during the ticket:\n    lib/a.ts\n- web, widened during the ticket:\n    Dockerfile',
     `${HEADING}\nnarrower`,
   ].join('\n\n'));
   await answer(engine, repo, 'S-1', 'approve');
   expect(readApproved('S-1')).toEqual({
     fence: { api: ['src/webhooks', 'package.json', 'lib/a.ts'], web: ['Dockerfile'] },
     important: [
-      { ...SCOPE.important[0], approved: 'spec' },
-      { category: 'infra', repo: 'web', files: ['Dockerfile'], why: 'approved at the build diff check', approved: 'later' },
+      { ...CHANGE, approved: 'spec' },
+      LATER,
     ],
     widened: { api: ['lib/a.ts'], web: ['Dockerfile'] }, declared: true,
   });
@@ -426,7 +439,7 @@ test('a spec passed again keeps every approval of the ticket: shown under its ow
     await engine.idle();
   }
   expect(openAsk(repo, 'S-1').body).toBe(
-    `Important changes:\n- dependencies: api: package.json: adds a retry library\n- infra: web: Dockerfile: approved at the build diff check\n\n${HEADING}\nready for review`);
+    `${BOTH_TEXT}\n\n${HEADING}\nready for review`);
 });
 
 test('a spec after widening with no spec before keeps the widened paths only, not the default whole repos', async () => {
@@ -440,7 +453,7 @@ test('a spec after widening with no spec before keeps the widened paths only, no
   await engine.idle();
   writeFileSync(scopeFile(repo), JSON.stringify(SCOPE));
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'spec' });
-  expect(openAsk(repo, 'S-1').body).toBe(`${SCOPE_TEXT}\n\nApproved earlier, kept:\nImportant changes:\n- none\n\nScope fence:\n- api: lib/x.ts (widened)\n\n${HEADING}\nspec`);
+  expect(openAsk(repo, 'S-1').body).toBe(`${SCOPE_TEXT}\n\nApproved earlier, kept:\nImportant changes:\n- none\n\nScope fence:\n- api, widened during the ticket:\n    lib/x.ts\n\n${HEADING}\nspec`);
   await answer(engine, repo, 'S-1', 'approve');
   expect(readApproved('S-1')).toMatchObject({ fence: { api: ['src/webhooks', 'package.json', 'lib/x.ts'] }, declared: true });
 });
@@ -463,4 +476,79 @@ test('approving a spec gate whose scope was not kept runs the spec again, told w
   expect(repo.getAsk(ask.id)!.appliedAt).not.toBeNull();
   expect(herdr.calls).toContainEqual({ method: 'closePane', args: [run.paneId] });
   expect(readApproved('S-1')).toBeNull();
+});
+
+// ---- fix round 2 (re-review) ----
+
+test('an approval given after the spec gate was raised survives its approve, and the PR gate lists it', async () => {
+  const env = await atStage('S-1', 'spec');
+  const { engine, repo } = env;
+  writeFileSync(scopeFile(repo), JSON.stringify(SCOPE));
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' });
+  // As Task 12's diff check will: an approval recorded while the spec waits at its gate.
+  widen({ repo }, 'S-1', { repo: 'api', path: 'docs/notes.md' });
+  widen({ repo }, 'S-1', { repo: 'web', path: 'Dockerfile', category: 'infra', why: 'approved at the build diff check' });
+  await answer(engine, repo, 'S-1', 'approve');
+  expect(readApproved('S-1')).toEqual({
+    fence: { api: ['src/webhooks', 'package.json', 'docs/notes.md'], web: ['Dockerfile'] },
+    important: [{ ...CHANGE, approved: 'spec' }, LATER],
+    widened: { api: ['docs/notes.md'], web: ['Dockerfile'] }, declared: true,
+  });
+  await toPrGate(env);
+  expect(openAsk(repo, 'S-1').body).toBe(`${BOTH_TEXT}\n\n${HEADING}\nready for review`);
+});
+
+test('a change a later spec declares again is listed, kept and approved once', async () => {
+  const env = await atStage('S-1', 'spec', undefined, REVIEW_BACK_TO_SPEC);
+  const { engine, repo } = env;
+  writeFileSync(scopeFile(repo), JSON.stringify(SCOPE));
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'one' });
+  await answer(engine, repo, 'S-1', 'approve');
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'built' });
+  await engine.idle();
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'reject', summary: 'again' });
+  await engine.idle();
+  writeFileSync(scopeFile(repo), JSON.stringify(SCOPE)); // declares the same change again
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'two' });
+  const body = openAsk(repo, 'S-1').body;
+  expect(body.split('\n').filter(l => l === '    package.json')).toHaveLength(3); // the new fence, the kept change, the kept fence: not a second change
+  expect(body.startsWith('Important changes:\n- none\n\nScope fence:')).toBe(true);
+  await answer(engine, repo, 'S-1', 'approve');
+  expect(readApproved('S-1')!.important).toEqual([{ ...CHANGE, approved: 'spec' }]);
+  while (!(repo.getTicket('S-1')!.stageId === 'pr' && repo.getTicket('S-1')!.state === 'waiting_human')) {
+    await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ready for review' });
+    await engine.idle();
+  }
+  expect(openAsk(repo, 'S-1').body).toBe(`Important changes:\n- dependencies in api: adds a retry library\n    package.json\n\n${HEADING}\nready for review`);
+});
+
+test('widen checks its path and why as parseScope does, and writes nothing when it refuses', async () => {
+  const { repo } = await atStage('S-1', 'build');
+  const before = readApproved('S-1');
+  const refusedWiden = (add: { repo: string; path: string; category?: string; why?: string }) => {
+    try {
+      widen({ repo }, 'S-1', add);
+      throw new Error('should throw');
+    } catch (e) {
+      expect(e).toBeInstanceOf(EngineError);
+      expect((e as EngineError).code).toBe('bad_widen');
+    }
+  };
+  for (const path of ['a\nb', '/etc/x', '../x', 'a/../../b', '~/x', 'a‮b', ` ${HEADING}`]) refusedWiden({ repo: 'api', path });
+  for (const why of ['one\nScope fence:', 'adds‮a library', HEADING, `ok ${HEADING}`, '']) refusedWiden({ repo: 'api', path: 'Dockerfile', category: 'infra', why });
+  expect(readApproved('S-1')).toEqual(before);
+});
+
+test('an important change naming a folder that does not exist yet approves nothing under it once it does', async () => { // round-1 concern 1
+  const env = await atStage('S-1', 'spec');
+  const { engine, repo } = env;
+  writeFileSync(scopeFile(repo), JSON.stringify({ fence: { api: ['db'] }, important: [{ category: 'data_model', repo: 'api', files: ['db/migrations/new'], why: 'adds a table' }] }));
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' });
+  await answer(engine, repo, 'S-1', 'approve');
+  const policy = policyFor({ repo }, repo.getTicket('S-1')!, liveRun(repo), false);
+  const api = policy.worktrees.find(w => w.repo === 'api')!.path;
+  mkdirSync(join(api, 'db', 'migrations', 'new'), { recursive: true });
+  for (const f of ['001.sql', 'package.json', 'Dockerfile']) {
+    expect(evaluate(policy, { kind: 'write', path: join(api, 'db', 'migrations', 'new', f) })).toMatchObject({ decision: 'deny', reason: 'ask_first' });
+  }
 });

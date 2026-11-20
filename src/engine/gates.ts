@@ -1,25 +1,24 @@
 /**
  * What happens between a reported pass and the stage passing. For now the spec stage's scope
- * (section 12): read and checked when its agent reports a pass, kept as checked together with what
- * the ticket keeps from before, shown at its gate and approved with it; and the PR gate's list of the
- * ticket's approved important changes.
+ * (section 12): read and checked when its agent reports a pass and kept as checked; what the ticket
+ * keeps from before is frozen with it when its gate is raised, shown there and approved with it; and
+ * the PR gate's list of the ticket's approved important changes.
  */
 import { lstatSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { ticketDir } from '../paths';
 import {
-  type Approved, importantText, keptOf, keptText, MAX_SCOPE, merge, parseScope, readApproved, type Scope, scopeText, writeApproved,
+  type Approved, importantText, keptOf, keptText, MAX_SCOPE, merge, newChanges, oneFileEach, parseScope, readApproved, type Scope, scopeText, union,
+  writeApproved,
 } from '../policy/scope';
 import type { Repo } from '../store/repo';
 import type { Stage, StageRun, Ticket } from '../types';
 import { EngineError } from './errors';
 import { keepFile, ownDir, readKept, readRegular, runPath } from './folder';
+import { SUMMARY_HEADING } from './heading';
 import { orderedWorktrees } from './worktrees';
 
-/** The fixed line in every gate ask between drover's own text and the agent's summary (the CLI never cuts what is above it). */
-export const SUMMARY_HEADING = 'Summary written by the agent:';
-
-/** What a spec pass keeps: its own scope, and what the ticket keeps of the scope approved before it. */
+/** What a spec pass keeps: its own scope, and, once its gate is raised, what the ticket keeps of the scope approved before it. */
 interface Held { scope: Scope; kept: Approved | null }
 
 /** The kept scope of a spec run, where no agent can write: in the ticket folder under the run directory's name. */
@@ -51,15 +50,12 @@ export function readSpecScope(repo: Repo, ticket: Ticket, run: StageRun): Scope 
   return parseScope(text, { worktrees, askFirst: ticket.config!.askFirst });
 }
 
-/**
- * Keeps the scope as checked at the pass, with what the ticket keeps of its approved scope
- * (`keptOf`): what the gate shows and approves, whatever the run directory or the ticket's scope
- * holds later. Nothing approved earlier is lost to a later spec.
- */
+/** Keeps the scope as checked at the pass: what the gate shows and approves, whatever the run directory holds later. */
 export function holdSpec(ticket: Ticket, run: StageRun, scope: Scope): void {
-  const held: Held = { scope, kept: keptOf(readApproved(ticket.key)) };
-  keepFile(heldFile(ticket, run), `${JSON.stringify(held)}\n`);
+  keep(ticket, run, { scope, kept: null });
 }
+
+const keep = (ticket: Ticket, run: StageRun, h: Held): void => keepFile(heldFile(ticket, run), `${JSON.stringify(h)}\n`);
 
 /** Whether the spec run has its kept scope; a store from before scopes were kept, or a lost file, has none. */
 export const scopeKept = (ticket: Ticket, run: StageRun): boolean => readKept(heldFile(ticket, run)) !== undefined;
@@ -68,28 +64,42 @@ function held(ticket: Ticket, run: StageRun): Held {
   const text = readKept(heldFile(ticket, run));
   if (text === undefined) throw new Error(`no scope was kept for run ${run.id} of ${ticket.key}`);
   const v = JSON.parse(text);
-  return 'scope' in v ? v : { scope: v, kept: null }; // kept before what a spec keeps was kept with it
+  const h: Held = 'scope' in v ? v : { scope: v, kept: null }; // from the first version: the scope alone
+  return { scope: { ...h.scope, important: oneFileEach(h.scope.important) }, kept: h.kept && { ...h.kept, important: oneFileEach(h.kept.important) } };
+}
+
+/**
+ * Freezes, with the spec's kept scope, what the ticket keeps of its approved scope now (`keptOf`):
+ * everything approved before the gate is raised, after the stage's checks, and the new spec's
+ * important changes it already keeps are dropped from its own list, so each is shown once.
+ */
+function freezeKept(ticket: Ticket, run: StageRun): Held {
+  const kept = keptOf(readApproved(ticket.key));
+  const h: Held = { scope: newChanges(held(ticket, run).scope, kept), kept };
+  keep(ticket, run, h);
+  return h;
 }
 
 /**
  * The spec run passes: its kept scope, merged with what it keeps, becomes the ticket's. Approved at a
  * gate, its own important changes are approved with it; without a gate none is, and every ask-first
- * edit still asks.
+ * edit still asks. It only adds: whatever the ticket's scope holds by now (an approval given since
+ * the gate was raised included) is kept too, so no human's approval is lost.
  */
 export function approveSpec(ticket: Ticket, run: StageRun, gated: boolean): void {
   const h = held(ticket, run);
-  writeApproved(ticket.key, merge(h.scope, h.kept, gated));
+  writeApproved(ticket.key, merge(h.scope, union(h.kept, keptOf(readApproved(ticket.key))), gated));
 }
 
 /**
  * The body of a stage's gate ask: drover's own text, then the agent's summary under SUMMARY_HEADING.
- * The spec gate shows the scope first (and what is kept from before), the PR gate every important
- * change approved in the ticket.
+ * The spec gate shows the scope first and what is kept from before, frozen now (`freezeKept`); the
+ * PR gate every important change approved in the ticket.
  */
 export function gateBody(ticket: Ticket, run: StageRun, stage: Stage, summary: string): string {
   const parts: string[] = [];
   if (stage.id === 'spec') {
-    const h = held(ticket, run);
+    const h = freezeKept(ticket, run);
     parts.push(scopeText(h.scope));
     if (h.kept) parts.push(keptText(h.kept));
   }

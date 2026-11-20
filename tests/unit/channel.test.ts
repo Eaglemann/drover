@@ -866,16 +866,23 @@ test('a run directory swapped for a link to another run\'s, right before a pass,
 const WRITE = /\b(writeFileSync|writeAtomic|keepFile|writeResult|mkdirSync|renameSync|rmSync|unlinkSync|appendFileSync|copyFileSync|cpSync|symlinkSync|linkSync|chmodSync|truncateSync|openSync)\(/;
 const RUN_DIR = ['runPath', 'runDir', 'requestDir'];
 // Where a function or method starts (its name is the first group of one of the three): names bound in one do not reach another.
-const DECL = /^(?:export )?(?:async )?function\s+(\w+)|^(?:export )?(?:const|let) (\w+) = |^ {2}(?!(?:if|for|while|switch|catch|return)\b)(?:private |public |static |async )*(\w+)(?:<[^>]*>)?\(.*\{\s*$/;
+// A const may be typed (`export const f: T = ...`); a method's signature may span several lines (`  name(` ... `  ): T {`).
+const DECL = /^(?:export )?(?:async )?function\s+(\w+)|^(?:export )?(?:const|let) (\w+)(?::.*?)? = |^ {2}(?!(?:if|for|while|switch|catch|return)\b)(?:private |public |static |async )*(\w+)(?:<[^>]*>)?\(.*\{\s*$/;
+const METHOD_OPEN = /^ {2}(?!(?:if|for|while|switch|catch|return)\b)(?:private |public |static |async )*(\w+)(?:<[^>]*>)?\($/;
 
 /** `text` split where each function or method starts, each piece with the name it declares. */
 function functionsOf(text: string): { name: string | null; lines: string[] }[] {
   const out: { name: string | null; lines: string[] }[] = [{ name: null, lines: [] }];
-  for (const line of text.split('\n')) {
+  const lines = text.split('\n');
+  lines.forEach((line, i) => {
     const m = DECL.exec(line);
+    const open = METHOD_OPEN.exec(line);
+    // `  name(` opens a method only when the next line back at its indent closes the signature with `{`, not a call with `);`.
+    const close = open && lines.slice(i + 1).find(l => /^ {2}\S/.test(l));
     if (m) out.push({ name: m[1] ?? m[2] ?? m[3] ?? null, lines: [] });
+    else if (open && close && /^ {2}\)[^;]*\{\s*$/.test(close)) out.push({ name: open[1]!, lines: [] });
     out.at(-1)!.lines.push(line);
-  }
+  });
   return out;
 }
 
@@ -963,6 +970,16 @@ test('the source scan finds a write at a path built from a run directory, direct
   // A helper that keeps only the run directory's name builds no path into it.
   const kept = "export const kept = (k: string) => join(ticketDir(k), 'r', basename(runPath(k, 1, 's')));\nfunction g() {\n  keepFile(kept(k), t);\n}";
   expect(runDirWrites(kept, runDirHelpers([kept]))).toEqual([]);
+  // A typed const, and a method whose signature spans several lines (Task 10 re-review).
+  const typed = "export const typedFile: (k: string) => string = k => join(runPath(k, 1, 's'), 'x');\nfunction g() {\n  keepFile(typedFile(key), t);\n}";
+  expect(runDirWrites(typed, runDirHelpers([typed]))).toEqual(['keepFile(typedFile(key), t);']);
+  const method = [
+    'class C {', '  private where(', '    key: string,', '    n: number,', '  ): string {', "    return join(runPath(key, n, 's'), 'x');", '  }',
+    '  other() {', '  writeFileSync(', '    tmp,', '  );', '    rmSync(this.where(k, 1));', '  }', '}',
+  ].join('\n');
+  expect(runDirHelpers([method])).toContain('where');
+  expect(runDirHelpers([method])).not.toContain('writeFileSync'); // a call split over lines declares nothing
+  expect(runDirWrites(method, runDirHelpers([method]))).toEqual(['rmSync(this.where(k, 1));']);
 });
 
 test('no daemon code creates or writes in a run directory once its agent may exist', () => {

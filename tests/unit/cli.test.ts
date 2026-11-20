@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { ctlDir, prepareRun } from '../../src/agents/channel';
 import { main } from '../../src/cli/main';
 import { ticketDir } from '../../src/paths';
@@ -337,17 +337,40 @@ test('a spec gate with the most important changes a scope may hold still shows e
   const { repo, engine } = await withStartedTicket();
   await agent(repo, 'done', '--status', 'pass', '--summary', 'ok'); // intake
   await engine.idle();
-  const important = Array.from({ length: 100 }, (_, i) => ({ category: 'dependencies', repo: 'api', files: [`p${i}/package.json`], why: `bump ${i}` }));
-  writeFileSync(join(runDirOf(liveRun(repo)), 'scope.json'), JSON.stringify({ fence: { api: ['src', 'lib'], web: ['app'] }, important }));
+  // The most a scope may hold: 100 important entries of 50 files each (5000 one-file entries at the gate), 500 fence paths.
+  const important = Array.from({ length: 100 }, (_, i) => ({
+    category: 'dependencies', repo: 'api', files: Array.from({ length: 50 }, (_, j) => `p${i}/${j}/package.json`), why: `bump ${i}`,
+  }));
+  const fence = { api: Array.from({ length: 500 }, (_, i) => `src${i}`), web: ['app'] };
+  writeFileSync(join(runDirOf(liveRun(repo)), 'scope.json'), JSON.stringify({ fence, important }));
   const summary = Array.from({ length: 45 }, (_, i) => `s${i}`).join('\n');
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary });
   const lines = (await run('ticket', 'show', 'SHOP-1')).out.split('\n');
-  for (const l of ['    Scope fence:', '    - api: src, lib', '    - web: app', '    - dependencies: api: p99/package.json: bump 99', '    Summary written by the agent:']) {
+  for (const l of ['    Scope fence:', '    - api:', '    - web:', '        app', '    - dependencies in api: bump 99', '        p99/49/package.json',
+    '    Summary written by the agent:']) {
     expect(lines).toContain(l);
   }
+  for (const p of fence.api) expect(lines).toContain(`        ${p}`); // every fence line
   expect(lines).toContain('    s39'); // the summary is capped, from its heading on
   expect(lines).not.toContain('    s40');
   expect(lines).toContain('    … (5 more lines; use --json)');
+});
+
+test('the CLI an agent runs loads no policy, gate or worktree code', () => { // Task 10 re-review: the summary heading is a leaf module
+  const seen = new Set<string>();
+  const todo = [resolve('src/cli/main.ts')];
+  while (todo.length) {
+    const file = todo.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const m of readFileSync(file, 'utf8').matchAll(/^\s*(?:import|export)\s[^'"]*?from\s+'(\.[^']+)'/gm)) {
+      const path = resolve(dirname(file), m[1]!);
+      todo.push(path.endsWith('.ts') ? path : `${path}.ts`);
+    }
+  }
+  const loaded = [...seen].map(f => f.slice(resolve('src').length + 1));
+  expect(loaded).toContain('engine/heading.ts');
+  expect(loaded.filter(f => f.startsWith('policy/') || ['engine/gates.ts', 'engine/worktrees.ts', 'engine/engine.ts'].includes(f))).toEqual([]);
 });
 
 test('a log reason with control characters stays on one line', async () => {

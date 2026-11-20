@@ -10,7 +10,7 @@ import { readApproved } from './scope';
 /**
  * The policy of one persona run, from the store and the ticket's approved scope. A ticket without
  * one (no spec stage, or none passed yet) is fenced to the whole of each worktree; only important
- * changes the human approved count as approved.
+ * changes the human approved count as approved, each exactly its one file.
  */
 export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, overBudget: boolean): RunPolicy {
   const config = ticket.config!;
@@ -23,7 +23,7 @@ export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, o
     worktrees,
     fence: scope?.fence ?? Object.fromEntries(worktrees.map(w => [w.repo, ['.']])),
     askFirst: config.askFirst,
-    approved: (scope?.important ?? []).filter(i => i.approved).flatMap(i => i.files.map(path => ({ repo: i.repo, path }))),
+    approved: (scope?.important ?? []).filter(i => i.approved).map(i => ({ repo: i.repo, path: i.file })),
     neverAutoExtra: config.neverAuto,
     grants: deps.repo.grantsForRun(run.id).filter(g => g.state === 'granted').map(g => g.key),
     overBudget,

@@ -1,4 +1,4 @@
-import { SUMMARY_HEADING } from '../engine/gates';
+import { SUMMARY_HEADING } from '../engine/heading';
 import type { Ask, LogEntry, StageRun, Ticket, Worktree } from '../types';
 
 export type TicketRow = Omit<Ticket, 'config'> & { runCount?: number };
