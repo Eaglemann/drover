@@ -1,11 +1,12 @@
-import { lstatSync, mkdirSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, rmdirSync, rmSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { ticketDir } from '../paths';
 import { agentFile } from '../policy/never';
 import { policyFor } from '../policy/run-policy';
 import type { StageRun, Ticket } from '../types';
 import type { Core } from './core';
-import { runPath } from './folder';
+import { ownDir, runPath } from './folder';
+import type { GitReader } from './git';
 import { watchedFiles } from './watched';
 import { orderedWorktrees } from './worktrees';
 
@@ -22,6 +23,31 @@ const placeholder = (wt: string, rel: string, platform: string): boolean => {
   const st = lstatSync(join(wt, rel), { throwIfNoEntry: false });
   return st?.isFile() === true && st.size === 0 && (st.mode & 0o222) === 0;
 };
+
+/** Claude Code's own record of what it wrote, which its process (not sandboxed) keeps in its working directory during a session. */
+export const CC_WRITES = '.claude/.cc-writes';
+
+/**
+ * Removes `CC_WRITES` from the worktree at `path` (of the repository whose main checkout is `main`):
+ * before a launch's first file check, before a stage's diff check (its agent has reported its pass,
+ * and its pane may still be open) and after the stage's pane is gone, before its commit. Only a
+ * regular file in a `.claude` folder of the worktree's own, and only when none of
+ * `trees` holds that path (a human committed it, or it was there when the stage started): anything
+ * else stays, and the diff check and the launch's file check judge it as before. Never committed.
+ * A `.claude` folder that holds nothing more after it is removed with it.
+ */
+export async function dropCcWrites(git: GitReader, main: string, path: string, trees: (string | null | undefined)[], ctl: { signal?: AbortSignal; until?: number } = {}): Promise<void> {
+  const file = join(path, CC_WRITES);
+  if (!ownDir(path) || !ownDir(dirname(file)) || !lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+  const gitDir = await git.gitDir(main, path);
+  if (gitDir === null) return;
+  for (const tree of trees) if (!tree || (await git.holds({ path, gitDir, ...ctl }, tree, [CC_WRITES]))?.length !== 0) return;
+  try {
+    if (!lstatSync(file).isFile()) return;
+    unlinkSync(file);
+    rmdirSync(dirname(file)); // and `.claude` when that left it empty: an empty folder git ignores is still listed as new
+  } catch { /* gone meanwhile, or `.claude` holds more */ }
+}
 
 /**
  * Why no real agent may start in the ticket's worktrees as they are: the agent and config files (the

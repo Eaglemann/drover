@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
+import { CC_WRITES } from '../../src/engine/agent-files';
 import type { Engine } from '../../src/engine/engine';
 import { realGit } from '../../src/engine/git';
 import { ticketDir } from '../../src/paths';
@@ -535,4 +536,74 @@ test('a tracked folder that cannot be read stays a finding, whatever an ignore r
   } finally {
     chmodSync(join(api, 'src/gen'), 0o755);
   }
+});
+
+// ---- Claude Code's .claude/.cc-writes ----
+
+const findings = (env: { repo: Repo }): string[] => openAsk(env.repo, 'S-1').body.split('\n').map(l => l.replace(/: (secrets|config|tests): \S+$/, ': $1'));
+
+test.each([
+  ['git ignores .claude', () => {}],
+  ['git does not ignore .claude', (main: string) => {
+    write(main, { '.gitignore': '.env\n*.log\n' });
+    sh(main, 'commit', '-q', '-am', 'no .claude rule');
+  }],
+])('Claude Code\'s .claude/.cc-writes, a regular file, is removed before the diff check (%s): the stage passes with no ask and commits without it', async (_, prepare) => {
+  const env = await real('build', prepare);
+  const { api } = env;
+  write(api, { 'src/a.ts': 'export const a = 2;\n', [CC_WRITES]: '{"files":["src/a.ts"]}\n' });
+  await done(env);
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(existsSync(join(api, '.claude'))).toBe(false); // the folder it alone was in goes with it
+  expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('src/a.ts\n');
+  expect(sh(api, 'status', '--porcelain')).toBe('');
+});
+
+test('a link or a folder at .claude/.cc-writes, and any other file under .claude, stay findings and are not removed', async () => {
+  const env = await real('build');
+  const { api, web } = env;
+  mkdirSync(join(api, '.claude'));
+  symlinkSync('settings.json', join(api, CC_WRITES));
+  write(web, { '.claude/.cc-writes/x': '{}\n', '.claude/settings.json': '{}\n', '.claude/sub/.cc-writes': '{}\n', '.claude/.cc-writes.json': '{}\n' });
+  await done(env);
+  expect(findings(env)).toEqual(expect.arrayContaining([
+    'never_auto: api:.claude/.cc-writes: config', 'never_auto: web:.claude/.cc-writes/x: config', 'never_auto: web:.claude/settings.json: config',
+    'never_auto: web:.claude/sub/.cc-writes: config', 'never_auto: web:.claude/.cc-writes.json: config',
+  ]));
+  expect(lstatSync(join(api, CC_WRITES)).isSymbolicLink()).toBe(true);
+  for (const rel of ['.claude/.cc-writes/x', '.claude/settings.json', '.claude/sub/.cc-writes', '.claude/.cc-writes.json']) expect(existsSync(join(web, rel))).toBe(true);
+});
+
+test('a .claude/.cc-writes a human committed is not removed: a change to it stays a finding', async () => {
+  const env = await real('build', main => {
+    write(main, { [CC_WRITES]: 'committed\n' });
+    sh(main, 'add', '-f', CC_WRITES);
+    sh(main, 'commit', '-q', '-m', 'cc-writes');
+  });
+  const { api } = env;
+  write(api, { [CC_WRITES]: 'changed\n' });
+  await done(env);
+  expect(findings(env)).toContain('never_auto: api:.claude/.cc-writes: config');
+  expect(readFileSync(join(api, CC_WRITES), 'utf8')).toBe('changed\n');
+});
+
+test('a .claude/.cc-writes written again after the diff check, while the gate waits, is removed once the pane is gone: the judged tree is committed', async () => {
+  const env = await real('build', () => {}, {
+    stages: [
+      { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', gate: 'human' },
+      { id: 'review', owner: 'skeptic', prompt: 'prompts/review.md', on_reject: 'build' },
+    ],
+  });
+  const { api } = env;
+  write(api, { 'src/a.ts': 'export const a = 2;\n', [CC_WRITES]: 'one\n' });
+  await done(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate' });
+  expect(existsSync(join(api, CC_WRITES))).toBe(false);
+  write(api, { [CC_WRITES]: 'two\n' }); // Claude Code, idle in its pane, writes it again
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'commit.fail')).toEqual([]);
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(existsSync(join(api, CC_WRITES))).toBe(false);
+  expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('src/a.ts\n');
 });

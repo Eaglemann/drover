@@ -11,7 +11,7 @@ import { agentHomes, otherWorktrees, prepareHomes, prepareLaunch, realProbe } fr
 import type { PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
 import type { AgentKind, Stage, StageRun, Ticket, Worktree } from '../types';
-import { agentFileDrift, driftError } from './agent-files';
+import { agentFileDrift, driftError, dropCcWrites } from './agent-files';
 import { closePane } from './control';
 import type { Core } from './core';
 import { message } from './errors';
@@ -19,6 +19,7 @@ import { feedbackFile } from './folder';
 import { sendLaunch } from './pending';
 import { buildPrompt } from './prompt';
 import { runTo } from './transitions';
+import { orderedWorktrees } from './worktrees';
 
 type Found<T> = { ok: T } | { error: unknown };
 const found = <T>(work: Promise<T>): { outcome: Promise<Found<T>>; kill(): void } => ({ outcome: work.then(ok => ({ ok }), error => ({ error })), kill() {} });
@@ -47,7 +48,12 @@ export function lookFirst(
 ): void {
   if (kind === 'claude' || kind === 'codex') cleaned(core, ticket, prepareHomes([kind]).removed);
   const features = kind === 'codex' ? (core.deps.codexFeatures ?? realProbe.codexFeatures)(agentHomes().codex) : Promise.resolve([]);
-  core.startJob(run.id, found(Promise.all([agentFileDrift(core, ticket, run), features])), async seen => {
+  const look = async (): Promise<string[]> => {
+    // No agent runs in the worktrees yet: Claude Code's own record from an earlier session goes, unless the branch's last commit holds it.
+    for (const wt of orderedWorktrees(core.deps.repo, ticket)) await dropCcWrites(core.deps.git, ticket.config!.repos[wt.repo]!, wt.path, ['HEAD']);
+    return agentFileDrift(core, ticket, run);
+  };
+  core.startJob(run.id, found(Promise.all([look(), features])), async seen => {
     const at = seen && current(core, ticket, run, 'the look before the launch');
     if (!at) return;
     try {

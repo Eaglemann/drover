@@ -27,6 +27,7 @@ import { policyFor } from '../policy/run-policy';
 import { widen } from '../policy/scope';
 import type { Repo } from '../store/repo';
 import type { Actor, Ask, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
+import { dropCcWrites } from './agent-files';
 import { backToWork, holdAtGate, insertAsk, logApplied, unapplied } from './asks';
 import { CHECK_PGID, normalise } from './check';
 import { type Job, rootGone } from './commands';
@@ -293,6 +294,8 @@ function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage, quick:
     end: { tree: null, ignored: [], watched: null, dir: '' },
   }]));
   return job(stage.timeoutMin * 60_000, broken, async ctl => {
+    // Claude Code's own record of what it wrote goes before the worktree is looked at, unless the stage's base holds it.
+    for (const wt of worktrees) await dropCcWrites(core.deps.git, ticket.config!.repos[wt.repo]!, wt.path, [rec?.base[wt.repo]?.tree], ctl);
     const seen = await survey(core, ticket, run, worktrees, policy, ctl, () => true);
     if (quick && rec?.end && worktrees.every(wt => asJudged(rec.end![wt.repo], seen[wt.repo]!) && ownDir(wt.path))) return 'same';
     const found: Found = {};
@@ -517,7 +520,8 @@ const same = (a: Record<string, string>, b: Record<string, string>): boolean =>
 function commitJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job<Made | null> {
   const { repo, git } = core.deps;
   const worktrees = orderedWorktrees(repo, ticket);
-  const end = readRec(ticket, run)?.end ?? {};
+  const rec = readRec(ticket, run);
+  const end = rec?.end ?? {};
   const policy = policyFor(core.deps, ticket, run, false);
   const pgidFile = join(ctlDir(run.id), CHECK_PGID);
   const done: Made = { made: [], failed: null };
@@ -528,6 +532,8 @@ function commitJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job
       const judged = end[wt.repo];
       const gitDir = judged?.tree ? await git.gitDir(ticket.config!.repos[wt.repo]!, wt.path) : null;
       if (!judged?.tree || !judged.watched || !gitDir) return { ...done, failed: { repo: wt.repo, changed: false, output: 'the worktree could not be read' } };
+      // The run's pane is gone (`finishStage`): what Claude Code wrote there since the diff check is not held against the commit.
+      await dropCcWrites(git, ticket.config!.repos[wt.repo]!, wt.path, [rec?.base[wt.repo]?.tree, judged.tree], ctl);
       const co = { path: wt.path, gitDir, ...ctl };
       const before = async (): Promise<string | null> => {
         const hooks = hooksDir(wt, await git.facts(co));

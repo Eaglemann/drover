@@ -7,7 +7,7 @@ import { agentHomes, codexLogin, KEPT_FEATURES, launch, type LaunchInput, loaded
 import { parsePersona } from '../../src/config/persona';
 import { agentHandlers, decide, REWRAPPED } from '../../src/daemon/agents';
 import { startJudge } from '../../src/daemon/judge';
-import { agentFileDrift } from '../../src/engine/agent-files';
+import { agentFileDrift, CC_WRITES } from '../../src/engine/agent-files';
 import { Engine } from '../../src/engine/engine';
 import { PANE_TO_CLOSE } from '../../src/engine/launching';
 import { realGit } from '../../src/engine/git';
@@ -1083,6 +1083,26 @@ test('on Linux an empty read-only file at one of Claude Code\'s own protected pa
   plant('CLAUDE.md', '', 0o444); // not one of Claude Code's own placeholders
   chmodSync(join(api, '.mcp.json'), 0o644); // writable: not what the sandbox leaves
   expect(await agentFileDrift(core, ticket, run, 'linux')).toEqual(['api:.mcp.json', 'api:.claude/scheduled_tasks.json', 'api:CLAUDE.md']);
+});
+
+test.each([false, true])('Claude Code\'s .claude/.cc-writes is removed before the launch\'s file check, unless the branch\'s last commit holds it (committed: %p)', async committed => {
+  const env = await claudeBuild(e => {
+    const createWorktree = e.herdr.createWorktree.bind(e.herdr);
+    e.herdr.createWorktree = async (repo, branch) => {
+      const wt = await createWorktree(repo, branch);
+      if (repo.endsWith('/api')) {
+        mkdirSync(join(wt.path, '.claude'));
+        writeFileSync(join(wt.path, CC_WRITES), '{}'); // left by an earlier session
+        if (committed) e.git.edit(wt.path, [{ path: CC_WRITES, status: 'M' }]); // and changed since the commit that holds it
+      }
+      return wt;
+    };
+    e.git.holds = async (_co, tree, paths) => (committed && tree === 'HEAD' ? paths : []);
+  });
+  const api = env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path;
+  expect(existsSync(join(api, CC_WRITES))).toBe(committed);
+  expect(env.herdr.calls.some(c => c.method === 'startAgent')).toBe(!committed);
+  if (committed) expect(openAsk(env.repo, 'S-1').body).toContain(`would load them: api:${CC_WRITES}. Revert`);
 });
 
 test('an agent file that appears while the agent starts closes the pane before any prompt is typed', async () => {
