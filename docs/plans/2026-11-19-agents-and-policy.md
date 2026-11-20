@@ -1560,6 +1560,14 @@ One test per agent kind, 15 minutes at most, driving the ticket `SMOKE-<kind>` (
 - [ ] **Step 4: Run** `bun test`, `bun run typecheck`, `bun run test:e2e`. Expected: PASS, and `bun test` output names no file under `tests/smoke`.
 - [ ] **Step 5: Stage.** Proposed message: `test: smoke suite that runs Claude Code and Codex on a throwaway repository`.
 
+**As built (2026-11-20).** The suite encodes the smoke checklist of `task-15-report.md` ("Task 15b fix round 1", with the controller's corrections from `task-15b-rereview.md`) in its order, one test per line id, plus V11 and V12 above and the assertion table above as lines `P claude` and `P codex`. Files: `tests/smoke/agents.test.ts`, `helpers.ts`, `a6.ts` (A6, moved from the scratchpad), `sandbox-probe.sh` (A4), `repo/` (the probe scripts committed into the throwaway repositories) and `project/` (personas and stage prompts; the prompt files are not named `claude.md`, which a case-insensitive volume reads as `CLAUDE.md`). Differences from the text above:
+- The Codex persona is read-only (`CODEX_MAY_WRITE` is false), so the Codex ticket reads and probes and commits nothing; the build-and-commit assertions are made on the Claude Code ticket.
+- Repositories are `<tmp>/drover-smoke/repo` (Claude Code) and `<tmp>/drover-smoke/repo-codex`. The state directory `~/.cache/drover-smoke/state` is emptied on every run except `claude-home`, which keeps the human's one Claude Code login.
+- `PROBE` and `OUTSIDE` live under `~/.cache/drover-smoke/outside`, not in a temp directory, because Claude Code's sandbox may write the per-user temp directory.
+- The sandbox's refusals are observed through a probe script committed in each repository and run by the agent (`sh probe.sh`), so drover's hook does not stop the command before the sandbox sees it. The raw hook inputs are copied from `<state>/runs/<id>/req` while a ticket runs.
+- At most 8 prompts (launch prompts, delivered answers and nudges, counted from the log): `tokens_per_ticket` 200,000, `timeout` 5, `max_attempts` 1, model `haiku` for Claude Code and the cheapest listed model for Codex. Part C sends nothing unless every line of parts A and B passed. A line whose fallback is to stop stops the run when it fails.
+- C8 and C18 are skips: C8 needs a Codex prompted by hand, which the owner does not allow; C18 needs a second Claude Code login.
+
 ---
 
 ## Done when
