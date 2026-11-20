@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, checks, liveRun, openAsk, runDirOf, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -17,7 +17,7 @@ const actions = (repo: Repo, key = 'SHOP-1') => repo.logFor(key).map(e => e.acti
 const calls = (herdr: MockHerdr, method: string) => herdr.calls.filter(c => c.method === method).map(c => c.args[0]);
 const worktree = (repo: Repo, name: string) => repo.worktreesFor('SHOP-1').find(w => w.repo === name)!;
 const foreign = (repo: Repo) => repo.logFor('SHOP-1').filter(e => e.action === 'pane.foreign').map(e => e.reason);
-const feedbackOf = (repo: Repo) => readFileSync(join(runDirOf(liveRun(repo)), 'feedback.md'), 'utf8');
+const feedbackOf = (repo: Repo) => readFileSync(feedbackPath(liveRun(repo)), 'utf8');
 
 async function tick(engine: Engine) {
   await engine.tick();
@@ -146,7 +146,7 @@ test('a pane id that is no longer the ticket\'s is never prompted: its run is in
   expect(foreign(repo)).toEqual([run.paneId]);
 });
 
-test('a failed check is not reported to a pane that is no longer the ticket\'s: the run fails instead', async () => {
+test('a failed check is not reported to a pane that is no longer the ticket\'s: the run is interrupted and its stage starts again', async () => {
   const { engine, herdr, repo } = await atStage('SHOP-1', 'build', checks(['fail:x']));
   const run = liveRun(repo);
   const snapshot = herdr.snapshot.bind(herdr);
@@ -162,8 +162,10 @@ test('a failed check is not reported to a pane that is no longer the ticket\'s: 
   await engine.agentDone({ runId: run.id }, pass);
   await engine.idle();
   expect(herdr.prompts(run.paneId!)).toEqual([]);
-  expect(repo.getRun(run.id)!.state).toBe('failed');
-  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
+  expect(repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(liveRun(repo)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
+  expect(liveRun(repo).paneId).not.toBe(run.paneId);
+  expect(repo.getTicket('SHOP-1')!.state).toBe('active');
 });
 
 // ---- splitting: the root pane (item 7) ----
@@ -358,7 +360,7 @@ test('a reconnect with every pane still on its terminal changes nothing', async 
 async function restarted(env: { repo: Repo; herdr: MockHerdr; clock: { now(): number }; engine: Engine }): Promise<Engine> {
   await env.engine.idle();
   const { Engine } = await import('../../src/engine/engine');
-  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}` });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
   await engine.reconcile();
   await engine.idle();
   return engine;
@@ -366,14 +368,13 @@ async function restarted(env: { repo: Repo; herdr: MockHerdr; clock: { now(): nu
 
 /** Reconciling again, on the same engine and on a fresh one, changes nothing: store, log and herdr calls other than reads. */
 async function secondChangesNothing(env: { repo: Repo; herdr: MockHerdr; clock: { now(): number }; engine: Engine }, engine: Engine) {
-  const NUDGE = 'The drover daemon was restarted. If you had already finished, run drover done again; otherwise carry on.';
   const state = () => ({
     tickets: env.repo.listTickets().map(t => `${t.key} ${t.state} ${t.stageId}`),
     runs: env.repo.runsFor('SHOP-1').map(r => `${r.n} ${r.stageId} ${r.state} ${r.paneId}`),
     asks: env.repo.openAsks().map(a => a.id),
     worktrees: env.repo.worktreesFor('SHOP-1'),
     log: env.repo.logFor('SHOP-1').filter(e => e.action !== 'recover.nudge').map(e => `${e.action} ${e.reason}`),
-    calls: env.herdr.calls.filter(c => c.method !== 'snapshot' && !(c.method === 'prompt' && c.args[1] === NUDGE)).length,
+    calls: env.herdr.calls.filter(c => c.method !== 'snapshot' && !(c.method === 'prompt' && String(c.args[1]).startsWith('The drover daemon was restarted.'))).length,
   });
   const before = state();
   await engine.reconcile();
@@ -387,7 +388,7 @@ test('recovery closes neither a starting run\'s pane nor a passed run\'s pane wh
   // A run still starting: its pane would be closed, since what runs in it is unknown.
   let env = await atStage('SHOP-1', 'build');
   let run = liveRun(env.repo);
-  env.repo.updateRun(run.id, { state: 'starting' });
+  env.repo.setRunState(run.id, 'starting');
   env.herdr.killPane(run.paneId!);
   env.herdr.recyclePane(run.paneId!);
   let engine = await restarted(env);
@@ -399,7 +400,7 @@ test('recovery closes neither a starting run\'s pane nor a passed run\'s pane wh
   // A pass recorded, the daemon dead before closing the pane and going on.
   env = await atStage('SHOP-1', 'build');
   run = liveRun(env.repo);
-  env.repo.updateRun(run.id, { state: 'passed', summary: 'ok', endedAt: 0 });
+  env.repo.setRunState(run.id, 'passed', { summary: 'ok', endedAt: 0 });
   env.herdr.killPane(run.paneId!);
   env.herdr.recyclePane(run.paneId!);
   engine = await restarted(env);
@@ -417,7 +418,7 @@ test('an answer is not typed into a pane id that is no longer the ticket\'s: the
   await answer(engine, repo, 'SHOP-1', 'jobs');
   expect(herdr.prompts(run.paneId!)).toEqual([]);
   expect(repo.getRun(run.id)!.state).toBe('interrupted');
-  expect(feedbackOf(repo)).toBe('Answer to "Which queue?": jobs\n');
+  expect(feedbackOf(repo)).toBe(`Your ask ${repo.lastAnsweredAsk(run.id)!.id} was answered: jobs\n`);
 });
 
 test('resume does not go on in a pane id that is no longer the ticket\'s: the stage starts again', async () => {

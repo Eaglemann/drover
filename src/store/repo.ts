@@ -1,33 +1,51 @@
 import type { Database } from 'bun:sqlite';
-import type { Actor, Ask, LogEntry, RunState, StageRun, Ticket, TicketState, Worktree } from '../types';
+import type { Actor, Ask, Grant, LogEntry, RunState, StageRun, Ticket, TicketState, Worktree } from '../types';
 
 type Row = Record<string, any>;
 
-const TICKET_COLS = { project: 'project', title: 'title', state: 'state', stageId: 'stage_id', dry: 'dry', config: 'config_json' };
-const RUN_COLS = {
-  ticket: 'ticket', stageId: 'stage_id', n: 'n', round: 'round', persona: 'persona', paneId: 'pane_id', state: 'state',
-  proof: 'proof', summary: 'summary', lastOutput: 'last_output', startedAt: 'started_at', endedAt: 'ended_at',
+// `state` is not among the columns a patch writes: only setTicketState and setRunState write it.
+const TICKET_COLS = {
+  project: 'project', title: 'title', stageId: 'stage_id', dry: 'dry', config: 'config_json',
+  queuedSeq: 'queued_seq', budgetGrants: 'budget_grants',
 };
+const RUN_COLS = {
+  ticket: 'ticket', stageId: 'stage_id', n: 'n', round: 'round', persona: 'persona', paneId: 'pane_id',
+  proof: 'proof', summary: 'summary', lastOutput: 'last_output', startedAt: 'started_at', endedAt: 'ended_at',
+  terminalId: 'terminal_id', gateAt: 'gate_at', stops: 'stops', stopCause: 'stop_cause', transcript: 'transcript',
+  tokens: 'tokens', cacheTokens: 'cache_tokens',
+};
+const GRANT_COLS = { state: 'state', askId: 'ask_id' };
 /** A run whose agent may still be at work: it has not ended and is not waiting at a gate. */
 export const LIVE_RUN_STATES: readonly RunState[] = ['starting', 'working', 'checking'];
 const LIVE = `state IN (${LIVE_RUN_STATES.map(s => `'${s}'`).join(',')})`;
 
 const toTicket = (r: Row): Ticket => ({
   key: r.key, project: r.project, title: r.title, state: r.state, stageId: r.stage_id,
-  dry: !!r.dry, config: r.config_json === null ? null : JSON.parse(r.config_json),
+  dry: !!r.dry, config: r.config_json === null ? null : JSON.parse(r.config_json), queuedSeq: r.queued_seq, budgetGrants: r.budget_grants,
 });
 const toRun = (r: Row): StageRun => ({
   id: r.id, ticket: r.ticket, stageId: r.stage_id, n: r.n, round: r.round, persona: r.persona, paneId: r.pane_id,
   state: r.state, proof: r.proof, summary: r.summary, lastOutput: r.last_output, startedAt: r.started_at, endedAt: r.ended_at,
+  terminalId: r.terminal_id, gateAt: r.gate_at, stops: r.stops, stopCause: r.stop_cause, transcript: r.transcript,
+  tokens: r.tokens, cacheTokens: r.cache_tokens,
 });
 const toAsk = (r: Row): Ask => ({
   id: r.id, ticket: r.ticket, runId: r.run_id, type: r.type, title: r.title, body: r.body,
-  options: JSON.parse(r.options_json), state: r.state, answer: r.answer, note: r.note,
+  options: JSON.parse(r.options_json), state: r.state, answer: r.answer, note: r.note, kind: r.kind, subject: r.subject,
+  appliedAt: r.applied_at, deliveredAt: r.delivered_at, deferredAt: r.deferred_at,
 });
 const toWorktree = (r: Row): Worktree => ({
   ticket: r.ticket, repo: r.repo, path: r.path, workspaceId: r.workspace_id, rootPaneId: r.root_pane_id,
-  branch: r.branch, setupDone: !!r.setup_done,
+  branch: r.branch, setupDone: !!r.setup_done, kept: !!r.kept,
 });
+const toGrant = (r: Row): Grant => ({
+  id: r.id, ticket: r.ticket, runId: r.run_id, kind: r.kind, key: r.key, detail: r.detail, state: r.state, askId: r.ask_id,
+});
+
+/** A patch that carries a `state` (a spread of a whole row, say) is a mistake: states go through setTicketState and setRunState. */
+function refuseState(patch: object): void {
+  if ('state' in patch) throw new Error('a patch cannot change the state; use engine/transitions.ts');
+}
 
 export class Repo {
   constructor(private db: Database) {}
@@ -44,6 +62,11 @@ export class Repo {
     const sets = keys.map(k => `${cols[k]} = ?`).join(', ');
     const vals = keys.map(k => k === 'config' ? (patch[k] === null ? null : JSON.stringify(patch[k])) : k === 'dry' ? +patch[k] : patch[k]);
     this.db.query(`UPDATE ${table} SET ${sets} WHERE ${idCol} = ?`).run(...vals, id);
+  }
+
+  /** Runs `fn` as one transaction: every write in it happens, or none. */
+  atomically(fn: () => void): void {
+    this.db.transaction(fn)();
   }
 
   addProject(name: string, path: string): void {
@@ -65,8 +88,8 @@ export class Repo {
   }
 
   insertTicket(t: Ticket): void {
-    this.db.query('INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(t.key, t.project, t.title, t.state, t.stageId, +t.dry, t.config === null ? null : JSON.stringify(t.config), Date.now());
+    this.db.query('INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at, queued_seq, budget_grants) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(t.key, t.project, t.title, t.state, t.stageId, +t.dry, t.config === null ? null : JSON.stringify(t.config), Date.now(), t.queuedSeq, t.budgetGrants);
   }
   getTicket(key: string): Ticket | null {
     const r = this.one('SELECT * FROM tickets WHERE key = ?', key);
@@ -78,29 +101,52 @@ export class Repo {
       : this.all('SELECT * FROM tickets WHERE project = ? ORDER BY created_at, key', project);
     return rows.map(toTicket);
   }
-  /** Every ticket's key, project and state, oldest first, without parsing its config snapshot: for the scheduler's frequent reads. */
-  ticketRows(project?: string): { key: string; project: string; state: TicketState }[] {
+  /** Every ticket's key, project, state and queue place, oldest first, without parsing its config snapshot: for the scheduler's frequent reads. */
+  ticketRows(project?: string): { key: string; project: string; state: TicketState; queuedSeq: number | null }[] {
+    const cols = 'key, project, state, queued_seq AS queuedSeq';
     const rows = project === undefined
-      ? this.all('SELECT key, project, state FROM tickets ORDER BY created_at, key')
-      : this.all('SELECT key, project, state FROM tickets WHERE project = ? ORDER BY created_at, key', project);
-    return rows as { key: string; project: string; state: TicketState }[];
+      ? this.all(`SELECT ${cols} FROM tickets ORDER BY created_at, key`)
+      : this.all(`SELECT ${cols} FROM tickets WHERE project = ? ORDER BY created_at, key`, project);
+    return rows as { key: string; project: string; state: TicketState; queuedSeq: number | null }[];
   }
-  updateTicket(key: string, patch: Partial<Ticket>): void {
+  updateTicket(key: string, patch: Omit<Partial<Ticket>, 'state'>): void {
+    refuseState(patch);
     this.patch('tickets', 'key', key, TICKET_COLS, patch);
+  }
+  /** Writes the state and the patch in one statement. Only engine/transitions.ts calls it (and tests building a state). */
+  setTicketState(key: string, state: TicketState, patch: Omit<Partial<Ticket>, 'state'> = {}): void {
+    this.patch('tickets', 'key', key, { ...TICKET_COLS, state: 'state' }, { ...patch, state });
+  }
+  /** Puts the ticket last in the queue order (and at `stageId`, when given); its state is the caller's. */
+  queueTicket(key: string, stageId?: string): void {
+    const seq = '(SELECT COALESCE(MAX(queued_seq), 0) + 1 FROM tickets)';
+    if (stageId === undefined) this.db.query(`UPDATE tickets SET queued_seq = ${seq} WHERE key = ?`).run(key);
+    else this.db.query(`UPDATE tickets SET queued_seq = ${seq}, stage_id = ? WHERE key = ?`).run(stageId, key);
   }
 
   insertRun(r: Omit<StageRun, 'id'>): StageRun {
     const res = this.db.query(
-      'INSERT INTO stage_runs (ticket, stage_id, n, round, persona, pane_id, state, proof, summary, last_output, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(r.ticket, r.stageId, r.n, r.round, r.persona, r.paneId, r.state, r.proof, r.summary, r.lastOutput, r.startedAt, r.endedAt);
+      `INSERT INTO stage_runs (ticket, stage_id, n, round, persona, pane_id, state, proof, summary, last_output, started_at, ended_at,
+         terminal_id, gate_at, stops, stop_cause, transcript, tokens, cache_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(r.ticket, r.stageId, r.n, r.round, r.persona, r.paneId, r.state, r.proof, r.summary, r.lastOutput, r.startedAt, r.endedAt,
+      r.terminalId, r.gateAt, r.stops, r.stopCause, r.transcript, r.tokens, r.cacheTokens);
     return { ...r, id: Number(res.lastInsertRowid) };
   }
   getRun(id: number): StageRun | null {
     const r = this.one('SELECT * FROM stage_runs WHERE id = ?', id);
     return r && toRun(r);
   }
-  updateRun(id: number, patch: Partial<StageRun>): void {
+  updateRun(id: number, patch: Omit<Partial<StageRun>, 'state'>): void {
+    refuseState(patch);
     this.patch('stage_runs', 'id', id, RUN_COLS, patch);
+  }
+  /** Writes the state and the patch in one statement. Only engine/transitions.ts calls it (and tests building a state). */
+  setRunState(id: number, state: RunState, patch: Omit<Partial<StageRun>, 'state'> = {}): void {
+    this.patch('stage_runs', 'id', id, { ...RUN_COLS, state: 'state' }, { ...patch, state });
+  }
+  /** Counts one more stop of the run, from the stored count, with its cause. */
+  countStop(id: number, cause: string): void {
+    this.db.query('UPDATE stage_runs SET stops = stops + 1, stop_cause = ? WHERE id = ?').run(cause, id);
   }
   runsFor(ticket: string): StageRun[] {
     return this.all('SELECT * FROM stage_runs WHERE ticket = ? ORDER BY id', ticket).map(toRun);
@@ -108,16 +154,16 @@ export class Repo {
   liveRuns(): StageRun[] {
     return this.all(`SELECT * FROM stage_runs WHERE ${LIVE} ORDER BY id`).map(toRun);
   }
-  runByPane(paneId: string): StageRun | null {
-    const r = this.one(`SELECT * FROM stage_runs WHERE pane_id = ? AND ${LIVE} ORDER BY id DESC LIMIT 1`, paneId);
-    return r && toRun(r);
+  /** Failed runs whose `stopCause` is `cause` and that still name a pane. */
+  failedWith(cause: string): StageRun[] {
+    return this.all(`SELECT * FROM stage_runs WHERE state = 'failed' AND stop_cause = ? AND pane_id IS NOT NULL ORDER BY id`, cause).map(toRun);
   }
 
-  insertAsk(a: Omit<Ask, 'id' | 'state' | 'answer' | 'note'>): Ask {
+  insertAsk(a: Omit<Ask, 'id' | 'state' | 'answer' | 'note' | 'appliedAt' | 'deliveredAt' | 'deferredAt'>): Ask {
     const res = this.db.query(
-      `INSERT INTO asks (ticket, run_id, type, title, body, options_json, state, created_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?)`,
-    ).run(a.ticket, a.runId, a.type, a.title, a.body, JSON.stringify(a.options), Date.now());
-    return { ...a, id: Number(res.lastInsertRowid), state: 'open', answer: null, note: null };
+      `INSERT INTO asks (ticket, run_id, type, title, body, options_json, state, created_at, kind, subject) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+    ).run(a.ticket, a.runId, a.type, a.title, a.body, JSON.stringify(a.options), Date.now(), a.kind, a.subject);
+    return { ...a, id: Number(res.lastInsertRowid), state: 'open', answer: null, note: null, appliedAt: null, deliveredAt: null, deferredAt: null };
   }
   getAsk(id: number): Ask | null {
     const r = this.one('SELECT * FROM asks WHERE id = ?', id);
@@ -129,6 +175,10 @@ export class Repo {
   asksFor(runId: number): Ask[] {
     return this.all('SELECT * FROM asks WHERE run_id = ? ORDER BY id', runId).map(toAsk);
   }
+  /** Every ask of the ticket, with or without a run, oldest first. */
+  asksForTicket(ticket: string): Ask[] {
+    return this.all('SELECT * FROM asks WHERE ticket = ? ORDER BY id', ticket).map(toAsk);
+  }
   lastAnsweredAsk(runId: number): Ask | null {
     const r = this.one(`SELECT * FROM asks WHERE run_id = ? AND state = 'answered' ORDER BY id DESC LIMIT 1`, runId);
     return r && toAsk(r);
@@ -137,13 +187,17 @@ export class Repo {
     this.db.query(`UPDATE asks SET state = 'answered', answer = ?, note = ?, answered_at = ? WHERE id = ?`)
       .run(answer, note, Date.now(), id);
   }
+  /** Records when the ask's answer was carried out, delivered to the agent, or deferred; `at` null clears that record. */
+  markAsk(id: number, what: 'applied' | 'delivered' | 'deferred', at: number | null = Date.now()): void {
+    this.db.query(`UPDATE asks SET ${what}_at = ? WHERE id = ?`).run(at, id);
+  }
 
   upsertWorktree(w: Worktree): void {
     this.db.query(
-      `INSERT INTO worktrees (ticket, repo, path, workspace_id, root_pane_id, branch, setup_done) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO worktrees (ticket, repo, path, workspace_id, root_pane_id, branch, setup_done, kept) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(ticket, repo) DO UPDATE SET path = excluded.path, workspace_id = excluded.workspace_id,
-         root_pane_id = excluded.root_pane_id, branch = excluded.branch, setup_done = excluded.setup_done`,
-    ).run(w.ticket, w.repo, w.path, w.workspaceId, w.rootPaneId, w.branch, +w.setupDone);
+         root_pane_id = excluded.root_pane_id, branch = excluded.branch, setup_done = excluded.setup_done, kept = excluded.kept`,
+    ).run(w.ticket, w.repo, w.path, w.workspaceId, w.rootPaneId, w.branch, +w.setupDone, +w.kept);
   }
   worktreesFor(ticket: string): Worktree[] {
     return this.all('SELECT * FROM worktrees WHERE ticket = ? ORDER BY repo', ticket).map(toWorktree);
@@ -152,14 +206,23 @@ export class Repo {
     this.db.query('DELETE FROM worktrees WHERE ticket = ? AND repo = ?').run(ticket, repo);
   }
 
-  /**
-   * `ticket.queue`, `ask.defer` and `ask.deliver` entries carry continuation state (schedule.ts), and
-   * so do, for recovery (recovery.ts), `ask.apply` (the answer to one of the daemon's asks was carried
-   * out), `recover.ask` (marks a missing-worktree ask), `stage.start`, `stage.stop` and `recover.stop`
-   * (tell a stop whose ask was never stored), `gate.wait` (with `stage.start`: whether a run reached
-   * its gate), `ask.supersede`, `worktree.keep` and `pane.foreign` (said once per pane): never prune
-   * or reword them.
-   */
+  insertGrant(g: Omit<Grant, 'id'>): Grant {
+    const res = this.db.query(
+      'INSERT INTO grants (ticket, run_id, kind, key, detail, state, ask_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(g.ticket, g.runId, g.kind, g.key, g.detail, g.state, g.askId, Date.now());
+    return { ...g, id: Number(res.lastInsertRowid) };
+  }
+  grantsForRun(runId: number): Grant[] {
+    return this.all('SELECT * FROM grants WHERE run_id = ? ORDER BY id', runId).map(toGrant);
+  }
+  grantsForTicket(ticket: string): Grant[] {
+    return this.all('SELECT * FROM grants WHERE ticket = ? ORDER BY id', ticket).map(toGrant);
+  }
+  updateGrant(id: number, patch: Partial<Pick<Grant, 'state' | 'askId'>>): void {
+    this.patch('grants', 'id', id, GRANT_COLS, patch);
+  }
+
+  /** The decision log: written for people, never read to make a decision (the store's columns are). */
   log(e: { ticket: string | null; actor: Actor; action: string; reason?: string; source?: string }): void {
     this.db.query('INSERT INTO log (ts, ticket, actor, action, reason, source) VALUES (?, ?, ?, ?, ?, ?)')
       .run(Date.now(), e.ticket, e.actor, e.action, e.reason ?? null, e.source ?? null);
@@ -167,12 +230,5 @@ export class Repo {
   /** The ticket's entries, oldest first; `null` gives the entries that belong to no ticket. */
   logFor(ticket: string | null): LogEntry[] {
     return this.all('SELECT * FROM log WHERE ticket IS ? ORDER BY id', ticket) as LogEntry[];
-  }
-  /** The id of the ticket's latest log entry with this action (and reason, when given); see `log` on continuation entries. */
-  lastLogId(ticket: string, action: string, reason?: string): number | null {
-    const r = reason === undefined
-      ? this.one('SELECT MAX(id) AS id FROM log WHERE ticket = ? AND action = ?', ticket, action)
-      : this.one('SELECT MAX(id) AS id FROM log WHERE ticket = ? AND action = ? AND reason = ?', ticket, action, reason);
-    return r?.id ?? null;
   }
 }

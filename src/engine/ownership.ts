@@ -35,13 +35,16 @@ export const panesOf = (wt: Worktree, panes: PaneInfo[]): PaneInfo[] => panes.fi
 
 /**
  * The pane, when the snapshot shows it as the ticket's own; undefined when it is gone, or when its id
- * now names a pane somewhere else, which is logged once per pane (`pane.foreign`).
+ * now names a pane somewhere else, which is logged once per pane while the engine runs (`pane.foreign`;
+ * `said` is the engine's record of `<ticket> <paneId>` already logged).
  */
-export function ours(repo: Repo, ticketKey: string, paneId: string | null, panes: PaneInfo[]): PaneInfo | undefined {
+export function ours(repo: Repo, said: Set<string>, ticketKey: string, paneId: string | null, panes: PaneInfo[]): PaneInfo | undefined {
   const pane = paneId === null ? undefined : panes.find(p => p.paneId === paneId);
   if (!pane) return undefined;
   if (repo.worktreesFor(ticketKey).some(wt => inWorktree(pane, wt))) return pane;
-  if (repo.lastLogId(ticketKey, 'pane.foreign', pane.paneId) === null) {
+  const key = `${ticketKey} ${pane.paneId}`;
+  if (!said.has(key)) {
+    said.add(key);
     repo.log({ ticket: ticketKey, actor: 'daemon', action: 'pane.foreign', reason: pane.paneId });
   }
   return undefined;

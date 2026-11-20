@@ -1,4 +1,5 @@
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 
 export interface CheckResult { code: number; output: string; timedOut: boolean }
 /** A check command in flight: its result, and a way to kill it now with everything it started. */
@@ -6,10 +7,10 @@ export interface RunningCheck { result: Promise<CheckResult>; kill(): void }
 /** `pgidFile`: where the command's process group is recorded while it runs (see `recordCheck`). */
 export type CheckRunner = (command: string, cwd: string, timeoutMs: number, pgidFile?: string) => RunningCheck;
 
-const KEEP_ENV = ['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USER'];
+export const KEEP_ENV = ['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USER'];
 const OUTPUT_LIMIT = 65536;
 const PIPE_WAIT_MS = 2000;
-/** The file in a run's directory that holds its running check command's process group (`recordCheck`). */
+/** The file in a run's control directory (daemon-only) that holds its running check command's process group (`recordCheck`). */
 export const CHECK_PGID = 'check.pgid';
 
 /** When the process started, as `ps` prints it (the same text for the same process), or '' when there is none. */
@@ -27,6 +28,7 @@ function startedAt(pid: number): string {
  * another process; the start time tells.
  */
 export function recordCheck(pgidFile: string, pid: number): void {
+  mkdirSync(dirname(pgidFile), { recursive: true, mode: 0o700 });
   writeFileSync(pgidFile, `${pid} ${startedAt(pid)}\n`);
 }
 
@@ -63,7 +65,12 @@ export function killRecordedCheck(pgidFile: string): void {
 export const runCheck: CheckRunner = (command, cwd, timeoutMs, pgidFile) => {
   const env: Record<string, string> = {};
   for (const k of KEEP_ENV) if (process.env[k] !== undefined) env[k] = process.env[k];
-  const proc = Bun.spawn(['sh', '-c', command], { cwd, env, stdout: 'pipe', stderr: 'pipe', detached: true });
+  return runGroup(['sh', '-c', command], cwd, env, timeoutMs, pgidFile);
+};
+
+/** `runCheck` for any program and environment: its own process group, merged and bounded output, killed whole at the time limit. */
+export function runGroup(argv: string[], cwd: string, env: Record<string, string>, timeoutMs: number, pgidFile?: string): RunningCheck {
+  const proc = Bun.spawn(argv, { cwd, env, stdout: 'pipe', stderr: 'pipe', detached: true });
   const killGroup = () => {
     try {
       process.kill(-proc.pid, 'SIGKILL');
@@ -106,7 +113,7 @@ export const runCheck: CheckRunner = (command, cwd, timeoutMs, pgidFile) => {
     return { code: proc.exitCode ?? -1, output, timedOut };
   };
   return { result: finish(), kill: killGroup };
-};
+}
 
 /** Output with ISO timestamps, clock times and durations (`12ms`, `1.4s`, `3m`) removed, for comparing rounds. */
 export function normalise(output: string): string {

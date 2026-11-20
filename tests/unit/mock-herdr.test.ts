@@ -84,7 +84,7 @@ test('read returns the last N recorded lines joined by newlines', async () => {
   await h.runInPane(w.rootPaneId, 'three');
   expect(await h.read(w.rootPaneId, 10)).toBe('one\ntwo\nthree');
   expect(await h.read(w.rootPaneId, 2)).toBe('two\nthree');
-  expect(await h.read('gone', 5)).toBe('');
+  await expect(h.read('gone', 5)).rejects.toMatchObject({ code: 'failed' }); // as herdr's pane_not_found
 });
 
 test('snapshot reflects setStatus and omits a killed pane without recording closePane', async () => {

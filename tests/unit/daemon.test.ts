@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join, resolve } from 'node:path';
 import { call } from '../../src/daemon/client';
+import { stateDir as stateDirOf } from '../../src/paths';
+import { keyPath } from '../../src/daemon/key';
 import { bindSession } from '../../src/daemon/main';
 import { acquireLock, LockHeldError } from '../../src/daemon/lock';
 import { startServer } from '../../src/daemon/server';
@@ -99,6 +101,67 @@ function raw(socket: string, text: string | string[], n: number): Promise<string
   });
 }
 
+/** One request object sent as one line; its parsed answer. */
+async function ask(socket: string, req: object): Promise<any> {
+  return JSON.parse((await raw(socket, `${JSON.stringify(req)}\n`, 1))[0]!);
+}
+
+const FORBIDDEN = { error: { code: 'forbidden', message: 'this command is for the human at the terminal' } };
+
+test('ping needs no key', async () => {
+  const { socket } = await serve();
+  expect(await ask(socket, { id: '1', method: 'ping', params: {} })).toEqual({ id: '1', result: { type: 'pong' } });
+});
+
+test.each([undefined, '', 'x'.repeat(64), 'a'.repeat(63), 42])('a call with key %p is forbidden, with the same answer', async key => {
+  const { socket } = await serve();
+  expect(await ask(socket, { id: '1', method: 'ticket.list', params: {}, key })).toEqual({ id: '1', ...FORBIDDEN });
+});
+
+test('a right-length key that differs in its last digit is forbidden', async () => {
+  const { socket, key } = await serve();
+  const wrong = key.slice(0, -1) + (key.endsWith('0') ? '1' : '0');
+  expect(await ask(socket, { id: '1', method: 'ticket.list', params: {}, key: wrong })).toEqual({ id: '1', ...FORBIDDEN });
+  expect(await ask(socket, { id: '2', method: 'ticket.list', params: {}, key })).toEqual({ id: '2', result: [] });
+});
+
+test('an unknown method without the key is forbidden, not unknown: the method table is not probed', async () => {
+  const { socket } = await serve();
+  expect(await ask(socket, { id: '1', method: 'nope', params: {} })).toEqual({ id: '1', ...FORBIDDEN });
+});
+
+test('daemon.stop without the key is forbidden and the daemon keeps running', async () => {
+  let stopped = 0;
+  const { socket } = await serve({}, () => { stopped++; });
+  expect(await ask(socket, { id: '1', method: 'daemon.stop', params: {} })).toEqual({ id: '1', ...FORBIDDEN });
+  expect(stopped).toBe(0);
+  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong' });
+});
+
+test('the client sends the key', async () => {
+  await serve();
+  expect(await call('ticket.list', {}, noAuto)).toEqual([]);
+});
+
+test('the client reads the key file on every call; without one it sends none and is forbidden', async () => {
+  const { dir, key } = await serve();
+  rmSync(keyPath(dir));
+  await expect(call('ticket.list', {}, noAuto)).rejects.toMatchObject({ code: 'forbidden', message: 'this command is for the human at the terminal' });
+  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong' });
+  writeFileSync(keyPath(dir), key, { mode: 0o600 });
+  expect(await call('ticket.list', {}, noAuto)).toEqual([]);
+});
+
+test('forbidden changes nothing', async () => {
+  const { socket, repo } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const before = { ticket: repo.getTicket('SHOP-1'), runs: repo.runsFor('SHOP-1'), log: repo.logFor('SHOP-1') };
+  expect(await ask(socket, { id: '1', method: 'ticket.cancel', params: { key: 'SHOP-1' } })).toEqual({ id: '1', ...FORBIDDEN });
+  expect({ ticket: repo.getTicket('SHOP-1'), runs: repo.runsFor('SHOP-1'), log: repo.logFor('SHOP-1') }).toEqual(before);
+  expect(repo.getTicket('SHOP-1')!.state).toBe('active');
+});
+
 test('ping', async () => {
   await serve();
   expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong' });
@@ -114,7 +177,6 @@ test('config errors and bad params map to their codes', async () => {
   await expect(call('project.add', { path: '/nonexistent/project' }, noAuto)).rejects.toMatchObject({ code: 'config_error' });
   await expect(call('ticket.start', {}, noAuto)).rejects.toMatchObject({ code: 'bad_params', message: expect.stringContaining('key') });
   await expect(call('ticket.add', { project: 'shop', key: 3, title: 't' }, noAuto)).rejects.toMatchObject({ code: 'bad_params', message: expect.stringContaining('key') });
-  await expect(call('agent.done', { runId: 1, status: 'maybe', summary: 's' }, noAuto)).rejects.toMatchObject({ code: 'bad_params', message: expect.stringContaining('status') });
 });
 
 test('herdr errors map to herdr_<code>; anything else is internal with no detail', async () => {
@@ -165,10 +227,31 @@ test('unknown method', async () => {
 });
 
 test('two requests on one connection are answered in order', async () => {
-  const { socket } = await serve();
-  const lines = await raw(socket,
-    '{"id":"a","method":"project.list","params":{}}\n{"id":"b","method":"ping","params":{}}\n{"id":"c","method":"inbox","params":{}}\n', 3);
-  expect(lines.map(l => JSON.parse(l).id)).toEqual(['a', 'b', 'c']);
+  const { socket, key, projectRoot } = await serve();
+  const lines = await raw(socket, [
+    { id: 'a', method: 'project.list', params: {}, key }, { id: 'b', method: 'ping', params: {} }, { id: 'c', method: 'inbox', params: {}, key },
+  ].map(r => `${JSON.stringify(r)}\n`).join(''), 3);
+  expect(lines.map(l => JSON.parse(l))).toEqual([
+    { id: 'a', result: [{ name: 'shop', path: projectRoot }] }, { id: 'b', result: { type: 'pong' } }, { id: 'c', result: [] },
+  ]);
+});
+
+test.each(['agent.done', 'agent.ask', 'agent.context'])('%s is not on the socket', async method => {
+  const { socket, key, repo } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const run = liveRun(repo);
+  const params = { runId: run.id, paneId: run.paneId, status: 'pass', summary: 'ok', type: 'question', title: 'Q?' };
+  expect(await ask(socket, { id: '1', method, params, key })).toEqual({ id: '1', error: { code: 'unknown_method', message: `unknown method: ${method}` } });
+  expect(repo.getRun(run.id)!.state).toBe('working');
+  expect(repo.openAsks()).toEqual([]);
+});
+
+test('a server is not started with an empty key', async () => {
+  const { engine, repo, dir } = await serve();
+  const socket = join(dir, 'other.sock');
+  await expect(startServer({ engine, repo, key: '' }, socket)).rejects.toThrow('the daemon cannot serve without its human key');
+  expect(existsSync(socket)).toBe(false);
 });
 
 test('a line over 1 MiB closes that connection', async () => {
@@ -189,7 +272,7 @@ test('the socket is mode 0600 and a missing state directory is created 0700', as
   const parent = mkdtempSync('/tmp/drv-');
   try {
     const nested = join(parent, 'sub');
-    const server = await startServer({ engine, repo }, join(nested, 's.sock'));
+    const server = await startServer({ engine, repo, key: 'k' }, join(nested, 's.sock'));
     try {
       expect(statSync(nested).mode & 0o777).toBe(0o700);
     } finally {
@@ -201,8 +284,8 @@ test('the socket is mode 0600 and a missing state directory is created 0700', as
 });
 
 test('a socket path that is too long fails clearly', async () => {
-  const { engine, repo } = await serve();
-  await expect(startServer({ engine, repo }, `/tmp/${'a'.repeat(120)}.sock`)).rejects.toThrow(/too long/);
+  const { engine, repo, key } = await serve();
+  await expect(startServer({ engine, repo, key }, `/tmp/${'a'.repeat(120)}.sock`)).rejects.toThrow(/too long/);
 });
 
 test('ticket.list and ticket.show omit the config snapshot unless asked', async () => {
@@ -220,18 +303,18 @@ test('ticket.list and ticket.show omit the config snapshot unless asked', async 
   expect(full.ticket.config.name).toBe('shop');
 });
 
-test('agent.done and agent.ask drive the engine; inbox and ask.answer round-trip', async () => {
+test('inbox and ask.answer round-trip an agent\'s ask', async () => {
   const { repo, engine } = await serve();
   await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
   await call('ticket.start', { key: 'SHOP-1' }, noAuto);
   const run = liveRun(repo);
-  const ask = await call<any>('agent.ask', { runId: run.id, type: 'question', title: 'Which?' }, noAuto);
+  const ask = await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which?' });
   const inbox = await call<any[]>('inbox', {}, noAuto);
   expect(inbox.map(a => a.id)).toEqual([ask.id]);
   await call('ask.answer', { id: ask.id, answer: 'this one' }, noAuto);
   await engine.idle();
   expect(await call<any[]>('inbox', {}, noAuto)).toEqual([]);
-  await call('agent.done', { runId: run.id, status: 'pass', summary: 'ok' }, noAuto);
+  await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
   await engine.idle();
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
   const log = await call<any[]>('log', { ticket: 'SHOP-1' }, noAuto);
@@ -436,12 +519,62 @@ async function withFreshDir(body: (dir: string) => Promise<void>, mock = true): 
 test('auto-start: call starts a daemon, reuses it, and daemon.stop removes socket and lock', () => withFreshDir(async dir => {
   expect(await call('ping', {})).toEqual({ type: 'pong' });
   const pid = Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'));
+  // The daemon made the key before listening; it is the human's only, and nowhere else to be read.
+  const key = readFileSync(keyPath(dir), 'utf8');
+  expect(statSync(keyPath(dir)).mode & 0o777).toBe(0o600);
+  expect(await call('ticket.list', {})).toEqual([]);
+  const ps = Bun.spawnSync(['ps', 'eww', '-o', 'command=', '-p', String(pid)]).stdout.toString();
+  expect(ps).toContain('daemon/main.ts');
+  expect(ps).not.toContain(key);
+  expect(readFileSync(join(dir, 'daemon.log'), 'utf8')).not.toContain(key);
   expect(await call('ping', {})).toEqual({ type: 'pong' });
   expect(Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'))).toBe(pid);
   expect(await call('daemon.stop', {})).toEqual({ ok: true });
   for (let i = 0; i < 100 && (existsSync(join(dir, 'drover.sock')) || existsSync(join(dir, 'daemon.lock'))); i++) await Bun.sleep(50);
   expect(existsSync(join(dir, 'drover.sock'))).toBe(false);
   expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
+}), 15000);
+
+test('auto-start runs the daemon in the state directory and reads no .env or bunfig.toml from the caller\'s directory', () => withFreshDir(async dir => {
+  const here = mkdtempSync('/tmp/drv-cwd-');
+  const marker = join(here, 'preload-ran');
+  writeFileSync(join(here, 'bunfig.toml'), 'preload = ["./x.ts"]\n');
+  writeFileSync(join(here, 'x.ts'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'x');\n`);
+  writeFileSync(join(here, '.env'), 'DROVER_ENV_PROBE=fromenv\n');
+  writeFileSync(join(here, '.env.development'), 'DROVER_ENV_PROBE=fromenv\n');
+  const was = process.cwd();
+  process.chdir(here);
+  try {
+    expect(await call('ping', {})).toEqual({ type: 'pong' });
+  } finally {
+    process.chdir(was);
+  }
+  const pid = Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'));
+  const ps = Bun.spawnSync(['ps', 'eww', '-o', 'command=', '-p', String(pid)]).stdout.toString();
+  expect(ps).toContain('--no-env-file --config=/dev/null');
+  expect(ps).not.toContain('DROVER_ENV_PROBE');
+  const cwd = Bun.spawnSync(['lsof', '-a', '-p', String(pid), '-d', 'cwd', '-Fn']).stdout.toString();
+  expect(cwd.split('\n').find(l => l.startsWith('n'))).toBe(`n${realpathSync(dir)}`);
+  expect(existsSync(marker)).toBe(false);
+  rmSync(here, { recursive: true, force: true });
+}), 15000);
+
+test('a relative DROVER_STATE_DIR is made absolute: auto-start still runs the daemon in the state directory', () => withFreshDir(async parent => {
+  const dir = join(parent, 'state');
+  stateDirs.add(dir);
+  process.env.DROVER_STATE_DIR = 'state';
+  const was = process.cwd();
+  process.chdir(parent);
+  try {
+    expect(stateDirOf()).toBe(join(realpathSync(parent), 'state'));
+    expect(await call('ping', {})).toEqual({ type: 'pong' });
+  } finally {
+    process.chdir(was);
+  }
+  const pid = Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'));
+  const cwd = Bun.spawnSync(['lsof', '-a', '-p', String(pid), '-d', 'cwd', '-Fn']).stdout.toString();
+  expect(cwd.split('\n').find(l => l.startsWith('n'))).toBe(`n${realpathSync(dir)}`);
+  process.kill(pid, 'SIGKILL');
 }), 15000);
 
 test('two concurrent calls on a fresh state dir end with exactly one daemon and both succeed', () => withFreshDir(async dir => {

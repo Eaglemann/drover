@@ -1,25 +1,28 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { STOP_OPTIONS } from '../../src/engine/asks';
+import { SCOPE_LOST, STOP_OPTIONS } from '../../src/engine/asks';
+import { cliPath, ctlDir } from '../../src/agents/channel';
 import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
+import { holdSpec } from '../../src/engine/gates';
+import { readApproved, scopeText, widen } from '../../src/policy/scope';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun, TicketState } from '../../src/types';
-import { answer, atStage, checks, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 
 afterEach(teardown);
 
-const NUDGE = 'The drover daemon was restarted. If you had already finished, run drover done again; otherwise carry on.';
+const NUDGE = (id: number) => `The drover daemon was restarted. If you had already finished, run ${cliPath(id)} done again; otherwise carry on.`;
 const pass = { status: 'pass', summary: 'ok' } as const;
 
 interface Env { engine: Engine; herdr: MockHerdr; repo: Repo; clock: { now(): number } }
 
 /** A new engine on the same store and herdr, as a restarted daemon has; `reconcile` is not called yet. */
 function restarted(env: Env, runCheck: CheckRunner = checks()): Engine {
-  return new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck, fakeAgentCommand: id => `fake --run ${id}` });
+  return new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
 }
 
 async function reconciled(env: Env, runCheck?: CheckRunner): Promise<Engine> {
@@ -33,7 +36,8 @@ async function reconciled(env: Env, runCheck?: CheckRunner): Promise<Engine> {
 const actions = (repo: Repo, key = 'SHOP-1') => repo.logFor(key).map(e => e.action);
 const recoverEntries = (repo: Repo, key = 'SHOP-1') => repo.logFor(key).filter(e => e.action.startsWith('recover.'));
 const promptsTo = (herdr: MockHerdr, paneId: string) => herdr.calls.filter(c => c.method === 'prompt' && c.args[0] === paneId).map(c => c.args[1]);
-const feedbackOf = (run: StageRun) => readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8');
+const feedbackOf = (run: StageRun) => readFileSync(feedbackPath(run), 'utf8');
+const answered = (repo: Repo, run: StageRun, text: string) => `Your ask ${repo.lastAnsweredAsk(run.id)!.id} was answered: ${text}`;
 const nonSnapshotCalls = (herdr: MockHerdr) => herdr.calls.filter(c => c.method !== 'snapshot').length;
 /** The `ask.apply` entries of an ask: the record that its answer was carried out. */
 const applies = (repo: Repo, askId: number, key = 'SHOP-1') =>
@@ -57,13 +61,13 @@ async function unreconciled(env: Env): Promise<Engine> {
 function stateOf(env: Env, ignoreNudges = false) {
   const { repo, herdr } = env;
   const tickets = repo.listTickets();
-  const nudge = (c: { method: string; args: unknown[] }) => ignoreNudges && c.method === 'prompt' && c.args[1] === NUDGE;
+  const nudge = (c: { method: string; args: unknown[] }) => ignoreNudges && c.method === 'prompt' && String(c.args[1]).startsWith('The drover daemon was restarted.');
   return {
     tickets,
     runs: tickets.flatMap(t => repo.runsFor(t.key)),
     asks: tickets.flatMap(t => repo.openAsks().filter(a => a.ticket === t.key)),
     worktrees: tickets.flatMap(t => repo.worktreesFor(t.key)),
-    log: tickets.flatMap(t => repo.logFor(t.key)).filter(e => !(ignoreNudges && e.action === 'recover.nudge'))
+    log: tickets.flatMap(t => repo.logFor(t.key)).filter(e => !(ignoreNudges && (e.action === 'recover.nudge' || e.action === 'pane.foreign')))
       .map(e => `${e.actor} ${e.action} ${e.reason}`),
     calls: herdr.calls.filter(c => c.method !== 'snapshot' && !nudge(c)).length,
   };
@@ -79,13 +83,13 @@ test('agent still present: nothing restarts, the working agent is nudged once', 
   const launched = launches();
   const engine = await reconciled(env);
   expect(env.repo.runsFor('SHOP-1')).toEqual(runs);
-  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE]);
+  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE(run.id)]);
   expect(launches()).toBe(launched);
   expect(recoverEntries(env.repo)).toEqual([expect.objectContaining({ actor: 'daemon', action: 'recover.nudge' })]);
 
   await engine.reconcile();
   await engine.idle();
-  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE]); // once per engine
+  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE(run.id)]); // once per engine
   expect(recoverEntries(env.repo)).toHaveLength(1);
 });
 
@@ -107,7 +111,7 @@ test('pane gone mid-stage: interrupted and restarted within rounds', async () =>
 test('a starting run with no pane is interrupted and restarted', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateRun(run.id, { state: 'starting', paneId: null });
+  env.repo.setRunState(run.id, 'starting', { paneId: null });
   await reconciled(env);
   expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
   expect(env.repo.runsFor('SHOP-1').at(-1)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
@@ -116,7 +120,7 @@ test('a starting run with no pane is interrupted and restarted', async () => {
 test('a starting run whose pane is present has its pane closed and is restarted', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateRun(run.id, { state: 'starting' });
+  env.repo.setRunState(run.id, 'starting');
   await reconciled(env);
   expect(env.herdr.calls).toContainEqual({ method: 'closePane', args: [run.paneId] });
   expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
@@ -165,9 +169,9 @@ test('run in checking: not nudged, and its check runs again on the next tick', a
 test('a check left running by a daemon that was killed is killed before the run is checked again', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateRun(run.id, { state: 'checking', summary: 'ok' });
+  env.repo.setRunState(run.id, 'checking', { summary: 'ok' });
   const left = Bun.spawn(['sh', '-c', 'sleep 43.1 & sleep 43.1; wait'], { detached: true, stdout: 'ignore', stderr: 'ignore' });
-  const file = join(runDirOf(run), CHECK_PGID);
+  const file = join(ctlDir(run.id), CHECK_PGID);
   try {
     recordCheck(file, left.pid); // as the dead daemon's runner did
     const runCheck = checks();
@@ -190,7 +194,7 @@ test('a check left running by a daemon that was killed is killed before the run 
 test('active ticket with no live run and no ask is started at its stage', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateRun(run.id, { state: 'interrupted' });
+  env.repo.setRunState(run.id, 'interrupted');
   await reconciled(env);
   expect(env.repo.runsFor('SHOP-1').at(-1)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
   expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.start']);
@@ -200,7 +204,8 @@ test('active ticket with no live run and no ask is started at its stage', async 
 
 /**
  * Reconciles again on the same engine, then on a fresh one (another daemon restart), and expects no
- * change; the fresh engine's nudges of working agents are by design and left out of the comparison.
+ * change; the fresh engine's nudges of working agents, and its `pane.foreign` entries (said once per
+ * engine), are by design and left out of the comparison.
  */
 async function secondChangesNothing(env: Env, engine: Engine) {
   const before = stateOf(env);
@@ -216,7 +221,8 @@ async function secondChangesNothing(env: Env, engine: Engine) {
 async function endedAt(stageId: string, patch: Partial<StageRun>) {
   const env = await atStage('SHOP-1', stageId);
   const run = liveRun(env.repo);
-  env.repo.updateRun(run.id, { summary: 'ok', endedAt: 0, ...patch });
+  const { state, ...rest } = patch;
+  env.repo.setRunState(run.id, state ?? run.state, { summary: 'ok', endedAt: 0, ...rest });
   return { ...env, run };
 }
 
@@ -232,24 +238,9 @@ test('a pass recorded before the next stage started advances instead of running 
   await secondChangesNothing(env, engine);
 });
 
-test('a pass of a gated stage whose gate was never answered raises the gate again', async () => {
-  const env = await endedAt('spec', { state: 'passed', proof: 'reported' });
-  const runs = env.repo.runsFor('SHOP-1').length;
-  const engine = await reconciled(env);
-  expect(env.repo.runsFor('SHOP-1')).toHaveLength(runs);
-  expect(env.repo.getRun(env.run.id)!.state).toBe('waiting_gate');
-  expect(env.repo.getTicket('SHOP-1')).toMatchObject({ state: 'waiting_human', stageId: 'spec' });
-  expect(openAsk(env.repo, 'SHOP-1')).toMatchObject({ runId: env.run.id, type: 'approve', title: 'spec ready' });
-  expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.advance']);
-  await secondChangesNothing(env, engine);
-  // It is the gate: approving it advances to build.
-  await answer(engine, env.repo, 'SHOP-1', 'approve');
-  expect(stagesRun(env.repo).slice(-2)).toEqual(['spec passed', 'build working']);
-});
-
 test('a pass of the last stage, its gate approved, finishes the ticket', async () => {
   const env = await endedAt('pr', { state: 'passed', proof: 'reported' });
-  const gate = env.repo.insertAsk({ ticket: 'SHOP-1', runId: env.run.id, type: 'approve', title: 'pr ready', body: '', options: [] });
+  const gate = env.repo.insertAsk({ ticket: 'SHOP-1', runId: env.run.id, type: 'approve', title: 'pr ready', body: '', options: [], kind: 'gate', subject: null });
   env.repo.answerAsk(gate.id, 'approve', null);
   const runs = env.repo.runsFor('SHOP-1').length;
   const engine = await reconciled(env);
@@ -271,11 +262,50 @@ test('a reject recorded before the ticket moved goes to the onReject stage with 
 
 test('a gate held without its ask has the ask raised again', async () => {
   const env = await endedAt('spec', { state: 'waiting_gate', proof: 'reported' });
+  const scope = { fence: { api: ['src'] }, important: [{ category: 'dependencies', repo: 'api', file: 'package.json', why: 'adds a library' }] };
+  holdSpec(env.repo.getTicket('SHOP-1')!, env.run, scope); // kept at its pass, as `agentDone` does
   const runs = env.repo.runsFor('SHOP-1').length;
   const engine = await reconciled(env);
   expect(env.repo.runsFor('SHOP-1')).toHaveLength(runs);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('waiting_human');
   expect(openAsk(env.repo, 'SHOP-1')).toMatchObject({ runId: env.run.id, type: 'approve', title: 'spec ready' });
+  expect(openAsk(env.repo, 'SHOP-1').body).toBe(`${scopeText(scope)}\n\nSummary written by the agent:\nok`); // the kept copy, as first shown
+  expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.gate']);
+  await secondChangesNothing(env, engine);
+});
+
+test('an approval recorded between the spec pass and its gate is shown when recovery raises the gate, and kept by the approve', async () => { // Task 10 re-review
+  const env = await endedAt('spec', { state: 'waiting_gate', proof: 'reported' }); // passed; died before its gate ask was stored
+  holdSpec(env.repo.getTicket('SHOP-1')!, env.run, { fence: { api: ['src'] }, important: [] });
+  widen({ repo: env.repo }, 'SHOP-1', { repo: 'api', path: 'docs/x.md', category: 'architecture', why: 'approved at the spec diff check' });
+  const engine = await reconciled(env);
+  expect(openAsk(env.repo, 'SHOP-1').body).toBe([
+    'Important changes:\n- none\n\nScope fence:\n- api:\n    src',
+    'Approved earlier, kept:\nImportant changes:\n- architecture in api: approved at the spec diff check\n    docs/x.md',
+    'Scope fence:\n- api, widened during the ticket:\n    docs/x.md',
+    'Summary written by the agent:\nok',
+  ].join('\n\n'));
+  widen({ repo: env.repo }, 'SHOP-1', { repo: 'web', path: 'Dockerfile', category: 'infra', why: 'approved later still' }); // after the gate was raised
+  const again = await reconciled({ ...env, engine }); // a restart between the hold and the answer
+  await answer(again, env.repo, 'SHOP-1', 'approve');
+  expect(readApproved('SHOP-1')).toMatchObject({
+    fence: { api: ['src', 'docs/x.md'], web: ['Dockerfile'] },
+    important: [
+      { category: 'architecture', repo: 'api', file: 'docs/x.md', approved: 'later' },
+      { category: 'infra', repo: 'web', file: 'Dockerfile', approved: 'later' },
+    ],
+  });
+});
+
+test('a spec gate held without its ask and without a kept scope runs the spec again instead', async () => { // Task 10 review, Important 5
+  const env = await endedAt('spec', { state: 'waiting_gate', proof: 'reported' }); // a store from before scopes were kept
+  const engine = await reconciled(env);
+  expect(env.repo.getRun(env.run.id)!.state).toBe('interrupted');
+  expect(env.repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'spec' });
+  const again = liveRun(env.repo);
+  expect(again).toMatchObject({ stageId: 'spec', n: env.run.n + 1, state: 'working' });
+  expect(feedbackOf(again)).toBe(`${SCOPE_LOST}\n`);
+  expect(env.repo.openAsks()).toEqual([]);
   expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.gate']);
   await secondChangesNothing(env, engine);
 });
@@ -340,10 +370,10 @@ test('a parked ticket with a deferred answer is continued after reconcile when a
   await engine.startTicket('SHOP-2'); // takes the slot SHOP-1 freed
   await answer(engine, repo, 'SHOP-1', 'jobs'); // no slot: deferred
   expect(repo.getTicket('SHOP-1')!.state).toBe('queued');
-  repo.updateTicket('SHOP-2', { state: 'cancelled' }); // the slot was freed just before the daemon died
+  repo.setTicketState('SHOP-2', 'cancelled'); // the slot was freed just before the daemon died
   await reconciled(env);
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(promptsTo(env.herdr, run.paneId!)).toEqual(['Answer to "Which queue?": jobs']);
+  expect(promptsTo(env.herdr, run.paneId!)).toEqual([answered(repo, run, 'jobs')]);
   expect(actions(repo)).toContain('ask.deliver');
 });
 
@@ -426,7 +456,7 @@ test('a herdr failure recreating the worktree fails the ticket and the answer', 
   await expect(engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'herdr_failed' });
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed');
   // Ruling L: the failed recreate is over (`ask.apply`), and the worktree is asked about again.
-  expect(actions(env.repo).slice(-4)).toEqual(['ask.apply', 'ticket.fail', 'ask.raise', 'recover.ask']);
+  expect(actions(env.repo).slice(-5)).toEqual(['ask.apply', 'ticket.fail', 'ask.raise', 'ask.raise', 'recover.ask']); // the failed ask, then the worktree's
 });
 
 test('rejecting a missing worktree cancels the ticket', async () => {
@@ -448,7 +478,7 @@ test('reconcile twice changes nothing the second time', async () => {
   }
   const liveOf = (key: string) => repo.runsFor(key).at(-1)!;
   herdr.killPane(liveOf('SHOP-2').paneId!); // restarted
-  repo.updateRun(liveOf('SHOP-3').id, { state: 'interrupted' }); // started again
+  repo.setRunState(liveOf('SHOP-3').id, 'interrupted'); // started again
   const w4 = repo.worktreesFor('SHOP-4').find(w => w.repo === 'web')!;
   await herdr.removeWorktree(w4.workspaceId); // asked about
   const second = await reconciled(env);
@@ -480,7 +510,7 @@ async function removeWeb(env: Env) {
   return web;
 }
 
-const missingAsk = (repo: Repo) => repo.openAsks().find(a => a.runId === null)!;
+const missingAsk = (repo: Repo) => repo.openAsks().find(a => a.kind === 'missing_worktree')!;
 const gateAsk = (repo: Repo) => repo.openAsks().find(a => a.runId !== null)!;
 
 test('probe A: a gate waiting when a worktree goes missing keeps its run and ask; the recreate restarts nothing', async () => {
@@ -537,6 +567,31 @@ test('probe B: approving a missing worktree after a pass that was not followed a
   await secondChangesNothing(env, engine);
 });
 
+test('a worktree list that cannot be written after a recreate is logged, and the ticket goes on', async () => { // Task 8 re-review, minor 2
+  const env = await endedAt('build', { state: 'passed', proof: 'verified' });
+  await removeWeb(env);
+  const engine = await reconciled(env);
+  const list = join(ticketDir('SHOP-1'), 'worktrees.txt');
+  const { herdr } = env;
+  const create = herdr.createWorktree.bind(herdr);
+  herdr.createWorktree = async (path, branch) => {
+    const made = await create(path, branch);
+    rmSync(list, { force: true });
+    mkdirSync(join(list, 'blocked'), { recursive: true }); // a directory in the list's place: it cannot be written now
+    return made;
+  };
+  const snapshot = herdr.snapshot.bind(herdr);
+  herdr.snapshot = async () => {
+    if (lstatSync(list, { throwIfNoEntry: false })?.isDirectory()) rmSync(list, { recursive: true }); // it can be written again by the next launch
+    return snapshot();
+  };
+  await engine.answerAsk(missingAsk(env.repo).id, { answer: 'approve' });
+  await engine.idle();
+  expect(env.repo.logFor('SHOP-1').filter(e => e.action === 'worktree.list_error')).toHaveLength(1);
+  expect(stagesRun(env.repo).slice(-2)).toEqual(['build passed', 'review working']);
+  expect(readFileSync(list, 'utf8')).toContain('web: ');
+});
+
 test('approving a missing worktree after an interrupted run restarts its stage with the recreate sentence and its feedback', async () => {
   const env = await atStage('SHOP-1', 'review');
   await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'reject', summary: 'needs tests' }); // build run 2, fed back
@@ -556,7 +611,7 @@ test('approving a missing worktree after an interrupted run restarts its stage w
 test('a paused ticket with a missing worktree stays paused, its ask answerable, and paused after the recreate', async () => {
   const env = await atStage('SHOP-1', 'build');
   await env.engine.pauseTicket('SHOP-1');
-  await removeWeb(env);
+  const gone = await removeWeb(env);
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('paused');
   await secondChangesNothing(env, engine);
@@ -565,6 +620,10 @@ test('a paused ticket with a missing worktree stays paused, its ask answerable, 
   await engine.idle();
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('paused');
   expect(env.repo.runsFor('SHOP-1')).toHaveLength(runs);
+  // No agent started, yet the worktree list names the recreated checkout, not the one that was gone.
+  const web = env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'web')!;
+  expect(web.path).not.toBe(gone.path);
+  expect(readFileSync(join(ticketDir('SHOP-1'), 'worktrees.txt'), 'utf8')).toBe(env.repo.worktreesFor('SHOP-1').map(w => `${w.repo}: ${w.path}\n`).join(''));
   await engine.resumeTicket('SHOP-1'); // resume does the rest
   await engine.idle();
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
@@ -606,10 +665,10 @@ const delivers = (repo: Repo, askId: number) => repo.logFor('SHOP-1').filter(e =
 
 test('probe C: an answer logged as delivered whose prompt may not have gone out: back to work and nudged once, not prompted twice', async () => {
   const env = await answeredUndelivered();
-  env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'ask.deliver', reason: String(env.ask.id) });
+  env.repo.markAsk(env.ask.id, 'delivered');
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual([NUDGE]);
+  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual([NUDGE(env.run.id)]);
   expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.resume', 'recover.nudge']);
   await secondChangesNothing(env, engine);
 });
@@ -618,7 +677,7 @@ test('an answer never delivered is delivered once on reconcile', async () => {
   const env = await answeredUndelivered();
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual(['Answer to "Which queue?": jobs']);
+  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual([answered(env.repo, env.run, 'jobs')]);
   expect(delivers(env.repo, env.ask.id)).toHaveLength(1);
   await secondChangesNothing(env, engine);
 });
@@ -637,22 +696,22 @@ test('an answer never delivered, with no slot, is deferred and delivered when a 
   await engine.cancelTicket('SHOP-2');
   await engine.idle();
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual(['Answer to "Which queue?": jobs']);
+  expect(promptsTo(env.herdr, env.run.paneId!)).toEqual([answered(env.repo, env.run, 'jobs')]);
 });
 
 test('an ask never stored: the ticket goes back to work with a nudge, or is parked without one when there is no slot', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateTicket('SHOP-1', { state: 'waiting_human' }); // raise died before storing its ask
+  env.repo.setTicketState('SHOP-1', 'waiting_human'); // raise died before storing its ask
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE]);
+  expect(promptsTo(env.herdr, run.paneId!)).toEqual([NUDGE(run.id)]);
   await secondChangesNothing(env, engine);
   teardown();
 
   const full = await atStage('SHOP-1', 'build', undefined, { limits: { max_active_tickets: 1 } });
   const parked = liveRun(full.repo);
-  full.repo.updateTicket('SHOP-1', { state: 'waiting_human' });
+  full.repo.setTicketState('SHOP-1', 'waiting_human');
   await full.engine.addTicket({ project: 'shop', key: 'SHOP-2', title: 'T2', body: 'B' });
   await full.engine.startTicket('SHOP-2');
   const second = await reconciled(full);
@@ -665,8 +724,8 @@ test('an ask never stored: the ticket goes back to work with a nudge, or is park
 test('a stop whose ask was never stored has the stopped-stage ask raised again', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateTicket('SHOP-1', { state: 'waiting_human' });
-  env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'stage.stop', reason: 'timed out' });
+  env.repo.setTicketState('SHOP-1', 'waiting_human');
+  env.repo.updateRun(run.id, { stops: 1, stopCause: 'timed out' });
   const engine = await reconciled(env);
   expect(openAsk(env.repo, 'SHOP-1')).toMatchObject({ runId: run.id, type: 'choice', title: 'build stopped: timed out', options: [...STOP_OPTIONS] });
   expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.reask']);
@@ -681,20 +740,20 @@ test('a human stage held without its task ask has it raised again', async () => 
   const run = env.repo.runsFor('SHOP-1').at(-1)!;
   const ask = openAsk(env.repo, 'SHOP-1');
   env.repo.answerAsk(ask.id, 'superseded', null); // as if never stored: no usable ask on the run
-  env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'ask.supersede', reason: `ask ${ask.id}: test` });
   const engine = await reconciled(env);
   expect(openAsk(env.repo, 'SHOP-1')).toMatchObject({ runId: run.id, type: 'task', title: 'test to do' });
   expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.gate']);
   await secondChangesNothing(env, engine);
 });
 
-test('deliver logs ask.deliver just before the prompt, and before the restart when the pane is gone', async () => {
+test('deliver records deliveredAt before the prompt (ask.deliver once it went out), and logs ask.deliver before the restart when the pane is gone', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
   const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
   env.herdr.failNext('prompt');
   await answer(env.engine, env.repo, 'SHOP-1', 'jobs');
-  expect(actions(env.repo).slice(-3)).toEqual(['ask.answer', 'ask.deliver', 'stage.fail']);
+  expect(actions(env.repo).slice(-3)).toEqual(['ask.answer', 'stage.fail', 'ask.raise']); // the prompt failed: it did not go out
+  expect(env.repo.getAsk(ask.id)!.deliveredAt).not.toBeNull(); // at most once: a failed send is not tried again
   await secondChangesNothing(env, await reconciled(env));
   teardown();
 
@@ -716,7 +775,7 @@ test('probe D: a gate reject cut short is applied with its note, not asked again
   const env = await atGate();
   const gate = openAsk(env.repo, 'SHOP-1');
   env.repo.answerAsk(gate.id, 'reject', 'redo the API part');
-  env.repo.updateTicket('SHOP-1', { state: 'active' }); // died closing the pane
+  env.repo.setTicketState('SHOP-1', 'active'); // died closing the pane
   const engine = await reconciled(env);
   expect(env.repo.openAsks()).toEqual([]);
   expect(stagesRun(env.repo).slice(-2)).toEqual(['spec rejected', 'spec working']);
@@ -751,6 +810,23 @@ test('a human-stage fail cut short is applied: rejected to its onReject stage wi
 
 // ---- review round 1: feedback carried over (finding 4, ruling D) ----
 
+test('a feedback.md its agent plants in its run directory is not read into the next run\'s feedback: the daemon reads its own copy', async () => {
+  const env = await atStage('SHOP-1', 'review');
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'reject', summary: 'needs tests' });
+  await env.engine.idle();
+  const build = liveRun(env.repo);
+  const secret = join(ticketDir('SHOP-1'), '..', '..', 'human.key'); // a file the daemon can read and no agent may
+  writeFileSync(secret, 'the-human-key');
+  symlinkSync(secret, join(runDirOf(build), 'feedback.md'));
+  env.herdr.killPane(build.paneId!);
+  await reconciled(env);
+  const fresh = liveRun(env.repo);
+  expect(fresh.n).toBe(build.n + 1);
+  expect(feedbackOf(fresh)).toBe('The previous attempt was interrupted.\n\nneeds tests\n');
+  expect(existsSync(join(runDirOf(fresh), 'feedback.md'))).toBe(false);
+  expect(readFileSync(secret, 'utf8')).toBe('the-human-key');
+});
+
 test('an interrupted run passes on its own feedback after the interrupt sentence', async () => {
   const env = await atStage('SHOP-1', 'review');
   await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'reject', summary: 'needs tests' });
@@ -768,7 +844,7 @@ test('an interrupted run passes on an answer it never got, now logged as deliver
   const engine = await reconciled(env);
   const fresh = liveRun(env.repo);
   expect(fresh.n).toBe(env.run.n + 1);
-  expect(feedbackOf(fresh)).toBe('The previous attempt was interrupted.\n\nAnswer to "Which queue?": jobs\n');
+  expect(feedbackOf(fresh)).toBe(`The previous attempt was interrupted.\n\n${answered(env.repo, env.run, 'jobs')}\n`);
   expect(delivers(env.repo, env.ask.id)).toHaveLength(1);
   await secondChangesNothing(env, engine);
 });
@@ -793,7 +869,7 @@ test('pending feedback is used by a recovery start only when written for that st
 test('an ask that cannot be handled is refused before anything is written', async () => {
   const env = await atStage('SHOP-1', 'build');
   await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
-  const stray = env.repo.insertAsk({ ticket: 'SHOP-1', runId: null, type: 'question', title: 'stray', body: '', options: [] });
+  const stray = env.repo.insertAsk({ ticket: 'SHOP-1', runId: null, type: 'question', title: 'stray', body: '', options: [], kind: 'agent', subject: null });
   const log = env.repo.logFor('SHOP-1').length;
   await expect(env.engine.answerAsk(stray.id, { answer: 'x' })).rejects.toMatchObject({ code: 'bad_ask' });
   expect(env.repo.getAsk(stray.id)!.state).toBe('open');
@@ -807,9 +883,9 @@ test('a finished ticket has its leftover panes closed, and a cancelled one its w
   await env.engine.startTicket('SHOP-2');
   await env.engine.idle();
   const other = env.repo.runsFor('SHOP-2').at(-1)!;
-  env.repo.updateTicket('SHOP-1', { state: 'done' }); // died before closing its panes
-  env.repo.updateRun(run.id, { state: 'rejected' });
-  env.repo.updateTicket('SHOP-2', { state: 'cancelled' }); // died part way through the cancel
+  env.repo.setTicketState('SHOP-1', 'done'); // died before closing its panes
+  env.repo.setRunState(run.id, 'rejected');
+  env.repo.setTicketState('SHOP-2', 'cancelled'); // died part way through the cancel
   const dirty = env.repo.worktreesFor('SHOP-2').find(w => w.repo === 'web')!;
   env.herdr.markDirty(dirty.workspaceId);
   const engine = await reconciled(env);
@@ -863,8 +939,8 @@ test('a queued ticket with an open missing-worktree ask is not continued when a 
   const env = await atStage('SHOP-1', 'build', undefined, { limits: { max_active_tickets: 1 } });
   await removeWeb(env);
   const engine = await reconciled(env);
-  env.repo.updateTicket('SHOP-1', { state: 'queued' }); // however it got there
-  env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'ticket.queue' });
+  env.repo.setTicketState('SHOP-1', 'queued'); // however it got there
+  env.repo.queueTicket('SHOP-1');
   const runs = stagesRun(env.repo);
   await engine.tick(); // any operation ends with schedule()
   await engine.idle();
@@ -877,8 +953,7 @@ test('a queued ticket with an open missing-worktree ask is not continued when a 
 test('a stage that would start an agent while a worktree is missing starts nothing; the recreate goes on from the store', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: null, type: 'approve', title: 'worktree for web is missing', body: '', options: [] });
-  env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'recover.ask', reason: `${ask.id}:web` });
+  env.repo.insertAsk({ ticket: 'SHOP-1', runId: null, type: 'approve', title: 'worktree for web is missing', body: '', options: [], kind: 'missing_worktree', subject: 'web' });
   await env.engine.agentDone({ runId: run.id }, pass); // build passes; review would start
   await env.engine.idle();
   expect(stagesRun(env.repo).slice(-1)).toEqual(['build passed']);
@@ -891,7 +966,7 @@ test('a missing-worktree ask can be answered on a failed ticket, which stays fai
   const env = await atStage('SHOP-1', 'build');
   await removeWeb(env);
   const engine = await reconciled(env);
-  env.repo.updateTicket('SHOP-1', { state: 'failed' });
+  env.repo.setTicketState('SHOP-1', 'failed');
   await engine.answerAsk(missingAsk(env.repo).id, { answer: 'approve' });
   await engine.idle();
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed');
@@ -904,10 +979,9 @@ test('a missing-worktree ask can be answered on a failed ticket, which stays fai
 async function stopAnswered(answer: string, round: number, paneClosed: boolean) {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateRun(run.id, { round });
-  env.repo.updateTicket('SHOP-1', { state: 'waiting_human' });
-  env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'stage.stop', reason: 'no progress' });
-  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS] });
+  env.repo.updateRun(run.id, { round, stops: 1, stopCause: 'no progress' });
+  env.repo.setTicketState('SHOP-1', 'waiting_human');
+  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS], kind: 'stopped_stage', subject: null });
   env.repo.answerAsk(ask.id, answer, null);
   env.repo.log({ ticket: 'SHOP-1', actor: 'human', action: 'ask.answer', reason: answer });
   if (paneClosed) env.herdr.killPane(run.paneId!);
@@ -959,8 +1033,8 @@ test('cancel writes its state before any cleanup; one cut short in the cleanup i
   // The daemon died right after the store writes of a cancel: run ended, ticket cancelled, nothing cleaned.
   const cut = await atStage('SHOP-1', 'build');
   const r = liveRun(cut.repo);
-  cut.repo.updateRun(r.id, { state: 'interrupted', endedAt: 0 });
-  cut.repo.updateTicket('SHOP-1', { state: 'cancelled' });
+  cut.repo.setRunState(r.id, 'interrupted', { endedAt: 0 });
+  cut.repo.setTicketState('SHOP-1', 'cancelled');
   cut.repo.log({ ticket: 'SHOP-1', actor: 'human', action: 'ticket.cancel' });
   const runs = stagesRun(cut.repo);
   const engine = await reconciled(cut);
@@ -1029,8 +1103,8 @@ test('pending feedback is gone before the launch is awaited, so a crash cannot p
 test('tidying an ended ticket leaves alone a pane id that now belongs to another workspace', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateRun(run.id, { state: 'rejected' });
-  env.repo.updateTicket('SHOP-1', { state: 'done' });
+  env.repo.setRunState(run.id, 'rejected');
+  env.repo.setTicketState('SHOP-1', 'done');
   const snapshot = env.herdr.snapshot.bind(env.herdr);
   env.herdr.snapshot = async () => (await snapshot()).map(p => (p.paneId === run.paneId ? { ...p, workspaceId: 'w-someone-else' } : p));
   const engine = await reconciled(env);
@@ -1055,7 +1129,8 @@ test('a recover.stop whose ask was never stored ends with exactly one stopped-st
   const run = liveRun(env.repo);
   env.repo.updateRun(run.id, { round: 3 });
   env.herdr.killPane(run.paneId!);
-  env.repo.updateTicket('SHOP-1', { state: 'waiting_human' });
+  env.repo.setTicketState('SHOP-1', 'waiting_human');
+  env.repo.updateRun(run.id, { stops: 1, stopCause: 'interrupted' });
   env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'recover.stop', reason: 'gone' });
   await reconciled(env);
   const engine = await reconciled(env);
@@ -1119,8 +1194,8 @@ test('a failed ticket whose worktree vanished gets the ask, stays failed, and ca
   const env = await atStage('SHOP-1', 'build');
   const api = env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'api')!;
   await env.herdr.removeWorktree(api.workspaceId);
-  env.repo.updateRun(liveRun(env.repo).id, { state: 'failed', endedAt: 0 });
-  env.repo.updateTicket('SHOP-1', { state: 'failed' }); // it failed because the worktree vanished
+  env.repo.setRunState(liveRun(env.repo).id, 'failed', { endedAt: 0 });
+  env.repo.setTicketState('SHOP-1', 'failed'); // it failed because the worktree vanished
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed');
   expect(missingAsk(env.repo).title).toBe('worktree for api is missing');
@@ -1139,14 +1214,14 @@ test('a failed ticket whose worktree vanished gets the ask, stays failed, and ca
 test('probe P2: a take over carried out, resumed, then a new stop with no ask: the new stop is asked, not paused again', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateTicket('SHOP-1', { state: 'waiting_human' });
-  env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'stage.stop', reason: 'no progress' });
-  const first = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS] });
+  env.repo.setTicketState('SHOP-1', 'waiting_human');
+  env.repo.updateRun(run.id, { stops: 1, stopCause: 'no progress' });
+  const first = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS], kind: 'stopped_stage', subject: null });
   await env.engine.answerAsk(first.id, { answer: 'take over' });
   await env.engine.resumeTicket('SHOP-1');
   await env.engine.idle();
-  env.repo.updateTicket('SHOP-1', { state: 'waiting_human' }); // the same run stops again; died before its ask
-  env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'stage.stop', reason: 'timed out' });
+  env.repo.setTicketState('SHOP-1', 'waiting_human'); // the same run stops again; died before its ask
+  env.repo.updateRun(run.id, { stops: 2, stopCause: 'timed out' });
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('waiting_human');
   expect(openAsk(env.repo, 'SHOP-1')).toMatchObject({ runId: run.id, title: 'build stopped: timed out' });
@@ -1157,11 +1232,11 @@ test('probe P2: a take over carried out, resumed, then a new stop with no ask: t
 test('probe P3: a stop answered cancel, cut short after its run ended: cancelled, not restarted', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateTicket('SHOP-1', { state: 'waiting_human' });
-  env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'stage.stop', reason: 'no progress' });
-  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS] });
+  env.repo.setTicketState('SHOP-1', 'waiting_human');
+  env.repo.updateRun(run.id, { stops: 1, stopCause: 'no progress' });
+  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS], kind: 'stopped_stage', subject: null });
   env.repo.answerAsk(ask.id, 'cancel', null);
-  env.repo.updateRun(run.id, { state: 'interrupted', endedAt: 0 }); // the cancel ended the run, then died
+  env.repo.setRunState(run.id, 'interrupted', { endedAt: 0 }); // the cancel ended the run, then died
   const runs = stagesRun(env.repo);
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('cancelled');
@@ -1174,7 +1249,7 @@ test('probe P4: a failed ticket\'s reject cut short is carried out, and the tick
   const env = await atStage('SHOP-1', 'build');
   await removeWeb(env);
   await reconciled(env);
-  env.repo.updateTicket('SHOP-1', { state: 'failed' });
+  env.repo.setTicketState('SHOP-1', 'failed');
   env.repo.answerAsk(missingAsk(env.repo).id, 'reject', null); // died before the cancel
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('cancelled');
@@ -1186,7 +1261,7 @@ test('probe P4: a failed ticket\'s reject cut short is carried out, and the tick
   const cut = await atStage('SHOP-1', 'build');
   await removeWeb(cut);
   await reconciled(cut);
-  cut.repo.updateTicket('SHOP-1', { state: 'failed' });
+  cut.repo.setTicketState('SHOP-1', 'failed');
   const ask = missingAsk(cut.repo);
   cut.repo.answerAsk(ask.id, 'reject', null); // died before the cancel
   const next = await unreconciled(cut);
@@ -1210,9 +1285,9 @@ test('probe P4: a failed ticket\'s reject cut short is carried out, and the tick
 async function stopped() {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
-  env.repo.updateTicket('SHOP-1', { state: 'waiting_human' });
-  env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'stage.stop', reason: 'no progress' });
-  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS] });
+  env.repo.setTicketState('SHOP-1', 'waiting_human');
+  env.repo.updateRun(run.id, { stops: 1, stopCause: 'no progress' });
+  const ask = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'choice', title: 'build stopped: no progress', body: 'x', options: [...STOP_OPTIONS], kind: 'stopped_stage', subject: null });
   return { ...env, run, ask };
 }
 
@@ -1291,7 +1366,9 @@ for (const [what, setup] of Object.entries(carriedOut)) {
     const before = withoutApply();
     // The store as the daemon leaves it when it dies between the state write and its `ask.apply`,
     // which is also how a store written before `ask.apply` existed looks.
-    (env.repo as unknown as { db: { query(sql: string): { run(): void } } }).db.query(`DELETE FROM log WHERE action = 'ask.apply'`).run();
+    const { db } = env.repo as unknown as { db: { query(sql: string): { run(): void } } };
+    db.query(`DELETE FROM log WHERE action = 'ask.apply'`).run();
+    db.query('UPDATE asks SET applied_at = NULL').run();
     const engine = await reconciled(env);
     expect(withoutApply()).toEqual(before);
     // A gate's or human stage's ask whose stage was followed by another run is no longer looked at:
@@ -1308,8 +1385,8 @@ test('a human-stage pass recorded without its ask.apply is recorded, and the tic
   const run = env.repo.runsFor('SHOP-1').at(-1)!;
   const task = openAsk(env.repo, 'SHOP-1');
   env.repo.answerAsk(task.id, 'pass', null);
-  env.repo.updateTicket('SHOP-1', { state: 'active' });
-  env.repo.updateRun(run.id, { state: 'passed', endedAt: 0 }); // died before `ask.apply`
+  env.repo.setTicketState('SHOP-1', 'active');
+  env.repo.setRunState(run.id, 'passed', { endedAt: 0 }); // died before `ask.apply`
   const engine = await reconciled(env);
   expect(applies(env.repo, task.id)).toHaveLength(1);
   expect(recoverEntries(env.repo).map(e => `${e.action} ${e.reason}`)).toEqual(['recover.advance test passed']);
@@ -1321,8 +1398,8 @@ test('a gate approval whose pass was recorded without its ask.apply is recorded,
   const env = await atGate();
   const gate = openAsk(env.repo, 'SHOP-1');
   env.repo.answerAsk(gate.id, 'approve', null);
-  env.repo.updateTicket('SHOP-1', { state: 'active' });
-  env.repo.updateRun(env.run.id, { state: 'passed', endedAt: 0 }); // died before `ask.apply`
+  env.repo.setTicketState('SHOP-1', 'active');
+  env.repo.setRunState(env.run.id, 'passed', { endedAt: 0 }); // died before `ask.apply`
   const engine = await reconciled(env);
   expect(applies(env.repo, gate.id)).toHaveLength(1);
   expect(recoverEntries(env.repo).map(e => `${e.action} ${e.reason}`)).toEqual(['recover.advance spec passed']);
@@ -1335,8 +1412,8 @@ test('a gate reject whose reject was recorded without its ask.apply is recorded,
   const env = await atGate();
   const gate = openAsk(env.repo, 'SHOP-1');
   env.repo.answerAsk(gate.id, 'reject', 'redo the API part');
-  env.repo.updateTicket('SHOP-1', { state: 'active' });
-  env.repo.updateRun(env.run.id, { state: 'rejected', summary: 'redo the API part', endedAt: 0 }); // died before `ask.apply`
+  env.repo.setTicketState('SHOP-1', 'active');
+  env.repo.setRunState(env.run.id, 'rejected', { summary: 'redo the API part', endedAt: 0 }); // died before `ask.apply`
   const engine = await reconciled(env);
   expect(applies(env.repo, gate.id)).toHaveLength(1);
   expect(applyEntries(env.repo)).toEqual([]); // nothing left to carry out
@@ -1351,8 +1428,8 @@ test('a human-stage fail whose reject was recorded without its ask.apply is reco
   const run = env.repo.runsFor('SHOP-1').at(-1)!;
   const task = openAsk(env.repo, 'SHOP-1');
   env.repo.answerAsk(task.id, 'fail', 'checkout breaks');
-  env.repo.updateTicket('SHOP-1', { state: 'active' });
-  env.repo.updateRun(run.id, { state: 'rejected', summary: 'checkout breaks', endedAt: 0 }); // died before `ask.apply`
+  env.repo.setTicketState('SHOP-1', 'active');
+  env.repo.setRunState(run.id, 'rejected', { summary: 'checkout breaks', endedAt: 0 }); // died before `ask.apply`
   const engine = await reconciled(env);
   expect(applies(env.repo, task.id)).toHaveLength(1);
   expect(applyEntries(env.repo)).toEqual([]);
@@ -1368,8 +1445,8 @@ test('an agent\'s own approve ask, answered and deferred, is never taken for a g
   const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'approve', title: 'May I change the schema?' });
   env.repo.answerAsk(ask.id, 'approve', null);
   env.repo.log({ ticket: 'SHOP-1', actor: 'human', action: 'ask.answer', reason: 'approve' });
-  env.repo.log({ ticket: 'SHOP-1', actor: 'daemon', action: 'ask.defer', reason: String(ask.id) });
-  env.repo.updateTicket('SHOP-1', { state: 'queued' }); // no slot: the answer waits
+  env.repo.markAsk(ask.id, 'deferred');
+  env.repo.setTicketState('SHOP-1', 'queued'); // no slot: the answer waits
   await env.engine.cancelTicket('SHOP-1');
   await env.engine.idle();
   const engine = await reconciled(env);
@@ -1390,8 +1467,8 @@ test('a worktree kept dirty by the intake prune is not taken for one kept at can
   expect(env.repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api', 'web']);
   env.herdr.markDirty(web.workspaceId, false); // the human cleaned it up
   await env.engine.idle();
-  env.repo.updateRun(liveRun(env.repo).id, { state: 'interrupted', endedAt: 0 });
-  env.repo.updateTicket('SHOP-1', { state: 'cancelled' }); // died before the cancel's cleanup
+  env.repo.setRunState(liveRun(env.repo).id, 'interrupted', { endedAt: 0 });
+  env.repo.setTicketState('SHOP-1', 'cancelled'); // died before the cancel's cleanup
   const engine = await reconciled(env);
   expect(env.repo.worktreesFor('SHOP-1')).toEqual([]);
   await secondChangesNothing(env, engine);
@@ -1471,7 +1548,7 @@ test('probe S3: a failed recreate is not retried: the worktree is asked about ag
   await engine.answerAsk(again.id, { answer: 'approve' }); // herdr works again
   await engine.idle();
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed'); // move is the way out of failed
-  expect(env.repo.openAsks()).toEqual([]);
+  expect(env.repo.openAsks().map(a => a.kind)).toEqual(['failed']);
   await engine.moveTicket('SHOP-1', 'build');
   await engine.idle();
   expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', state: 'working' });
@@ -1488,7 +1565,7 @@ test('a recreate that fails when recovery carries a stored approve out is over t
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed');
   expect(applies(env.repo, first.id)).toHaveLength(1);
   expect(missingAsk(env.repo).id).not.toBe(first.id);
-  expect(actions(env.repo).slice(-6)).toEqual(['recover.apply', 'ask.apply', 'ticket.fail', 'ask.raise', 'recover.ask', 'recover.error']);
+  expect(actions(env.repo).slice(-7)).toEqual(['recover.apply', 'ask.apply', 'ticket.fail', 'ask.raise', 'ask.raise', 'recover.ask', 'recover.error']);
   const attempts = creates(env.herdr);
   await secondChangesNothing(env, engine);
   expect(creates(env.herdr)).toBe(attempts);
@@ -1563,7 +1640,7 @@ test('until herdr was read, a queued ticket is not continued', async () => {
   await env.engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
   const t = env.repo.getTicket('SHOP-1')!;
   await env.engine.startTicket('SHOP-1');
-  env.repo.updateTicket('SHOP-1', { state: 'queued', stageId: t.stageId }); // as before its first run: the daemon died right after `ticket start`
+  env.repo.setTicketState('SHOP-1', 'queued', { stageId: t.stageId }); // as before its first run: the daemon died right after `ticket start`
   (env.repo as unknown as { db: { query(sql: string): { run(): void } } }).db.query('DELETE FROM stage_runs').run();
   const launches = () => env.herdr.calls.filter(c => c.method === 'splitPane' || c.method === 'createWorktree').length;
   const launched = launches();
@@ -1618,4 +1695,29 @@ test('until herdr was read, an answer that would start an agent parks the ticket
   expect(feedbackOf(liveRun(gone.repo))).toContain('You have 3 more rounds.');
   expect(delivers(gone.repo, gone.ask.id)).toHaveLength(1);
   await secondChangesNothing(gone, next);
+});
+
+test('a more-rounds answer whose note cannot be written while restarting is not spent: it is delivered once the note can be', async () => {
+  const env = await atStage('SHOP-1', 'build', checks(['fail:same', 'fail:same']));
+  const run = liveRun(env.repo);
+  for (let i = 0; i < 2; i++) {
+    await env.engine.agentDone({ runId: run.id }, pass);
+    await env.engine.idle();
+  }
+  const stop = openAsk(env.repo, 'SHOP-1');
+  expect(stop).toMatchObject({ kind: 'stopped_stage', title: 'build stopped: no progress' });
+  env.repo.answerAsk(stop.id, 'more rounds', null); // recorded; the daemon died before it was delivered
+  env.herdr.killPane(run.paneId!);
+  const notes = join(ticketDir('SHOP-1'), 'notes');
+  rmSync(notes, { recursive: true });
+  writeFileSync(notes, 'in the way'); // `note` cannot write
+  await reconciled(env);
+  expect(env.repo.getAsk(stop.id)!.deliveredAt).toBeNull();
+  expect(delivers(env.repo, stop.id)).toHaveLength(0);
+  rmSync(notes);
+  await reconciled(env);
+  const fresh = liveRun(env.repo);
+  expect(fresh).toMatchObject({ stageId: 'build', n: run.n + 1 });
+  expect(feedbackOf(fresh)).toContain(`You have 3 more rounds. The last output is in ${join(notes, `0${run.n}-01-check-output.txt`)}.`);
+  expect(delivers(env.repo, stop.id)).toHaveLength(1);
 });

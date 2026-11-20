@@ -1,10 +1,10 @@
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 export function stateDir(): string {
   const { DROVER_STATE_DIR, XDG_STATE_HOME } = process.env;
-  if (DROVER_STATE_DIR) return DROVER_STATE_DIR;
-  if (XDG_STATE_HOME) return join(XDG_STATE_HOME, 'drover');
+  if (DROVER_STATE_DIR) return resolve(DROVER_STATE_DIR);
+  if (XDG_STATE_HOME) return resolve(XDG_STATE_HOME, 'drover');
   return join(homedir(), '.local', 'state', 'drover');
 }
 

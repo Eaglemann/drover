@@ -1,11 +1,15 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ticketDir } from '../paths';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, StageRun, Ticket } from '../types';
-import { deliver } from './asks';
-import { type Core, restartStage } from './control';
+import { deliverAll, undeliveredAnswers } from './asks';
+import { restartStage } from './control';
+import type { Core } from './core';
 import { message } from './errors';
+import { readRegular } from './folder';
+import { closeAwaited } from './stage-diff';
+import { ticketTo } from './transitions';
 import { holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { createWorktrees } from './worktrees';
 
@@ -13,11 +17,13 @@ import { createWorktrees } from './worktrees';
  * Per-project limits. A ticket uses a slot while it is `active`; an agent is live while its run has a
  * persona, is starting, working or checking, and its ticket is active. A ticket that needs a slot
  * and cannot have one is parked in `queued`, its stageId kept. `schedule` continues parked tickets
- * first come, first served (by their latest `ticket.queue`), from what the store alone says.
+ * first come, first served (by `queuedSeq`, set each time one is parked), from what the store alone
+ * says.
  * Pausing and resuming, or moving, a parked ticket parks it again, at the back of the line, by design.
  */
 
 const pendingFile = (key: string): string => join(ticketDir(key), 'pending-feedback.md');
+const PENDING_LIMIT = 8 * 1024 * 1024; // more than a request can carry (channel.ts)
 
 /** Whether the project has room for `ticket` to be active with a live agent; its own slot and agent are not counted. */
 export function slotFree(repo: Repo, ticket: Ticket): boolean {
@@ -27,37 +33,53 @@ export function slotFree(repo: Repo, ticket: Ticket): boolean {
   return others.size < maxActiveTickets && agents < maxAgents;
 }
 
-/** The ticket waits for a slot, at `stageId` when given. */
+/** The ticket waits for a slot, at `stageId` when given; its state and its place in line are written together. */
 export function park(repo: Repo, key: string, stageId?: string): void {
-  repo.updateTicket(key, stageId === undefined ? { state: 'queued' } : { state: 'queued', stageId });
+  repo.atomically(() => {
+    ticketTo(repo, key, 'queued');
+    repo.queueTicket(key, stageId);
+  });
   repo.log({ ticket: key, actor: 'daemon', action: 'ticket.queue', reason: stageId });
 }
 
 /**
- * A stage that needs an agent and has no slot: the ticket waits at it, its feedback kept in the ticket
- * folder. The file's first line, `stage: <id>`, names the stage the feedback is for.
+ * Keeps feedback for `stageId` in the ticket folder until that stage starts. The file's first line,
+ * `stage: <id>`, names the stage the feedback is for.
  */
+export function keepFeedback(key: string, stageId: string, feedback: string): void {
+  writeFileSync(pendingFile(key), `stage: ${stageId}\n${feedback}`);
+}
+
+/** A stage that needs an agent and has no slot: the ticket waits at it, its feedback kept (`keepFeedback`). */
 export function parkAtStage(repo: Repo, ticket: Ticket, stageId: string, feedback?: string): void {
-  if (feedback !== undefined) writeFileSync(pendingFile(ticket.key), `stage: ${stageId}\n${feedback}`);
+  if (feedback !== undefined) keepFeedback(ticket.key, stageId, feedback);
   park(repo, ticket.key, stageId);
 }
 
 /** An answer whose run cannot work on yet: it is delivered when the ticket gets a slot. */
 export function deferAnswer(repo: Repo, ticket: Ticket, ask: Ask): void {
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.defer', reason: String(ask.id) });
+  repo.markAsk(ask.id, 'deferred');
   park(repo, ticket.key);
 }
 
+/** Removes the pending feedback, whatever is in its place: a directory there does not make this throw. */
 export function discardPendingFeedback(key: string): void {
-  rmSync(pendingFile(key), { force: true });
+  rmSync(pendingFile(key), { force: true, recursive: true });
 }
 
-/** The pending feedback written for `stageId`; a file written for another stage is stale and is deleted. */
-export function pendingFeedback(key: string, stageId: string): string | undefined {
-  if (!existsSync(pendingFile(key))) return undefined;
-  const text = readFileSync(pendingFile(key), 'utf8');
-  const nl = text.indexOf('\n');
-  if (nl >= 0 && text.slice(0, nl) === `stage: ${stageId}`) return text.slice(nl + 1);
+/**
+ * The pending feedback written for `stageId`; a file written for another stage is stale and is
+ * deleted, and so is anything there that is not a regular file of at most 8 MiB, which is logged
+ * (`feedback.drop`).
+ */
+export function pendingFeedback(repo: Repo, key: string, stageId: string): string | undefined {
+  const text = readRegular(pendingFile(key), PENDING_LIMIT);
+  if (text === null && lstatSync(pendingFile(key), { throwIfNoEntry: false })) {
+    repo.log({ ticket: key, actor: 'daemon', action: 'feedback.drop', reason: `${pendingFile(key)} is not a regular file of at most 8 MiB` });
+  }
+  const nl = text?.indexOf('\n') ?? -1;
+  if (nl >= 0 && text!.slice(0, nl) === `stage: ${stageId}`) return text!.slice(nl + 1);
   discardPendingFeedback(key);
   return undefined;
 }
@@ -65,15 +87,13 @@ export function pendingFeedback(key: string, stageId: string): string | undefine
 /** The run's latest answered ask, when it was deferred and not delivered since. */
 export function undelivered(repo: Repo, run: StageRun): Ask | null {
   const ask = repo.lastAnsweredAsk(run.id);
-  if (!ask) return null;
-  const deferred = repo.lastLogId(run.ticket, 'ask.defer', String(ask.id));
-  return deferred !== null && deferred > (repo.lastLogId(run.ticket, 'ask.deliver', String(ask.id)) ?? 0) ? ask : null;
+  return ask && ask.deferredAt !== null && ask.deliveredAt === null ? ask : null;
 }
 
 /**
  * Continues a ticket that has a slot, from the store: one never started is activated (worktrees,
  * then its stage); one without a live run starts its stage with any pending feedback, dropped only
- * once the new run is recorded (see `startStage`); one with a missing worktree waits on the human; a live run gets its undelivered answer, or else just its round timer
+ * once the new run is recorded (see `startStage`); one with a missing worktree waits on the human; a live run gets its undelivered answers, in order, or else just its round timer
  * back, its stage starting again when its pane is gone.
  */
 export async function proceed(core: Core, ticket: Ticket): Promise<void> {
@@ -83,31 +103,32 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
   const run = runs.filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
   if (!run) {
     if (!runs.length) await createWorktrees(core.deps, ticket);
-    repo.updateTicket(ticket.key, { state: 'active' });
+    ticketTo(repo, ticket.key, 'active');
     const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
-    await core.startStage(ticket, stage, pendingFeedback(ticket.key, stage.id)); // which drops the file with the run recorded
+    await core.startStage(ticket, stage, pendingFeedback(repo, ticket.key, stage.id)); // which drops the file with the run recorded
     return;
   }
-  const ask = undelivered(repo, run);
-  if (ask) return deliver(core, ticket, run, ask);
+  const answers = undeliveredAnswers(repo, run);
+  if (answers.length) return deliverAll(core, ticket, run, answers); // every waiting answer, in order (an older one may be the deferred one)
   const panes = await core.snapshot();
-  if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone while waiting for a slot');
-  repo.updateTicket(ticket.key, { state: 'active' });
+  // Its pane was closed, or is meant to go, for its commit (stage-diff.ts): the next review goes on with it.
+  const committing = run.state === 'checking' && (run.paneId === null || closeAwaited(core, run.id));
+  if (panes && !committing && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone while waiting for a slot');
+  ticketTo(repo, ticket.key, 'active');
   core.startTimer(run.id);
 }
 
 /**
- * Continues queued tickets while their project has room, oldest `ticket.queue` first; a project
- * that is full stops taking tickets, the others go on. One that cannot be continued fails alone.
+ * Continues queued tickets while their project has room, lowest `queuedSeq` first; a project
+ * that is full stops taking tickets, the others go on. One that cannot be continued fails alone,
+ * unless it has ended meanwhile, which keeps its state.
  */
 export async function schedule(core: Core): Promise<void> {
   const { repo } = core.deps;
   // Rows only: the config snapshot of a ticket is parsed just for the ones that are queued.
-  const queued = repo.ticketRows().filter(t => t.state === 'queued')
-    .map(t => ({ t, at: repo.lastLogId(t.key, 'ticket.queue') ?? 0 }))
-    .sort((a, b) => a.at - b.at);
+  const queued = repo.ticketRows().filter(t => t.state === 'queued').sort((a, b) => (a.queuedSeq ?? 0) - (b.queuedSeq ?? 0));
   const full = new Set<string>();
-  for (const { t } of queued) {
+  for (const t of queued) {
     if (full.has(t.project)) continue;
     const ticket = core.ticket(t.key);
     if (!slotFree(repo, ticket)) {
@@ -117,8 +138,7 @@ export async function schedule(core: Core): Promise<void> {
     try {
       await proceed(core, ticket);
     } catch (e) {
-      repo.updateTicket(ticket.key, { state: 'failed' });
-      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
+      core.failTicket(ticket, message(e));
     }
   }
 }

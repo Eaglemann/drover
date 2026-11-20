@@ -16,7 +16,7 @@ if (skip) console.log(`skipping the dry-run e2e tests: ${skip}`);
 
 const MAIN = resolve(import.meta.dir, '../../src/daemon/main.ts');
 const git = ['git', '-c', 'user.name=test', '-c', 'user.email=test@example.com'];
-const ENV = ['DROVER_STATE_DIR', 'DROVER_HERDR_SESSION', 'HERDR_CONFIG_PATH'] as const;
+const ENV = ['DROVER_STATE_DIR', 'DROVER_HERDR_SESSION', 'HERDR_CONFIG_PATH', 'GIT_CONFIG_GLOBAL'] as const;
 const savedEnv = Object.fromEntries(ENV.map(k => [k, process.env[k]]));
 
 let root = ''; // herdr config and worktrees
@@ -98,7 +98,9 @@ function makeProject(): string {
   writeFileSync(file, stringify(cfg));
   for (const name of ['api', 'web']) {
     const repo = join(dir, 'repos', name);
-    for (const cmd of [['git', 'init', '-q', '-b', 'main', repo], [...git, '-C', repo, 'commit', '-q', '--allow-empty', '-m', 'init']]) {
+    // A local git user: the daemon commits each passing build as the repository's user.
+    const local = [['user.name', 'test'], ['user.email', 'test@example.com']].map(([k, v]) => ['git', '-C', repo, 'config', k!, v!]);
+    for (const cmd of [['git', 'init', '-q', '-b', 'main', repo], ...local, [...git, '-C', repo, 'commit', '-q', '--allow-empty', '-m', 'init']]) {
       if (Bun.spawnSync(cmd, { timeout: GIT_MS }).exitCode !== 0) throw new Error(`${cmd.join(' ')} failed`);
     }
   }
@@ -193,6 +195,9 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     root = mkdtempSync(join(tmpdir(), 'drover-dry-'));
     state = mkdtempSync(join(tmpdir(), 'drv-'));
     const config = herdrConfig(root);
+    // An empty global git config for the test's own git, the herdr server's and the daemon's: the developer's is neither used nor at risk.
+    writeFileSync(join(root, 'gitconfig'), '');
+    process.env.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
     clearSession();
     server = await startServer(config);
     project = makeProject();
@@ -243,6 +248,15 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     expect(builds[0]).toMatchObject({ proof: 'verified', round: 2 }); // the failing check, then the passing one
     expect(builds[1]).toMatchObject({ proof: 'verified', round: 1 });
     expect(runs.find(r => r.stageId === 'intake')!.proof).toBe('reported');
+    // The daemon committed the build's work on the ticket branch; nothing is left uncommitted, and nothing needed an approval.
+    const api = (await show('SHOP-1')).worktrees.find(w => w.repo === 'api')!.path;
+    const inApi = (...args: string[]) => Bun.spawnSync(['git', '-C', api, ...args], { timeout: GIT_MS }).stdout.toString();
+    expect(inApi('log', '-1', '--format=%s')).toBe('SHOP-1: build\n');
+    expect(inApi('status', '--porcelain')).toBe('');
+    expect(inApi('show', '--name-only', '--format=', 'HEAD')).toBe('fixed.txt\n');
+    const log = await rpc<{ action: string; reason: string | null }[]>('log', { ticket: 'SHOP-1' });
+    expect(log.filter(l => l.action === 'stage.commit').map(l => l.reason!.split(' ')[0])).toEqual(['api']);
+    expect(log.filter(l => l.action === 'diff.hold')).toEqual([]);
     await expectPanesClosed(['SHOP-1']);
   }), 180_000);
 
@@ -333,14 +347,15 @@ describe.skipIf(Boolean(skip))('dry run', () => {
 
   // Budget: finishing 120 s, the close 30 s.
   test('ticket close removes a done ticket\'s clean worktree and its workspace, keeps the dirty one, and deletes no branch', () => explained(async () => {
-    await addTicket('C-1', SCRIPT); // build writes fixed.txt into the api worktree: untracked, so api is dirty
+    await addTicket('C-1', SCRIPT); // build writes fixed.txt into the api worktree, and the daemon commits it: the worktree is clean
     await finishAll(['C-1'], 120_000);
     const before = (await show('C-1')).worktrees;
     const [api, web] = ['api', 'web'].map(name => before.find(w => w.repo === name)!);
+    writeFileSync(join(api!.path, 'left.txt'), 'x'); // left there by hand after the ticket: untracked, so api is dirty
     const closed = await rpc<{ worktrees: { repo: string; outcome: string }[] }>('ticket.close', { key: 'C-1' }, 30_000);
     expect(closed.worktrees.map(w => `${w.repo} ${w.outcome}`)).toEqual(['api dirty', 'web removed']);
     expect(existsSync(web!.path)).toBe(false);
-    expect(existsSync(join(api!.path, 'fixed.txt'))).toBe(true);
+    expect(existsSync(join(api!.path, 'left.txt'))).toBe(true);
     const { ticket, worktrees } = await show('C-1');
     expect(ticket.state).toBe('done');
     expect(worktrees.map(w => w.repo)).toEqual(['api']);
@@ -349,7 +364,7 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     expect(open.has(api!.workspaceId)).toBe(true);
     const branches = (repo: string) => Bun.spawnSync(['git', '-C', join(project, 'repos', repo), 'branch', '--list', web!.branch], { timeout: GIT_MS }).stdout.toString();
     expect(branches('web')).toContain(web!.branch); // the worktree is gone, its branch is not
-    rmSync(join(api!.path, 'fixed.txt'));
+    rmSync(join(api!.path, 'left.txt'));
     expect((await rpc<typeof closed>('ticket.close', { key: 'C-1' }, 30_000)).worktrees.map(w => `${w.repo} ${w.outcome}`)).toEqual(['api removed']);
     expect(existsSync(api!.path)).toBe(false);
     expect(branches('api')).toContain(api!.branch);
@@ -381,6 +396,18 @@ describe.skipIf(Boolean(skip))('dry run', () => {
   }), 300_000);
 
   // Budget: the ticket to build 60 s, kill 10 s, restart 15 s, finishing 120 s.
+  test('without --dry a flow of fake personas starts (the preflight asks nothing of them) and runs through the same launch path', () => explained(async () => {
+    keys.push('ND-1');
+    await rpc('ticket.add', { project: 'shop', key: 'ND-1', title: 'Not dry ND-1' });
+    writeFileSync(join(state, 'tickets', 'ND-1', 'fake.json'), JSON.stringify({ build: [{ write: { file: 'WORKTREE:api/fixed.txt', text: 'x' } }, 'pass'] }));
+    await rpc('ticket.start', { key: 'ND-1' }); // no real agent owns a stage: nothing needs to be installed, and the state directory may lie under the temp directory
+    await finishAll(['ND-1'], 120_000);
+    const { ticket, runs } = await show('ND-1');
+    expect(ticket.dry).toBe(false);
+    expect(runs.every(r => r.state === 'passed')).toBe(true);
+    await expectPanesClosed(['ND-1']);
+  }), 180_000);
+
   test('a daemon killed mid-stage restarts and the ticket finishes without repeating a stage', () => explained(async () => {
     // The first build check fails (no fixed.txt yet), so the build agent is sent back once: a window
     // in which an agent waits on the daemon.

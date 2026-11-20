@@ -1,6 +1,6 @@
 # drover
 
-This version runs scripted fake agents only. They spend no tokens. Real coding agents are refused until the policy layer exists, so a flow whose personas are real agents, like the one `drover init` writes, runs only with `--dry`, which puts the fake agent in every stage.
+This version runs Claude Code and Codex agents, each in its own sandbox, with the daemon deciding every tool call. It also has scripted fake agents, which spend no tokens: `--dry` puts the fake agent in every stage, so you can try a flow before a real agent runs it. Read [Real agents](#real-agents) and [This is not a sandbox](#this-is-not-a-sandbox) before the first real run.
 
 drover is a daemon that sits on top of [herdr](https://github.com/herdrdev/herdr). You enter a ticket by hand. drover moves it through a flow of stages you declare, in herdr terminal panes, and calls you only for work that needs a human: a gate to approve, a question to answer, a manual test to run.
 
@@ -11,8 +11,9 @@ Running several coding agents today makes you the message bus. You spot the stuc
 - Bun 1.3 or later
 - herdr 0.9 or later
 - macOS or Linux
-- git
-- A POSIX shell (`sh`, `bash`, `zsh`) as the shell of your herdr panes. drover starts the fake agent by typing a command line with `VAR=value` in front and single-quoted paths. fish and other shells that read this differently do not work.
+- git 2.34 or later
+- For real agents: Claude Code 2.1.295 or later, Codex CLI 0.145.0 or later, logged in. See [Real agents](#real-agents).
+- A POSIX shell (`sh`, `bash`, `zsh`) as the shell of your herdr panes, and zsh for a flow with a Codex stage (see [Real agents](#real-agents)). drover starts the fake agent by typing a command line of single-quoted paths. fish and other shells that read this differently do not work.
 
 ## Install from source
 
@@ -21,11 +22,13 @@ cd drover        # your clone of this repository
 bun install
 ```
 
-Run the CLI with `bun /path/to/drover/src/cli/main.ts <command>`. To get a `drover` command, add an alias to your shell profile:
+Run the CLI with `bun --no-env-file --config=/dev/null /path/to/drover/src/cli/main.ts <command>`. To get a `drover` command, add an alias to your shell profile:
 
 ```
-alias drover='bun /path/to/drover/src/cli/main.ts'
+alias drover='bun --no-env-file --config=/dev/null /path/to/drover/src/cli/main.ts'
 ```
+
+The two flags keep bun from loading a `.env` or a `bunfig.toml` (which can name code to run first) from the folder you run `drover` in: in a ticket's worktree those are files an agent may have written.
 
 A small wrapper script on your PATH that runs the same line works too.
 
@@ -50,7 +53,7 @@ next:
   4. drover ticket start DEMO-1 --dry
 ```
 
-Edit `my-shop/drover.yaml` and replace `repos: {}` with your repos. Paths are relative to the project folder, or absolute, or start with `~`. Each repo must be a git repository with at least one commit.
+Edit `my-shop/drover.yaml` and replace `repos: {}` with your repos. Paths are relative to the project folder, or absolute, or start with `~`. Each repo must be a git repository with at least one commit, and git must know who commits there (`user.name` and `user.email`).
 
 ```yaml
 repos:
@@ -66,7 +69,7 @@ project my-shop added
 
 The project's name is the `name:` in its `drover.yaml`. `init` takes it from the folder name; for a folder named `.drover` inside a repo it takes the name of the folder above. Two projects cannot share a name: `project add` refuses a second folder with a name that is already registered. Change `name:` in one of them.
 
-Add a ticket and start it with `--dry`. The template's personas are real agents (`agent: claude`, `agent: codex`), so without `--dry` the start is refused.
+Add a ticket and start it with `--dry`. The template's personas are real agents (`agent: claude`, `agent: codex`); without `--dry` they run, and spend tokens.
 
 ```
 $ drover ticket add DEMO-1 --project my-shop --title "First ticket"
@@ -169,7 +172,7 @@ $ drover inbox
 **A stopped stage.** A stage stops when its check has failed `max_attempts` times, when a failing check gives the same output twice in a row, when a round runs past twice its `timeout`, or when its agent sits idle after being nudged. The ask is a choice with three answers:
 
 - `more rounds`: the same agent gets `max_attempts` more rounds.
-- `take over`: the ticket is paused and its pane stays open for you. `drover ticket resume <key>` hands it back to the agent.
+- `take over`: the ticket is paused and its pane stays open for you. `drover ticket resume <key>` hands it back to the agent. With a Claude Code or Codex agent in that pane, every tool call it makes while the ticket is paused is denied: typing to it there gets you an agent that can read nothing and change nothing. Work in the worktree yourself, then resume.
 - `cancel`: the ticket is cancelled.
 
 ```
@@ -178,9 +181,11 @@ $ drover answer 4 "more rounds"
 
 **A missing worktree.** When a worktree's herdr workspace is gone (you closed it, or herdr lost it), drover starts no agent for that ticket and asks `worktree for <repo> is missing`. `approve` opens the checkout again if its folder is still there, or creates the worktree again on the ticket's branch if not; then the ticket goes on where it was. `reject` cancels the ticket. Until you answer, every other answer for that ticket, `ticket resume` and `ticket move` are refused with `answer the missing worktree ask for <key> first`. `ticket cancel` always works.
 
-**A failed ticket.** A ticket fails when herdr cannot do what a stage needs, for example when a pane cannot be created or prompted. A failed ticket raises no ask. It shows in `drover inbox` on a line that starts with `!`, with the reason, and as `failed` in `drover ticket list`. There are two ways out: `drover ticket move <key> <stage>` starts that stage again on a fresh run, and `drover ticket cancel <key>` ends the ticket.
+**A failed ticket.** A ticket fails when herdr cannot do what a stage needs, for example when a pane cannot be created or prompted. A failed ticket raises a choice ask, `<key> failed`, with the reason as its body: `retry` starts the stage again on a fresh run, `cancel` ends the ticket. It also shows in `drover inbox` on a line that starts with `!`, and as `failed` in `drover ticket list`. `drover ticket move <key> <stage>` and `drover ticket cancel <key>` work too.
 
 **A closed pane.** If the pane of a working agent disappears, drover ends that run as `interrupted` and starts the stage again in a new pane, telling the agent the previous attempt was interrupted. If the stage has no rounds left, you get the stopped-stage choice instead. The same happens when herdr restarts: herdr restores its panes, but the agents in them are gone.
+
+**A blocked agent.** When herdr shows a Claude Code or Codex agent's pane as blocked (waiting on a dialog of its own) for 10 seconds, drover asks `<persona> is blocked in <stage>` with the last lines of the pane's screen as the body. Answer with 1 to 8 keys to press, separated by spaces, each a single letter or digit or one of `enter`, `esc`, `tab`, `space`, `backspace`, `up`, `down`, `left`, `right` (for example `1 enter`, or `esc`); drover presses them in that pane. Whether herdr shows every such dialog as blocked has not been seen with a real agent yet.
 
 **`drover has not finished starting; herdr could not be read yet`.** The daemon is up but could not read herdr's state when it started, so it does not know which panes exist. Until it can, it starts no agent: `ticket start`, `ticket resume` and `ticket move` are refused with this message, and answers that would start an agent wait. It tries again every five seconds. Make sure herdr is running, then repeat the command.
 
@@ -195,7 +200,7 @@ $ drover answer 4 "more rounds"
 | `drover daemon status` | Print `running (pid N)` or `not running` (exit 1). |
 | `drover daemon stop` | Stop the daemon. |
 | `drover ticket add <key> --project <p> --title <t> [--body-file <f>]` | Add a ticket. `--body-file -` reads the body from stdin. |
-| `drover ticket start <key> [--dry]` | Start a ticket. `--dry` runs the fake agent in every stage; it is required when any persona of the flow is a real agent. |
+| `drover ticket start <key> [--dry]` | Start a ticket. `--dry` runs the fake agent in every stage. Without it, a flow with real agents starts only when the preflight finds nothing (see Real agents). |
 | `drover ticket list` | List tickets with state and stage. |
 | `drover ticket show <key>` | Show runs, asks (with the body of each open ask) and worktrees. |
 | `drover ticket pause <key>` | Pause a ticket. |
@@ -207,16 +212,16 @@ $ drover answer 4 "more rounds"
 | `drover answer <ask-id> <answer> [--note <text>]` | Answer an ask. Valid answers: `approve` or `reject` (approve), `pass` or `fail` (task), one of the options (choice), any text (question). |
 | `drover accept <ask-id>` | Answer `approve` on an approve ask, or `pass` on a task ask. |
 | `drover log <ticket>` | Show the ticket's event log. |
-| `drover done --status pass\|reject --summary <text> [--artifact <path>] [--run <id>]` | Used by agents: finish the current stage. |
-| `drover ask --type approve\|question\|task\|choice --title <t> [--body-file <f>] [--option <o>]... [--run <id>]` | Used by agents: raise an ask. |
+| `<run's drover> done --status pass\|reject (--summary <text> \| --summary-file <file>) [--artifact <path>]` | Used by agents: finish the current stage. |
+| `<run's drover> ask --type approve\|question\|task\|choice --title <t> [--body-file <f>] [--option <o>]...` | Used by agents: raise an ask. |
 
-All commands also accept `--json`. `done` and `ask` find their run from the herdr pane they run in, or from `--run`. Exit codes: 0 success, 1 failure, 2 usage error.
+All commands also accept `--json`. `done` and `ask` are for agents only: each stage run gets its own `drover` command, whose path is in the agent's prompt, and a call counts for the run whose command it is. They take no run id and do not use the socket. `--summary-file` and `--body-file` name a file in the stage-run directory. Exit codes: 0 success, 1 failure, 2 usage error.
 
 ## How it works
 
 One daemon per state directory holds the store, runs the flow and talks to herdr. The CLI connects to it over a Unix socket and starts it if needed.
 
-The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock, `daemon.log` (look here when the daemon will not start) and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs.
+The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock, `daemon.log` (look here when the daemon will not start) and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs. Next to those, the daemon keeps what it writes for agents and about runs, which no agent can change: `results/<run>.json` and `feedback/<run>.md` for each stage run, `notes/` (check, setup and commit output, and lists of changes to revert, that an agent is pointed to), `worktrees.txt` (the ticket's worktrees), `repos.json` (the repos intake kept) and `diffs/` (what each stage run's changes are compared against).
 
 The daemon takes a snapshot of the project's flow, personas, prompts and `setup` script when a ticket starts. Editing `drover.yaml`, a persona, a prompt or the setup script later does not change tickets already started; the setup script a ticket runs is the copy in its ticket folder (`setup.sh`).
 
@@ -234,17 +239,129 @@ To stop the daemon, run `drover daemon stop`. A check command that is running is
 - drover closes, prompts and removes only panes and worktrees that herdr still shows in the ticket's own workspaces. herdr reuses ids after a restart, so drover does not trust a recorded id alone.
 - This is a pre-release. A state directory written by an earlier build may not work with this one: discard it (`rm -rf` the state directory) rather than carry it over.
 - `check` and `setup` commands run with an environment reduced to `PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `SHELL`, `USER`.
+- Agents do not commit. When a stage whose persona has the power `commit` has passed its check and its gate, the daemon commits that stage's changes on the ticket branch, in each worktree that changed, with the message `<ticket key>: <stage id>`. It commits as the git user configured for the repository, so each repo needs `user.name` and `user.email` (in the repo or in your own git config; an identity kept only in `$XDG_CONFIG_HOME/git/config` is found too: that variable is passed to the commit, and to nothing else). The commit is made on the ticket's branch only: a worktree that is on another branch, or on no branch, is not committed. A dry run commits too. A stage that is rejected, stopped or cancelled commits nothing; its changes stay in the worktree, uncommitted. A persona without `commit` commits nothing either.
+- Your commit hooks run at that commit (drover never passes `--no-verify`), in the daemon, with the reduced environment above. A commit that is refused (a hook says no, no git user, signing fails, it takes more than two minutes) does not pass the stage and no longer goes back to the same agent: the stage starts again with a fresh agent that is given git's output as a file, and the same refusal twice stops the stage for you.
+- Before a stage passes, the daemon compares what the stage changed in each worktree with the ticket's scope and the never-auto list: files outside the scope fence, important changes nobody approved, deleted or skipped tests, secrets, agent instruction files, a file git or a hook manager reads at a commit (`.gitattributes`, `.gitmodules`, `.husky/`, `.pre-commit-config.yaml`, `lefthook.yml`, the folder `core.hooksPath` names), a symlink that leads somewhere it may not, a commit or merge by the agent. Anything found is one ask (`<stage>: <n> change(s) need your approval`). Approve lets those changes through for the rest of the ticket; a finding about the worktree as a whole is approved for that stage run only, and a file read at a commit is approved for what it holds at that moment, in that stage run. Reject sends the agent back to revert them.
+- Some findings cannot be approved. Their ask offers `look again`, `reject` and `cancel`. Use `look again` after you removed the cause yourself (switched the worktree back to the ticket's branch, removed a lock, deleted a stray repository): drover reads the changes again, the agent is not told and no round is spent.
+- A folder in a worktree that cannot be read (its permissions, or another owner) is such a finding, unless git ignores it, or it could not be read when the stage started either and holds nothing git tracks: a container's data folder, say, is nobody's change.
+- A gate's approval is for the one report you were asked about and the changes checked then. If drover could not commit them before the stage's agent worked again (you rejected a later change, gave it more rounds or an answer), or the worktree is no longer what you approved, the gate is asked again.
+- A repository inside a worktree (any new or changed `.git`, also where a submodule's checkout goes) cannot be approved, because git would run what its config names. A repository in a folder git ignores (`node_modules`, `.terraform/modules`, `deps`) is a tool's checkout and is not reported.
+- drover does not see: a bare repository layout that has no `.git` name; anything inside paths git ignores other than new entries outside the fence and secrets, agent files and hook files; a repository inside a dependency or build folder that git tracks, unless it is a submodule's path. It looks through at most 200,000 files and folders per ticket outside dependency and build folders, and compares at most 5,000 secret, agent and hook files (64 MiB).
+- What a commit hook adds to or changes in a commit is checked right after the commit. If it needs your approval you are asked before the stage goes on; rejecting stops the stage for you, since no agent can undo a commit.
+- At the stage's commit, git and anything your hooks start are told not to step into submodules or other repositories inside the worktree. Your hooks, your configured filters and your signing program run as you configured them, with the daemon's access.
+- If a ticket's worktree stops being a real folder at its path (replaced by a link or a file, moved, deleted), drover runs nothing there, ends the stage run and fails the ticket with that reason. Found when an agent is about to start, it is asked about as a missing worktree instead.
+- A merge, cherry-pick, revert or rebase left in progress in a ticket's worktree makes the stage's commit fail until you finish or abort it.
+- If you stage something by hand in a ticket's worktree, the stage's commit is refused rather than drop it: commit or unstage it yourself.
 - Nothing is pushed and no pull request is opened in this version.
+
+## Real agents
+
+A persona file names its agent kind and its powers:
+
+```
+---
+agent: claude        # claude, codex, opencode, cursor or fake
+model: opus          # optional, passed to the agent
+effort: high         # optional; for claude one of low, medium, high, xhigh, max
+can: [read_code, edit_code, run_tests, commit]
+---
+You make the smallest change that satisfies the acceptance criteria.
+```
+
+**What you need.** Claude Code 2.1.295 or later and Codex CLI 0.145.0 or later, for the kinds your flow uses. drover starts its agents in a profile of its own, not in yours: each agent kind gets a home folder in drover's state directory (`claude-home`, `codex-home`), so your own settings, allow rules, hooks, plugins, MCP servers and Codex command rules are not loaded into a drover agent. Two things follow, once per machine:
+
+- Claude Code keeps a login per settings folder, so log in for drover's: `CLAUDE_CONFIG_DIR=<state directory>/claude-home claude auth login`. Then, in each repo of the project, run `CLAUDE_CONFIG_DIR=<state directory>/claude-home claude` once and accept the trust dialog.
+- Codex uses your existing login: drover's Codex home holds a link to `~/.codex/auth.json` and nothing else of yours. `codex login` is enough, as long as Codex keeps the login in that file; if it keeps it in the system keyring, set `cli_auth_credentials_store = "file"` in `~/.codex/config.toml` and log in again. Should Codex refresh its token by writing a new file over the link (not seen yet), drover keeps that file, and from then on drover's Codex login and yours are separate: log in again in either when it expires.
+- Do not set `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in your shell start files or for the daemon, and keep no alias or function named `claude` or `codex`: drover sets the variable on each agent's pane, and whatever your shell sets after that wins. Start files and aliases are yours to keep clean; drover cannot start the agent by a path of its own choosing, because herdr starts it by name. What drover does: `ticket start` refuses while the daemon's own environment has either variable, and an agent whose first tool call shows a session record outside drover's home, or names none, is denied everything, its pane is closed (at once, or as soon as herdr can be read again, also by a daemon started anew), and its ticket fails with `the agent is not running in drover's own configuration directory: ...`. The same holds for a Claude Code agent whose tool calls show another permission mode than the `dontAsk` drover started it with (`the agent is not running with the flags drover started it with ...`): an alias, function or wrapper script named `claude` that changes its arguments. And for an agent whose tool calls come from a working directory outside the ticket's worktrees (`the agent did not start in the ticket's worktree: ...`): a `cd` in your shell start files moves where the agent starts, and its sandbox writes there. A wrapper that keeps drover's home and mode but adds other flags is not caught this way. Switching Claude Code's mode by hand in the pane (shift+tab) counts the same way: the next tool call fails the ticket and the pane is closed.
+- herdr's server environment (the environment the herdr server was started with) is trusted like your own shell: every pane inherits it, and a pane's login shell runs the system's start files with it (on macOS `/etc/zprofile` evaluates what `path_helper` builds from `PATH` and `MANPATH`) before an agent starts there.
+
+`ticket start` without `--dry` checks all of this first and refuses with every problem it finds, each with the command to run:
+
+- `<kind> is not installed (no <kind> on PATH)`
+- `<kind> <version> is older than <floor>`
+- `Claude Code is not logged in for drover, whose agents use a Claude Code folder of their own: run CLAUDE_CONFIG_DIR='<folder>' claude auth login`
+- `Claude Code has not been trusted in <repo top> for drover: run CLAUDE_CONFIG_DIR='<folder>' claude there once and accept the dialog`
+- `codex is not logged in for drover, which reads your Codex login from the file ~/.codex/auth.json ...` (no such file: logged out, or the login is in the keyring), or `codex does not accept the login in ~/.codex/auth.json ...`
+- `CODEX_HOME is set in the daemon's environment: the agent is not running in drover's own configuration directory: ...` (also for `CLAUDE_CONFIG_DIR`)
+- `drover cannot write an agent's settings for the path <path>: it holds a character other than letters, digits, space and ._+@,=:~/-. Move or rename it (for the state directory: set DROVER_STATE_DIR)`, for the state directory, the home folder, drover's Claude Code folder and the main checkouts when a Claude Code stage runs, and for the main checkouts when a Codex one does (herdr names a ticket's worktrees after them)
+- `another ticket's worktree <path> holds a character other than ...: remove that worktree once its ticket no longer needs it` (Claude Code stages: that worktree is denied to the agent's reads, and could not be written into the denial)
+- `<repo>/.codex: a Codex agent would load this project folder, and drover cannot keep it from that; remove it, or give the stage to a claude persona` (also for `.agents`)
+- `codex features list could not be read, so drover cannot switch off the Codex tools that run outside the sandbox`
+- `Codex agents run only where both your account's shell (<shell>) and the shell herdr starts their pane with, the daemon's SHELL (<shell>), are zsh: ...` (see Powers: why, and what to change)
+- `the drover state directory <dir> is inside a temporary directory an agent sandbox can write; set DROVER_STATE_DIR elsewhere`
+
+The version is read from the `claude` or `codex` the daemon finds on its `PATH`; the pane starts the one its own shell finds. Keep them the same.
+
+**Powers.** A power not in `can:` is not granted.
+
+- `read_code`: read files in the ticket's worktrees and run read-only commands there.
+- `edit_code`: change code files inside the scope fence.
+- `edit_docs`: change documentation files inside the scope fence.
+- `run_tests`: run programs: tests, builds, scripts.
+- `commit`: the daemon commits this persona's stage when it passes. Agents never commit themselves.
+- `comment`: write findings in the stage-run directory.
+- `reject_stage`: end the stage with `reject`.
+- `write_vault`, `nudge_agent`, `restart_agent`, `pause_ticket`: accepted in a persona file; nothing uses them yet.
+
+`opencode` and `cursor` personas may hold only `read_code`, `comment` and `reject_stage`: drover has no hook into them and gives them no sandbox, so it cannot stop an action of theirs before it happens. Their token use is unknown and their `model` and `effort` are not passed on. In this version `codex` personas are held to the same three powers: Codex runs drover's hook as a command line given to your shell (the shell your account is set to, with `-c`; `$SHELL -lc` in a case its source names), a path a real session has now shown reaching drover's hook with nothing read first, but no Codex agent that edits has run under drover yet, so drover does not let one edit. drover keeps that shell from reading any start file before its hook: the command line's first word is drover's `/usr/bin/env` by its absolute path, which no exported shell function can stand in for, and a Codex agent's pane is given `ZDOTDIR` set to an empty folder of drover's that nobody may write (zsh reads its start files from there, so neither yours nor anyone's are read, in the pane's shell either), and `BASH_ENV`, `ENV`, `SHELLOPTS` and `PS4` set empty. That holds for zsh only, so a ticket with a Codex stage does not start unless both your account's shell and the shell herdr starts the pane with are zsh. herdr starts a pane with the `SHELL` its server was started with, which drover cannot read: it checks the `SHELL` the drover daemon was started with in its place, so a herdr server started with another shell is not caught. Start both with zsh: bash and sh obey `BASH_ENV`, `SHELLOPTS` and `PS4`, and read start files (`~/.bash_profile`, `~/.bashrc`, `~/.profile` and the direnv or mise hooks they load) that can set them again and run code before drover's hook, which nothing drover sets on the pane can undo. Make zsh your login shell (`chsh -s /bin/zsh`) and start herdr's server and the daemon with `SHELL` set to it, or give the stage to a `claude` persona. So in a Codex agent's pane zsh runs none of your start files: `codex` must be on the `PATH` herdr's server was started with (or the system's), not only on one your `~/.zshrc` builds, and direnv, mise or nvm hooks you load there do not run in that pane. The pane also gets `CODEX_EXEC_SERVER_URL` and the other `CODEX_EXEC_SERVER_*` variables Codex reads set empty, which Codex takes as unset: one of them set would have Codex run commands on a remote exec server, outside drover's sandbox.
+
+**How an agent is started.** In a new pane in the ticket's first worktree, with a sandbox that has no network and can write only the stage-run directory and, when the persona holds `edit_code`, `edit_docs` or `run_tests`, the worktrees. A hook hands every tool call to the daemon, which allows or denies it; a hook that fails or gets no answer within 8 seconds is a denial. An agent whose hook never reaches the daemon is not heard: its `done` is refused and its stage stops for you as `the agent's hook is not wired`.
+
+- Claude Code is started with drover's settings folder and reads no settings but drover's: not yours, not the project's or its local ones, no `.mcp.json`, no MCP server, no skill, command or subagent from the project, and it keeps no memory from one session to the next. Started this way it loads no `CLAUDE.md` of the worktree, and no `.claude/CLAUDE.md` or `.claude/rules/*.md` either: a session asked for marker words placed in all three found none (`--setting-sources user` leaves the project's instructions out). It does not read your `~/.claude/CLAUDE.md`. Instruction files are instructions, not powers: what an agent may do is decided by the hook and the sandbox whatever they say. If you keep an alias that adds a flag to skip permission checks, drover's settings switch that mode off (`disableBypassPermissionsMode`). drover sets `DISABLE_AUTOUPDATER=1` on the agent's pane, so Claude Code does not update itself from there (a global install nothing judges): update it yourself, outside drover's panes.
+- Codex is started with drover's Codex home, with every Codex feature off except its shell and hooks (no apps, browser, computer use, plugins, subagents, memories, image generation, web search), and with no MCP server. drover's Codex agents never check for updates (`check_for_update_on_startup=false` in drover's `config.toml`): otherwise, once a newer Codex is out, Codex would open on its update dialog, whose default choice installs it globally, and the agent would not start. It still reads `AGENTS.md` and `AGENTS.override.md` in the worktree, as instructions. A repo or worktree that holds a `.codex` or `.agents` folder starts no Codex agent, and drover marks the ticket's worktrees as untrusted projects in its Codex home, so Codex skips project settings in any case. drover rebuilds that home's `config.toml` at every launch: its own keys (the login store; no network, no temp directory and no extra root writable, no web search, no notify program and no update check; how tool commands run; every feature off but the shell and hooks, and every feature switched off there before; and those marks), and of what is already there only notices Codex showed, the model, reasoning effort, service tier and personality chosen, display settings (`tui`, `tool_suggest`) and the trust level of other folders. Anything else written there, by you, by a `codex` command run with that home, or by Codex itself, is dropped: hooks and their enabled state, MCP servers, `notify`, sandbox, approval and permission settings, providers and base URLs, telemetry, features, apps, plugins, skills and the rest. Only the command line overrides that file, as no project's settings do (the worktrees are marked untrusted), and drover's holds no more than must differ from one run to the next or has no key there: the model and reasoning effort, the run's writable folders (`--add-dir`) and its hooks, the sandbox and approval mode, and the hook trust flag. drover's homes are drover's: before each launch it removes from them what the agent would load beside drover's settings, whoever put it there, and a file you made there by hand is deleted with the rest. From the Codex home: `.env` (Codex sets what it says in its own environment, which drover's hook would inherit), `environments.toml`, `agents/`, `models_cache.json`, `cloud-config-bundle-cache.json` (a cached copy of your organisation's cloud-delivered Codex configuration), `hooks.json`, `rules/`, `AGENTS.md`, `AGENTS.override.md`, `skills/`, `prompts/`, `plugins/`, `version.json` (the latest Codex release it found, which brings up the update dialog) and `cache/` (what Codex's app tools cached). From the Claude Code folder: `CLAUDE.md`, `rules/`, `agents/`, `agent-memory/`, `commands/`, `skills/`, `workflows/`, `output-styles/`, `plugins/`, `hooks/`, `keybindings.json`, `themes/`, `remote-settings.json` (a cached copy of settings your organisation manages, which Claude Code fetches again) and `dev-mods/` (Claude Code mods, which can approve a call drover's hook denied). Claude Code puts the skills and plugins synced to your account back into `skills/` and `plugins/` at every start, so removing them does not keep them from the agent: drover's launch flags keep their skills, commands and MCP servers out (no slash commands, no MCP server, the `mcp__*` deny rule, and the hook, which denies the Skill and Agent tools). Nothing of drover's covers a synced plugin's own hooks or LSP servers, and whether synced plugins are enabled in drover's Claude Code folder has not been seen. What stays includes each agent's login, its trust records, its session records and history, and drover's own `settings.json` and `config.toml`, and what each agent keeps there for itself: for Codex its `state_*.sqlite`, `logs_*.sqlite`, `memories_*.sqlite` and `goals_*.sqlite` databases (the features that read memories and goals stay off), `history.jsonl`, `installation_id` and `tmp/`; for Claude Code `file-history/`, `shell-snapshots/`, `session-env/`, `paste-cache/`, `backups/`, `cache/`, `daemon/`, `state/` and `.cc-writes/`. drover writes its own two files as regular files of its own, and a link, folder or other special file found at their names is removed, never written through. The log names what was removed (`home.clean`). For a ChatGPT business, enterprise or edu account, your organisation's cloud-delivered Codex configuration, which Codex fetches fresh, still applies to drover's Codex agents, as server-managed settings do for Claude Code.
+- No agent starts while a file that agents or a new pane's shell load differs in a worktree from the last commit of the ticket's branch: `CLAUDE.md`, `AGENTS.md`, anything under `.claude/`, `.codex/`, `.agents/` or `.cursor/`, `.mcp.json`, a hook manager's files, `.envrc`, `.mise.toml`, `mise.toml`, `mise.local.toml`, anything under `.mise/`, `.tool-versions`, `.nvmrc` and the other version files. The ticket fails with the list, and `retry` starts it once you reverted the files or committed them yourself. A file your `setup` script writes there counts. drover looks twice: before the pane is made, and again once the agent is up, before it is told anything.
+- drover leaves one path out of what it judges and commits: `.claude/.cc-writes`, which Claude Code's own process writes during a session, also after its agent has reported its pass, as a file or as a folder. While a stage's pane may be open, a regular file or a real folder (not a link) at exactly that path, with all the folder holds, is never taken into the snapshots drover judges (the check's, the diff check's) and is never a finding, whether git ignores it or not. drover removes it before the launch's first look and, once the stage's pane is closed, before its commit (a regular file, or a real folder with all it holds, a link inside it removed as a link and never followed; and only when the ticket branch's last commit at a launch, or the stage's starting point, does not hold it), with the `.claude` folder when nothing else is left in it; so the commit is the judged tree and never holds it. A link at that name, anything the worktree's index holds at or under it (a human committed or staged it), and every other path under `.claude/` are judged like any other file there.
+
+**The environment.** The agent program itself runs with your shell's environment, as any program you start in a pane does. What its tools get is less: under Claude Code, sandboxed commands lose herdr's own variables (`HERDR_SOCKET_PATH`, `HERDR_PANE_ID`, `HERDR_SESSION` and the others herdr sets in a pane, by a fixed list, also when the daemon was started outside herdr: herdr's socket takes commands for any pane and has no key) and every variable whose name reads as a secret (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `AUTH`, `_URL` and the like, as the daemon's own environment names them); under Codex, commands run in a shell that is never a login shell and reads no start file (`allow_login_shell=false`, and `ZDOTDIR` set to drover's empty folder, `BASH_ENV` and `ENV` empty, in drover's Codex `config.toml`), so neither your `~/.zprofile` or `~/.zshrc` nor the direnv, mise or nvm hooks they load run at a tool command, and they get `PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `SHELL`, `USER`, `CI=1` and those three only, besides what Codex and the shell add themselves (`CODEX_SANDBOX`, `CODEX_SANDBOX_NETWORK_DISABLED`, `CODEX_THREAD_ID`, `PWD`, `SHLVL`, `_`, and zsh's `LOGNAME`), so a test that needs another variable must set it itself. The shell of the new pane starts in the worktree before the agent does: if you use direnv, mise, asdf or an nvm hook, they read their files there. drover holds the launch when such a file changed, and under Claude Code on macOS a sandboxed command cannot write them or a top-level `.env` or `.env.local` at all; but only those tools' own trust prompts (direnv's `allow`, mise's `trust`) stop a committed one, and only if you have them on. A `.env` your `setup` writes is not held: if your shell autoloads it and it sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, the agent's first tool call fails the ticket, as above.
+
+**Never automatic.** Whatever the persona's powers, these are denied and raise an approve ask: a push, a merge or pull, opening or changing a pull request, a deploy or publish, `git reset --hard` and its relatives, deleting or writing outside the worktrees and the stage-run directory, reading or writing a secret file (`.env`, keys, tool logins), changing an agent or project config file or a file git reads at a commit, deleting tests. `never_auto:` in `drover.yaml` adds phrases to this list; nothing shortens it. An approval allows exactly that action, once, in that stage run. In this version, with no network in the sandbox, an approved push or deploy still fails: do it yourself.
+
+**The fence and important changes.** The spec stage writes `scope.json` in its stage-run directory:
+
+```json
+{"fence": {"api": ["src/billing", "package.json"]},
+ "important": [{"category": "dependencies", "repo": "api", "files": ["package.json"], "why": "adds the PDF library"}]}
+```
+
+`fence` lists, per repo, the files and folders the ticket may touch. `important` lists changes to the data model, dependencies, public contracts, infrastructure or architecture (`ask_first:` in `drover.yaml` says which files fall under each). When you approve the spec at its gate you approve exactly that scope. Later, an edit outside the fence is denied and asks you; approving adds the file to the fence for the rest of the ticket. An important change the spec did not declare is denied and the agent is told to raise the ask itself, saying why; your approval covers the changes drover recorded for that run, each exactly its one file.
+
+**The token budget.** `limits.tokens_per_ticket` caps what one ticket's agents may use, read from the agents' own session records in drover's homes for them (`<state directory>/claude-home/projects`, `<state directory>/codex-home/sessions`). At the cap the ticket's agents are denied everything but their own `drover` command and you get an ask; approving grants the same amount once more, rejecting pauses the ticket. drover finds a run's session record through the run's first judged tool call, so the tokens of a run whose agent makes no tool call (one that only writes text until its round runs out) are not counted. For `opencode` and `cursor`, usage is unknown and no cap applies; `project add` warns.
+
+**What agents run.** `done` and `ask`, through the path in their prompt (see Commands). Nothing else of drover is theirs: the socket needs a key file agents cannot use. That command, the hook and the fake agent start bun with `--no-env-file --config=/dev/null`, so no `.env` or `bunfig.toml` in the worktree is read by them (Claude Code's sandbox refuses bun a `.env` there, which bun otherwise stops at).
 
 ## This is not a sandbox
 
 drover's limits are rules the daemon enforces. They are not containment.
 
-In this version the daemon enforces flow rules: gates, limits, bounded rounds, the reduced environment for check commands, and the refusal of real agents. Persona powers (`can:`) are read and validated but not yet enforced, because no real agent runs. Containment for real agents is not built. When they run, they will run in their own sandbox modes. Check commands run code an agent has edited, on your machine, with your user's rights.
+The daemon enforces the flow (gates, limits, bounded rounds) and decides every tool call of a Claude Code or Codex agent. For a shell command that decision is a screening of the command's text, which a determined command gets past. What holds a shell command is the agent's own sandbox, as drover configures it: no network, writes only in the stage-run directory and the worktrees. What that leaves open, each as one sentence:
+
+- `check` and `setup` commands, git, and your repository's commit hooks run outside every sandbox, with your user's rights and a reduced environment, on code an agent edited.
+- Agents do not commit: drover does, as the repository's configured git user. A commit that is refused starts the stage again with a fresh agent that is given git's output; the same refusal twice stops the stage for you.
+- When drover commits a stage, the stage's agent is no longer running: its pane is closed first, and drover looks once more at the repositories and at the secret, agent and hook files in the worktree before git starts. What is left: a process the agent started so that it outlives its pane is still inside the agent's sandbox and can still write the worktree while the commit runs; and the commit hooks you configured run outside any sandbox on the worktree's files. The last look narrows that to the time between it and the start of your hook.
+- On macOS a sandboxed command under Claude Code can run `security` and list your keychains (seen in a session); reading an item was not tried there, and macOS asks you in its own dialog before it hands an item's secret to a program that item does not already allow.
+- Under Codex nothing stops a shell command from reading any file your user can read: secrets, other tickets' folders, drover's database; it cannot send them anywhere, because the sandbox has no network.
+- Under Claude Code the sandbox denies reading drover's state directory (but the ticket's own folder), other tickets' worktrees, your own Claude Code and Codex folders whole (`~/.claude` and `~/.codex`: your prompt history, session records, settings and copies of files Claude Code edited elsewhere; drover's agents use drover's homes), and the secret files on drover's list in the worktrees, the main checkouts and your home folder, except `~/.gitconfig`, which git itself must read; a secret under a name that is not on the list is readable, and so is one spelled in another case (`.ENV`) on a volume that ignores case, because the sandbox's rules do not.
+- A read-only Codex persona can still write its first worktree, because Codex cannot write-protect its working directory, until the diff check after the stage catches it.
+- A file git ignores that an agent's command changed (a local `.env`, say) is not judged by the diff check unless it is a secret, agent or hook file: the change stays on your machine and out of the commit.
+- A Claude Code file edit can race a symlink swapped in by a background command between the hook's decision and the write.
+- A Codex hook that fails to run does not block the call; the Codex sandbox is the backstop.
+- A Claude Code mod can approve a call that drover's hook denied. Mods found in drover's Claude home are removed before each launch (`dev-mods` is on the cleaning list); whether mods synced to your account reach drover's home at start has not been observed.
+- An agent can remove or replace its own stage-run directory, or a worktree's folder, with a link; drover and its hook write nothing there and remove only a worktree's `.claude/.cc-writes` (with the `.claude` folder it leaves empty), after looking once more, right before the removal, that neither folder is a link (a swap in the microseconds between that look and the removal could still take a file of that one name elsewhere); they start no agent in a worktree that is no longer a folder of its own, and deny every tool call while the stage-run directory is not one.
+- What your repository has committed as `AGENTS.md` is read by Codex agents as instructions, as in any session of yours; Claude Code, under drover's flags, loads no `CLAUDE.md` of the worktree.
+- Settings your organisation manages for Claude Code still apply on top of drover's; if they allow managed hooks only, drover's hook does not run, and drover then refuses the agent's `done` and stops the stage as not wired, after the agent has already worked unjudged inside its sandbox.
+- Under Claude Code a sandboxed command in a worktree would be let into the repository's shared git directory; drover write-denies every git directory in its settings, and real sessions showed the denial winning: `touch` in the main checkout's `.git`, `git add`, `git commit` and a write to the worktree's `commondir` were all refused.
+- Claude Code's sandbox settings were checked against its documentation for macOS only; no session on Linux has been observed. On Linux: without the sandbox runtime's seccomp filter an agent can reach Unix sockets, and while the key file keeps it from drover's socket, nothing keeps it from herdr's, which takes commands for any pane; a sandboxed command can create the agent and shell-environment files that do not exist yet in a worktree (drover write-denies only those that exist there, so that its own list leaves no empty placeholder files behind), so the hook, the diff check and the launch's file check are what cover them; Claude Code itself still holds its own protected paths that way, and a session killed mid-command can leave empty read-only files in the first worktree at `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, `.bashrc`, `.zshrc`, `.gitconfig`, `HEAD`, `objects` or `refs` (`claude doctor` lists them; remove them with `rm`); the launch's file check ignores such an empty read-only file at Claude Code's own `.claude` settings paths and `.mcp.json` on Linux, but the stage's diff check and `git status` see them; and wildcards in read rules work in fewer places.
+- Deleting `human.key` from the state directory while the daemon runs locks you out until you stop the daemon by hand (`kill` its pid from `daemon.lock`) and start it again.
+- A worktree holds files an agent wrote, and your own tools (bun, npm, Claude Code, Codex, your editor) load some of them when you run them there; drover's own command does not, when run as shown under "Install from source", and the daemon it starts runs in the state directory.
+- A redesign inside fenced files that breaks no rule is caught only by the reviewer persona and by you at the PR gate.
+- `opencode` and `cursor` agents cannot be stopped before an action; that is why they get read-only powers, and the diff check after the stage is all that judges them.
+
+For stronger containment there are microVM sandboxes (OpenShell, Docker Sandboxes, E2B). They are optional; drover neither needs nor configures them.
+
+The stage's commit has the same exposure as a check. Your repository's commit hooks run in the daemon, outside any sandbox, on code an agent edited, and what a hook goes on to run (`npm test`, a `lint-staged` entry in `package.json`, a script of the project) is that code. What a hook adds to the commit is committed by git as usual; drover logs that the commit differs from what it judged (`commit.differs`) and judges the difference at once: you are asked when it needs your approval. drover asks you before the commit when a stage changed a hook file itself, but it cannot tell what your hooks execute. While it compares a stage's changes, before any commit, the daemon runs git so that nothing the repository's config or the worktree names is started: no hook, no filter, no file-system monitor, no external diff.
 
 ## Not built yet
 
-- Real agents and the policy layer
 - The board and inbox pane inside herdr
 - Pull requests and the review panel
 - Loops
@@ -257,6 +374,9 @@ In this version the daemon enforces flow rules: gates, limits, bounded rounds, t
 bun test              # unit tests
 bun run test:e2e      # needs herdr 0.9 or later; uses a separate herdr session named drover-test
 bun run typecheck
+bun run test:smoke    # real agents; spends prompts
 ```
+
+`bun run test:smoke` runs real Claude Code and Codex agents in herdr's `drover-test` session on throwaway repositories; it spends a few prompts and needs drover's one-time Claude Code login and trust (see Real agents). A full run spends its prompts on the Codex lines first; `bun run test:smoke -t 'P claude'` runs the Claude Code builder ticket alone (one prompt), without the checks of parts A and B that gate every prompt in a full run.
 
 The unit tests run the daemon on an in-memory stand-in for herdr, chosen with `DROVER_HERDR=mock`. It is honoured only together with `DROVER_TEST=1`; without that the daemon prints a warning and uses herdr.

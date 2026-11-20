@@ -21,7 +21,8 @@ async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
 /**
  * A fake herdr: a stub binary that logs its arguments and answers `status --json` and `api snapshot`
  * (plus any `cases`, shell case arms tried first), and a socket that acknowledges subscriptions
- * unless `ack` is false.
+ * unless `ack` is false. `refuse()` makes the next subscribe request be answered with an error and the
+ * connection closed, as herdr does when a listed pane is gone.
  */
 async function fakeHerdr(panes: string[], { cases = '', ack = true, socketPath }: { cases?: string; ack?: boolean; socketPath?: string } = {}) {
   const dir = mkdtempSync('/tmp/drv-');
@@ -44,6 +45,7 @@ esac
   chmodSync(bin, 0o755);
   const requests: { id: string; params: { subscriptions: object[] } }[] = [];
   const conns: Socket[] = [];
+  let refusals = 0;
   const server = createServer(c => {
     conns.push(c);
     c.setEncoding('utf8');
@@ -51,7 +53,10 @@ esac
       for (const line of d.split('\n').filter(Boolean)) {
         const req = JSON.parse(line);
         requests.push(req);
-        if (ack) c.write(`${JSON.stringify({ id: req.id, result: { type: 'subscription_started' } })}\n`);
+        if (refusals > 0) {
+          refusals--;
+          c.end(`${JSON.stringify({ id: req.id, error: { code: 'pane_not_found', message: 'pane w1:p9 not found' } })}\n`);
+        } else if (ack) c.write(`${JSON.stringify({ id: req.id, result: { type: 'subscription_started' } })}\n`);
       }
     });
   });
@@ -65,7 +70,7 @@ esac
   });
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
   const setSnapshot = (snapshot: object) => writeFileSync(snap, JSON.stringify({ result: { snapshot } }));
-  return { h, requests, calls, setPanes, setSnapshot, push: (msg: object) => conns.at(-1)!.write(`${JSON.stringify(msg)}\n`), drop: () => conns.at(-1)!.destroy() };
+  return { h, requests, calls, setPanes, setSnapshot, refuse: () => refusals++, push: (msg: object) => conns.at(-1)!.write(`${JSON.stringify(msg)}\n`), drop: () => conns.at(-1)!.destroy() };
 }
 
 test('onChange subscribes to lifecycle events and to the agent status of every pane, and resubscribes when a pane appears', async () => {
@@ -170,6 +175,54 @@ test('prompt with fake sends only the fixed continue line and Enter, never the t
   expect(f.calls()).toEqual([`pane send-text w1:p1 ${FAKE_CONTINUE}`, 'pane send-keys w1:p1 enter']);
 });
 
+test('sendKeys presses each key in the agent through herdr agent send-keys, with no separator', async () => {
+  const f = await fakeHerdr(['w1:p1']);
+  await f.h.sendKeys('w1:p1', ['1', 'Y', 'enter', 'esc', 'tab', 'space', 'backspace', 'up']);
+  await f.h.sendKeys('w1:p1', ['down', 'left', 'right']);
+  expect(f.calls()).toEqual(['agent send-keys w1:p1 1 Y enter esc tab space backspace up', 'agent send-keys w1:p1 down left right']);
+});
+
+test.each([[['ctrl+c']], [['--session']], [['-x']], [['--']], [['hello']], [[]]])('sendKeys refuses %p without calling herdr', async keys => {
+  const f = await fakeHerdr(['w1:p1']);
+  await expect(f.h.sendKeys('w1:p1', keys)).rejects.toMatchObject({ code: 'failed', message: 'not a key drover sends' });
+  expect(f.calls()).toEqual([]);
+});
+
+test('agent start refused because the pane\'s shell is still starting is retried with a growing pause until a deadline; no other refusal is', async () => {
+  const dir = mkdtempSync('/tmp/drv-');
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  // Pane n refuses `n` times with the given error, then succeeds (a counter file per pane).
+  const refusal = (n: number, error: object, times: number) => `  "agent start drover-w1-p${n}"*) c=$(cat '${dir}/${n}' 2>/dev/null || echo 0); if [ "$c" -ge ${times} ]; then echo '{"id":"x","result":{"agent":{}}}'; else echo $((c+1)) > '${dir}/${n}'; echo '${JSON.stringify({ error })}' >&2; exit 1; fi ;;`;
+  const canonical = { code: 'pane_send_failed', message: 'input contains a 1100-byte line but the terminal is in canonical mode with a 1024-byte limit; wait for the shell prompt and retry' };
+  const noShell = { code: 'agent_start_failed', message: 'agent target pane w1:p2 is not an available shell' };
+  const f = await fakeHerdr(['w1:p1'], { cases: [
+    refusal(1, canonical, 2), refusal(2, noShell, 2), refusal(3, { code: 'agent_start_failed', message: 'agent did not become ready' }, 1),
+    `  "agent start drover-w1-p4"*) echo '${JSON.stringify({ error: noShell })}' >&2; exit 1 ;;`,
+  ].join('\n') });
+  (f.h as any).restartAgentMs = 100;
+  const start = (n: number) => `agent start drover-w1-p${n} --kind codex --pane w1:p${n} --timeout 25000 -- --x a b`;
+  let t = Date.now();
+  await f.h.startAgent('w1:p1', 'codex', ['--x', 'a b']);
+  expect(Date.now() - t).toBeGreaterThanOrEqual(300); // pauses of 100 ms and 200 ms
+  expect(f.calls()).toEqual([start(1), start(1), start(1)]);
+  await f.h.startAgent('w1:p2', 'codex', ['--x', 'a b']);
+  expect(f.calls().slice(3)).toEqual([start(2), start(2), start(2)]);
+  await expect(f.h.startAgent('w1:p3', 'codex', ['--x', 'a b'])).rejects.toMatchObject({ code: 'failed', message: 'agent did not become ready' });
+  expect(f.calls().slice(6)).toEqual([start(3)]); // another refusal: one attempt
+  (f.h as any).restartAgentTotalMs = 500;
+  t = Date.now();
+  await expect(f.h.startAgent('w1:p4', 'codex', ['--x', 'a b'])).rejects.toMatchObject({ code: 'failed', message: noShell.message });
+  expect(Date.now() - t).toBeLessThan(2000);
+  expect(f.calls().slice(7).length).toBeGreaterThan(1);
+  expect(new Set(f.calls().slice(7))).toEqual(new Set([start(4)]));
+});
+
+test('a prompt herdr refuses because the agent is blocked is agent_blocked; other refusals stay failed', async () => {
+  const f = await fakeHerdr(['w1:p1'], { cases: `  "agent prompt w1:p1 blocked"*) echo '{"error":{"code":"agent_blocked","message":"agent w1:p1 is blocked"}}' >&2; exit 1 ;;\n${NOT_FOUND}` });
+  await expect(f.h.prompt('w1:p1', 'blocked')).rejects.toMatchObject({ code: 'agent_blocked', message: 'agent w1:p1 is blocked' });
+  await expect(f.h.prompt('w1:p1', 'other')).rejects.toMatchObject({ code: 'failed' });
+});
+
 test('an error on stdout, a missing result and non-JSON output are failures', async () => {
   const f = await fakeHerdr(['w1:p1'], { cases: [
     `  "pane run"*) echo '{"error":{"code":"boom","message":"it broke"}}' ;;`,
@@ -202,4 +255,33 @@ test('a subscription that is never acknowledged is dropped and retried', async (
   (f.h as any).startTimeoutMs = 100;
   f.h.onChange(() => {});
   await waitFor(() => f.requests.length >= 2);
+});
+
+test('a refused subscription is not a reconnect', async () => {
+  const f = await fakeHerdr(['w1:p1']);
+  f.refuse();
+  let n = 0;
+  let reconnects = 0;
+  f.h.onChange(() => n++);
+  f.h.onReconnect(() => reconnects++);
+  await waitFor(() => f.requests.length === 2 && n === 1); // refused, then subscribed again and started
+  f.refuse(); // a pane listed in a resubscription closed in between
+  f.setPanes(['w1:p1', 'w1:p2']);
+  f.push({ event: 'pane_created', data: {} });
+  await waitFor(() => f.requests.length === 4 && n === 3);
+  expect(reconnects).toBe(0);
+});
+
+test('a lost connection that returns is a reconnect, once', async () => {
+  const f = await fakeHerdr(['w1:p1']);
+  let n = 0;
+  let reconnects = 0;
+  f.h.onChange(() => n++);
+  f.h.onReconnect(() => reconnects++);
+  await waitFor(() => n === 1);
+  f.refuse(); // the first try after the break is refused: still the same break
+  f.drop();
+  await waitFor(() => f.requests.length === 3 && n === 2);
+  await Bun.sleep(100);
+  expect(reconnects).toBe(1);
 });

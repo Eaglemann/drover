@@ -43,7 +43,15 @@
  * - `agent start <name> --kind <k> --pane <pane> [--timeout <ms>] -- <args>`: the name must match
  *   [a-z][a-z0-9_-]{0,31} and be unique among live agents, so it is derived from the pane id. Returns
  *   `result.agent` once the agent is ready; default startup wait 30 s, so 25 s is passed to fail inside
- *   this driver's 30 s command timeout. Not exercised by tests: it would launch a real agent.
+ *   this driver's 30 s command timeout. Not exercised by tests: it would launch a real agent. herdr types
+ *   the agent's command line into the pane's shell, and while that shell is still starting (before its
+ *   prompt, the terminal in canonical mode) it refuses a line over 1024 bytes: "input contains a 3249-byte
+ *   line but the terminal is in canonical mode with a 1024-byte limit; wait for the shell prompt and retry"
+ *   (seen in the smoke run, a Codex launch). Nothing in herdr tells when a pane's shell is at its prompt
+ *   (`pane get`, `pane process-info` and the API schema give no such state; the shell is the foreground
+ *   process both while it starts and at its prompt), so `startAgent` retries after a growing pause (250 ms
+ *   doubling, cap 2 s) for up to 15 s. herdr has a second refusal for the same cause, seen in smoke run 6:
+ *   `agent target pane <id> is not an available shell`; it is retried the same way. Any other refusal fails at once.
  * - `agent prompt <target> <text>` (also --wait, --until, --timeout; never waits here). Untrusted text is
  *   never typed into a pane without a recognised agent: `agent_not_found` (a plain pane, or a shell left
  *   after an agent exited), `agent_not_ready` (an agent herdr does not treat as a named supported agent,
@@ -51,6 +59,16 @@
  *   drover's fake agent, a plain program reading stdin: `text` is ignored and the fixed line
  *   FAKE_CONTINUE goes in with `pane send-text <pane> drover-continue` then `pane send-keys <pane> enter`
  *   (no canonical-limit check; a shell that reads it just reports command not found).
+ * - `agent send-keys <target> <key>...`: "Send key presses to an agent". On key names its help says only
+ *   "Use esc as the canonical Escape key name; escape is also accepted": it names no other key, does not
+ *   say what an unknown name does (refused, or typed as text: V12 in the plan), and says nothing about a
+ *   blocked agent (V11; `agent prompt`'s help says a prompt to one is refused with `agent_blocked`
+ *   before any input is sent, which `prompt` maps to HerdrError('agent_blocked')). `pane send-keys
+ *   <pane_id> <key>...` ("Send key presses to a pane") has the same note. Seen by hand: every argument
+ *   after the target is a key, `--` included (`send-keys <t> --` reaches the server, while `send-keys
+ *   <t>` alone is a usage error), and so are `--help` and `-x`; so no `--` separator is used.
+ *   `sendKeys` sends only keys that pass `isKey` (driver.ts), none of which starts with `-`, as they
+ *   are spelt there: only `esc` is named by herdr's help; that herdr knows the others is V12.
  * - `agent read <target> [--source --lines --format --ansi]` addresses agents; `read()` uses
  *   `pane read <pane> --source recent --lines <n>` instead, which works for any pane and prints plain text
  *   (ANSI stripped) plus a trailing newline; a missing pane is `pane_not_found`.
@@ -98,12 +116,15 @@
  */
 import { connect, type Socket } from 'node:net';
 import type { AgentKind } from '../types';
-import { type AgentStatus, FAKE_CONTINUE, type HerdrDriver, HerdrError, type PaneInfo, type WorktreeInfo } from './driver';
+import { type AgentStatus, FAKE_CONTINUE, type HerdrDriver, HerdrError, isKey, type PaneInfo, type WorktreeInfo } from './driver';
 
 export const SUPPORTED_PROTOCOLS: number[] = [22];
 
 const COMMAND_TIMEOUT_MS = 30_000;
 const AGENT_START_TIMEOUT_MS = 25_000;
+// herdr's two refusals of `agent start` while the pane's login shell is still starting: a long line typed to a shell not yet at its prompt, and no shell available yet
+const SHELL_STARTING = /terminal is in canonical mode|is not an available shell/;
+const RESTART_AGENT_MAX_MS = 2000; // cap of the doubling pause between `agent start` attempts
 const BACKOFF_MIN_MS = 500;
 const BACKOFF_MAX_MS = 10_000;
 const RESUBSCRIBE_MIN_MS = 250; // new panes come in bursts; each resubscription costs two herdr commands
@@ -127,11 +148,14 @@ type Output = 'result' | 'status' | 'text' | 'none';
 export class RealHerdr implements HerdrDriver {
   private supported = SUPPORTED_PROTOCOLS;
   private startTimeoutMs = 10_000; // from connecting to `subscription_started`
+  private restartAgentMs = 250; // first pause before another `agent start` after a refusal for a starting shell; doubles up to RESTART_AGENT_MAX_MS
+  private restartAgentTotalMs = 15_000; // after this long from the first attempt, the last refusal is final
   private readonly session?: string;
   private readonly bin: string;
   private listeners: (() => void)[] = [];
   private reconnectListeners: (() => void)[] = [];
-  private lost = false; // the event connection broke and no subscription has started since
+  private up = false; // a subscription started and its connection has not broken since (replacing it does not count)
+  private lost = false; // a connection that had started broke, and no subscription has started since
   private events?: Socket;
   private generation = 0; // bumped whenever the current subscription is replaced or closed
   private backoff = BACKOFF_MIN_MS;
@@ -209,8 +233,9 @@ export class RealHerdr implements HerdrDriver {
     }
   }
 
-  async splitPane(paneId: string): Promise<string> {
-    const result = await this.herdr(['pane', 'split', paneId, '--direction', 'right', '--no-focus'], 'result');
+  async splitPane(paneId: string, opts: { cwd?: string; env?: Record<string, string> } = {}): Promise<string> {
+    const env = Object.entries(opts.env ?? {}).flatMap(([name, value]) => ['--env', `${name}=${value}`]);
+    const result = await this.herdr(['pane', 'split', paneId, '--direction', 'right', '--no-focus', ...(opts.cwd === undefined ? [] : ['--cwd', opts.cwd]), ...env], 'result');
     return text(result.pane?.pane_id, 'herdr pane split');
   }
 
@@ -224,7 +249,16 @@ export class RealHerdr implements HerdrDriver {
 
   async startAgent(paneId: string, kind: Exclude<AgentKind, 'fake'>, args: string[]): Promise<void> {
     const name = `drover-${paneId.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`.slice(0, 32);
-    await this.herdr(['agent', 'start', name, '--kind', kind, '--pane', paneId, '--timeout', String(AGENT_START_TIMEOUT_MS), '--', ...args], 'none');
+    const start = () => this.herdr(['agent', 'start', name, '--kind', kind, '--pane', paneId, '--timeout', String(AGENT_START_TIMEOUT_MS), '--', ...args], 'none');
+    const began = Date.now();
+    for (let pause = this.restartAgentMs; ; pause = Math.min(pause * 2, RESTART_AGENT_MAX_MS)) {
+      try {
+        return await start();
+      } catch (e) {
+        if (!(e instanceof CommandError && SHELL_STARTING.test(e.message)) || Date.now() - began + pause > this.restartAgentTotalMs) throw e;
+      }
+      await Bun.sleep(pause); // the shell was still starting: herdr says to wait for its prompt and retry
+    }
   }
 
   async runInPane(paneId: string, command: string): Promise<void> {
@@ -233,12 +267,22 @@ export class RealHerdr implements HerdrDriver {
 
   async prompt(paneId: string, text: string, opts: { fake?: boolean } = {}): Promise<void> {
     if (!opts.fake) {
-      await this.herdr(['agent', 'prompt', paneId, text], 'none');
+      try {
+        await this.herdr(['agent', 'prompt', paneId, text], 'none');
+      } catch (e) {
+        if (isCode(e, 'agent_blocked')) throw new HerdrError('agent_blocked', (e as Error).message);
+        throw e;
+      }
       return;
     }
     // drover's fake agent is a plain program: it never gets `text`, only the fixed continue line.
     await this.herdr(['pane', 'send-text', paneId, FAKE_CONTINUE], 'none');
     await this.herdr(['pane', 'send-keys', paneId, 'enter'], 'none');
+  }
+
+  async sendKeys(paneId: string, keys: string[]): Promise<void> {
+    if (!keys.length || !keys.every(isKey)) throw new HerdrError('failed', 'not a key drover sends');
+    await this.herdr(['agent', 'send-keys', paneId, ...keys], 'none');
   }
 
   async read(paneId: string, lines: number): Promise<string> {
@@ -316,6 +360,7 @@ export class RealHerdr implements HerdrDriver {
     this.events = conn;
     conn.setEncoding('utf8');
     const starting = setTimeout(() => conn.destroy(), this.startTimeoutMs); // no acknowledgement: reconnect
+    const sub = { started: false, refused: false };
     let buf = '';
     conn.on('connect', () => conn.write(`${JSON.stringify({ id: 'drover-events', method: 'events.subscribe', params: { subscriptions } })}\n`));
     conn.on('data', (chunk: string) => {
@@ -323,25 +368,33 @@ export class RealHerdr implements HerdrDriver {
       for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
         const line = buf.slice(0, i);
         buf = buf.slice(i + 1);
-        if (line.trim()) this.handle(gen, line, () => clearTimeout(starting));
+        if (line.trim()) this.handle(gen, line, sub, () => clearTimeout(starting));
       }
     });
     conn.on('error', () => {}); // 'close' follows
     conn.on('close', () => {
       clearTimeout(starting);
-      this.reconnect(gen);
+      this.reconnect(gen, sub.refused);
     });
   }
 
-  private handle(gen: number, line: string, started: () => void): void {
+  /**
+   * One line of the event connection. An error before `subscription_started` is a refused request (a
+   * listed pane closed in between): subscribed again, nothing was lost. An error after it
+   * (`events_lost`) breaks the connection like a close does.
+   */
+  private handle(gen: number, line: string, sub: { started: boolean; refused: boolean }, started: () => void): void {
     if (gen !== this.generation) return;
     const msg = parse(line);
     if (!msg) return;
-    if (msg.error) { // events_lost, or the request was refused: the close handler reconnects
+    if (msg.error) { // the close handler subscribes again
+      sub.refused = !sub.started;
       this.events?.destroy();
       return;
     }
     if (msg.result?.type === 'subscription_started') {
+      sub.started = true;
+      this.up = true;
       started();
       this.backoff = BACKOFF_MIN_MS;
       if (this.lost) { // back after a break, not after replacing our own subscription: herdr may have restarted
@@ -363,9 +416,17 @@ export class RealHerdr implements HerdrDriver {
     }, wait);
   }
 
-  private reconnect(gen: number): void {
+  /**
+   * The current connection closed, or could not be opened: subscribe again after the backoff. Only a
+   * break after a subscription had started, and not a refused request, makes the next start a
+   * reconnect (`lost`): herdr may have restarted in between.
+   */
+  private reconnect(gen: number, refused = false): void {
     if (gen !== this.generation || this.closed) return;
-    this.lost = true;
+    if (this.up && !refused) {
+      this.up = false;
+      this.lost = true;
+    }
     this.events?.destroy();
     this.events = undefined;
     const delay = this.backoff;

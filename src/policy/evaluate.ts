@@ -1,0 +1,363 @@
+/**
+ * The one policy function. The agents' pre-tool hooks call it before an action and the diff check
+ * calls it after each stage; no rule lives anywhere else. What it does not recognise it denies.
+ *
+ * What the hook does for a shell command, and what it does not. Three hostile reviews showed that
+ * reading the text of a shell line cannot be made a wall, for any persona. So a shell command
+ * (`Bash`) is screened here and contained by the agent's sandbox: no network, and writes only in
+ * the worktrees and the run directory. Under Claude Code a persona without write powers is given a
+ * sandbox that cannot write the worktrees either; under Codex its sandbox can, and the check of
+ * the diff after the stage is what stops a change there. Reads are another matter: Codex's
+ * sandbox denies none, and Claude Code's denies only what the launch settings name (the
+ * read-deny rules, Task 15). For a shell read that gets past this screening the policy relies on
+ * those rules for: other tickets' folders, `<ticket>/scopes/**`, the database, the key, and the
+ * secret files in the worktrees and under the home folder. Where a rule is missing, such a read
+ * succeeds and stays on the machine. What this policy still does, for every persona: it refuses
+ * or asks about what is written plainly (a push, a deploy, a deletion outside, a secret or one of
+ * drover's files by name), keeps a persona without `run_tests` to the read class as far as text
+ * can tell, answers quickly, and claims no more than that. The task report lists what it does not
+ * see and what stops each of those.
+ *
+ * The file tools are another matter and are judged exactly, for every persona: `Read`, `Write`,
+ * `Edit`, `NotebookEdit`, `Grep`, `Glob` and `apply_patch` are not held by the shell's sandbox
+ * under Claude Code. Their arguments are judged as the tool will use them, or refused: a path is
+ * taken by its real path, and a spelling the agent's program would first have to tidy (a `~`,
+ * spaces around it, a control character, a padded patch line) is refused, not imitated; so is an
+ * argument that says where on a tool that has no such argument. A name filter is trusted only as
+ * far as every matcher reads it alike: patterns of letters, digits, `_ . - /`, `*` and plain
+ * brace lists are matched here, against the secret files that are there; a filter with anything
+ * else in it is taken as the widest search it could be, a negation narrows nothing, a ripgrep
+ * `type` narrows nothing (which names it takes in is ripgrep's table, not drover's), and a list is
+ * judged whole and piece by piece. A path that starts where drover does not look (another volume,
+ * `/proc`, a second name for the disk) is refused too.
+ *
+ * One call asks the file system at most `MAX_LOOKUPS` times (see `lookups` in actions.ts); a call
+ * over that, a path with more than 64 parts, a command naming more than 4000 path parts or 32
+ * wildcard words (64 patterns once brace lists are written out), or a patch of more than 1 MiB or
+ * 2000 files, is denied before the work is done.
+ */
+import { basename, dirname, join } from 'node:path';
+import type { AgentKind, Power } from '../types';
+import { type Action, actionKey, findUnder, inside, kindOf, looksInto, lookups, MAX_COMMAND, Over, patchActions, real, realNearest, realPaths } from './actions';
+import { fold, globBase, matches } from './glob';
+import { neverAuto, type SecretFile } from './never';
+import { classify, parse } from './shell';
+
+export interface RunPolicy {
+  agent: AgentKind; can: Power[]; cli: string; cwd: string;   // the diff check builds a policy for fake, opencode and cursor runs too
+  // `cwd` is where the agent's commands run: for a hook call the hook input's `cwd`, which a `cd` in an earlier command may have moved.
+  stateDir: string; ticketDir: string; runDir: string; projectRoot: string;
+  worktrees: { repo: string; path: string }[];
+  fence: Record<string, string[]>;                 // repo -> paths relative to its worktree; '.' is the whole repo
+  askFirst: Record<string, string[]>;              // category -> patterns
+  approved: { repo: string; path: string }[];      // ask-first files the human approved for this ticket: each covers exactly that path, nothing under it
+  neverAutoExtra: string[];
+  grants: string[];                                // action keys with a grant in state 'granted' for this run
+  overBudget: boolean;
+  /**
+   * The files in the worktrees that match the secrets list (`.env`, keys, logins), by real path, as
+   * the daemon found them when the run started, each with whether git ignores it; null, or left
+   * out, when it does not know (not looked, or more than its cap). A search that would read one of
+   * them asks first: ripgrep, the Grep tool and `git grep` read none that git ignores, `grep -r`
+   * and `find -exec` read all. When the files are not known, every search of a folder asks.
+   */
+  secretFiles?: SecretFile[] | null;
+  /**
+   * A `.ignore` or `.rgignore` file lies somewhere in a worktree. ripgrep reads those besides git's
+   * own ignore files, and one line in them (`!.env`) makes it read a file git ignores: with this set,
+   * `ignored` in `secretFiles` counts for nothing in a search by `Grep` or `rg`. Left out or false:
+   * there is none. For the daemon to fill from its listing.
+   */
+  searchIgnores?: boolean;
+}
+
+export type Verdict =
+  | { decision: 'allow'; uses?: string }
+  | { decision: 'deny'; reason: 'hard'; message: string }
+  | { decision: 'deny'; reason: 'never_auto' | 'power'; key: string; title: string }
+  | { decision: 'deny'; reason: 'fence'; key: string; title: string; repo: string | null; path: string }   // repo null: outside every worktree, path absolute; else path relative to the repo's worktree
+  | { decision: 'deny'; reason: 'ask_first'; key: string; category: string; repo: string; path: string };
+
+const hard = (message: string): Verdict => ({ decision: 'deny', reason: 'hard', message });
+const OWN = "drover's own files are not yours to touch: ";
+const tidy = (entry: string): string => entry.replace(/^\.\/+/, '').replace(/\/+$/, '');
+/** `entry` of a fence is `path` or a folder containing it. */
+const covers = (entry: string, path: string): boolean => inside(tidy(entry), path);
+const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt'];
+const TICKET_FOLDERS = ['notes', 'feedback', 'results'];
+const FILE_FLAGS = ['--summary-file', '--body-file', '--artifact'];
+
+/** Whether `text` spells one of `dirs` out, other than as the start of one of `except`. Case is ignored; option letters may be glued on in front. */
+function spells(text: string, dirs: string[], except: string[]): boolean {
+  const low = text.toLowerCase();
+  const at = (dir: string, i: number): boolean => low.startsWith(dir.toLowerCase(), i) && !/[\w.-]/.test(low[i + dir.length] ?? ' ')
+    && (!/[\w.~\/-]/.test(low[i - 1] ?? ' ') || /(^|[^\w.~\/-])-[a-z]+$/.test(low.slice(Math.max(0, i - 40), i)));
+  for (let i = low.indexOf('/'); i >= 0; i = low.indexOf('/', i + 1)) {
+    if (dirs.some(dir => at(dir, i)) && !except.some(dir => at(dir, i))) return true;
+  }
+  return false;
+}
+
+/** The verdict on a tool call: every action it yields must be allowed. This is what a hook calls. */
+export function evaluateAll(p: RunPolicy, actions: Action[]): Verdict {
+  return bounded(p, () => {
+    const verdicts = actions.map(a => evaluate(p, a));
+    return verdicts.find(v => v.decision === 'deny') ?? verdicts.find(v => v.decision === 'allow' && v.uses !== undefined) ?? { decision: 'allow' };
+  });
+}
+
+/** One call of the policy: over its lookups, wherever that shows, it is a denial. */
+function bounded(p: RunPolicy, fn: () => Verdict): Verdict {
+  try {
+    return lookups(roots(p), fn);
+  } catch (e) {
+    if (!(e instanceof Over)) throw e;
+    return hard('drover does not judge a call that names this many paths, or a path this deep. Name fewer files, by shorter paths.');
+  }
+}
+
+const roots = (p: RunPolicy): string[] => [p.stateDir, p.ticketDir, p.runDir, p.projectRoot, p.cwd, ...p.worktrees.map(w => w.path)];
+/** What the agent is told when a name filter outside the simple grammar made a search of secret files the widest it could be. */
+export const UNREAD_FILTER = 'secrets: name pattern not readable by drover. Use letters, digits, `. _ - / @ + ( ) =`, `*`, `{a,b}`, no spaces, at most 16 path parts and 4 star-only parts; or narrow `path`';
+const COMMITS = 'drover commits this stage\'s changes itself when the stage passes: do not stage or commit with git (git add, git commit).';
+const UNPLACED = (path: string, under: string): string => `That path is under a location drover does not resolve: ${path.slice(0, 80)}. Use the file's path under ${under} or your home folder.`;
+
+/**
+ * Decides one action of one stage run. Every folder of the policy is compared by its real path, and
+ * so is the action's path: the folders above it are resolved here, and when its last part is a
+ * symlink both the link and where it leads are judged.
+ */
+export function evaluate(p: RunPolicy, a: Action): Verdict {
+  return bounded(p, () => judge(p, a));
+}
+
+function judge(p: RunPolicy, a: Action): Verdict {
+  if (a.kind === 'shell' && (typeof a.command !== 'string' || a.command.length > MAX_COMMAND || a.command.includes('\0'))) {
+    return hard('drover does not judge a command of this size or shape.');
+  }
+  if (p.overBudget && !(a.kind === 'shell' && classify(a.command, p.cli) === 'drover')) return hard('This ticket is over its token budget. Stop and wait.');
+
+  const state = real(p.stateDir);
+  const ticket = real(p.ticketDir);
+  const run = real(p.runDir);
+  // a call may name the folder it runs in (Codex `workdir`): that is then where its relative paths start, judged like a `cd` below
+  const cwd = real(a.kind === 'shell' && a.cwd !== undefined ? a.cwd : p.cwd);
+  const worktrees = p.worktrees.map(w => ({ repo: w.repo, path: real(w.path) }));
+  const never = { cwd, worktrees: worktrees.map(w => w.path), runDir: run, projectRoot: p.projectRoot, extra: p.neverAutoExtra, secretFiles: p.secretFiles, searchIgnores: p.searchIgnores, ticketDir: ticket };
+  const ownRun = dirname(run) === ticket ? /^(\d+)-/.exec(basename(run)) : null;
+  // In the ticket's own folder the refusal says what may be read and where to write.
+  const own = (path: string): Verdict => hard(inside(ticket, path)
+    ? `${OWN}${path}. Of this ticket's folder you may read ${TICKET_FILES.join(', ')}, ${TICKET_FOLDERS.map(f => `${f}/`).join(', ')} and the run directories so far; write only inside ${run}.`
+    : `${OWN}${path}`);
+
+  /**
+   * What a path may do in drover's own folder; null when it has nothing to do with it. Readable: the
+   * ticket's own text and notes, and the run directories up to this run. Writable: this run's
+   * directory. `deep`: everything under the path is reached (a search, a recursive command, a wildcard).
+   */
+  const ownFiles = (path: string, write: boolean, deep: boolean, whole = false): 'allow' | 'deny' | null => {
+    const reach = globBase(path) ?? path;
+    if (!inside(state, reach)) return inside(reach, state) && (deep || reach !== path) ? 'deny' : null;
+    // strictly inside the run directory; a wildcard there (`rm <run>/*`) names only what is inside
+    if (write) return inside(run, reach) && (whole || reach !== run || reach !== path) ? 'allow' : 'deny';
+    if (reach === ticket || !inside(ticket, reach)) return 'deny';
+    const [top = '', ...rest] = reach.slice(ticket.length + 1).split('/');
+    const earlier = /^(\d+)-/.exec(top);
+    if (TICKET_FOLDERS.includes(top) || (rest.length === 0 && TICKET_FILES.includes(top))) return 'allow';
+    return inside(run, reach) || (ownRun && earlier && Number(earlier[1]) <= Number(ownRun[1])) ? 'allow' : 'deny';
+  };
+
+  const worktreeOf = (path: string, whole = false) => worktrees.filter(w => inside(w.path, path) && (whole || w.path !== path)).sort((x, y) => y.path.length - x.path.length)[0];
+  /** The ask-first category of a path in a worktree, unless the human approved that very file. */
+  const important = (repo: string, rel: string): string | undefined => {
+    const matching = (pattern: string): boolean => matches(pattern, rel) || matches(fold(pattern), fold(rel));
+    const category = Object.keys(p.askFirst).find(c => p.askFirst[c]!.some(matching));
+    // An approval is for the one file it names, never for what lies under a folder of that name; only a fence entry covers a folder.
+    return category !== undefined && !p.approved.some(e => e.repo === repo && tidy(e.path) === rel) ? category : undefined;
+  };
+
+  /** Steps 6 to 9 for a write of the real path `path`, under the grant key `key`; `subject` is what a title shows. `remove`: it takes the path away. */
+  const judgeWrite = (path: string, key: string, subject: string, whole = false, remove = false, restores = false): Verdict => {
+    const worktree = worktreeOf(path, whole);
+    if (!worktree) return { decision: 'deny', reason: 'fence', key, title: `edit outside the worktrees: ${path}`, repo: null, path };
+    const rel = path.slice(worktree.path.length + 1) || '.';
+    const { repo } = worktree;
+    if (!p.can.includes('edit_code')) {
+      const power: Power = rel === 'ARCHITECTURE.md' || rel.startsWith('docs/decisions/') ? 'edit_docs' : 'edit_code';
+      if (!p.can.includes(power)) return { decision: 'deny', reason: 'power', key, title: `outside powers (${power}): ${subject}` };
+    }
+    const category = restores ? undefined : important(repo, rel);
+    if (category !== undefined) return { decision: 'deny', reason: 'ask_first', key, category, repo, path: rel };
+    const fence = Object.hasOwn(p.fence, repo) ? p.fence[repo]! : [];
+    const top = rel.split('/')[0]!;
+    // a new top-level folder is made only by creating something in it: taking away what is not there makes none
+    const newFolder = !remove && top !== rel && kindOf(join(worktree.path, top)) === null;
+    const fenced = rel === '.' ? fence.includes('.') : fence.some(e => e === '.' || covers(e, rel));
+    if (!fenced || (newFolder && !fence.some(e => e !== '.' && inside(top, tidy(e))))) {
+      return { decision: 'deny', reason: 'fence', key, title: `edit outside the fence: ${repo}:${rel}`, repo, path: rel };
+    }
+    return { decision: 'allow' };
+  };
+
+  /** A read or a write of one real path. */
+  const judgeFile = (file: Extract<Action, { kind: 'read' | 'write' }>, path: string): Verdict => {
+    // A file tool is not held by the shell's sandbox: no path under a second name for the disk, and none whose start drover cannot place.
+    if (!looksInto(path)) return hard(UNPLACED(path, worktrees[0]?.path ?? cwd));
+    // git runs what a `.git` folder's config names, wherever the folder lies: a file tool makes or changes none, the run directory included
+    if (file.kind === 'write' && fold(path).split('/').includes('.git')) return hard(`drover does not let a file tool write inside a .git folder: ${path.slice(0, 80)}`);
+    const mine = ownFiles(path, file.kind === 'write', file.kind === 'read' && (file.search !== undefined || file.names !== undefined || file.wide === true || file.list === true));
+    const judged = { ...file, path };
+    // The run directory is the agent's to write, but not as a place for files an agent program reads its orders from.
+    if (mine === 'allow' && file.kind === 'write' && neverAuto(judged, never) === 'config') return hard(`drover does not let a file tool write an agent or project config file in the run directory: ${path.slice(0, 80)}`);
+    if (mine) return mine === 'allow' ? { decision: 'allow' } : own(path);
+    const key = actionKey(judged);
+    if (p.grants.includes(key)) return { decision: 'allow', uses: key };
+    const subject = path.length > 80 ? `…${path.slice(-79)}` : path;
+    const rule = neverAuto(judged, never);
+    // A filter drover does not read made the search the widest it could be: no ask, since a human could not be shown what it lets in.
+    // The agent is told what would not be denied.
+    if (rule === 'secrets' && file.kind === 'read' && file.wide) return hard(UNREAD_FILTER);
+    if (rule) return { decision: 'deny', reason: 'never_auto', key, title: `${rule}: ${subject}` };
+    if (file.kind === 'write') return judgeWrite(path, key, subject, false, file.remove === true);
+    return p.can.includes('read_code') ? { decision: 'allow' } : { decision: 'deny', reason: 'power', key, title: `outside powers (read_code): ${subject}` };
+  };
+
+  if (a.kind === 'read' || a.kind === 'write') {
+    const places: string[] = [];
+    try {
+      if (a.path.includes('\0')) throw new Error('null byte');
+      const name = basename(a.path);
+      const self = name === '.' || name === '..' ? realNearest(a.path) : join(realNearest(dirname(a.path)), name);
+      places.push(self);
+      if (kindOf(self) === 'link') places.push(...realPaths('/', self).filter(to => to !== self));
+    } catch (e) {
+      if (e instanceof Over) throw e;
+      return hard(`drover cannot tell where this path leads: ${String(a.path).slice(0, 80)}`);
+    }
+    const verdicts = places.map(path => judgeFile(a, path));
+    return verdicts.find(v => v.decision === 'deny') ?? verdicts[0]!;
+  }
+  if (a.kind === 'tool') {
+    if (typeof a.why === 'string') return hard(a.why);
+    return hard(a.name === 'AskUserQuestion'
+      ? `Ask through drover instead: ${p.cli} ask --type question|choice --title "<short>".`
+      : `drover does not allow the ${String(a.name).slice(0, 80)} tool.`);
+  }
+  if (a.kind !== 'shell') return hard('drover does not know this kind of action.');
+
+  if (a.cwd !== undefined) {
+    if (!looksInto(cwd)) return hard(UNPLACED(cwd, worktrees[0]?.path ?? run));
+    if (ownFiles(cwd, false, false) === 'deny') return own(cwd);
+  }
+  const parsed = parse(a.command, p.cli, cwd, run);
+  if (a.cwd !== undefined) parsed.cds.push(cwd);
+  const alone = `Run ${p.cli} done or ${p.cli} ask alone, with its arguments in plain single or double quotes: no $(...), backticks, redirection or second`
+    + ` command. Long text goes in a file in your run directory: done --summary-file <file>, ask --body-file <file>.`;
+  if (parsed.cls === 'drover') {
+    // Its file arguments are read by the command, outside any sandbox: only files of the run directory.
+    const args = parsed.commands[0]!.args;
+    for (let i = 0; i < args.length; i++) {
+      const flag = FILE_FLAGS.find(f => args[i] === f || args[i]!.startsWith(`${f}=`));
+      if (!flag) continue;
+      const file = args[i] === flag ? args[i + 1] ?? '' : args[i]!.slice(flag.length + 1);
+      let inRun = flag === '--body-file' && file === '-';
+      try {
+        inRun ||= realPaths(cwd, file).every(to => to !== run && inside(run, to));
+      } catch (e) {
+        if (e instanceof Over) throw e; // cannot be resolved: not in the run directory
+      }
+      if (!inRun) return hard(`${flag} must name a file in your run directory, ${run}.`);
+    }
+    return { decision: 'allow' };
+  }
+  // The run's own command in any other place or shape: say how it is used, whatever else is wrong with the line.
+  if (parsed.cliUsed) return hard(alone);
+  const plainly = (why: string): Verdict => hard(`drover cannot judge this command: ${why}. Write it plainly: one command, or a few joined by &&, ; or |,`
+    + ' with arguments in plain single or double quotes; no $..., backticks, (...), {...} or here-documents.');
+  if (parsed.over) return plainly(parsed.over);
+  for (const c of parsed.commands) {
+    const wrong = c.writes.find(t => ownFiles(t.path, true, false, t.within) === 'deny');
+    if (wrong) return own(wrong.path);
+    for (const q of c.named) {
+      // `ls <ticket>`: the names in the ticket folder are no secret; what lies deeper is judged when it is named
+      const mine = c.name === 'ls' && !c.descends && q === ticket && !parsed.unread ? 'allow' : ownFiles(q, false, c.descends);
+      if (mine === 'deny') return own(q);
+      // Of the ticket folder outside the run directory, a file may be named only by a command that reads and does nothing else, and by `cp`
+      // as what it copies from: never by another program, as a redirection, or in a line that is more than plain commands.
+      if (mine === 'allow' && !inside(run, globBase(q) ?? q) && (parsed.unread || c.redirected.includes(q) || !(c.cls === 'read' || c.copied.includes(q)))) return own(q);
+    }
+  }
+  // `echo <state>/*`, `test -r <state>/human.key`: text to those programs, but the shell lists the names and the test tells what is there
+  const peeked = parsed.commands.flatMap(c => c.mentioned).find(q => ownFiles(q, false, false) === 'deny');
+  if (peeked !== undefined) return own(peeked);
+  if (spells(a.command, [state, p.stateDir], [ticket, p.ticketDir])) return own(state);
+  // a second name for the disk (`/Volumes/<disk>/...`, `/proc/<pid>/root/...`): refused where the line is held to reading, asked about below otherwise
+  const aliased = parsed.commands.find(c => c.elsewhere !== null)?.elsewhere;
+  if (aliased != null && !p.can.includes('run_tests')) return hard(`That path is under a location drover does not resolve: ${aliased.slice(0, 80)}. Use the file's path under ${worktrees[0]?.path ?? cwd} or your home folder.`);
+  if (parsed.unread) {
+    // Where a path may be put together from a variable, the names of drover's own files are enough.
+    const named = /human\.key|drover\.db|\/runs\/|\/scopes\//i.exec(a.command);
+    if (named) return own(named[0]);
+    // A persona that may run programs may write one as a shell line too; the rules below then screen it. Any other gets plain commands only.
+    if (!p.can.includes('run_tests')) {
+      const v = plainly('part of it cannot be read') as { message: string };
+      return hard(parsed.writesFile ? `${v.message} Write files with the ${p.agent === 'codex' ? 'apply_patch' : 'Write'} tool, into your run directory ${run}.` : v.message);
+    }
+  }
+
+  // A patch typed as a shell command (`apply_patch <<'EOF'`), which Codex applies as one: every file it names is judged as the patch tool's would
+  // be, and then the line as the shell command it is.
+  for (const c of parsed.commands) {
+    if (c.name !== 'apply_patch' && c.name !== 'applypatch') continue;
+    // one patch, in one place: with an argument and a here-document, or two arguments, which of them the program applies is its own business
+    const bodies = [...(c.fed === undefined ? [] : [c.fed]), ...c.args];
+    const body = bodies[0];
+    // (standard input that is no terminal is a body too, and one drover does not read: a file, a descriptor, a pipe)
+    if (c.vague || c.fedVague || c.fedFile || body === undefined || bodies.length !== 1) return hard('drover could not read that as a patch. Give apply_patch its patch as one literal here-document or argument.');
+    const denied = patchActions(body, c.bases[0] ?? cwd).map(w => judge(p, w)).find(v => v.decision === 'deny');
+    if (denied) return denied;
+  }
+
+  // Agents never commit: the daemon does, when the stage passes. No grant changes that.
+  if (parsed.commands.some(c => c.cls === 'commit')) return hard(COMMITS);
+  const key = actionKey({ ...a, cwd }); // where it runs is part of what a human approves
+  if (p.grants.includes(key)) return { decision: 'allow', uses: key };
+  const subject = a.command.trim().slice(0, 80);
+  const rule = neverAuto(a, never, parsed);
+  if (rule === 'outside' && aliased != null) return { decision: 'deny', reason: 'never_auto', key, title: `outside: ${subject}: names a path under a location drover does not resolve` };
+  if (rule === 'outside') return { decision: 'deny', reason: 'never_auto', key, title: `outside: ${subject}: writes outside the worktrees; scratch files belong in ${run}` };
+  if (rule) return { decision: 'deny', reason: 'never_auto', key, title: `${rule}: ${subject}` };
+
+  // A `cd`, or a `git -C`, is reading only when it stays in the worktrees or the ticket folder.
+  // And `git` reads only in a worktree of the ticket: anywhere else the folder's own `.git/config` decides what it runs.
+  const stays = parsed.cds.every(dir => inside(ticket, dir) || worktrees.some(w => inside(w.path, dir))) && parsed.gitDirs.every(dir => worktrees.some(w => inside(w.path, dir)));
+  const cls = parsed.cls === 'read' && !stays ? 'exec' : parsed.cls;
+  const power = ({ drover: null, read: 'read_code', commit: 'commit', exec: 'run_tests' } as const)[cls];
+  if (power && !p.can.includes(power)) return { decision: 'deny', reason: 'power', key, title: `outside powers (${power}): ${subject}` };
+
+  // What the command itself says it writes or deletes in a worktree is judged as that write.
+  for (const t of parsed.commands.flatMap(c => c.writes)) {
+    if (inside(run, t.path)) continue;
+    const v = judgeWrite(t.path, key, subject, t.within, t.remove, t.restores);
+    if (v.decision === 'deny' || t.restores) {
+      if (v.decision === 'deny') return v;
+      continue; // committed content put back: nothing in the folder to ask about
+    }
+    // A folder or a wildcard taken away or put back: the ask-first files that are there go with it.
+    const base = globBase(t.path);
+    const dir = base ?? (t.remove || t.within ? t.path : null);
+    if (dir === null || kindOf(dir) !== 'dir') continue;
+    const asks = (file: string): boolean => {
+      const worktree = worktreeOf(file);
+      return worktree !== undefined && (base === null || matches(fold(t.path.slice(1)), fold(file.slice(1))))
+        && (t.only === undefined || matches(fold(t.only), fold(basename(file)))) && important(worktree.repo, file.slice(worktree.path.length + 1)) !== undefined;
+    };
+    const found = findUnder(dir, asks);
+    if (found !== null && found !== dir) return judgeWrite(found, key, subject, false, true);
+    // too large to look through: taken to hold one
+    const worktree = worktreeOf(dir, true);
+    const category = Object.keys(p.askFirst)[0];
+    if (found === dir && worktree && category !== undefined) return { decision: 'deny', reason: 'ask_first', key, category, repo: worktree.repo, path: dir.slice(worktree.path.length + 1) || '.' };
+  }
+  return { decision: 'allow' };
+}

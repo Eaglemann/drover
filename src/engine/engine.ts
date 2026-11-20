@@ -1,29 +1,35 @@
-import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cliPath, ctlDir, prepareRun } from '../agents/channel';
 import { loadProject, unsupportedFields } from '../config/project';
 import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
-import { ticketDir } from '../paths';
-import type { Repo } from '../store/repo';
-import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
-import { answer, holdAtGate, insertAsk, logApplied, raise, STOP_OPTIONS, startHumanStage } from './asks';
-import { CHECK_PGID, type CheckRunner, normalise } from './check';
-import {
-  cancel, close, closeLeftPanes, closePane, type CloseReport, type Core, endRun, fakeRun, findRun, move, pause, promptRun, resume,
-} from './control';
+import { LIVE_RUN_STATES, type Repo } from '../store/repo';
+import type { Actor, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
+import { answer, FAILED_OPTIONS, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHumanStage, stopRejects } from './asks';
+import { holdForBudget, raiseBudget } from './budget';
+import type { CheckRunner } from './check';
+import { applySetup, InFlight, rootGone, setupBefore } from './commands';
+import { cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, pause, recordResult, resume, vetReport } from './control';
+import type { Core } from './core';
 import { EngineError, message } from './errors';
-import { createTicketFolder, readRepos, runDir, validKey, writeResult } from './folder';
-import { type CheckOutcome, checkSteps, RoundTimers, runCheckSteps } from './loop';
-import { buildPrompt } from './prompt';
+import { createTicketFolder, feedbackFile, keepFile, ownDir, readRepos, runDir, runPath, validKey, writeRepos } from './folder';
+import { approveSpec, holdSpec, readSpecScope } from './gates';
+import type { GitReader } from './git';
+import { raiseGrant } from './grants';
+import { type CheckOutcome, checkSteps, RoundTimers } from './loop';
 import { ours, panesOf, present } from './ownership';
-import { interrupt, notReconciled, reconcile } from './recovery';
+import { nudge, PendingPrompts, sendWaiting } from './pending';
+import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
+import { failedRound, stopStage } from './rounds';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
+import { carried, checkedTrees, closeAwaited, closeWaitOver, diffCheck, forgetClose, forgetStale, recordBase, resumeCommit } from './stage-diff';
+import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
-import { orderedWorktrees, pruneWorktrees } from './worktrees';
+import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
+import { keptRepos, orderedWorktrees, pruneWorktrees, writeWorktreeList } from './worktrees';
 
 export interface Clock { now(): number }
 export interface EngineDeps {
-  repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runId: number) => string;
-  refuseRealAgents?: boolean; // the daemon's guard behind its start check: a run that is not fake fails instead of starting an agent
+  repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runDir: string, ctl: string) => string; git: GitReader;
+  codexFeatures?: (home: string) => Promise<string[] | null>; // the Codex features that are on (launch.ts); the installed codex is asked when left out
 }
 
 export { EngineError };
@@ -64,35 +70,45 @@ const CHECK_WAIT_MS = 60_000;
  * An engine whose `reconcile` could not read herdr has not finished starting (`notReconciled`): until
  * a reconcile succeeds, which every tick tries first, no agent is started. Starting, resuming and
  * moving a ticket are refused, the scheduler waits, and a stage that would start an agent parks its
- * ticket instead (`startStage`).
+ * ticket instead (`startStage`). A reconcile after a herdr reconnect that could not read herdr holds
+ * agents and the scheduler the same way until it succeeds (`reconcilePending`); commands are taken.
  */
 export class Engine {
   private queue: Promise<unknown> = Promise.resolve();
   private timers = new RoundTimers();
-  private checks = new Map<number, { round: number; job: Promise<void>; kill(): void }>(); // run id -> its check in flight, settled once applied
+  private prompts = new PendingPrompts(); // prompts refused because the agent was blocked (pending.ts)
+  private inFlight: InFlight; // each run's setup or check in flight (commands.ts)
   private checkWaits = new Map<number, number>(); // run id -> when it began waiting for its agent to stop working
   private herdrDown = false; // whether the last snapshot failed
   private changed?: Promise<void>; // the review queued for herdr events, until it starts
-  private terminals = new Map<number, string>(); // live run id -> the terminal its pane was first seen on
+  private foreign = new Set<string>(); // `<ticket> <paneId>` already logged as `pane.foreign` (ownership.ts)
+  private unwired = new Set<number>(); // runs whose agent reported with no hook call judged (`hookMissing`)
   private core: Core;
 
   constructor(private deps: EngineDeps) {
+    this.inFlight = new InFlight(deps.runCheck, op => this.enqueue(op));
     this.core = {
       deps,
       ticket: key => this.ticket(key),
       stage: (ticket, id) => this.stage(ticket, id),
       snapshot: () => this.snapshot(),
       runPane: (ticket, run, panes) => this.runPane(ticket, run, panes),
+      prompts: this.prompts,
+      foreign: this.foreign,
       startTimer: (runId, feedback) => this.timers.start(runId, deps.clock.now(), feedback ?? null),
       dropTimers: runId => {
         this.timers.drop(runId);
         this.checkWaits.delete(runId);
-        this.checks.get(runId)?.kill(); // its result would be discarded: it does not go on running in the worktree
+        closeWaitOver(this.core, runId);
+        this.inFlight.kill(runId); // its result would be discarded: it does not go on running in the worktree
       },
+      hasCheck: runId => this.inFlight.has(runId),
+      startJob: (...a) => this.inFlight.startJob(...a),
       startStage: (...a) => this.startStage(...a),
       passRun: (...a) => this.passRun(...a),
       rejectRun: (...a) => this.rejectRun(...a),
       failRun: (...a) => this.failRun(...a),
+      failTicket: (...a) => this.failTicket(...a),
       advance: (...a) => this.advance(...a),
     };
   }
@@ -121,6 +137,7 @@ export class Engine {
       createTicketFolder(input.key, input.title, input.body);
       const ticket: Ticket = {
         key: input.key, project: input.project, title: input.title, state: 'new', stageId: null, dry: false, config: null,
+        queuedSeq: null, budgetGrants: 0,
       };
       repo.insertTicket(ticket);
       repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.add' });
@@ -129,8 +146,8 @@ export class Engine {
   }
 
   /** `vet` may refuse the project's config, by throwing, before anything changes. */
-  startTicket(key: string, opts: { dry?: boolean; vet?: (config: ProjectConfig) => void } = {}): Promise<void> {
-    return this.enqueue(() => {
+  startTicket(key: string, opts: { dry?: boolean; vet?: (config: ProjectConfig) => void | Promise<void> } = {}): Promise<void> {
+    return this.enqueue(async () => {
       this.requireStarted();
       const { repo } = this.deps;
       const ticket = this.ticket(key);
@@ -142,28 +159,63 @@ export class Engine {
       if (unsupported.length) {
         throw new EngineError('unsupported_flow', `ticket ${key} uses what this version cannot run: ${unsupported.join(', ')}`);
       }
-      opts.vet?.(config);
+      await opts.vet?.(config);
       repo.updateTicket(key, { config, dry: opts.dry ?? false });
       repo.log({ ticket: key, actor: 'human', action: 'ticket.start' });
       park(repo, key);
     });
   }
 
-  agentDone(ref: { runId?: number; paneId?: string }, r: Report): Promise<void> {
+  agentDone(ref: { runId: number }, r: Report): Promise<void> {
     return this.enqueue(async () => {
       const run = findRun(this.deps.repo, ref);
       if (run?.state !== 'working') throw new EngineError('no_active_run', 'no working stage run matches this done');
       const ticket = this.ticket(run.ticket);
       if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
       const stage = this.stage(ticket, run.stageId);
+      const scope = r.status === 'pass' && stage.id === 'spec' ? readSpecScope(this.deps.repo, ticket, run) : null; // refused before anything changes
+      if (r.status === 'pass' && stage.id === 'intake' && !stage.check) readRepos(runPath(ticket.key, run.n, stage.id)); // so is a bad repo list
+      vetReport(this.core, ticket, run, r); // so is this
+      if (scope) holdSpec(ticket, run, scope);
       const actor: Actor = `persona:${run.persona}`;
       if (r.status === 'reject') await this.rejectRun(ticket, run, stage, r.summary, actor);
-      else await this.afterReportedPass(ticket, run, stage, r.summary, actor);
+      else await this.afterReportedPass(ticket, run, stage, r.summary);
     });
   }
 
-  raiseAsk(ref: { runId?: number; paneId?: string }, a: { type: AskType; title: string; body?: string; options?: string[] }): Promise<Ask> {
+  raiseAsk(ref: { runId: number }, a: { type: AskType; title: string; body?: string; options?: string[] }): Promise<Ask> {
     return this.enqueue(() => raise(this.core, ref, a));
+  }
+
+  /** The approve ask for a tool call the hook denied (grants.ts); the decision itself is made outside this queue. */
+  raiseGrantAsk(runId: number, grantId: number, title: string, body: string): Promise<void> {
+    return this.enqueue(() => raiseGrant(this.core, runId, grantId, title, body));
+  }
+
+  /** A real agent's `done` or `ask` came with no hook call of its run judged (daemon/agents.ts): said once, and the stage's stop then names it, until one is (`wired`). */
+  hookMissing(run: StageRun, wired = false): void {
+    if (wired) return void this.unwired.delete(run.id);
+    if (!this.unwired.has(run.id)) this.deps.repo.log({ ticket: run.ticket, actor: 'daemon', action: 'hook.missing', reason: `run ${run.id}: done or ask before any hook call` });
+    this.unwired.add(run.id);
+  }
+
+  /**
+   * A hook call showed the run's agent is not what drover started (daemon/agents.ts): the run and its ticket fail with `reason`, and its pane,
+   * still its own, is closed so it spends no more; marked on the run first, so a review closes it when that cannot be done now (`closeMisplaced`).
+   */
+  failAgent(runId: number, reason: string): Promise<void> {
+    return this.enqueue(async () => {
+      const run = this.deps.repo.getRun(runId);
+      if (!run || !LIVE_RUN_STATES.includes(run.state)) return;
+      this.failRun(this.ticket(run.ticket), run, new Error(reason));
+      if (run.paneId !== null) this.deps.repo.updateRun(run.id, { stopCause: PANE_TO_CLOSE });
+      await closeMisplaced(this.core, await this.snapshot());
+    });
+  }
+
+  /** A ticket the budget reader found at its cap (budget.ts); the token totals are read outside this queue. */
+  checkBudget(key: string): Promise<void> {
+    return this.enqueue(() => raiseBudget(this.core, key));
   }
 
   answerAsk(askId: number, a: { answer: string; note?: string }): Promise<void> {
@@ -197,18 +249,23 @@ export class Engine {
     });
   }
 
-  /** Brings the store in line with what herdr has, when the daemon starts (see recovery.ts). */
-  reconcile(): Promise<void> {
-    return this.enqueue(() => reconcile(this.core));
+  /**
+   * Brings the store in line with what herdr has (see recovery.ts): when the daemon starts, and again
+   * when herdr's event connection came back after it was lost (`reconnect`: herdr may have restarted).
+   */
+  reconcile(cause: 'start' | 'reconnect' = 'start'): Promise<void> {
+    return this.enqueue(() => reconcile(this.core, cause));
   }
 
   /**
    * Evaluates round and quiet-agent timers against `clock.now()`, and runs checks that were waiting.
-   * While the engine has not reconciled, each tick first tries that again.
+   * While the engine has not reconciled, or a reconcile after a herdr reconnect could not read herdr,
+   * each tick first tries that again (`reconcileDue`).
    */
   tick(): Promise<void> {
     return this.enqueue(async () => {
-      if (notReconciled(this.core)) await reconcile(this.core);
+      const due = reconcileDue(this.core);
+      if (due) await reconcile(this.core, due);
       await this.review();
     });
   }
@@ -230,14 +287,15 @@ export class Engine {
    * `checking` and are checked again by the next daemon.
    */
   killChecks(): void {
-    for (const check of this.checks.values()) check.kill();
+    this.inFlight.killAll();
   }
 
   /** Resolves once every queued operation, including ones queued meanwhile, has finished and no check is in flight. */
   async idle(): Promise<void> {
     for (let q = this.queue; ; q = this.queue) {
       await q;
-      if (this.checks.size) await Promise.all([...this.checks.values()].map(c => c.job));
+      const jobs = this.inFlight.jobs();
+      if (jobs.length) await Promise.all(jobs);
       else if (q === this.queue) return;
     }
   }
@@ -249,8 +307,8 @@ export class Engine {
       try {
         return await op();
       } finally {
-        // Nothing is continued before the engine has reconciled: that would start agents.
-        if (!notReconciled(this.core)) await schedule(this.core).catch(e => console.error('drover: scheduling failed:', e));
+        // Nothing is continued while a reconcile is still due: that would start agents.
+        if (!reconcilePending(this.core)) await schedule(this.core).catch(e => console.error('drover: scheduling failed:', e));
       }
     });
     this.queue = result.catch(() => {});
@@ -265,43 +323,56 @@ export class Engine {
 
   /**
    * Opens run n of the ticket for `stage`; `feedback` is the rejecter's summary when sent back. A stage
-   * that needs an agent while the project has no slot, or before the engine has reconciled, parks the
+   * that needs an agent while the project has no slot, or while a reconcile is still due, parks the
    * ticket at it instead, its feedback kept: the scheduler starts it once there is a slot and herdr
    * was read. While a worktree of the ticket is missing it starts nothing and the ticket waits on the
-   * human (worktree-recovery.ts), who goes on from the store once it is recreated. Any pending feedback
+   * human (worktree-recovery.ts), who goes on from the store once it is recreated; and no real agent
+   * starts while the ticket is at its token budget (`holdForBudget`: it waits on the budget ask). Any pending feedback
    * was either passed in or is stale: it is dropped with the run recorded, before the launch is awaited.
+   *
+   * A failure to start it (run directory, feedback file, store, setup, launch) is not thrown: it fails
+   * the ticket with its own reason (`failTicket`), the run too once recorded, and the caller goes on as
+   * done. Only an error in recording that failure (a store write, the missing-worktree ask) is thrown.
    */
   private async startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void> {
     const { repo, clock } = this.deps;
-    if (stage.owner !== 'human' && missingWorktreeOpen(repo, ticket.key)) return holdForWorktree(repo, ticket.key);
-    if (stage.owner !== 'human' && (notReconciled(this.core) || !slotFree(repo, ticket))) return parkAtStage(repo, ticket, stage.id, feedback);
-    const n = repo.runsFor(ticket.key).length + 1;
-    const dir = runDir(ticket.key, n, stage.id);
-    if (feedback !== undefined) writeFileSync(join(dir, 'feedback.md'), `${feedback}\n`);
-    const human = stage.owner === 'human';
-    const run = repo.insertRun({
-      ticket: ticket.key, stageId: stage.id, n, round: 1, persona: human ? null : stage.owner!, paneId: null,
-      state: 'starting', proof: null, summary: null, lastOutput: null, startedAt: clock.now(), endedAt: null,
-    });
-    discardPendingFeedback(ticket.key);
-    repo.updateTicket(ticket.key, { stageId: stage.id });
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.start', reason: `${stage.id} run ${n}` });
-    if (human) return startHumanStage(this.core, ticket, run, stage);
+    let run: StageRun | undefined;
     try {
+      if (stage.owner !== 'human' && missingWorktreeOpen(repo, ticket.key)) return holdForWorktree(repo, ticket.key);
+      if (holdForBudget(this.core, ticket, stage, feedback)) return; // a real agent's stage does not start at the cap
+      if (stage.owner !== 'human' && (reconcilePending(this.core) || !slotFree(repo, ticket))) return parkAtStage(repo, ticket, stage.id, feedback);
+      const n = repo.runsFor(ticket.key).length + 1;
+      const dir = runDir(ticket.key, n, stage.id);
+      if (feedback !== undefined) keepFile(feedbackFile(ticket.key, n, stage.id), `${feedback}\n`);
+      const human = stage.owner === 'human';
+      run = repo.insertRun({
+        ticket: ticket.key, stageId: stage.id, n, ...carried(repo, ticket.key, stage.id), persona: human ? null : stage.owner!, paneId: null,
+        state: 'starting', proof: null, summary: null, startedAt: clock.now(), endedAt: null,
+        terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null,
+      });
+      discardPendingFeedback(ticket.key);
+      repo.updateTicket(ticket.key, { stageId: stage.id });
+      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.start', reason: `${stage.id} run ${n}` });
+      if (human) return startHumanStage(this.core, ticket, run, stage);
+      prepareRun(run.id, dir);
       await this.launchAgent(ticket, run, stage, dir, feedback);
     } catch (e) {
-      // Not rethrown: the operation that led here (a done, or activation) has already succeeded.
-      // A missing worktree ends this run as recovery would, and the ticket waits on the human, in one
-      // step; then the human is asked. The stage starts again, with this run's feedback, once the
-      // worktree is back.
-      if (e instanceof WorktreesMissing) {
-        endRun(this.core, run, 'a worktree is missing');
-        repo.updateTicket(ticket.key, { state: 'waiting_human' });
-        repo.log({ ticket: ticket.key, actor: 'daemon', action: 'recover.interrupt', reason: `run ${run.id}: a worktree is missing` });
-        return handleMissing(this.core, this.ticket(ticket.key), e.missing);
-      }
-      this.failRun(ticket, run, e);
+      if (run) return this.launchFailed(ticket, run, e);
+      this.failTicket(ticket, message(e), undefined, 'stage.fail');
     }
+  }
+
+  /**
+   * A recorded run whose agent could not start fails, unless a worktree is missing: the run then ends
+   * as recovery would end it and the human is asked; the stage starts again once the worktree is back.
+   */
+  private async launchFailed(ticket: Ticket, run: StageRun, e: unknown): Promise<void> {
+    const { repo } = this.deps;
+    if (!(e instanceof WorktreesMissing)) return this.failRun(ticket, run, e);
+    endRun(this.core, run, 'a worktree is missing');
+    ticketTo(repo, ticket.key, 'waiting_human');
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'recover.interrupt', reason: `run ${run.id}: a worktree is missing` });
+    return handleMissing(this.core, this.ticket(ticket.key), e.missing);
   }
 
   /**
@@ -309,49 +380,64 @@ export class Engine {
    * is split is checked against a snapshot first (ownership.ts): every worktree of the ticket must
    * be there, or nothing starts (`WorktreesMissing`); and when the recorded root pane is gone, or
    * its id now names something else, another pane of that workspace is split and recorded as root.
+   * Before an agent that edits code, or in a stage with a check, `setup` runs first (commands.ts),
+   * and this is called again once it is applied. The worktree list is written for the agent to read.
+   * A real agent is started by launching.ts: after a look at the worktrees outside this queue (`lookFirst`),
+   * which calls this again with the Codex `features` it found (none for the other kinds).
    */
-  private async launchAgent(ticket: Ticket, run: StageRun, stage: Stage, dir: string, feedback?: string): Promise<void> {
+  private async launchAgent(ticket: Ticket, run: StageRun, stage: Stage, dir: string, feedback?: string, features?: string[]): Promise<void> {
     const { repo, herdr } = this.deps;
     const config = ticket.config!;
     const persona = config.personas[stage.owner!]!;
     const fake = fakeRun(ticket, stage.owner!);
-    if (!fake && this.deps.refuseRealAgents) throw new Error('real agents need the policy layer, which is not built yet');
     const panes = await this.snapshot();
     if (!panes) throw new HerdrError('failed', 'herdr cannot be read');
     const worktrees = orderedWorktrees(repo, ticket);
     const first = worktrees[0];
     if (!first) throw new Error(`ticket ${ticket.key} has no worktree`);
-    const missing = worktrees.filter(w => !present(w, panes));
+    const missing = worktrees.filter(w => !present(w, panes) || !ownDir(w.path)); // also one that is no longer a folder of its own: nothing starts there
     if (missing.length) throw new WorktreesMissing(missing);
     const own = panesOf(first, panes);
     const root = (own.find(p => p.paneId === first.rootPaneId) ?? own[0]!).paneId;
     if (root !== first.rootPaneId) {
-      ours(repo, ticket.key, first.rootPaneId, panes); // says so once when the id now names something else
+      ours(repo, this.foreign, ticket.key, first.rootPaneId, panes); // says so once when the id now names something else
       repo.upsertWorktree({ ...first, rootPaneId: root });
       first.rootPaneId = root;
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.root', reason: `${first.repo}: its root pane was gone, ${root} is the root now` });
     }
+    const steps = setupBefore(repo, ticket, stage, persona);
+    if (steps.length) {
+      const launch = (t: Ticket, r: StageRun) => this.launchAgent(t, r, stage, dir, feedback);
+      const failed = (t: Ticket, r: StageRun, e: unknown) => this.launchFailed(t, r, e);
+      return this.inFlight.start(run.id, steps, stage.timeoutMin * 60_000, outcome => applySetup(this.core, run.id, outcome, launch, failed));
+    }
+    if (!fake && features === undefined) {
+      return lookFirst(this.core, ticket, run, persona.agent, (t, r, on) => this.launchAgent(t, r, stage, dir, feedback, on), (t, r, e) => this.launchFailed(t, r, e));
+    }
+    await recordBase(this.core, ticket, run); // the base of the stage's diff: after any setup, right before the agent starts
+    const worktreesFile = writeWorktreeList(repo, ticket);
+    if (!fake) return startReal(this.core, ticket, run, { stage, dir, root, worktrees, worktreesFile, feedback, features: features! });
     const paneId = await herdr.splitPane(root);
     repo.updateRun(run.id, { paneId });
-    if (fake) {
-      await herdr.runInPane(paneId, this.deps.fakeAgentCommand(run.id));
-    } else {
-      await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, []);
-      const stagePrompt = stage.prompt === undefined ? '' : config.prompts[stage.prompt]!;
-      await herdr.prompt(paneId, buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: dir, worktrees, feedback }));
-    }
-    repo.updateRun(run.id, { state: 'working' });
+    // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
+    const split = await this.snapshot();
+    if (split) this.runPane(ticket, { ...run, paneId }, split);
+    await herdr.runInPane(paneId, this.deps.fakeAgentCommand(dir, ctlDir(run.id)));
+    runTo(repo, run.id, 'working');
     this.timers.start(run.id, this.deps.clock.now());
   }
 
   /**
-   * The agent reported pass. Without a check the report passes the stage. With one the run waits
-   * in `checking` for its check (see `considerCheck`).
+   * The agent reported pass: the run is `checking` until it passes, waits at its gate or goes back to
+   * work. Without a check the report stands and the stage's diff is checked. With one the run waits
+   * for its check (see `considerCheck`).
    */
-  private async afterReportedPass(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor): Promise<void> {
-    if (!stage.check) return this.passOrGate(ticket, run, stage, 'reported', summary, actor);
+  private async afterReportedPass(ticket: Ticket, run: StageRun, stage: Stage, summary: string): Promise<void> {
     const { repo, clock } = this.deps;
-    repo.updateRun(run.id, { state: 'checking', summary });
+    forgetClose(this.core, run.id); // a pane meant to go for an earlier pass's commit is not meant to go for this one
+    forgetStale(ticket, run); // nor is a stale re-check of an earlier pass counted towards this one's stop
+    runTo(repo, run.id, 'checking', { summary, proof: null });
+    if (!stage.check) return diffCheck(this.core, ticket, run, stage, 'reported', summary);
     this.checkWaits.set(run.id, clock.now());
     const panes = await this.snapshot();
     await this.considerCheck(ticket, repo.getRun(run.id)!, stage, panes ? this.runPane(ticket, run, panes)?.status : 'working');
@@ -361,16 +447,18 @@ export class Engine {
    * Starts the check of a `checking` run once herdr no longer shows its agent as working (status
    * 'working' also stands for herdr being unreadable), or after CHECK_WAIT_MS regardless, since
    * herdr's state is only a hint. One check per run at a time; the commands run outside the queue.
-   * A check whose repos were all pruned has nothing to run: the stage passes as reported.
+   * A check whose repos were all pruned has nothing to run: the stage's condition holds as reported.
+   * A run that has its proof is past its check (or has none): its diff is checked (stage-diff.ts).
    */
   private async considerCheck(ticket: Ticket, run: StageRun, stage: Stage, status: AgentStatus | undefined): Promise<void> {
-    const { repo, clock, runCheck } = this.deps;
-    if (this.checks.has(run.id)) return;
+    const { repo, clock } = this.deps;
+    if (this.inFlight.has(run.id)) return;
+    if (!stage.check || run.proof) return diffCheck(this.core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
     const steps = checkSteps(repo, ticket, stage);
     if (!steps.length) {
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.skip', reason: 'no worktree for any checked repo' });
       this.checkWaits.delete(run.id);
-      return this.passOrGate(ticket, run, stage, 'reported', run.summary ?? '', `persona:${run.persona}`);
+      return diffCheck(this.core, ticket, run, stage, 'reported', run.summary ?? '');
     }
     const since = this.checkWaits.get(run.id) ?? clock.now();
     this.checkWaits.set(run.id, since);
@@ -378,17 +466,7 @@ export class Engine {
       if (clock.now() - since < CHECK_WAIT_MS) return;
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.forced', reason: `agent still shown working after ${CHECK_WAIT_MS / 1000} s` });
     }
-    const pgidFile = join(runDir(ticket.key, run.n, run.stageId), CHECK_PGID);
-    const running = runCheckSteps(runCheck, steps, stage.timeoutMin * 60_000, pgidFile);
-    let killed = false;
-    const job = running.outcome
-      .then(outcome => this.enqueue(() => this.applyCheck(run.id, run.round, killed ? null : outcome)))
-      .catch(e => console.error('drover: applying a check failed:', e));
-    const kill = () => {
-      killed = true;
-      running.kill();
-    };
-    this.checks.set(run.id, { round: run.round, job, kill });
+    this.inFlight.start(run.id, steps, stage.timeoutMin * 60_000, outcome => this.applyCheck(run.id, run.round, outcome), checkedTrees(this.core, ticket, run));
   }
 
   /**
@@ -399,7 +477,6 @@ export class Engine {
    */
   private async applyCheck(runId: number, round: number, outcome: CheckOutcome | null): Promise<void> {
     const { repo } = this.deps;
-    this.checks.delete(runId);
     this.checkWaits.delete(runId);
     const run = repo.getRun(runId)!;
     const ticket = this.ticket(run.ticket);
@@ -416,72 +493,63 @@ export class Engine {
   }
 
   /**
-   * All pass: the stage passes as verified. A failure with the same repo and output as the last
-   * round stops for no progress; at `maxAttempts` it stops for rounds; otherwise the output goes to
-   * the same pane and a new round starts.
+   * All pass: the stage's condition holds as verified and its diff is checked (stage-diff.ts). A
+   * failure sends the agent back for another round, or stops the stage (`failedRound` in rounds.ts).
    */
   private async checkOutcome(ticket: Ticket, run: StageRun, outcome: CheckOutcome): Promise<void> {
-    const { repo, clock } = this.deps;
+    const { repo } = this.deps;
     const stage = this.stage(ticket, run.stageId);
+    if (outcome.gone !== undefined) return rootGone(this.core, ticket, run, outcome.gone);
     for (const wt of repo.worktreesFor(ticket.key)) if (outcome.setUp.includes(wt.repo)) repo.upsertWorktree({ ...wt, setupDone: true });
     for (const name of outcome.passed) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.pass', reason: name });
     const { failure } = outcome;
-    if (!failure) return this.passOrGate(ticket, run, stage, 'verified', run.summary ?? '', `persona:${run.persona}`);
+    if (!failure) return diffCheck(this.core, ticket, run, stage, 'verified', run.summary ?? '', outcome.trees);
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.fail', reason: failure.repo });
-    const output = `${failure.repo}\n${normalise(failure.output)}`;
-    repo.updateRun(run.id, { lastOutput: output });
-    if (output === run.lastOutput) return this.stopStage(ticket, run, stage, 'no progress', failure.output);
-    if (run.round >= stage.maxAttempts) return this.stopStage(ticket, run, stage, 'rounds used up', failure.output);
-    repo.updateRun(run.id, { round: run.round + 1, state: 'working' });
-    this.timers.start(run.id, clock.now(), failure.output);
-    try {
-      await promptRun(this.core, ticket, run, `The check failed in ${failure.repo}:\n${failure.output}\nFix it, then run drover done again.`);
-    } catch (e) {
-      this.failRun(ticket, run, e);
-    }
-  }
-
-  /**
-   * The run stays `working` with its pane open; the human chooses what follows (see asks.ts). The
-   * `stage.stop` entry comes before the ask, so recovery can tell a stop whose ask was never stored.
-   */
-  private stopStage(ticket: Ticket, run: StageRun, stage: Stage, cause: string, body: string): void {
-    const { repo } = this.deps;
-    this.timers.drop(run.id);
-    repo.updateRun(run.id, { state: 'working' });
-    repo.updateTicket(ticket.key, { state: 'waiting_human' });
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });
-    insertAsk(this.core, {
-      ticket: ticket.key, runId: run.id, type: 'choice', title: `${stage.id} stopped: ${cause}`, body, options: [...STOP_OPTIONS],
-    }, 'daemon');
+    return failedRound(this.core, ticket, run, stage, {
+      key: failure.repo, output: failure.output, name: 'check-output',
+      text: file => `The check failed in ${failure.repo}. Its output is in ${file}. Fix it, then run ${cliPath(run.id)} done again.`,
+    });
   }
 
   /**
    * One herdr snapshot against every live run of an active ticket: waiting checks may start, working
-   * runs' timers fire. A run whose pane is gone from the snapshot (closed, or no longer the ticket's
-   * own, or back on a new terminal after herdr restarted) will not finish: it is interrupted at once,
-   * as recovery does, and its stage starts again within its rounds. Without a snapshot nothing is
-   * concluded about panes: only the forced start of a waiting check can happen.
+   * runs' timers fire (a pane shown `blocked` is never nudged), a real agent seen blocked long enough
+   * is asked about (`raiseBlock`), prompts herdr refused while the agent was blocked are sent once it
+   * is not (`sendWaiting`). A run left `starting` is one whose launch prompt waits, or, when none
+   * does, waited in a daemon that is gone: it is interrupted. A run whose pane is gone from the
+   * snapshot (closed, or no longer the ticket's own, or back on a new terminal after herdr
+   * restarted) will not finish: it is interrupted at once, as recovery does, and its stage starts
+   * again within its rounds. Without a snapshot nothing is concluded about panes: only the forced
+   * start of a waiting check can happen. A run whose pane the daemon closed for its commit has no
+   * pane to look at: its commit is gone on with (`resumeCommit`, stage-diff.ts).
    */
   private async review(): Promise<void> {
     const { repo, clock } = this.deps;
     const panes = await this.snapshot();
+    await closeMisplaced(this.core, panes);
     const live = repo.liveRuns();
-    for (const id of this.terminals.keys()) if (!live.some(r => r.id === id)) this.terminals.delete(id);
+    this.prompts.keep(live.map(r => r.id));
     for (const run of live) {
       try {
         const ticket = this.ticket(run.ticket);
-        if (ticket.state !== 'active' || !run.paneId) continue;
+        if (ticket.state !== 'active' || !run.paneId) {
+          if (panes) await resumeCommit(this.core, ticket, run); // a pane closed for the run's commit, and no commit in flight: it goes on
+          continue;
+        }
         const stage = this.stage(ticket, run.stageId);
         const pane = panes ? this.runPane(ticket, run, panes) : undefined;
-        if (panes && !pane) {
+        if (panes && !pane && !(run.state === 'checking' && closeAwaited(this.core, run.id))) { // (a pane being closed for the commit is meant to go)
           await interrupt(this.core, ticket, run, false, 'running');
         } else if (run.state === 'checking') {
           await this.considerCheck(ticket, run, stage, pane ? pane.status : 'working');
-        } else if (run.state === 'working' && panes) {
+        } else if (run.state === 'starting' && panes && this.prompts.first(run.id)?.kind !== 'launch' && !this.inFlight.has(run.id)) {
+          await interrupt(this.core, ticket, run, true, 'running');
+        } else if ((run.state === 'working' || run.state === 'starting') && panes) {
+          if (this.timers.blocked(run.id, pane!.status, clock.now()) && await raiseBlock(this.core, ticket, run, stage)) continue;
+          if (pane!.status !== 'blocked') await sendWaiting(this.core, ticket, run, panes);
           const verdict = this.timers.observe(run.id, pane!.status, clock.now(), stage.timeoutMin * 60_000);
-          if (verdict === 'nudge') await this.nudge(ticket, run, panes);
-          if (verdict === 'stop') this.stopStage(ticket, run, stage, 'timed out', this.timers.feedback(run.id) ?? run.lastOutput ?? '');
+          if (verdict === 'nudge') await nudge(this.core, ticket, run, this.timers.minutes(run.id, clock.now()), panes);
+          if (verdict === 'stop') stopStage(this.core, ticket, run, stage, this.unwired.has(run.id) ? 'the agent\'s hook is not wired' : 'timed out', this.timers.feedback(run.id) ?? run.lastOutput ?? '');
         }
       } catch (e) {
         // One broken ticket must not stop the timers and checks of the others, nor fail again on
@@ -493,17 +561,6 @@ export class Engine {
         }
       }
     }
-  }
-
-  private async nudge(ticket: Ticket, run: StageRun, panes: PaneInfo[]): Promise<void> {
-    const n = this.timers.minutes(run.id, this.deps.clock.now());
-    try {
-      await promptRun(this.core, ticket, run,
-        `You have been working for ${n} minutes. If you are finished, run drover done. If you are stuck, run drover ask.`, panes);
-    } catch (e) {
-      return this.failRun(ticket, run, e);
-    }
-    this.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.nudge', reason: `${n} minutes into round ${run.round}` });
   }
 
   /**
@@ -526,62 +583,94 @@ export class Engine {
 
   /**
    * The run's pane as `panes` shows it, while it is the ticket's own (ownership.ts) and on the
-   * terminal this engine first saw it on: herdr brings panes back under their ids after a restart,
-   * on new terminals, with whatever ran in them gone. Undefined when the pane is gone in that sense.
+   * terminal first seen for the run, stored as its `terminalId`: herdr brings panes back under their
+   * ids after a restart, on new terminals, with whatever ran in them gone, also while the daemon is
+   * down. Undefined when the pane is gone in that sense.
    */
   private runPane(ticket: Ticket, run: StageRun, panes: PaneInfo[]): PaneInfo | undefined {
-    const pane = ours(this.deps.repo, ticket.key, run.paneId, panes);
+    const { repo } = this.deps;
+    const pane = ours(repo, this.foreign, ticket.key, run.paneId, panes);
     if (!pane || pane.terminalId === undefined) return pane;
-    const first = this.terminals.get(run.id);
-    if (first === undefined) this.terminals.set(run.id, pane.terminalId);
-    return first === undefined || first === pane.terminalId ? pane : undefined;
+    const first = repo.getRun(run.id)!.terminalId; // the caller's copy of the run may predate the first sighting
+    if (first === null) repo.updateRun(run.id, { terminalId: pane.terminalId });
+    return first === null || first === pane.terminalId ? pane : undefined;
   }
 
+  /**
+   * Something went wrong for the run: its timers and any check in flight end, the run fails while it
+   * is still open, and the ticket fails unless it has ended (`failTicket`).
+   */
   private failRun(ticket: Ticket, run: StageRun, e: unknown): void {
+    this.core.dropTimers(run.id);
+    this.failTicket(ticket, message(e), run);
+  }
+
+  /**
+   * Every move to `failed` comes here. The run, when given, fails while it is still open: one that
+   * already ended (its pass or reject was recorded, or `interrupt` ended it, before what followed
+   * threw) is kept as recorded. The ticket fails unless it has ended, and the human is asked what to
+   * do with it (`FAILED_OPTIONS`, see asks.ts), once while that ask is open. Logged as `action`:
+   * `stage.fail` with a run or for a stage that could not start, else `ticket.fail`.
+   */
+  private failTicket(ticket: Ticket, reason: string, run?: StageRun, action: 'stage.fail' | 'ticket.fail' = run ? 'stage.fail' : 'ticket.fail'): void {
     const { repo, clock } = this.deps;
-    this.timers.drop(run.id);
-    repo.updateRun(run.id, { state: 'failed', endedAt: clock.now() });
-    repo.updateTicket(ticket.key, { state: 'failed' });
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.fail', reason: message(e) });
+    if (run && RUN_TRANSITIONS[repo.getRun(run.id)!.state].includes('failed')) runTo(repo, run.id, 'failed', { endedAt: clock.now() });
+    const now = repo.getTicket(ticket.key)!.state;
+    const ended = now === 'done' || now === 'cancelled';
+    if (!ended) ticketTo(repo, ticket.key, 'failed');
+    repo.log({ ticket: ticket.key, actor: 'daemon', action, reason });
+    if (ended || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'failed')) return;
+    insertAsk(this.core, {
+      ticket: ticket.key, runId: null, type: 'choice', title: `${ticket.key} failed`, body: reason, options: [...FAILED_OPTIONS],
+      kind: 'failed', subject: null,
+    }, 'daemon');
   }
 
-  /** The stage's condition holds: a `gate: human` stage waits for the human's approval first. */
-  private async passOrGate(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor): Promise<void> {
-    if (stage.gate === 'human') return holdAtGate(this.core, ticket, run, stage, proof, summary);
-    return this.passRun(ticket, run, stage, proof, summary, actor);
-  }
-
-  /** Records the pass first; closing the pane and pruning are best-effort and never stop the advance. */
+  /** Records the pass first (an intake pass its repo list, a spec pass its scope, before that); closing the pane and pruning are best-effort. */
   private async passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask): Promise<void> {
     const { repo, clock } = this.deps;
-    const dir = runDir(ticket.key, run.n, stage.id);
-    const intakeRepos = stage.id === 'intake' ? this.intakeRepos(dir) : null; // read first: a bad file changes nothing
-    writeResult(dir, { status: 'pass', summary, proof, rounds: run.round });
+    // Read first: a bad file changes nothing. The run directory is only read, never created again.
+    const kept = stage.id === 'intake' ? keptRepos(ticket, readRepos(runPath(ticket.key, run.n, stage.id))) : null;
+    if (kept) writeRepos(ticket.key, kept);
+    if (stage.id === 'spec' && run.persona !== null) approveSpec(ticket, run, stage.gate === 'human'); // the scope it held at its pass
+    recordResult(this.core, ticket, run, { status: 'pass', summary, proof });
     this.timers.drop(run.id);
-    repo.updateRun(run.id, { state: 'passed', proof, summary, endedAt: clock.now() });
+    runTo(repo, run.id, 'passed', { proof, summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.pass', reason: summary });
     if (answered) logApplied(repo, answered);
     if (run.paneId) await closePane(this.core, ticket.key, run.paneId);
-    if (intakeRepos) await pruneWorktrees(this.deps, ticket, intakeRepos, await this.snapshot());
+    if (kept) await pruneWorktrees(this.deps, ticket, kept, await this.snapshot());
     await this.advance(ticket, stage);
   }
 
-  /** The pane stays open for inspection; the ticket goes to `onReject` (default: this stage). */
+  /**
+   * The pane stays open for inspection; the ticket goes to `onReject` (default: this stage). An agent's
+   * reject that reaches the stage's bound stops there instead, the human choosing (`stopRejects`); a
+   * human's (`answered`) is never bounded. A stop that cannot be written fails the ticket, the reject
+   * kept as recorded (`startStage` does the same for a stage that cannot start).
+   */
   private async rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void> {
     const { repo, clock } = this.deps;
-    writeResult(runDir(ticket.key, run.n, stage.id), { status: 'reject', summary, proof: null, rounds: run.round });
+    recordResult(this.core, ticket, run, { status: 'reject', summary, proof: null });
     this.timers.drop(run.id);
-    repo.updateRun(run.id, { state: 'rejected', summary, endedAt: clock.now() });
+    runTo(repo, run.id, 'rejected', { summary, endedAt: clock.now() });
     repo.log({ ticket: ticket.key, actor, action: 'stage.reject', reason: summary });
     if (answered) logApplied(repo, answered);
-    await this.startStage(ticket, this.stage(ticket, stage.onReject ?? stage.id), summary);
+    const target = this.stage(ticket, stage.onReject ?? stage.id);
+    const n = answered ? 0 : rejectsSinceLastStop(repo, ticket.key, stage.id);
+    if (n < stage.maxAttempts) return this.startStage(ticket, target, summary);
+    try {
+      stopRejects(this.core, ticket, run, stage, target, summary, n);
+    } catch (e) {
+      this.failRun(ticket, run, e);
+    }
   }
 
   private async advance(ticket: Ticket, stage: Stage): Promise<void> {
     const stages = ticket.config!.stages;
     const next = stages[stages.findIndex(s => s.id === stage.id) + 1];
     if (next) return this.startStage(ticket, next);
-    this.deps.repo.updateTicket(ticket.key, { state: 'done' });
+    ticketTo(this.deps.repo, ticket.key, 'done');
     this.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.done' });
     await closeLeftPanes(this.core, ticket.key);
   }
@@ -598,13 +687,5 @@ export class Engine {
     const stage = ticket.config!.stages.find(s => s.id === id);
     if (!stage) throw new EngineError('unknown_stage', `ticket ${ticket.key} has no stage ${id}`);
     return stage;
-  }
-
-  private intakeRepos(dir: string): string[] | null {
-    try {
-      return readRepos(dir);
-    } catch (e) {
-      throw new EngineError('bad_repos_file', message(e));
-    }
   }
 }

@@ -1,37 +1,74 @@
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ctlDir } from '../agents/channel';
 import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
-import type { Actor, Ask, ProjectConfig, Proof, RunState, Stage, StageRun, Ticket, TicketState } from '../types';
-import type { EngineDeps } from './engine';
-import { logApplied } from './asks';
+import type { Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, TicketState } from '../types';
+import { answersAsFeedback, applyGateAnswer, logApplied, unapplied, undeliveredAnswers } from './asks';
+import type { Core } from './core';
 import { EngineError, message } from './errors';
+import { realInside, resultFile, runPath, writeResult } from './folder';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
+import { closeAwaited, forgetCarried } from './stage-diff';
+import { runTo, ticketTo } from './transitions';
 import { createWorktrees, type Removal, removeWorktree } from './worktrees';
-
-/** What the ask and ticket-command operations use of the engine; all of it runs inside the engine's queue. */
-export interface Core {
-  deps: EngineDeps;
-  ticket(key: string): Ticket;
-  stage(ticket: Ticket, id: string): Stage;
-  snapshot(): Promise<PaneInfo[] | null>; // every pane herdr has, or null when it cannot be read (logged on change)
-  // The run's pane as the snapshot shows it, while it is the ticket's own (ownership.ts) and still on
-  // the terminal this engine first saw it on; undefined when it is gone.
-  runPane(ticket: Ticket, run: StageRun, panes: PaneInfo[]): PaneInfo | undefined;
-  startTimer(runId: number, feedback?: string | null): void; // the round timer, from now
-  dropTimers(runId: number): void; // round, quiet and pre-check timers
-  startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void>;
-  // `answered`: the gate or human-stage ask this carries out; its `ask.apply` is logged with the run's new state.
-  passRun(ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask): Promise<void>;
-  rejectRun(ticket: Ticket, run: StageRun, stage: Stage, summary: string, actor: Actor, answered?: Ask): Promise<void>;
-  failRun(ticket: Ticket, run: StageRun, e: unknown): void;
-  advance(ticket: Ticket, stage: Stage): Promise<void>; // after `stage` passed: the next stage, or done
-}
 
 const OPEN_RUN: RunState[] = ['starting', 'working', 'checking', 'waiting_gate'];
 
-export function findRun(repo: Repo, ref: { runId?: number; paneId?: string }): StageRun | null {
-  return ref.runId !== undefined ? repo.getRun(ref.runId) : ref.paneId !== undefined ? repo.runByPane(ref.paneId) : null;
+/** A prompt was refused because the run's pane is gone, or its id now names something else (`promptRun`). */
+export class PaneGone extends HerdrError {
+  constructor(message: string) {
+    super('failed', message);
+  }
+}
+
+export function findRun(repo: Repo, ref: { runId: number }): StageRun | null {
+  return repo.getRun(ref.runId);
+}
+
+const artifactFile = (runId: number): string => join(ctlDir(runId), 'artifact');
+
+/** The artifact the run's last `done` named, as the real path checked then; kept where no agent can write. */
+export function artifactOf(runId: number): string | undefined {
+  try {
+    return readFileSync(artifactFile(runId), 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Writes the run's result (`resultFile`, in the ticket folder, not in the run directory), with the
+ * artifact its last `done` named. A result that cannot be written is logged (`result.error`) and
+ * stops neither a pass nor a human's answer.
+ */
+export function recordResult(core: Core, ticket: Ticket, run: StageRun, r: { status: 'pass' | 'reject'; summary: string; proof: Proof | null }): void {
+  try {
+    writeResult(resultFile(ticket.key, run.n, run.stageId), { ...r, rounds: run.round, artifact: artifactOf(run.id) });
+  } catch (e) {
+    core.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'result.error', reason: message(e) });
+  }
+}
+
+/**
+ * Refuses a `done` the run's persona may not send, before anything changes: a reject without
+ * `reject_stage`, or an artifact whose real path is not inside the run directory or one of the
+ * ticket's worktrees (a relative path is taken from the run directory). The artifact is then kept
+ * for its result, in place of the one an earlier `done` of the run named.
+ */
+export function vetReport(core: Core, ticket: Ticket, run: StageRun, r: { status: 'pass' | 'reject'; artifact?: string }): void {
+  if (r.status === 'reject' && !ticket.config!.personas[run.persona!]?.can.includes('reject_stage')) {
+    throw new EngineError('not_permitted', `persona ${run.persona} may not reject a stage; pass, or ask a human`);
+  }
+  const dir = runPath(ticket.key, run.n, run.stageId);
+  const roots = [dir, ...core.deps.repo.worktreesFor(ticket.key).map(w => w.path)];
+  const artifact = r.artifact === undefined ? undefined : realInside(r.artifact, dir, roots);
+  if (artifact === null) throw new EngineError('bad_artifact', 'the artifact is not inside the run directory or one of the ticket\'s worktrees');
+  if (artifact === undefined) return rmSync(artifactFile(run.id), { force: true });
+  mkdirSync(ctlDir(run.id), { recursive: true, mode: 0o700 });
+  writeFileSync(artifactFile(run.id), artifact);
 }
 
 /** The ticket's run that has not ended, waiting at a gate included; a ticket has at most one. */
@@ -58,20 +95,29 @@ export function fakeRun(ticket: Ticket, persona: string): boolean {
  * Prompts a run's pane, the only way a prompt reaches a pane after its launch. The pane must be the
  * run's own in `panes` (a snapshot the caller has, else one is taken): a pane that is gone, or whose
  * id now names something else, is never prompted, and neither is any pane while herdr cannot be
- * read; both throw. drover's fake agent is a plain program, so it gets the driver's fixed continue
- * line (`fake: true`) instead of the text; a real agent gets the text.
+ * read; both throw, the first as `PaneGone`. drover's fake agent is a plain program, so it gets the
+ * driver's fixed continue line (`fake: true`) instead of the text; a real agent gets the text.
+ * Returns false when herdr refused the prompt because the agent is blocked: nothing was typed,
+ * and that is not a failure of the run (the caller makes it wait: `sendPrompt` in pending.ts).
  */
-export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text: string, panes?: PaneInfo[]): Promise<void> {
+export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text: string, panes?: PaneInfo[]): Promise<boolean> {
   const seen = panes ?? await core.snapshot();
   if (!seen) throw new HerdrError('failed', `cannot prompt run ${run.id}: herdr cannot be read`);
-  if (!core.runPane(ticket, run, seen)) throw new HerdrError('failed', `cannot prompt run ${run.id}: its pane ${run.paneId} is gone`);
-  await core.deps.herdr.prompt(run.paneId!, text, fakeRun(ticket, run.persona!) ? { fake: true } : undefined);
+  if (!core.runPane(ticket, run, seen)) throw new PaneGone(`cannot prompt run ${run.id}: its pane ${run.paneId} is gone`);
+  try {
+    await core.deps.herdr.prompt(run.paneId!, text, fakeRun(ticket, run.persona!) ? { fake: true } : undefined);
+  } catch (e) {
+    if (!(e instanceof HerdrError && e.code === 'agent_blocked')) throw e;
+    return false;
+  }
+  return true;
 }
 
 /**
  * Closes a pane recorded for the ticket, if `panes` (a snapshot the caller has, else one is taken)
  * shows it as the ticket's own. A pane that is gone, or whose id now names something else, is left
- * alone, and so is every pane while herdr cannot be read. Returns whether herdr was asked to close it.
+ * alone, and so is every pane while herdr cannot be read. Returns whether it was closed: false also
+ * when herdr failed to split or close (logged), so a later pass tries again.
  *
  * herdr closes a workspace with its last pane. When the pane is the last one of its worktree's
  * workspace (the root pane was closed by hand), a fresh pane is split off first and recorded as the
@@ -80,7 +126,7 @@ export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text:
 export async function closePane(core: Core, ticketKey: string, paneId: string, panes?: PaneInfo[] | null): Promise<boolean> {
   const { repo, herdr } = core.deps;
   const seen = panes === undefined ? await core.snapshot() : panes;
-  const pane = seen && ours(repo, ticketKey, paneId, seen);
+  const pane = seen && ours(repo, core.foreign, ticketKey, paneId, seen);
   if (!seen || !pane) return false;
   try {
     const wt = repo.worktreesFor(ticketKey).find(w => w.workspaceId === pane.workspaceId);
@@ -92,6 +138,7 @@ export async function closePane(core: Core, ticketKey: string, paneId: string, p
     await herdr.closePane(paneId);
   } catch (e) {
     repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `close pane ${paneId}: ${message(e)}` });
+    return false;
   }
   return true;
 }
@@ -127,7 +174,7 @@ function supersede(core: Core, ticketKey: string, which: (ask: Ask) => boolean, 
 export function endRun(core: Core, run: StageRun, why: string): void {
   const { repo, clock } = core.deps;
   core.dropTimers(run.id);
-  repo.updateRun(run.id, { state: 'interrupted', endedAt: clock.now() });
+  runTo(repo, run.id, 'interrupted', { endedAt: clock.now() });
   supersede(core, run.ticket, ask => ask.runId === run.id, why);
 }
 
@@ -135,7 +182,7 @@ export function endRun(core: Core, run: StageRun, why: string): void {
 export async function restartStage(core: Core, ticket: Ticket, run: StageRun, why: string, feedback?: string): Promise<void> {
   const { repo } = core.deps;
   endRun(core, run, why);
-  repo.updateTicket(ticket.key, { state: 'active' });
+  ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.restart', reason: why });
   await core.startStage(ticket, core.stage(ticket, run.stageId), feedback);
 }
@@ -149,16 +196,20 @@ export function pause(core: Core, ticket: Ticket, answered?: Ask): void {
   requireState(ticket, ['queued', 'active', 'waiting_human'], 'pause');
   const run = openRun(repo, ticket.key);
   if (run) core.dropTimers(run.id);
-  repo.updateTicket(ticket.key, { state: 'paused' });
+  ticketTo(repo, ticket.key, 'paused');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.pause' });
   if (answered) logApplied(repo, answered);
 }
 
 /**
- * Back to the open run. A run with an open ask, or waiting at a gate, waits on the human again; the
+ * Back to the open run. A run with an open ask, or waiting at a gate, waits on the human again, and
+ * so does a ticket stopped for its rejects (its open reject-limit ask is on an ended run); the
  * answer copes with a pane that is gone. Otherwise the agent works on in its pane with a fresh round
- * count (and any answer it was not given yet) once there is a slot, or, when the pane is gone, the
- * stage starts again. A ticket paused without an open run was waiting for a slot and waits again.
+ * count (and any answer it was not given yet) once there is a slot, or, when the pane is gone or the
+ * run never got its launch prompt (paused during its setup, or while its prompt waited), the stage
+ * starts again, with the answers it was never given as feedback and its pane closed. A run whose pane
+ * the daemon closed, or meant to close, for its commit goes on with the commit. A ticket paused without an open run was
+ * waiting for a slot and waits again.
  * An answer not delivered yet goes as it is: delivery copes with a gone pane by passing it on.
  */
 export async function resume(core: Core, ticket: Ticket): Promise<void> {
@@ -168,14 +219,31 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const run = openRun(repo, ticket.key);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.resume' });
-  if (!run) return park(repo, ticket.key);
-  if (run.state === 'waiting_gate' || repo.openAsks().some(a => a.runId === run.id)) {
-    repo.updateTicket(ticket.key, { state: 'waiting_human' });
+  if (!run && repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'reject_limit')) {
+    ticketTo(repo, ticket.key, 'waiting_human');
     return;
   }
-  if (!undelivered(repo, run)) {
+  if (!run) return park(repo, ticket.key);
+  // A gate's answer that was recorded and never carried out (the daemon stopped in between, and the ticket was paused before a
+  // reconcile could carry it out): it is carried out now.
+  const gate = run.state === 'waiting_gate' ? repo.asksFor(run.id).at(-1) : undefined;
+  if (gate?.kind === 'gate' && unapplied(gate)) return applyGateAnswer(core, ticket, run, core.stage(ticket, run.stageId), gate);
+  if (run.state === 'waiting_gate' || repo.openAsks().some(a => a.runId === run.id)) {
+    ticketTo(repo, ticket.key, 'waiting_human');
+    return;
+  }
+  if (!undelivered(repo, run) && run.state === 'starting') {
+    // Its agent never had its instructions: its waiting answers go with the restart, and its pane is closed.
+    const feedback = answersAsFeedback(core, ticket, run);
+    if (run.paneId) await closePane(core, ticket.key, run.paneId);
+    return restartStage(core, ticket, run, 'paused before its agent started', feedback);
+  }
+  // Any answer still waiting (deferred for a slot, or held at the token budget) is delivered by `proceed`, which copes with a gone pane.
+  // A `checking` run without a pane had it closed by the daemon for its commit, and one whose pane is meant to go for it (stage-diff.ts):
+  // nothing is gone and nothing starts again; the next review goes on with the commit.
+  if (!undeliveredAnswers(repo, run).length && !(run.state === 'checking' && (run.paneId === null || closeAwaited(core, run.id)))) {
     const panes = await core.snapshot();
-    if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone at resume');
+    if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone at resume', answersAsFeedback(core, ticket, run));
     repo.updateRun(run.id, { round: 1, lastOutput: null });
   }
   if (slotFree(repo, ticket)) await proceed(core, ticket);
@@ -196,7 +264,7 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   if (run) endRun(core, run, 'ticket cancelled');
   supersede(core, ticket.key, () => true, 'ticket cancelled');
   discardPendingFeedback(ticket.key);
-  repo.updateTicket(ticket.key, { state: 'cancelled' });
+  ticketTo(repo, ticket.key, 'cancelled');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
   if (answered) logApplied(repo, answered);
   await closeLeftPanes(core, ticket.key);
@@ -228,21 +296,24 @@ export async function close(core: Core, ticket: Ticket): Promise<CloseReport> {
 
 /**
  * Ends the open run, closes its pane and starts `stageId`; also the way out of `failed`. A ticket
- * that never got a run first gets the worktrees its failed activation did not create.
+ * that never got a run first gets the worktrees its failed activation did not create. An open
+ * failed or reject-limit ask is superseded, and so is any budget ask (of a held stage, or of a run that failed) and any ask of a run that ended. `answered` is the failed ask whose `retry` this carries
+ * out (see `logApplied`); when the worktrees cannot be created that answer is over too.
  */
-export async function move(core: Core, ticket: Ticket, stageId: string): Promise<void> {
+export async function move(core: Core, ticket: Ticket, stageId: string, answered?: Ask): Promise<void> {
   const { repo } = core.deps;
   requireState(ticket, ['queued', 'active', 'waiting_human', 'paused', 'failed'], 'move');
   // No agent starts while a worktree is missing (worktree-recovery.ts); only cancel supersedes that ask.
   if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const stage = core.stage(ticket, stageId);
+  discardPendingFeedback(ticket.key); // first: should it throw, nothing has changed
   // A ticket without runs failed while its worktrees were being created; one with runs may have been pruned at intake.
   if (!repo.runsFor(ticket.key).length) {
     try {
       await createWorktrees(core.deps, ticket);
     } catch (e) {
-      repo.updateTicket(ticket.key, { state: 'failed' });
-      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.fail', reason: message(e) });
+      core.failTicket(ticket, message(e));
+      if (answered) logApplied(repo, answered);
       if (!(e instanceof HerdrError)) throw e;
       throw new EngineError('herdr_failed', `cannot create the worktrees of ticket ${ticket.key}: ${message(e)}`);
     }
@@ -250,8 +321,14 @@ export async function move(core: Core, ticket: Ticket, stageId: string): Promise
   const run = openRun(repo, ticket.key);
   if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, `ticket moved to ${stageId}`);
-  discardPendingFeedback(ticket.key);
-  repo.updateTicket(ticket.key, { state: 'active' });
+  // A budget ask is over with its hold or its run (one that failed keeps its asks open); a target still held asks again (`holdForBudget`).
+  // Any ask of a run that has ended (it failed) is over too: nothing can act on its answer.
+  const over = (a: Ask) => a.kind === 'failed' || a.kind === 'reject_limit' || a.kind === 'budget'
+    || (a.runId !== null && !OPEN_RUN.includes(repo.getRun(a.runId)!.state));
+  supersede(core, ticket.key, over, `ticket moved to ${stageId}`);
+  ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });
+  if (answered) logApplied(repo, answered);
+  forgetCarried(repo, ticket.key); // the stage starts anew, in its first round, also when a run sent back from its commit waited for it
   await core.startStage(ticket, stage);
 }

@@ -1,10 +1,12 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { type AgentMethod, agentCall } from '../agents/channel';
 import { call } from '../daemon/client';
 import { lockPath, readLockPid } from '../daemon/lock';
 import { RpcError } from '../daemon/protocol';
+import { readRegular, realInside } from '../engine/folder';
 import { InitRefused, initProject } from '../init/init';
 import { stateDir } from '../paths';
 import type { Ask } from '../types';
@@ -20,6 +22,7 @@ type Values = Record<string, any>;
 type Result = { data: unknown; text: string; code?: number };
 interface Cmd {
   usage: string;
+  agent?: true; // for agents, over the agent channel; every other command is for the human, over the socket
   args: number;
   optionalArg?: boolean;
   options?: Record<string, { type: 'string' | 'boolean'; multiple?: boolean }>;
@@ -38,12 +41,33 @@ async function readBody(file: string | undefined, io: IO): Promise<string> {
   }
 }
 
-/** The run a `done` or `ask` belongs to: `--run`, else the herdr pane the command runs in. */
-function caller(v: Values): { runId: number } | { paneId: string } {
-  if (v.run !== undefined) return { runId: num(v.run, '--run') };
-  const paneId = process.env.HERDR_PANE_ID;
-  if (!paneId) throw new Usage('run this inside a drover agent pane, or pass --run');
-  return { paneId };
+const MAX_SUMMARY_FILE = 64 * 1024;
+
+/**
+ * Text an agent wrote to a file instead of quoting it on the command line (`flag` names the
+ * option). This command runs outside the agent's sandbox, so it reads only a regular file inside
+ * the run directory.
+ */
+function readRunFile(flag: string, file: string): string {
+  const dir = process.env.DROVER_RUN_DIR;
+  if (!dir) throw new Usage('run this through the drover command your prompt names');
+  const inside = realInside(file, process.cwd(), [dir]);
+  const text = inside === null ? null : readRegular(inside, MAX_SUMMARY_FILE);
+  if (text === null || text.trim() === '') throw new Usage(`--${flag} must name a file with text in it, of at most 64 KiB, inside ${dir}`);
+  return text;
+}
+
+const AGENT_TIMEOUT_MS = 120_000;
+
+/**
+ * An agent's request, through the run directory and control directory its `drover` command names
+ * (channel.ts). It never touches the socket and never starts a daemon.
+ */
+function fromAgent<T>(method: AgentMethod, params: object): Promise<T> {
+  const { DROVER_RUN_DIR, DROVER_CTL_DIR, DROVER_TEST, DROVER_AGENT_TIMEOUT_MS } = process.env;
+  if (!DROVER_RUN_DIR || !DROVER_CTL_DIR) throw new Usage('run this through the drover command your prompt names');
+  const timeoutMs = DROVER_TEST === '1' && DROVER_AGENT_TIMEOUT_MS ? Number(DROVER_AGENT_TIMEOUT_MS) : AGENT_TIMEOUT_MS;
+  return agentCall<T>(DROVER_RUN_DIR, DROVER_CTL_DIR, method, params, timeoutMs);
 }
 
 const ticketCmd = (usage: string, method: string, past: string, args = 1): Cmd => ({
@@ -90,8 +114,8 @@ const commands: Record<string, Cmd> = {
   'project add': {
     usage: 'project add <path>', args: 1,
     run: async ([path]) => {
-      const p = await call<{ name: string }>('project.add', { path: resolve(path!) });
-      return { data: p, text: plain(`project ${p.name} added`) };
+      const p = await call<{ name: string; warnings: string[] }>('project.add', { path: resolve(path!) });
+      return { data: p, text: [`project ${p.name} added`, ...p.warnings].map(plain).join('\n') };
     },
   },
   'project list': {
@@ -197,27 +221,26 @@ const commands: Record<string, Cmd> = {
     },
   },
   done: {
-    usage: 'done --status pass|reject --summary <text> [--artifact <path>] [--run <id>]', args: 0,
-    options: { status: { type: 'string' }, summary: { type: 'string' }, artifact: { type: 'string' }, run: { type: 'string' } },
+    usage: 'done --status pass|reject (--summary <text> | --summary-file <file in the run directory>) [--artifact <path>]', args: 0, agent: true,
+    options: { status: { type: 'string' }, summary: { type: 'string' }, 'summary-file': { type: 'string' }, artifact: { type: 'string' } },
     run: async (_, v) => {
-      const status = need(v, 'status'), summary = need(v, 'summary');
+      const status = need(v, 'status');
       if (status !== 'pass' && status !== 'reject') throw new Usage('--status must be pass or reject');
-      const who = caller(v);
-      await call('agent.done', { ...who, status, summary, artifact: v.artifact });
+      if ((v.summary === undefined) === (v['summary-file'] === undefined)) throw new Usage('give --summary or --summary-file, one of them');
+      const summary: string = v.summary ?? readRunFile('summary-file', v['summary-file']);
+      await fromAgent('done', { status, summary, artifact: v.artifact === undefined ? undefined : resolve(v.artifact) });
       return { data: { ok: true }, text: 'done recorded' };
     },
   },
   ask: {
-    usage: 'ask --type approve|question|task|choice --title <t> [--body-file <f>] [--option <o>]... [--run <id>]', args: 0,
-    options: {
-      type: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' },
-      option: { type: 'string', multiple: true }, run: { type: 'string' },
-    },
+    usage: 'ask --type approve|question|task|choice --title <t> [--body-file <file in the run directory, or - for stdin>] [--option <o>]...', args: 0, agent: true,
+    options: { type: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' }, option: { type: 'string', multiple: true } },
     run: async (_, v, io) => {
       const type = need(v, 'type'), title = need(v, 'title');
       if (!['approve', 'question', 'task', 'choice'].includes(type)) throw new Usage('--type must be approve, question, task or choice');
-      const who = caller(v);
-      const a = await call<Ask>('agent.ask', { ...who, type, title, body: await readBody(v['body-file'], io), options: v.option });
+      const file: string | undefined = v['body-file'];
+      const body = file === undefined || file === '-' ? await readBody(file, io) : readRunFile('body-file', file);
+      const a = await fromAgent<Ask>('ask', { type, title, body, options: v.option });
       return { data: a, text: `ask ${a.id} raised. Stop here and wait; the answer will arrive as a prompt.` };
     },
   },
@@ -235,6 +258,8 @@ export async function main(argv: string[], io: IO = defaultIO): Promise<number> 
     return code;
   };
   try {
+    // An agent's `drover` command sets DROVER_RUN_DIR: from there only `done` and `ask` are served.
+    if (process.env.DROVER_RUN_DIR && !cmd?.agent) throw new Usage('this command is not for agents');
     if (!cmd) throw new Usage(`unknown command${argv.length ? `: ${argv.slice(0, 2).join(' ')}` : ''}; commands: ${Object.values(commands).map(c => c.usage).join(' | ')}`);
     let parsed;
     try {

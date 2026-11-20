@@ -4,6 +4,8 @@ export type Power = 'read_code' | 'edit_code' | 'edit_docs' | 'write_vault' | 'r
 export type TicketState = 'new' | 'queued' | 'active' | 'waiting_human' | 'paused' | 'done' | 'cancelled' | 'failed';
 export type RunState = 'starting' | 'working' | 'checking' | 'waiting_gate' | 'passed' | 'rejected' | 'failed' | 'interrupted';
 export type AskType = 'approve' | 'question' | 'task' | 'choice';
+export type AskKind = 'agent' | 'gate' | 'human_stage' | 'stopped_stage' | 'missing_worktree'
+  | 'reject_limit' | 'failed' | 'grant' | 'diff' | 'budget' | 'block';
 export type Proof = 'verified' | 'judged' | 'reported';
 export type Actor = 'human' | 'supervisor' | 'daemon' | `persona:${string}`;
 
@@ -20,10 +22,16 @@ export interface ProjectConfig {
   stages: Stage[]; review?: unknown; vault?: { path: string; mcp?: string };
   personas: Record<string, Persona>; prompts: Record<string, string>;   // prompts: file path -> contents
 }
-export interface Ticket { key: string; project: string; title: string; state: TicketState; stageId: string | null; dry: boolean; config: ProjectConfig | null }
+export interface Ticket { key: string; project: string; title: string; state: TicketState; stageId: string | null; dry: boolean; config: ProjectConfig | null;
+  queuedSeq: number | null; budgetGrants: number }
 export interface StageRun { id: number; ticket: string; stageId: string; n: number; round: number; persona: string | null;
-  paneId: string | null; state: RunState; proof: Proof | null; summary: string | null; lastOutput: string | null; startedAt: number; endedAt: number | null }
+  paneId: string | null; state: RunState; proof: Proof | null; summary: string | null; lastOutput: string | null; startedAt: number; endedAt: number | null;
+  terminalId: string | null; gateAt: number | null; stops: number; stopCause: string | null;
+  transcript: string | null; tokens: number | null; cacheTokens: number | null }
 export interface Ask { id: number; ticket: string; runId: number | null; type: AskType; title: string; body: string;
-  options: string[]; state: 'open' | 'answered'; answer: string | null; note: string | null }
-export interface Worktree { ticket: string; repo: string; path: string; workspaceId: string; rootPaneId: string; branch: string; setupDone: boolean }
+  options: string[]; state: 'open' | 'answered'; answer: string | null; note: string | null; kind: AskKind; subject: string | null;
+  appliedAt: number | null; deliveredAt: number | null; deferredAt: number | null }
+export interface Worktree { ticket: string; repo: string; path: string; workspaceId: string; rootPaneId: string; branch: string; setupDone: boolean; kept: boolean }
+export interface Grant { id: number; ticket: string; runId: number; kind: 'once' | 'file'; key: string; detail: string;
+  state: 'pending' | 'granted' | 'used' | 'rejected'; askId: number | null }
 export interface LogEntry { id: number; ts: number; ticket: string | null; actor: Actor; action: string; reason: string | null; source: string | null }

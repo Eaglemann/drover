@@ -3,14 +3,16 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { type FakeContext, peekStep, runFake, type Step, takeStep } from '../../src/agents/fake';
+import { ctlDir } from '../../src/agents/channel';
+import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { call } from '../../src/daemon/client';
 import { fakeAgentCommand } from '../../src/daemon/main';
 import { RpcError } from '../../src/daemon/protocol';
 import { loadProject } from '../../src/config/project';
 import { Engine } from '../../src/engine/engine';
 import { runDir } from '../../src/engine/folder';
-import { ticketDir } from '../../src/paths';
-import { answer, checks, clockAt, liveRun, setup, teardown } from './helpers';
+import { stateDir, ticketDir } from '../../src/paths';
+import { answer, checks, clockAt, fakeGit, liveRun, setup, teardown } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const FAKE = resolve(import.meta.dir, '../../src/agents/fake.ts');
@@ -48,12 +50,11 @@ function context(script?: unknown): FakeContext {
   return ctx;
 }
 
-/** Runs the fake agent against a scripted daemon: `agent.context` answers `ctx`, `fail` names calls that reject once. */
+/** Runs the fake agent against a scripted daemon: `context` answers `ctx`, `fail` names calls that reject once. */
 async function drive(ctx: FakeContext, lines: string[], fail: string[] = []) {
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const printed: string[] = [];
   await runFake({
-    runId: 7,
     lines,
     print: s => printed.push(s),
     call: async (method, params) => {
@@ -63,10 +64,10 @@ async function drive(ctx: FakeContext, lines: string[], fail: string[] = []) {
         fail.splice(i, 1);
         throw new RpcError('no_active_run', `${method} refused`);
       }
-      return method === 'agent.context' ? ctx : { ok: true };
+      return method === 'context' ? ctx : { ok: true };
     },
   });
-  return { calls: calls.filter(c => c.method !== 'agent.context'), printed };
+  return { calls: calls.filter(c => c.method !== 'context'), printed };
 }
 
 test('steps come in order, then pass; a missing file or stage means pass; peeking takes nothing', () => {
@@ -98,16 +99,16 @@ test('a write step writes the file and the next step follows in the same turn', 
   const { calls } = await drive(ctx, []);
   expect(readFileSync(join(ctx.worktrees[0]!.path, 'src/fixed.txt'), 'utf8')).toBe('x');
   expect(readFileSync(join(ctx.runDir, 'notes/n.md'), 'utf8')).toBe('n');
-  expect(calls).toEqual([{ method: 'agent.done', params: { runId: 7, status: 'pass', summary: 'fake pass' } }]);
+  expect(calls).toEqual([{ method: 'done', params: { status: 'pass', summary: 'fake pass' } }]);
 });
 
-test('each line on stdin takes the next step; an ask goes to agent.ask', async () => {
+test('each line on stdin takes the next step; an ask goes to ask', async () => {
   const ctx = context({ build: [{ ask: { type: 'choice', title: 'Which?', options: ['a', 'b'] } }, 'reject'] });
   const { calls } = await drive(ctx, ['drover-continue', 'anything']);
   expect(calls).toEqual([
-    { method: 'agent.ask', params: { runId: 7, type: 'choice', title: 'Which?', options: ['a', 'b'] } },
-    { method: 'agent.done', params: { runId: 7, status: 'reject', summary: 'fake reject' } },
-    { method: 'agent.done', params: { runId: 7, status: 'pass', summary: 'fake pass' } },
+    { method: 'ask', params: { type: 'choice', title: 'Which?', options: ['a', 'b'] } },
+    { method: 'done', params: { status: 'reject', summary: 'fake reject' } },
+    { method: 'done', params: { status: 'pass', summary: 'fake pass' } },
   ]);
 });
 
@@ -120,7 +121,7 @@ test('a write outside the worktree or the run directory is refused and reported 
     symlinkSync(join(away, 'gone'), join(ctx.runDir, 'dangling'));
     const { calls, printed } = await drive(ctx, []);
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ method: 'agent.done', params: { runId: 7, status: 'reject' } });
+    expect(calls[0]).toMatchObject({ method: 'done', params: { status: 'reject' } });
     expect(calls[0]!.params.summary).toContain(file);
     expect(printed.some(l => l.startsWith('error:'))).toBe(true);
     expect(existsSync(join(ctx.worktrees[0]!.path, '..', 'escape.txt'))).toBe(false);
@@ -135,77 +136,138 @@ test('a write that fails is reported as a reject with the error', async () => {
   const ctx = context({ build: [{ write: { file: 'notes', text: 'x' } }, 'pass'] });
   mkdirSync(join(ctx.runDir, 'notes'));
   const { calls, printed } = await drive(ctx, []);
-  expect(calls).toEqual([{ method: 'agent.done', params: { runId: 7, status: 'reject', summary: expect.stringContaining('EISDIR') } }]);
+  expect(calls).toEqual([{ method: 'done', params: { status: 'reject', summary: expect.stringContaining('EISDIR') } }]);
   expect(printed.some(l => l.startsWith('error:') && l.includes('EISDIR'))).toBe(true);
 });
 
 test('an RPC error is printed, the step stays, and the next line performs it again', async () => {
   const ctx = context({ build: ['pass', 'reject'] });
-  const { calls, printed } = await drive(ctx, ['drover-continue', 'drover-continue'], ['agent.done']);
+  const { calls, printed } = await drive(ctx, ['drover-continue', 'drover-continue'], ['done']);
   expect(calls.map(c => c.params.status)).toEqual(['pass', 'pass', 'reject']);
-  expect(printed).toContain('error: agent.done refused');
+  expect(printed).toContain('error: done refused');
+});
+
+test('a reject the daemon refuses for good is not tried again: the step is taken', async () => {
+  const ctx = context({ build: ['reject', { write: { file: '/tmp/escape.txt', text: 'x' } }, 'pass'] });
+  const calls: Record<string, unknown>[] = [];
+  const printed: string[] = [];
+  await runFake({
+    lines: ['drover-continue', 'drover-continue', 'drover-continue'],
+    print: s => printed.push(s),
+    call: async (method, params) => {
+      if (method === 'context') return ctx;
+      calls.push(params as Record<string, unknown>);
+      if ((params as { status?: string }).status === 'reject') throw new RpcError('not_permitted', 'persona minimalist may not reject a stage; pass, or ask a human');
+      return { ok: true };
+    },
+  });
+  // The scripted reject, the refused write's reject, then the pass, then passes: no step repeated.
+  expect(calls.map(c => c.status)).toEqual(['reject', 'reject', 'pass', 'pass']);
+  expect(printed.filter(l => l.includes('may not reject'))).toHaveLength(2);
+  expect(peekStep(ctx.ticketDir, 'build')).toBe('pass');
 });
 
 test('a failed ask is asked again on the next line', async () => {
   const ctx = context({ build: [{ ask: { type: 'question', title: 'Q?' } }, 'reject'] });
-  const { calls } = await drive(ctx, ['drover-continue'], ['agent.ask']);
-  expect(calls.map(c => c.method)).toEqual(['agent.ask', 'agent.ask']);
+  const { calls } = await drive(ctx, ['drover-continue'], ['ask']);
+  expect(calls.map(c => c.method)).toEqual(['ask', 'ask']);
   expect(peekStep(ctx.ticketDir, 'build')).toBe('reject');
 });
 
 test('without its context the agent prints the error and asks again on the next line', async () => {
   const ctx = context({ build: ['reject'] });
-  const { calls, printed } = await drive(ctx, ['drover-continue'], ['agent.context']);
-  expect(printed).toContain('error: agent.context refused');
-  expect(calls).toEqual([{ method: 'agent.done', params: { runId: 7, status: 'reject', summary: 'fake reject' } }]);
+  const { calls, printed } = await drive(ctx, ['drover-continue'], ['context']);
+  expect(printed).toContain('error: context refused');
+  expect(calls).toEqual([{ method: 'done', params: { status: 'reject', summary: 'fake reject' } }]);
 });
 
-test('the fake agent command holds only the run id and quoted absolute paths', () => {
-  const saved = process.env.DROVER_STATE_DIR;
-  process.env.DROVER_STATE_DIR = '/state dir/it\'s';
-  try {
-    expect(fakeAgentCommand(12)).toBe(`DROVER_STATE_DIR='/state dir/it'\\''s' '${process.execPath}' '${FAKE}' --run 12`);
-  } finally {
-    if (saved === undefined) delete process.env.DROVER_STATE_DIR;
-    else process.env.DROVER_STATE_DIR = saved;
-  }
+test('the fake agent command holds only quoted absolute paths', () => {
+  expect(fakeAgentCommand("/t/it's/01-intake", '/s/runs/12')).toBe(`'${process.execPath}' --no-env-file --config=/dev/null '${FAKE}' --run-dir '/t/it'\\''s/01-intake' --ctl '/s/runs/12'`);
   // A shell given the line passes each path through as one argument, spaces and quotes intact.
   const dir = join(temp(), "b in 'x'");
   mkdirSync(dir);
   const bun = join(dir, "bun 'q'");
-  writeFileSync(bun, '#!/bin/sh\nprintf "%s|" "$DROVER_STATE_DIR" "$@"\n');
+  writeFileSync(bun, '#!/bin/sh\nprintf "%s|" "$@"\n');
   chmodSync(bun, 0o755);
-  const line = fakeAgentCommand(5, { bun, script: "/s p/it's/fake.ts", stateDir: "/st ate/'d'" });
-  expect(Bun.spawnSync(['/bin/sh', '-c', line]).stdout.toString()).toBe(`/st ate/'d'|/s p/it's/fake.ts|--run|5|`);
+  const line = fakeAgentCommand("/r un/'d'", '/c tl', { bun, script: "/s p/it's/fake.ts" });
+  expect(Bun.spawnSync(['/bin/sh', '-c', line]).stdout.toString()).toBe(`--no-env-file|--config=/dev/null|/s p/it's/fake.ts|--run-dir|/r un/'d'|--ctl|/c tl|`);
 });
 
-test('agent.context returns the live run\'s ticket, stage, folders and worktrees; other runs are refused', async () => {
-  const { repo } = await serve();
-  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' }, noAuto);
-  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+test('the fake agent started as the daemon starts it reaches the daemon through the channel, with no socket and no key', async () => {
+  const { engine, repo } = await setup();
+  writeFileSync(join(stateDir(), 'human.key'), 'not for agents'); // a client of the socket would refuse this file
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  writeFileSync(join(ticketDir('SHOP-1'), 'fake.json'), JSON.stringify({ intake: [{ ask: { type: 'question', title: 'Which queue?' } }, 'pass'] }));
+  await engine.startTicket('SHOP-1');
   const run = liveRun(repo);
-  const wts = repo.worktreesFor('SHOP-1');
-  expect(await call('agent.context', { runId: run.id }, noAuto)).toEqual({
-    ticket: 'SHOP-1', stageId: 'intake', runDir: runDir('SHOP-1', 1, 'intake'), ticketDir: ticketDir('SHOP-1'),
-    worktrees: ['api', 'web'].map(name => ({ repo: name, path: wts.find(w => w.repo === name)!.path })),
+  const channel = startAgentChannel(repo, agentHandlers(engine, repo), 5);
+  // Started in a worktree whose `.env` bun cannot read and whose `bunfig.toml` has a preload: bun reads neither.
+  const wt = temp();
+  symlinkSync('.env', join(wt, '.env'));
+  writeFileSync(join(wt, 'bunfig.toml'), 'preload = ["./evil.ts"]\n');
+  writeFileSync(join(wt, 'evil.ts'), 'console.log("preloaded"); process.exit(3);\n');
+  const agent = Bun.spawn(['/bin/sh', '-c', fakeAgentCommand(runDir('SHOP-1', 1, 'intake'), ctlDir(run.id))], {
+    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH ?? '' }, cwd: wt, // no DROVER_STATE_DIR: it never looks for one
   });
-  await call('agent.done', { runId: run.id, status: 'pass', summary: 'ok' }, noAuto);
-  await expect(call('agent.context', { runId: run.id }, noAuto)).rejects.toMatchObject({ code: 'no_active_run' });
-  await expect(call('agent.context', { runId: 999 }, noAuto)).rejects.toMatchObject({ code: 'no_active_run' });
-  await expect(call('agent.context', {}, noAuto)).rejects.toMatchObject({ code: 'bad_params' });
-});
+  try {
+    const until = async (cond: () => boolean) => { for (let i = 0; i < 400 && !cond(); i++) await Bun.sleep(25); };
+    await until(() => repo.openAsks().length === 1);
+    expect(repo.openAsks()[0]).toMatchObject({ ticket: 'SHOP-1', runId: run.id, title: 'Which queue?' });
+    await engine.answerAsk(repo.openAsks()[0]!.id, { answer: 'jobs' });
+    agent.stdin.write('drover-continue\n');
+    agent.stdin.flush();
+    await until(() => repo.getRun(run.id)!.state === 'passed');
+    expect(repo.getRun(run.id)).toMatchObject({ state: 'passed', summary: 'fake pass' });
+    agent.stdin.end(); // no more lines: it ends once it has read its answer
+    await Promise.race([agent.exited, Bun.sleep(5000)]);
+  } finally {
+    channel.stop();
+    agent.kill();
+    await agent.exited;
+  }
+  expect(await new Response(agent.stdout).text()).toBe('drover fake agent: started\ndrover fake agent: asked: Which queue?\ndrover fake agent: done: pass\n');
+  expect(await new Response(agent.stderr).text()).toBe('');
+}, 20_000);
 
-test('the daemon refuses a non-dry start of a flow with a real agent, and accepts it dry', async () => {
+test('ticket start without --dry runs the preflight and reports every problem; --dry needs no agent installed', async () => {
   const { repo, projectRoot } = await serve();
   writeFileSync(`${projectRoot}/personas/skeptic.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou review.\n');
   await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' }, noAuto);
-  await expect(call('ticket.start', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({
-    code: 'unsupported_flow',
-    message: 'real agents need the policy layer, which is not built yet; start this ticket with --dry',
-  });
+  // The server's probe is a stand-in (helpers-server.ts): no installed agent is asked. It trusts no repository, and the state directory is under /tmp.
+  const err = await call('ticket.start', { key: 'SHOP-1' }, noAuto).catch((e: Error) => e) as Error;
+  expect(err).toMatchObject({ code: 'preflight_failed' });
+  const home = join(stateDir(), 'claude-home');
+  expect(err.message).toBe([
+    ...['api', 'web'].map(r => `Claude Code has not been trusted in ${projectRoot}/repos/${r} for drover: run CLAUDE_CONFIG_DIR='${home}' claude there once and accept the dialog`),
+    `the drover state directory ${stateDir()} is inside a temporary directory an agent sandbox can write; set DROVER_STATE_DIR elsewhere`,
+  ].join('; '));
+  expect(existsSync(home)).toBe(true); // made before the refusal, so the command it names has its folder
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'new', dry: false, config: null });
   await call('ticket.start', { key: 'SHOP-1', dry: true }, noAuto);
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', dry: true });
+});
+
+test('a start the preflight could not check (the ticket was not new yet when it was read) is refused when its flow has a real agent', async () => {
+  const { repo, projectRoot } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' }, noAuto);
+  // The first read, outside the engine's queue, finds the ticket not yet new (a `ticket.add` from another client still on its way); the start, in the queue, finds it new.
+  const getTicket = repo.getTicket.bind(repo);
+  let early = true;
+  repo.getTicket = key => {
+    const t = getTicket(key);
+    if (!early || !t) return t;
+    early = false;
+    return { ...t, state: 'active' };
+  };
+  writeFileSync(`${projectRoot}/personas/skeptic.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou review.\n');
+  const err = await call('ticket.start', { key: 'SHOP-1' }, noAuto).catch((e: Error) => e) as Error;
+  expect(err).toMatchObject({ code: 'preflight_failed', message: 'the project changed while it was being checked; start the ticket again' });
+  expect(getTicket('SHOP-1')).toMatchObject({ state: 'new', config: null });
+  // A flow of fake agents only needs no check: the same race starts it.
+  writeFileSync(`${projectRoot}/personas/skeptic.md`, '---\nagent: fake\ncan: [read_code, comment, reject_stage]\n---\nYou review.\n');
+  early = true;
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  expect(getTicket('SHOP-1')).toMatchObject({ state: 'active', dry: false });
 });
 
 test('a dry ticket runs a claude persona as the fake agent and prompts it with fake: true', async () => {
@@ -215,25 +277,24 @@ test('a dry ticket runs a claude persona as the fake agent and prompts it with f
   await engine.startTicket('SHOP-1', { dry: true });
   const run = liveRun(repo);
   expect(run.persona).toBe('planner');
-  expect(herdr.commands(run.paneId!)).toEqual([`fake --run ${run.id}`]);
+  expect(herdr.commands(run.paneId!)).toEqual([`fake --run-dir ${runDir('SHOP-1', 1, 'intake')}`]);
   await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
   await answer(engine, repo, 'SHOP-1', 'jobs');
   expect(herdr.calls.filter(c => c.method === 'prompt')).toEqual([
-    { method: 'prompt', args: [run.paneId, 'Answer to "Which queue?": jobs', { fake: true }] },
+    { method: 'prompt', args: [run.paneId, `Your ask ${repo.lastAnsweredAsk(run.id)!.id} was answered: jobs`, { fake: true }] },
   ]);
   expect(herdr.calls.some(c => c.method === 'startAgent')).toBe(false);
 });
 
-test('with refuseRealAgents, a stored non-dry ticket with a claude persona fails instead of starting an agent', async () => {
-  const { engine, herdr, repo, projectRoot } = await setup();
-  writeFileSync(`${projectRoot}/personas/planner.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou plan.\n');
-  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
-  // As an older state directory might hold it: started without --dry, before the daemon checked.
-  repo.updateTicket('SHOP-1', { config: loadProject(projectRoot), dry: false, state: 'queued' });
-  const guarded = new Engine({ repo, herdr, clock: clockAt(), runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}`, refuseRealAgents: true });
-  await guarded.tick();
-  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(repo.runsFor('SHOP-1')).toEqual([expect.objectContaining({ stageId: 'intake', state: 'failed' })]);
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', reason: 'real agents need the policy layer, which is not built yet' });
-  expect(herdr.calls.some(c => c.method === 'startAgent' || c.method === 'splitPane')).toBe(false);
+test('before a pass of stage spec it writes the scope of every worktree, unless a write step already made one', async () => {
+  const ctx = { ...context(), stageId: 'spec' };
+  await drive(ctx, []);
+  expect(JSON.parse(readFileSync(join(ctx.runDir, 'scope.json'), 'utf8'))).toEqual({ fence: { api: ['.'], web: ['.'] }, important: [] });
+  const own = { ...context({ spec: [{ write: { file: 'scope.json', text: '{"mine": true}' } }, 'pass'] }), stageId: 'spec' };
+  const { calls } = await drive(own, []);
+  expect(readFileSync(join(own.runDir, 'scope.json'), 'utf8')).toBe('{"mine": true}');
+  expect(calls).toEqual([{ method: 'done', params: { status: 'pass', summary: 'fake pass' } }]);
+  const build = context();
+  await drive(build, []);
+  expect(existsSync(join(build.runDir, 'scope.json'))).toBe(false);
 });

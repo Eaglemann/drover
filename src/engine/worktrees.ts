@@ -1,7 +1,9 @@
+import { join } from 'node:path';
 import { type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
+import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Ticket, Worktree } from '../types';
-import { branchName } from './folder';
+import { branchName, writeAtomic } from './folder';
 import { present } from './ownership';
 
 interface Deps { repo: Repo; herdr: HerdrDriver }
@@ -17,7 +19,7 @@ export async function createWorktrees({ repo, herdr }: Deps, ticket: Ticket): Pr
   for (const [name, path] of Object.entries(config.repos)) {
     if (existing.has(name)) continue;
     const wt = await herdr.createWorktree(path, branch);
-    repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false });
+    repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false, kept: false });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${wt.path} on ${branch}` });
   }
 }
@@ -29,24 +31,60 @@ export function orderedWorktrees(repo: Repo, ticket: Ticket): Worktree[] {
 }
 
 /**
- * Keep only the worktrees of the repos intake named. Names outside the project are ignored, and a
- * list that names none of the project's repos keeps them all: a ticket needs at least one worktree.
- * A worktree that cannot be removed (dirty, or any other herdr failure) is kept, logged, and the
- * rest are still pruned; this never throws a herdr error.
+ * Writes the ticket's worktrees, one `<repo>: <path>` line each in config order, to `worktrees.txt` in
+ * the ticket folder, which only the daemon writes, and returns its path. A worktree's path is herdr's
+ * and may hold the branch name, made from the ticket's title: an agent is told only this file's path.
+ * Rewritten whenever the ticket's worktrees change (intake prune, a missing worktree brought back) and
+ * before each agent starts.
  */
-export async function pruneWorktrees({ repo, herdr }: Deps, ticket: Ticket, named: string[], panes: PaneInfo[] | null): Promise<void> {
-  const keep = named.filter(name => Object.hasOwn(ticket.config!.repos, name));
-  if (!keep.length) return;
-  for (const wt of repo.worktreesFor(ticket.key)) {
-    if (!keep.includes(wt.repo)) await removeWorktree({ repo, herdr }, wt, 'not in the intake repo list', panes, 'worktree.prune_keep');
+export function writeWorktreeList(repo: Repo, ticket: Ticket): string {
+  const file = join(ticketDir(ticket.key), 'worktrees.txt');
+  writeAtomic(file, orderedWorktrees(repo, ticket).map(w => `${w.repo}: ${w.path}\n`).join(''));
+  return file;
+}
+
+/**
+ * `writeWorktreeList` where the list is only brought up to date and the ticket must go on whatever
+ * happens: a failure is logged (`worktree.list_error`), and the list is written again before the next
+ * agent starts.
+ */
+export function refreshWorktreeList(repo: Repo, ticket: Ticket): void {
+  try {
+    writeWorktreeList(repo, ticket);
+  } catch (e) {
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.list_error', reason: e instanceof Error ? e.message : String(e) });
   }
 }
 
 /**
+ * The repos to keep of those intake named (`named`, null when it named none): names outside the
+ * project are ignored, and a list that names none of the project's repos keeps them all (null): a
+ * ticket needs at least one worktree.
+ */
+export function keptRepos(ticket: Ticket, named: string[] | null): string[] | null {
+  const keep = (named ?? []).filter(name => Object.hasOwn(ticket.config!.repos, name));
+  return keep.length ? keep : null;
+}
+
+/**
+ * Keep only the worktrees of the repos intake named (see `keptRepos`). A worktree that cannot be
+ * removed (dirty, or any other herdr failure) is kept, logged, and the rest are still pruned; this
+ * never throws a herdr error.
+ */
+export async function pruneWorktrees({ repo, herdr }: Deps, ticket: Ticket, named: string[], panes: PaneInfo[] | null): Promise<void> {
+  const keep = keptRepos(ticket, named);
+  if (!keep) return;
+  for (const wt of repo.worktreesFor(ticket.key)) {
+    if (!keep.includes(wt.repo)) await removeWorktree({ repo, herdr }, wt, 'not in the intake repo list', panes, 'worktree.prune_keep');
+  }
+  refreshWorktreeList(repo, ticket);
+}
+
+/**
  * Removes one worktree and its record. One that herdr cannot remove (dirty, or any other failure)
- * is kept and logged; this never throws a herdr error. A dirty one is logged as `keepAction`:
- * `worktree.keep` tells recovery it was kept when the ticket ended (recovery.ts), so the intake
- * prune logs another action.
+ * is kept and logged; this never throws a herdr error. A dirty one is logged as `keepAction`; with
+ * `worktree.keep` it is also marked `kept`, which tells recovery it was kept when the ticket ended
+ * (recovery.ts), so the intake prune logs another action.
  *
  * herdr is asked only while `panes`, a snapshot, shows the worktree's workspace open for its path
  * (ownership.ts): the recorded workspace id may by now name another checkout. A worktree whose
@@ -70,6 +108,7 @@ export async function removeWorktree(
     const dirty = e instanceof HerdrError && e.code === 'dirty';
     const reason = `${wt.repo}: ${e instanceof Error ? e.message : String(e)}`;
     repo.log({ ticket: wt.ticket, actor: 'daemon', action: dirty ? keepAction : 'herdr.error', reason });
+    if (dirty && keepAction === 'worktree.keep') repo.upsertWorktree({ ...wt, kept: true });
     return dirty ? 'dirty' : 'failed';
   }
   repo.deleteWorktree(wt.ticket, wt.repo);

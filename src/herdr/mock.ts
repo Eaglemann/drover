@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentKind } from '../types';
-import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from './driver';
+import { type AgentStatus, type HerdrDriver, HerdrError, isKey, type PaneInfo } from './driver';
 
 export class MockHerdr implements HerdrDriver {
   calls: { method: string; args: unknown[] }[] = [];
@@ -84,8 +84,8 @@ export class MockHerdr implements HerdrDriver {
     if (path && this.dirs.includes(path)) rmSync(path, { recursive: true, force: true }); // the checkout goes with it
   }
 
-  async splitPane(paneId: string): Promise<string> {
-    this.record('splitPane', [paneId]);
+  async splitPane(paneId: string, opts?: { cwd?: string; env?: Record<string, string> }): Promise<string> {
+    this.record('splitPane', opts ? [paneId, opts] : [paneId]);
     return this.addPane(this.pane(paneId).workspaceId);
   }
 
@@ -109,14 +109,22 @@ export class MockHerdr implements HerdrDriver {
 
   async prompt(paneId: string, text: string, opts?: { fake?: boolean }): Promise<void> {
     this.record('prompt', opts === undefined ? [paneId, text] : [paneId, text, opts]);
-    this.pane(paneId);
+    // As herdr's `agent prompt` does, before any input is sent; the fake agent's line goes to the pane.
+    if (!opts?.fake && this.pane(paneId).status === 'blocked') throw new HerdrError('agent_blocked', `agent ${paneId} is blocked`);
     const h = this.history(paneId);
     h.prompts.push(text);
     h.lines.push(text);
   }
 
+  async sendKeys(paneId: string, keys: string[]): Promise<void> {
+    this.record('sendKeys', [paneId, keys]);
+    this.pane(paneId);
+    if (!keys.every(isKey)) throw new HerdrError('failed', 'not a key drover sends');
+  }
+
   async read(paneId: string, lines: number): Promise<string> {
     this.record('read', [paneId, lines]);
+    this.pane(paneId);
     return this.history(paneId).lines.slice(-lines).join('\n');
   }
 
@@ -142,6 +150,10 @@ export class MockHerdr implements HerdrDriver {
   // test controls
   setStatus(paneId: string, status: AgentStatus) {
     this.pane(paneId).status = status;
+  }
+  /** What the program in the pane printed: `read` returns it after what was typed into the pane before. */
+  show(paneId: string, text: string) {
+    this.history(paneId).lines.push(text);
   }
   killPane(paneId: string) {
     this.panes.delete(paneId);

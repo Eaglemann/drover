@@ -2,8 +2,9 @@
 /**
  * drover's fake agent: a scripted stand-in for a coding agent, for dry runs and tests. No tokens.
  *
- * Started by the daemon in a plain pane as `DROVER_STATE_DIR=<dir> <bun> fake.ts --run <id>`; everything
- * else (ticket, stage, folders, worktrees) comes from the daemon's `agent.context`. It never gets text
+ * Started by the daemon in a plain pane as `<bun> fake.ts --run-dir <dir> --ctl <dir>`. It reaches the
+ * daemon as every agent does, through the agent channel (channel.ts), never the socket; everything
+ * else (ticket, stage, folders, worktrees) comes from the daemon's `context`. It never gets text
  * from drover: any line on stdin only means "continue with your next step".
  *
  * The script is `<ticket folder>/fake.json`, `Record<stageId, Step[]>`. Each turn (start, then each
@@ -11,13 +12,15 @@
  * step counts as taken only once performed, so a step whose call to the daemon failed is tried again
  * on the next line. How many steps each stage has taken is kept in `fake.state.json` beside it, so a
  * later run of the same stage carries on where the last stopped. A `write` step is followed at once
- * by the next step; a write that is refused or fails is reported as a reject.
+ * by the next step; a write that is refused or fails is reported as a reject. Before a pass of stage
+ * `spec` it writes the stage's `scope.json` (`writeScope`).
  */
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { call } from '../daemon/client';
+import { type AgentMethod, agentCall } from './channel';
+import { realNearest } from '../policy/actions';
 import type { AskType } from '../types';
 
 export type Step = 'pass' | 'reject'
@@ -27,13 +30,13 @@ export type Step = 'pass' | 'reject'
 export interface FakeContext { ticket: string; stageId: string; runDir: string; ticketDir: string; worktrees: { repo: string; path: string }[] }
 
 export interface FakeDeps {
-  runId: number;
-  call(method: string, params: object): Promise<unknown>;
+  call(method: AgentMethod, params: object): Promise<unknown>;
   lines: AsyncIterable<string> | Iterable<string>;
   print(line: string): void;
 }
 
 const WORKTREE = 'WORKTREE:';
+const CALL_TIMEOUT_MS = 30_000;
 
 const readJson = (file: string): Record<string, any> => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {});
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -52,21 +55,6 @@ export function takeStep(ticketDir: string, stageId: string): void {
   const file = join(ticketDir, 'fake.state.json');
   const state = readJson(file);
   writeFileSync(file, JSON.stringify({ ...state, [stageId]: taken(state, stageId) + 1 }));
-}
-
-/** The real path of `p`, through the nearest ancestor that exists; a dangling symlink on the way throws. */
-function realNearest(p: string): string {
-  const rest: string[] = [];
-  for (let cur = p; ; cur = dirname(cur)) {
-    try {
-      lstatSync(cur);
-    } catch (e) {
-      if (!['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '') || dirname(cur) === cur) throw e;
-      rest.unshift(basename(cur));
-      continue;
-    }
-    return join(realpathSync(cur), ...rest);
-  }
 }
 
 /** `WORKTREE:<repo>/<path>` inside that repo's worktree, anything else inside the run directory, symlinks followed. */
@@ -88,29 +76,43 @@ function target(ctx: FakeContext, file: string): string {
   let real = '';
   try {
     real = realNearest(path);
-  } catch { /* a dangling symlink: refused below */ }
+  } catch { /* a loop of symlinks: refused below */ }
   if (isAbsolute(rel) || outside(base, path) || !real || outside(realpathSync(base), real)) {
     throw new Error(`cannot write ${file}: it is not inside ${base}`);
   }
   return path;
 }
 
+/** The spec stage's scope, unless a `write` step made one: the whole of each worktree, no important change. */
+function writeScope(ctx: FakeContext): void {
+  const file = join(ctx.runDir, 'scope.json');
+  if (existsSync(file)) return;
+  writeFileSync(file, JSON.stringify({ fence: Object.fromEntries(ctx.worktrees.map(w => [w.repo, ['.']])), important: [] }));
+}
+
 /** Runs one turn; an error is printed and the agent waits for the next line. */
-export async function runFake({ runId, call, lines, print }: FakeDeps): Promise<void> {
+export async function runFake({ call, lines, print }: FakeDeps): Promise<void> {
   let ctx: FakeContext | undefined;
   const done = async (status: 'pass' | 'reject', summary: string) => {
-    await call('agent.done', { runId, status, summary });
+    try {
+      await call('done', { status, summary });
+    } catch (e) {
+      // Refused for good (a reject from a persona without `reject_stage`): trying again would never end.
+      if ((e as { code?: string }).code !== 'not_permitted') throw e;
+      return print(`error: ${message(e)}`);
+    }
     print(`done: ${status}`);
   };
   const turn = async () => {
-    ctx ??= await call('agent.context', { runId }) as FakeContext;
+    ctx ??= await call('context', {}) as FakeContext;
     const { ticketDir, stageId } = ctx;
     for (;;) {
       const step = peekStep(ticketDir, stageId);
       if (step === 'pass' || step === 'reject') {
+        if (step === 'pass' && stageId === 'spec') writeScope(ctx);
         await done(step, `fake ${step}`);
       } else if (typeof step === 'object' && step && 'ask' in step) {
-        await call('agent.ask', { runId, ...step.ask });
+        await call('ask', step.ask);
         print(`asked: ${step.ask.title}`);
       } else if (typeof step === 'object' && step && 'write' in step) {
         try {
@@ -134,23 +136,25 @@ export async function runFake({ runId, call, lines, print }: FakeDeps): Promise<
     }
   };
   const safeTurn = () => turn().catch(e => print(`error: ${message(e)}`));
-  print(`run ${runId}`);
+  print('started');
+  // Taken before the first turn: a line that arrives while it waits for the daemon is not lost.
+  const rest = Symbol.asyncIterator in lines ? lines[Symbol.asyncIterator]() : lines[Symbol.iterator]();
   await safeTurn();
-  for await (const _ of lines) await safeTurn();
+  while (!(await rest.next()).done) await safeTurn();
 }
 
 if (import.meta.main) {
-  let runId = NaN;
+  let dirs: { 'run-dir'?: string; ctl?: string } = {};
   try {
-    runId = Number(parseArgs({ options: { run: { type: 'string' } } }).values.run);
+    dirs = parseArgs({ options: { 'run-dir': { type: 'string' }, ctl: { type: 'string' } } }).values;
   } catch { /* usage below */ }
-  if (!Number.isInteger(runId)) {
-    console.error('usage: fake.ts --run <id>');
+  const { 'run-dir': runDir, ctl } = dirs;
+  if (!runDir || !ctl) {
+    console.error('usage: fake.ts --run-dir <dir> --ctl <dir>');
     process.exit(2);
   }
   await runFake({
-    runId,
-    call: (method, params) => call(method, params, { autoStart: false }),
+    call: (method, params) => agentCall(runDir, ctl, method, params, CALL_TIMEOUT_MS),
     lines: createInterface({ input: process.stdin }),
     print: line => console.log(`drover fake agent: ${line}`),
   });

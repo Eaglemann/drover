@@ -1,10 +1,12 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
-import { runDir } from '../../src/engine/folder';
+import { feedbackFile, resultFile, runDir } from '../../src/engine/folder';
+import type { Change, Committed, GitReader } from '../../src/engine/git';
 import { MockHerdr } from '../../src/herdr/mock';
+import { ticketDir } from '../../src/paths';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
 import type { Ask, StageRun } from '../../src/types';
@@ -32,6 +34,77 @@ export function checks(script: string[] = []): ScriptedChecks {
   return Object.assign(runner, { calls });
 }
 
+/** What a test makes `fakeGit` show for one worktree, by its path. */
+export interface FakeGit extends GitReader {
+  calls: string[]; // `<method> <worktree path> ...`, in order
+  /** The agent changed the worktree: its tree is a new one, and these are the changes and added lines since the one before. */
+  edit(path: string, changes: Change[], added?: string[]): void;
+  /** The agent took its last edit back. */
+  revert(path: string): void;
+  /** The next commits in the worktree end like this, in order; after them a commit succeeds. */
+  refuse(path: string, ...results: Committed[]): void;
+}
+
+/**
+ * A git that answers, for a path, the branch recorded for the worktree at that path (null for any
+ * other), and for the diff check a worktree nothing changed in: one tree, one head, no ignored file.
+ * `edit`, `revert` and `refuse` script it; `overrides` replace methods.
+ */
+export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit {
+  const trees = new Map<string, { id: string; changes: Change[]; added: string[] }[]>(); // per worktree: its trees, oldest first
+  const heads = new Map<string, { sha: string; tree: string }>();
+  const refusals = new Map<string, Committed[]>();
+  const calls: string[] = [];
+  let n = 0;
+  const branchOf = (path: string) => repo.listTickets().flatMap(t => repo.worktreesFor(t.key)).find(w => w.path === path)?.branch ?? null;
+  const of = (path: string) => trees.get(path) ?? trees.set(path, [{ id: 't0', changes: [], added: [] }]).get(path)!;
+  const head = (path: string) => heads.get(path) ?? { sha: 'h0', tree: 't0' };
+  const between = (path: string, from: string, to: string) => {
+    const all = of(path);
+    return all.slice(all.findIndex(t => t.id === from) + 1, all.findIndex(t => t.id === to) + 1);
+  };
+  const git: FakeGit = {
+    calls,
+    edit: (path, changes, added = []) => {
+      of(path).push({ id: `t${++n}`, changes, added });
+      // The files are there, as after a real edit: the policy looks at the worktree too (a folder that does not exist is a new one).
+      for (const c of changes.filter(c => c.status !== 'D' && !c.gitlink)) {
+        mkdirSync(dirname(join(path, c.path)), { recursive: true });
+        if (!existsSync(join(path, c.path))) writeFileSync(join(path, c.path), '');
+      }
+    },
+    revert: path => void of(path).pop(),
+    refuse: (path, ...results) => void refusals.set(path, [...(refusals.get(path) ?? []), ...results]),
+    branch: async path => branchOf(path),
+    ignored: async () => [],
+    gitDir: async (_main, path) => join(path, '.git'),
+    facts: async co => ({ head: head(co.path).sha, branch: branchOf(co.path), hooksPath: null }),
+    snapshot: async co => {
+      calls.push(`snapshot ${co.path}`);
+      return { tree: of(co.path).at(-1)!.id, ignored: [], submodules: [] };
+    },
+    // `from` may be a head, as at a launch (agent-files.ts): the tree it committed, the first tree for the head a worktree starts with.
+    changes: async (co, from, to) => between(co.path, from === 'h0' ? 't0' : from === head(co.path).sha ? head(co.path).tree : from, to).flatMap(t => t.changes),
+    addedLines: async (co, from, to) => between(co.path, from, to).flatMap(t => t.added),
+    merges: async () => 0,
+    tops: async () => ['src', 'lib', 'docs', 'package.json', 'README.md', 'fixed.txt'],
+    holds: async () => [],
+    commit: async (co, message, tree, _branch, _index, _pgid, before) => {
+      calls.push(`commit ${co.path} ${message} ${tree}`);
+      const scripted = refusals.get(co.path)?.shift();
+      if (scripted) return scripted;
+      if (of(co.path).at(-1)!.id !== tree) return { ok: false, changed: true, output: '' };
+      const moved = await before?.();
+      if (moved) return { ok: false, changed: true, output: moved };
+      if (head(co.path).tree === tree) return { ok: true, sha: null, tree };
+      heads.set(co.path, { sha: `c${++n}`, tree });
+      return { ok: true, sha: head(co.path).sha, tree };
+    },
+    ...overrides,
+  };
+  return git;
+}
+
 /** Engine on a temp copy of the fixture (top-level drover.yaml keys replaced by `overrides`), project added. */
 export async function setup(overrides: Record<string, unknown> = {}, runCheck: CheckRunner = checks()) {
   const projectRoot = writeTempProject(overrides);
@@ -42,9 +115,49 @@ export async function setup(overrides: Record<string, unknown> = {}, runCheck: C
   herdrs.push(herdr);
   const repo = new Repo(openDb(':memory:'));
   const clock = clockAt();
-  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: runId => `fake --run ${runId}` });
+  const git = fakeGit(repo); // a test may replace its methods
+  // `codexFeatures`: what the installed codex would list; no unit test starts it.
+  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git, codexFeatures: async () => ['hooks', 'shell_tool', 'apps'] });
+  settleReports(engine, repo);
+  settleLaunches(engine, repo);
   await engine.addProject(projectRoot);
-  return { engine, herdr, repo, projectRoot, clock };
+  return { engine, herdr, repo, projectRoot, clock, git };
+}
+
+/**
+ * A real agent's launch looks at the worktrees outside the engine's queue (launching.ts), so the
+ * operation that starts a stage returns before the agent is started. The tests written as if it were
+ * one step wait here until no persona run is `starting` any more; one that stays so on purpose (a
+ * setup that is held, a launch prompt herdr refuses) ends the wait after a bounded number of turns.
+ */
+export function settleLaunches(engine: Engine, repo: Repo): void {
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 200 && repo.liveRuns().some(r => r.state === 'starting' && r.persona !== null); i++) await new Promise(r => setImmediate(r));
+  };
+  for (const name of ['startTicket', 'moveTicket', 'resumeTicket', 'answerAsk', 'agentDone', 'tick', 'reconcile'] as const) {
+    const op = (engine[name] as (...a: unknown[]) => Promise<unknown>).bind(engine);
+    (engine as unknown as Record<string, unknown>)[name] = async (...a: unknown[]) => {
+      const result = await op(...a);
+      await settle();
+      return result;
+    };
+  }
+}
+
+/**
+ * A stage's diff is read outside the engine's queue, so a reported pass is carried out by a later
+ * operation than the `done` that reported it. For a stage without a check that later operation is
+ * waited for here, as the tests written before the diff check expect of `agentDone`; a stage with a
+ * check is left alone (its tests wait themselves, or hold the check on purpose).
+ */
+export function settleReports(engine: Engine, repo: Repo): void {
+  const done = engine.agentDone.bind(engine);
+  engine.agentDone = async (ref, r) => {
+    const run = repo.getRun(ref.runId);
+    const stage = run && repo.getTicket(run.ticket)?.config?.stages.find(s => s.id === run.stageId);
+    await done(ref, r);
+    if (stage && !stage.check) await engine.idle();
+  };
 }
 
 /** Another temp copy of the fixture, for a second project on the same engine; removed at teardown. */
@@ -62,9 +175,19 @@ export async function started(key: string, overrides: Record<string, unknown> = 
 }
 
 /**
+ * Writes what the fake agent writes before it passes stage `spec`: a scope fencing the whole of each
+ * worktree the run's agent was given, no important change.
+ */
+export function writeDefaultScope(run: StageRun): void {
+  const repos = readFileSync(join(ticketDir(run.ticket), 'worktrees.txt'), 'utf8').split('\n').filter(Boolean).map(l => l.split(':')[0]!);
+  writeFileSync(join(runDirOf(run), 'scope.json'), JSON.stringify({ fence: Object.fromEntries(repos.map(r => [r, ['.']])), important: [] }));
+}
+
+/**
  * Start a ticket and pass each earlier stage's run until the ticket is at `stageId`, answering gates
  * and human-owned stages as a human would. Fake agents' panes never show `working`, so a stage with a
- * check is checked at once by `runCheck`; `idle()` waits for that check to be applied.
+ * check is checked at once by `runCheck`; `idle()` waits for that check to be applied. A spec run, the
+ * one it stops at included, gets the fake agent's scope (`writeDefaultScope`).
  */
 export async function atStage(key: string, stageId: string, runCheck?: CheckRunner, overrides: Record<string, unknown> = {}) {
   const env = await started(key, overrides, runCheck);
@@ -74,9 +197,13 @@ export async function atStage(key: string, stageId: string, runCheck?: CheckRunn
       continue;
     }
     if (ticket.state !== 'active') throw new Error(`ticket ${key} is ${ticket.state} before reaching ${stageId}`);
-    await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'ok' });
+    const run = liveRun(env.repo);
+    if (run.stageId === 'spec') writeDefaultScope(run);
+    await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
     await env.engine.idle();
   }
+  const run = env.repo.liveRuns()[0];
+  if (run?.stageId === 'spec' && run.persona !== null) writeDefaultScope(run);
   return env;
 }
 
@@ -93,6 +220,15 @@ export async function answer(engine: Engine, repo: Repo, ticket: string, text: s
 }
 
 export const runDirOf = (run: StageRun): string => runDir(run.ticket, run.n, run.stageId);
+/** Where the daemon keeps the run's feedback and its result: in the ticket folder, not in the run directory. */
+export const feedbackPath = (run: StageRun): string => feedbackFile(run.ticket, run.n, run.stageId);
+export const resultPath = (run: StageRun): string => resultFile(run.ticket, run.n, run.stageId);
+
+/** Makes the run directory `<n>-<stageId>` of the ticket impossible to create: a file is in its place. */
+export function blockRunDir(key: string, n: number, stageId: string): void {
+  mkdirSync(ticketDir(key), { recursive: true });
+  writeFileSync(join(ticketDir(key), `${String(n).padStart(2, '0')}-${stageId}`), 'not a directory');
+}
 
 export function liveRun(repo: Repo): StageRun {
   const run = repo.liveRuns()[0];

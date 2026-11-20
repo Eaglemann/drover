@@ -12,6 +12,13 @@ const AGENTS: AgentKind[] = ['claude', 'codex', 'opencode', 'cursor', 'fake'];
 const POWERS: Power[] = ['read_code', 'edit_code', 'edit_docs', 'write_vault', 'run_tests',
   'commit', 'comment', 'reject_stage', 'nudge_agent', 'restart_agent', 'pause_ticket'];
 const READ_ONLY: Power[] = ['read_code', 'comment', 'reject_stage'];
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']; // `claude --effort`
+/**
+ * Codex runs a hook command through the account's shell with `-c` (launch.ts), and the smoke suite has
+ * shown drover's hook reached that way with nothing of the worktree read first (C8). No Codex agent
+ * that edits has run under drover yet, so a Codex persona may hold read-only powers only until one has.
+ */
+const CODEX_MAY_WRITE = false;
 
 export function parsePersona(name: string, text: string): Persona {
   const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n([\s\S]*))?$/.exec(text);
@@ -26,8 +33,11 @@ export function parsePersona(name: string, text: string): Persona {
   if (!Array.isArray(can)) throw new ConfigError(`persona ${name}: can must be a list`);
   const unknown = can.filter(p => !POWERS.includes(p));
   if (unknown.length) throw new ConfigError(`persona ${name}: unknown power ${unknown.join(', ')}`);
-  if ((agent === 'opencode' || agent === 'cursor') && can.some(p => !READ_ONLY.includes(p))) {
+  if ((agent === 'opencode' || agent === 'cursor' || (agent === 'codex' && !CODEX_MAY_WRITE)) && can.some(p => !READ_ONLY.includes(p))) {
     throw new ConfigError(`persona ${name}: ${agent} may only hold read_code, comment, reject_stage`);
+  }
+  if (agent === 'claude' && fm.effort !== undefined && !EFFORTS.includes(String(fm.effort))) {
+    throw new ConfigError(`persona ${name}: effort for claude must be one of ${EFFORTS.join(', ')}`);
   }
   return {
     name, agent,

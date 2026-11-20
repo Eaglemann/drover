@@ -1,16 +1,17 @@
 import { afterEach, expect, test } from 'bun:test';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { cliPath } from '../../src/agents/channel';
 import { Engine } from '../../src/engine/engine';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
-import { atStage, checks, openAsk, runDirOf, setup, teardown, tempProject } from './helpers';
+import { atStage, checks, fakeGit, feedbackPath, openAsk, runDirOf, setup, teardown, tempProject, writeDefaultScope } from './helpers';
 
 afterEach(teardown);
 
 const MIN = 60_000;
-const NUDGE_61 = 'You have been working for 61 minutes. If you are finished, run drover done. If you are stuck, run drover ask.';
+const NUDGE_61 = (id: number) => `You have been working for 61 minutes. If you are finished, run ${cliPath(id)} done. If you are stuck, run ${cliPath(id)} ask.`;
 const pass = { status: 'pass', summary: 'ok' } as const;
 const limits = (maxActiveTickets: number, maxAgents = 8) => ({ limits: { max_active_tickets: maxActiveTickets, max_agents: maxAgents } });
 
@@ -23,13 +24,22 @@ const liveAgents = (repo: Repo) => repo.liveRuns().filter(r => r.persona !== nul
 const active = (repo: Repo, project = 'shop') => repo.listTickets(project).filter(t => t.state === 'active').map(t => t.key);
 const pending = (key: string) => join(ticketDir(key), 'pending-feedback.md');
 const indexOf = (repo: Repo, key: string, action: string) => repo.logFor(key).findIndex(e => e.action === action);
+const answered = (repo: Repo, run: StageRun, text: string) => `Your ask ${repo.lastAnsweredAsk(run.id)!.id} was answered: ${text}`;
+/** `more rounds` after three failed checks of A's build (run 3): the last output, `z`, is in the run's third note. */
+const moreRounds = (run: StageRun, typed: boolean) => {
+  const file = join(ticketDir('A'), 'notes', '03-03-check-output.txt');
+  expect(readFileSync(file, 'utf8')).toBe('z');
+  return `You have 3 more rounds. The last output is in ${file}.${typed ? ` When you are finished, run ${cliPath(run.id)} done.` : ''}`;
+};
 
 async function start({ engine }: Env, key: string, project = 'shop') {
   await engine.addTicket({ project, key, title: `Ticket ${key}`, body: 'Body' });
   await engine.startTicket(key);
 }
 async function done({ engine, repo }: Env, key: string) {
-  await engine.agentDone({ runId: liveOf(repo, key)!.id }, pass);
+  const run = liveOf(repo, key)!;
+  if (run.stageId === 'spec') writeDefaultScope(run);
+  await engine.agentDone({ runId: run.id }, pass);
   await engine.idle();
 }
 function ask({ engine, repo }: Env, key: string) {
@@ -87,13 +97,13 @@ test('an answer given while the project is full waits for a slot, then reaches t
   expect(stateOf(repo, 'B')).toBe('waiting_human');
   expect(repo.getTicket('A')).toMatchObject({ state: 'active', stageId: 'intake' });
   expect(liveOf(repo, 'A')).toMatchObject({ id: run.id, state: 'working' });
-  expect(herdr.prompts(run.paneId!)).toEqual(['Answer to "Which queue?": the job queue']);
+  expect(herdr.prompts(run.paneId!)).toEqual([answered(repo, run, 'the job queue')]);
   expect(repo.logFor('A').find(e => e.action === 'ask.deliver')).toMatchObject({ actor: 'daemon', reason: String(q.id) });
   expect(indexOf(repo, 'A', 'ask.deliver')).toBeGreaterThan(indexOf(repo, 'A', 'ask.defer'));
   clock.t += 61 * MIN; // the round timer started at delivery
   await engine.tick();
   await engine.idle();
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe(NUDGE_61);
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(NUDGE_61(run.id));
 });
 
 test('more rounds while the project is full waits for a slot', async () => {
@@ -112,7 +122,7 @@ test('more rounds while the project is full waits for a slot', async () => {
   expect(repo.getTicket('A')).toMatchObject({ state: 'active', stageId: 'build' });
   expect(repo.getRun(run.id)).toMatchObject({ state: 'working', round: 1, lastOutput: null });
   expect(herdr.prompts(run.paneId!).length).toBe(prompts + 1);
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe('You have 3 more rounds.\nThe last output was:\nz\nWhen you are finished, run drover done.');
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(moreRounds(run, true));
   expect(indexOf(repo, 'A', 'ask.deliver')).toBeGreaterThan(indexOf(repo, 'A', 'ask.defer'));
 });
 
@@ -148,7 +158,7 @@ test('reject feedback survives parking', async () => {
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'build', state: 'working' });
   expect(stateOf(repo, 'A')).toBe('active');
-  expect(readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8')).toBe('checkout breaks on iPhone\n');
+  expect(readFileSync(feedbackPath(run), 'utf8')).toBe('checkout breaks on iPhone\n');
   expect(existsSync(pending('A'))).toBe(false);
 });
 
@@ -162,7 +172,7 @@ test('pending feedback written for another stage is dropped, not given to the st
   await ask(env, 'B');
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'build', state: 'working' });
-  expect(existsSync(join(runDirOf(run), 'feedback.md'))).toBe(false);
+  expect(existsSync(feedbackPath(run))).toBe(false);
   expect(existsSync(pending('A'))).toBe(false);
 });
 
@@ -176,10 +186,10 @@ test('a new Engine on the same store continues parked tickets in order', async (
   await reply(env, 'A', 'jobs');
   await start(env, 'D');
   expect([stateOf(repo, 'A'), stateOf(repo, 'D')]).toEqual(['queued', 'queued']);
-  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}` }), repo };
+  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) }), repo };
   await ask(fresh, 'B');
   expect(repo.getTicket('A')).toMatchObject({ state: 'active', stageId: 'build' });
-  expect(herdr.prompts(run.paneId!)).toEqual(['Answer to "Which queue?": jobs']);
+  expect(herdr.prompts(run.paneId!)).toEqual([answered(repo, run, 'jobs')]);
   expect(stateOf(repo, 'D')).toBe('queued');
   await ask(fresh, 'C');
   expect(repo.getTicket('D')).toMatchObject({ state: 'active', stageId: 'intake' });
@@ -254,7 +264,7 @@ test('a parked ticket can be paused, resumed and moved; the move drops its pendi
   await ask(env, 'B');
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'review', state: 'working' });
-  expect(existsSync(join(runDirOf(run), 'feedback.md'))).toBe(false);
+  expect(existsSync(feedbackPath(run))).toBe(false);
 });
 
 test('a paused parked ticket resumed with a free slot goes on at once', async () => {
@@ -271,7 +281,7 @@ test('a paused parked ticket resumed with a free slot goes on at once', async ()
   expect(stateOf(repo, 'A')).toBe('paused');
   await engine.resumeTicket('A');
   expect(stateOf(repo, 'A')).toBe('active');
-  expect(herdr.prompts(run.paneId!)).toEqual(['Answer to "Which queue?": jobs']);
+  expect(herdr.prompts(run.paneId!)).toEqual([answered(repo, run, 'jobs')]);
 });
 
 test('cancelling a parked ticket drops its pending answer', async () => {
@@ -326,21 +336,19 @@ async function deferredMoreRounds() {
   return { ...env, run };
 }
 
-const MORE_ROUNDS = 'You have 3 more rounds.\nThe last output was:\nz\nWhen you are finished, run drover done.';
-
 /** The ticket's run after `run` is a fresh build run whose feedback.md carries `text`; the ask was delivered. */
-function restartedWith(repo: Repo, run: StageRun, text: string) {
+function restartedWith(repo: Repo, run: StageRun, text: (repo: Repo, run: StageRun) => string) {
   expect(repo.getRun(run.id)!.state).toBe('interrupted');
   const again = liveOf(repo, 'A')!;
   expect(again).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
   expect(stateOf(repo, 'A')).toBe('active');
-  expect(readFileSync(join(runDirOf(again), 'feedback.md'), 'utf8')).toContain(text);
+  expect(readFileSync(feedbackPath(again), 'utf8')).toContain(text(repo, run));
   expect(indexOf(repo, 'A', 'ask.deliver')).toBeGreaterThan(indexOf(repo, 'A', 'ask.defer'));
 }
 
 test.each([
-  ['an answer', deferredAtBuild, 'Answer to "Which queue?": jobs'],
-  ['more rounds', deferredMoreRounds, MORE_ROUNDS],
+  ['an answer', deferredAtBuild, (repo: Repo, run: StageRun) => answered(repo, run, 'jobs')],
+  ['more rounds', deferredMoreRounds, (_: Repo, run: StageRun) => moreRounds(run, false)],
 ] as const)('%s deferred, paused, its pane gone, then resumed restarts the stage with it', async (_, arrange, text) => {
   const env = await arrange();
   const { engine, herdr, repo, run } = env;
@@ -352,8 +360,8 @@ test.each([
 });
 
 test.each([
-  ['an answer', deferredAtBuild, 'Answer to "Which queue?": jobs'],
-  ['more rounds', deferredMoreRounds, MORE_ROUNDS],
+  ['an answer', deferredAtBuild, (repo: Repo, run: StageRun) => answered(repo, run, 'jobs')],
+  ['more rounds', deferredMoreRounds, (_: Repo, run: StageRun) => moreRounds(run, false)],
 ] as const)('%s deferred whose pane is gone by delivery restarts the stage with it', async (_, arrange, text) => {
   const env = await arrange();
   const { herdr, repo, run } = env;
@@ -385,10 +393,10 @@ test('pending feedback survives a new Engine on the same store', async () => {
   await start(env, 'B');
   await start(env, 'C');
   await reply(env, 'A', 'fail', 'checkout breaks on iPhone');
-  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}` }), repo };
+  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) }), repo };
   await ask(fresh, 'B');
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'build', state: 'working' });
-  expect(readFileSync(join(runDirOf(run), 'feedback.md'), 'utf8')).toBe('checkout breaks on iPhone\n');
+  expect(readFileSync(feedbackPath(run), 'utf8')).toBe('checkout breaks on iPhone\n');
   expect(existsSync(pending('A'))).toBe(false);
 });

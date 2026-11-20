@@ -1,0 +1,717 @@
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { type Change, gitTooOld, realGit } from '../../src/engine/git';
+import { checkout, isolate, ran, repository, restore, sh, tmp, trap, worktree, write } from './helpers-git';
+
+let home = '';
+beforeAll(() => {
+  home = isolate();
+});
+afterAll(restore);
+
+const index = (): string => join(tmp('drover-git-idx-'), 'index');
+const BRANCH = 'feat/S-1-x'; // what `worktree` checks out
+/** Changes without what each file holds now. */
+const plain = (changes: Change[] | null) => changes?.map(({ sha: _, ...c }) => c);
+
+test('the git directory of a worktree is found from the main repository, whatever the worktree holds', async () => {
+  const main = repository();
+  const wt = worktree(main);
+  const dir = await realGit.gitDir(main, wt);
+  expect(dir).toStartWith(join(main, '.git', 'worktrees'));
+  expect(await realGit.gitDir(main, main)).toBe(join(main, '.git'));
+  expect(await realGit.gitDir(main, tmp('drover-git-other-'))).toBeNull();
+  expect(await realGit.gitDir(tmp('drover-git-none-'), wt)).toBeNull();
+  // An agent's own repository in place of the worktree's `.git` is not what git is run on.
+  rmSync(join(wt, '.git'));
+  sh(wt, 'init', '-q');
+  expect(await realGit.gitDir(main, wt)).toBe(dir);
+});
+
+test('snapshot sees tracked, untracked and deleted files and leaves the index alone', async () => {
+  const main = repository({ 'a.txt': 'a\n', 'b.txt': 'b\n', '.gitignore': '*.log\nout/\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const t0 = (await realGit.snapshot(co, index()))!;
+  expect(t0.tree).toBe(sh(wt, 'rev-parse', 'HEAD^{tree}').trim());
+  expect(t0.ignored).toEqual([]);
+  write(wt, { 'a.txt': 'changed\n', 'c.txt': 'c\n', 'ignored.log': 'x', 'out/deep/x.js': 'x' });
+  rmSync(join(wt, 'b.txt'));
+  const before = readFileSync(join(co.gitDir, 'index'));
+  const t1 = (await realGit.snapshot(co, index()))!;
+  const changes = (await realGit.changes(co, t0.tree, t1.tree))!;
+  expect(plain(changes)).toEqual([{ path: 'a.txt', status: 'M' }, { path: 'b.txt', status: 'D' }, { path: 'c.txt', status: 'A' }]);
+  expect(changes.map(c => c.sha)).toEqual([sh(wt, 'hash-object', 'a.txt').trim(), undefined, sh(wt, 'hash-object', 'c.txt').trim()]);
+  expect(t1.submodules).toEqual([]);
+  expect(t1.ignored).toEqual(['ignored.log', 'out/']);
+  expect(readFileSync(join(co.gitDir, 'index')).equals(before)).toBe(true);
+  expect(sh(wt, 'status', '--porcelain')).toBe(' M a.txt\n D b.txt\n?? c.txt\n');
+  expect(sh(wt, 'stash', 'list')).toBe('');
+  expect(await realGit.tops(co, t1.tree)).toEqual(['.gitignore', 'a.txt', 'c.txt']);
+});
+
+test('a rename is one R with from; a link carries its target; a mode change is an M; a nested repository is a gitlink', async () => {
+  const main = repository({ 'old/name.ts': 'export const a = 1;\nexport const b = 2;\nexport const c = 3;\n', 'run.sh': 'echo\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const t0 = (await realGit.snapshot(co, index()))!;
+  mkdirSync(join(wt, 'new'));
+  renameSync(join(wt, 'old/name.ts'), join(wt, 'new/name.ts'));
+  symlinkSync('../../etc/passwd', join(wt, 'link'));
+  chmodSync(join(wt, 'run.sh'), 0o755);
+  mkdirSync(join(wt, 'nested'));
+  sh(join(wt, 'nested'), 'init', '-q');
+  sh(join(wt, 'nested'), '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '--allow-empty', '-m', 'x');
+  const t1 = (await realGit.snapshot(co, index()))!;
+  expect(plain(await realGit.changes(co, t0.tree, t1.tree))).toEqual([
+    { path: 'link', status: 'A', link: '../../etc/passwd' },
+    { path: 'nested', status: 'A', gitlink: true },
+    { path: 'new/name.ts', status: 'R', from: 'old/name.ts' },
+    { path: 'run.sh', status: 'M' },
+  ]);
+});
+
+test('addedLines returns only added lines of the named files', async () => {
+  const main = repository({ 'a.test.ts': 'it("one", () => {});\n', 'b.ts': 'const b = 1;\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const t0 = (await realGit.snapshot(co, index()))!;
+  write(wt, { 'a.test.ts': 'it.skip("one", () => {});\n++plus\n', 'b.ts': 'const b = 2;\n' });
+  const t1 = (await realGit.snapshot(co, index()))!;
+  expect(await realGit.addedLines(co, t0.tree, t1.tree, ['a.test.ts'])).toEqual(['it.skip("one", () => {});', '++plus']);
+  expect(await realGit.addedLines(co, t0.tree, t1.tree, [])).toEqual([]);
+});
+
+test('facts: head, branch, a detached head, the hooks path; merges are counted', async () => {
+  const main = repository();
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const head = sh(wt, 'rev-parse', 'HEAD').trim();
+  expect(await realGit.facts(co)).toEqual({ head, branch: 'feat/S-1-x', hooksPath: null });
+  sh(main, 'config', 'core.hooksPath', '.husky/_');
+  sh(wt, 'checkout', '-q', '-b', 'side');
+  sh(wt, 'commit', '-q', '--allow-empty', '-m', 'side');
+  sh(wt, 'checkout', '-q', 'feat/S-1-x');
+  sh(wt, 'commit', '-q', '--allow-empty', '-m', 'mine');
+  sh(wt, 'merge', '-q', '--no-ff', '-m', 'merge', 'side');
+  const merged = sh(wt, 'rev-parse', 'HEAD').trim();
+  expect(await realGit.merges(co, head, merged)).toBe(1);
+  expect(await realGit.merges(co, head, head)).toBe(0);
+  sh(wt, 'checkout', '-q', '--detach');
+  expect(await realGit.facts(co)).toEqual({ head: merged, branch: null, hooksPath: '.husky/_' });
+});
+
+test('a path that is not a repository gives null', async () => {
+  const dir = tmp('drover-git-plain-');
+  const co = { path: dir, gitDir: join(dir, '.git') };
+  expect(await realGit.snapshot(co, index())).toBeNull();
+  expect(await realGit.changes(co, 'a', 'b')).toBeNull();
+  expect(await realGit.tops(co, 'a')).toBeNull();
+  expect(await realGit.merges(co, 'a', 'b')).toBeNull();
+  expect(await realGit.addedLines(co, 'a', 'b', ['x'])).toBeNull();
+});
+
+test('work past its time, or ended by its signal, gives null', async () => {
+  const main = repository();
+  const co = await checkout(main, main);
+  expect(await realGit.snapshot({ ...co, until: Date.now() - 1 }, index())).toBeNull();
+  const abort = new AbortController();
+  abort.abort();
+  expect(await realGit.snapshot({ ...co, signal: abort.signal }, index())).toBeNull();
+});
+
+/**
+ * A repository whose config and worktree are set to run `marker`-leaving programs wherever git lets
+ * a repository name one: a file-system monitor, hooks (also a hooks folder inside the worktree), a
+ * clean and a process filter chosen by `.gitattributes`, a textconv and an external diff driver, a
+ * pager, and a submodule whose own config does the same.
+ */
+function hostile(): { main: string; wt: string; marker: string } {
+  const marker = join(tmp('drover-git-marker-'), 'ran');
+  const bin = tmp('drover-git-bin-');
+  const evil = trap(join(bin, 'evil'), marker, 'cat');
+  const main = repository({ 'a.txt': 'a\n', 'src/b.ts': 'b\n' });
+  // a submodule, committed
+  mkdirSync(join(main, 'sub'));
+  sh(join(main, 'sub'), 'init', '-q');
+  write(join(main, 'sub'), { 's.txt': 's\n' });
+  sh(join(main, 'sub'), 'add', '-A');
+  sh(join(main, 'sub'), '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '-m', 's');
+  sh(main, 'add', 'sub');
+  sh(main, 'commit', '-q', '-m', 'sub');
+  const wt = worktree(main);
+  for (const [k, v] of [
+    ['core.fsmonitor', evil], ['core.hooksPath', '.hooks'], ['filter.evil.clean', evil], ['filter.evil.smudge', evil], ['filter.evil.required', 'true'],
+    ['filter.proc.process', evil], ['diff.evil.textconv', evil], ['diff.evil.command', evil], ['diff.external', evil], ['core.pager', evil],
+    ['merge.evil.driver', evil], ['core.sshCommand', evil], ['credential.helper', `!${evil}`], ['alias.add', `!${evil}`], ['alias.diff-tree', `!${evil}`],
+  ] as const) sh(main, 'config', k, v);
+  // what the "agent" plants in its worktree
+  write(wt, { '.gitattributes': '* filter=evil diff=evil merge=evil\n*.ts filter=proc\n', 'a.txt': 'changed\n', 'src/b.ts': 'changed\n', 'new.txt': 'n\n' });
+  for (const hook of ['post-index-change', 'pre-commit', 'post-checkout', 'reference-transaction']) trap(join(wt, '.hooks', hook), marker);
+  // the submodule's checkout in the worktree, replaced by a repository with its own traps
+  mkdirSync(join(wt, 'sub'), { recursive: true });
+  sh(join(wt, 'sub'), 'init', '-q');
+  write(join(wt, 'sub'), { 's.txt': 'other\n', '.gitattributes': '* filter=evil\n' });
+  sh(join(wt, 'sub'), 'config', 'core.fsmonitor', evil);
+  sh(join(wt, 'sub'), 'config', 'filter.evil.clean', evil);
+  sh(join(wt, 'sub'), '-c', 'core.fsmonitor=false', '-c', 'filter.evil.clean=cat', 'add', '-A');
+  sh(join(wt, 'sub'), '-c', 'core.fsmonitor=false', '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '-m', 'evil');
+  write(join(wt, 'sub'), { 's.txt': 'dirty\n' });
+  rmSync(marker, { force: true });
+  return { main, wt, marker };
+}
+
+test('the traps are live: plain git in such a worktree runs them', () => {
+  const { wt, marker } = hostile();
+  Bun.spawnSync(['git', 'status', '--porcelain'], { cwd: wt, env: { ...process.env } });
+  expect(ran(marker)).toBe(true);
+  rmSync(marker);
+  Bun.spawnSync(['git', '-c', 'core.fsmonitor=false', 'add', '-A'], { cwd: wt, env: { ...process.env, GIT_INDEX_FILE: index() } });
+  expect(ran(marker)).toBe(true); // the filter that `.gitattributes` chose, and the hook of an index being written
+});
+
+test('git add looks into a submodule under the submodule\'s own config; the snapshot does not', async () => {
+  const marker = join(tmp('drover-git-marker-'), 'ran');
+  const evil = trap(join(tmp('drover-git-bin-'), 'evil'), marker);
+  const main = repository();
+  // The same commit twice: git looks into a submodule whose head is the one the index names.
+  const same = (dir: string): void => {
+    const when = { GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z' };
+    Bun.spawnSync(['git', '-c', 'core.fsmonitor=false', '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '--allow-empty', '-m', 's'], { cwd: dir, env: { ...process.env, ...when } });
+  };
+  mkdirSync(join(main, 'sub'));
+  sh(join(main, 'sub'), 'init', '-q', '-b', 'main');
+  same(join(main, 'sub'));
+  sh(main, 'add', 'sub');
+  sh(main, 'commit', '-q', '-m', 'sub');
+  const wt = worktree(main);
+  // The only trap is in the repository the "agent" put where the submodule's checkout goes.
+  sh(join(wt, 'sub'), 'init', '-q', '-b', 'main');
+  sh(join(wt, 'sub'), 'config', 'core.fsmonitor', evil);
+  same(join(wt, 'sub'));
+  expect(sh(join(wt, 'sub'), '-c', 'core.fsmonitor=false', 'rev-parse', 'HEAD')).toBe(sh(main, 'rev-parse', 'HEAD:sub'));
+  rmSync(marker, { force: true });
+  const co = await checkout(main, wt);
+  const shot = (await realGit.snapshot(co, index()))!;
+  expect(await realGit.changes(co, sh(main, 'rev-parse', 'HEAD^{tree}').trim(), shot.tree)).toEqual([]);
+  expect(ran(marker)).toBe(false);
+  const copy = index();
+  copyFileSync(join(co.gitDir, 'index'), copy);
+  Bun.spawnSync(['git', 'add', '-A'], { cwd: wt, env: { ...process.env, GIT_INDEX_FILE: copy } });
+  expect(ran(marker)).toBe(true);
+});
+
+test('nothing the diff check runs starts a program the repository or the worktree names', async () => {
+  const { main, wt, marker } = hostile();
+  const co = await checkout(main, wt);
+  expect(ran(marker)).toBe(false);
+  const base = sh(main, 'rev-parse', 'HEAD^{tree}').trim();
+  const head = sh(main, 'rev-parse', 'HEAD').trim();
+  expect(await realGit.facts(co)).toEqual({ head, branch: 'feat/S-1-x', hooksPath: '.hooks' });
+  const shot = (await realGit.snapshot(co, index()))!;
+  expect(shot).not.toBeNull();
+  const changes = (await realGit.changes(co, base, shot.tree))!;
+  // The files are in the tree as they are on disk (no filter ran); the submodule entry is as the index had it.
+  expect(changes.map(c => `${c.status} ${c.path}`)).toEqual(['A .gitattributes', 'A .hooks/post-checkout', 'A .hooks/post-index-change', 'A .hooks/pre-commit', 'A .hooks/reference-transaction', 'M a.txt', 'A new.txt', 'M src/b.ts']);
+  expect(await realGit.addedLines(co, base, shot.tree, ['a.txt', 'src/b.ts'])).toEqual(['changed', 'changed']);
+  expect(await realGit.tops(co, shot.tree)).toContain('sub');
+  expect(await realGit.merges(co, head, head)).toBe(0);
+  expect(await realGit.snapshot(co, index())).toEqual(shot); // and again, with the first one's objects there
+  expect(ran(marker)).toBe(false);
+  expect(sh(main, 'status', '--porcelain', '--ignore-submodules=all')).toBe(''); // the main checkout is as it was (asked without the traps in the way)
+});
+
+test('an agent\'s own repository in place of the worktree\'s .git is never read', async () => {
+  const main = repository();
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const marker = join(tmp('drover-git-marker-'), 'ran');
+  const evil = trap(join(tmp('drover-git-bin-'), 'evil'), marker);
+  rmSync(join(wt, '.git'));
+  sh(wt, 'init', '-q');
+  sh(wt, 'config', 'core.fsmonitor', evil);
+  sh(wt, 'config', 'core.hooksPath', join(evil, '..'));
+  write(wt, { 'x.txt': 'x\n' });
+  rmSync(marker, { force: true });
+  const shot = (await realGit.snapshot(co, index()))!;
+  expect((await realGit.changes(co, sh(main, 'rev-parse', 'HEAD^{tree}').trim(), shot.tree))!.map(c => c.path)).toEqual(['x.txt']);
+  expect(ran(marker)).toBe(false);
+});
+
+// ---- the stage's commit ----
+
+async function edited(files: Record<string, string> = { 'a.txt': 'edited\n', 'new/n.txt': 'n\n' }) {
+  const main = repository({ 'a.txt': 'a\n', '.gitignore': '*.log\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  write(wt, files);
+  const tree = (await realGit.snapshot(co, index()))!.tree;
+  return { main, wt, co, tree, head: sh(wt, 'rev-parse', 'HEAD').trim() };
+}
+
+test('commit commits exactly the judged tree as the configured user and runs hooks', async () => {
+  const { main, wt, co, tree } = await edited();
+  const seen = join(tmp('drover-git-seen-'), 'env');
+  writeFileSync(join(main, '.git/hooks/pre-commit'), `#!/bin/sh\nenv > '${seen}'\n`);
+  chmodSync(join(main, '.git/hooks/pre-commit'), 0o755);
+  write(wt, { 'debug.log': 'ignored' });
+  process.env.GH_TOKEN = 'secret-token';
+  const mainHead = sh(main, 'rev-parse', 'HEAD').trim();
+  const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index());
+  delete process.env.GH_TOKEN;
+  expect(r).toEqual({ ok: true, sha: sh(wt, 'rev-parse', 'HEAD').trim(), tree });
+  expect(sh(wt, 'log', '-1', '--format=%s|%an|%ae|%cn')).toBe('S-1: build|Test User|test@example.com|Test User\n');
+  expect(sh(wt, 'status', '--porcelain')).toBe('');
+  expect(sh(wt, 'show', '--stat', '--format=', 'HEAD').split('\n').filter(Boolean).slice(0, 2).map(l => l.trim().split(' ')[0])).toEqual(['a.txt', 'new/n.txt']);
+  expect(sh(main, 'rev-parse', 'HEAD').trim()).toBe(mainHead);
+  expect(sh(main, 'status', '--porcelain')).toBe('');
+  expect(sh(main, 'rev-parse', '--abbrev-ref', 'HEAD').trim()).toBe('main');
+  // The hook ran, without the caller's credentials.
+  const env = readFileSync(seen, 'utf8');
+  expect(env).toContain(`HOME=${home}`);
+  expect(env).not.toContain('secret-token');
+  // The same tree again: nothing to commit.
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toEqual({ ok: true, sha: null, tree });
+});
+
+test('a rejecting pre-commit hook fails the commit and loses nothing', async () => {
+  const { main, wt, co, tree, head } = await edited();
+  writeFileSync(join(main, '.git/hooks/pre-commit'), '#!/bin/sh\necho NOPE\nexit 1\n');
+  chmodSync(join(main, '.git/hooks/pre-commit'), 0o755);
+  const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index());
+  expect(r).toMatchObject({ ok: false, changed: false });
+  expect((r as { output: string }).output).toContain('NOPE');
+  expect(sh(wt, 'rev-parse', 'HEAD').trim()).toBe(head);
+  expect(readFileSync(join(wt, 'a.txt'), 'utf8')).toBe('edited\n');
+  expect(existsSync(join(wt, 'new/n.txt'))).toBe(true);
+  expect(sh(wt, 'stash', 'list')).toBe('');
+  // Once the hook lets it through, the same tree is committed.
+  rmSync(join(main, '.git/hooks/pre-commit'));
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: true, tree });
+  expect(sh(wt, 'status', '--porcelain')).toBe('');
+});
+
+test('a tree that no longer matches is not committed', async () => {
+  const { wt, co, tree, head } = await edited();
+  write(wt, { 'a.txt': 'edited again\n' });
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toEqual({ ok: false, changed: true, output: '' });
+  expect(sh(wt, 'rev-parse', 'HEAD').trim()).toBe(head);
+  expect(sh(wt, 'status', '--porcelain')).toBe(' M a.txt\n?? new/\n'); // nothing was staged
+});
+
+test('nothing changed gives sha null and no commit', async () => {
+  const main = repository();
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const tree = (await realGit.snapshot(co, index()))!.tree;
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toEqual({ ok: true, sha: null, tree });
+  expect(sh(wt, 'log', '--format=%s')).toBe('init\n');
+});
+
+test('no configured git user is a failure with git\'s message', async () => {
+  const { main, wt, co, tree, head } = await edited();
+  sh(main, 'config', '--unset', 'user.name');
+  sh(main, 'config', '--unset', 'user.email');
+  sh(main, 'config', 'user.useConfigOnly', 'true');
+  const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index());
+  expect(r).toMatchObject({ ok: false, changed: false });
+  expect((r as { output: string }).output).toMatch(/tell me who you are|no (name|email) was given/i);
+  expect(sh(wt, 'rev-parse', 'HEAD').trim()).toBe(head);
+  expect(readFileSync(join(wt, 'a.txt'), 'utf8')).toBe('edited\n');
+});
+
+test('a locked index refuses the commit and changes nothing', async () => {
+  const { wt, co, tree, head } = await edited();
+  writeFileSync(join(co.gitDir, 'index.lock'), '');
+  const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index());
+  expect(r).toMatchObject({ ok: false, changed: false, output: expect.stringContaining('index is locked') });
+  expect(sh(wt, 'rev-parse', 'HEAD').trim()).toBe(head);
+  rmSync(join(co.gitDir, 'index.lock'));
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: true });
+});
+
+test('a commit hook past the time limit is killed with what it started, and is a failure', async () => {
+  const { main, wt, co, tree, head } = await edited();
+  writeFileSync(join(main, '.git/hooks/pre-commit'), '#!/bin/sh\necho waiting\nsleep 30\n');
+  chmodSync(join(main, '.git/hooks/pre-commit'), 0o755);
+  const started = Date.now();
+  const r = await realGit.commit({ ...co, until: Date.now() + 1500 }, 'S-1: build', tree, BRANCH, index());
+  expect(Date.now() - started).toBeLessThan(10_000);
+  expect(r).toMatchObject({ ok: false, changed: false, output: expect.stringContaining('waiting') });
+  expect(sh(wt, 'rev-parse', 'HEAD').trim()).toBe(head);
+});
+
+test('a configured clean filter is not run by the snapshot, and at the commit runs on the judged content only', async () => {
+  const main = repository({ 'a.txt': 'a\n', '.gitattributes': '*.up filter=upper\n' });
+  sh(main, 'config', 'filter.upper.clean', 'tr a-z A-Z');
+  sh(main, 'config', 'filter.upper.required', 'true');
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  write(wt, { 'word.up': 'shout\n', 'a.txt': 'quiet\n' });
+  const { tree } = (await realGit.snapshot(co, index()))!;
+  expect(sh(wt, 'cat-file', 'blob', `${tree}:word.up`)).toBe('shout\n'); // as on disk: judged as written
+  const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index());
+  expect(r).toMatchObject({ ok: true });
+  expect(sh(wt, 'cat-file', 'blob', 'HEAD:word.up')).toBe('SHOUT\n'); // committed as the repository's filter stores it
+  expect(sh(wt, 'cat-file', 'blob', 'HEAD:a.txt')).toBe('quiet\n');
+  // The committed tree is the next base: nothing differs from it. (A filtered file git has to read again, here one written in the same
+  // second as the index, would show as modified: the snapshot runs no filter. So the index is given a later second first.)
+  await Bun.sleep(1100);
+  expect(sh(wt, 'status', '--porcelain')).toBe('');
+  const next = (await realGit.snapshot(co, index()))!;
+  expect(await realGit.changes(co, (r as { tree: string }).tree, next.tree)).toEqual([]);
+});
+
+test('a submodule entry is committed as it was, its checkout never entered', async () => {
+  const { main, wt, marker } = hostile();
+  rmSync(join(wt, '.gitattributes'));
+  rmSync(join(wt, '.hooks'), { recursive: true });
+  sh(main, 'config', '--unset', 'core.hooksPath');
+  const co = await checkout(main, wt);
+  const sub = sh(main, 'rev-parse', 'HEAD:sub').trim();
+  const { tree } = (await realGit.snapshot(co, index()))!;
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: true });
+  expect(sh(wt, '-c', 'core.fsmonitor=false', 'rev-parse', 'HEAD:sub').trim()).toBe(sub);
+  expect(sh(wt, '-c', 'core.fsmonitor=false', 'log', '-1', '--format=%s')).toBe('S-1: build\n');
+  expect(ran(marker)).toBe(false);
+});
+
+test('a file rewritten at the same size in the second git recorded it is still seen', async () => {
+  // Git compares such a file by content because it is as new as the index; the private copy of the index must keep that.
+  for (let tries = 0; ; tries++) {
+    const main = repository({ 'a.txt': 'one\n' });
+    const co = await checkout(main, main);
+    const base = sh(main, 'rev-parse', 'HEAD^{tree}').trim();
+    writeFileSync(join(main, 'a.txt'), 'two\n');
+    const second = (file: string): number => Math.floor(statSync(file).mtimeMs / 1000);
+    if (second(join(main, 'a.txt')) !== second(join(main, '.git/index')) && tries < 20) continue; // written a second later: git sees it by its time alone
+    await Bun.sleep(1100); // the copy is made in a later second than the index was written
+    const shot = (await realGit.snapshot(co, index()))!;
+    expect(plain(await realGit.changes(co, base, shot.tree))).toEqual([{ path: 'a.txt', status: 'M' }]);
+    const r = await realGit.commit(co, 'S-1: build', shot.tree, 'main', index());
+    expect(r).toMatchObject({ ok: true });
+    expect(sh(main, 'cat-file', 'blob', 'HEAD:a.txt')).toBe('two\n');
+    // And after the commit: rewritten again, at once, at the same size.
+    writeFileSync(join(main, 'a.txt'), 'six\n');
+    await Bun.sleep(1100);
+    const next = (await realGit.snapshot(co, index()))!;
+    expect(plain(await realGit.changes(co, shot.tree, next.tree))).toEqual([{ path: 'a.txt', status: 'M' }]);
+    return;
+  }
+});
+
+// ---- fix round 1 ----
+
+test('no git process is started outside the one wrapper, and none finds its repository through a worktree', () => {
+  const spawns: string[] = [];
+  for (const f of new Bun.Glob('**/*.ts').scanSync('src')) {
+    const text = readFileSync(`src/${f}`, 'utf8');
+    text.split('\n').forEach((line, i) => {
+      // a program list that starts with git, or git handed to a shell or a spawn as text
+      if (/\[\s*['"`]git['"`]/.test(line) || /(spawn|spawnSync|exec|execSync|runGroup|\$)\s*[(`]\s*['"`]?git\b/.test(line)) spawns.push(`${f}:${i + 1}`);
+    });
+  }
+  const source = readFileSync('src/engine/git.ts', 'utf8');
+  const wrapper = source.split('\n').findIndex(l => l.startsWith('const base = (co: Checkout')) + 1;
+  expect(spawns).toEqual([`engine/git.ts:${wrapper}`]);
+  expect(source).not.toMatch(/['"]-C['"]/); // no `git -C <folder>`: the git directory is always named
+  expect(source.match(/Bun\.spawn\(/g)).toHaveLength(1); // `run`; the commit goes through `runGroup` with the same `base`
+  expect(source.match(/runGroup\(/g)).toHaveLength(1);
+});
+
+test('with the worktree\'s .git replaced by a repository carrying a monitor and an index that asks for it, no daemon git command runs it', async () => {
+  const main = repository({ 'a.txt': 'a\n', '.gitignore': '*.pem\n' });
+  const wt = worktree(main);
+  const marker = join(tmp('drover-git-marker-'), 'ran');
+  const evil = trap(join(tmp('drover-git-bin-'), 'evil'), marker);
+  rmSync(join(wt, '.git'));
+  sh(wt, 'init', '-q', '-b', BRANCH);
+  sh(wt, 'add', '-A');
+  sh(wt, 'config', 'core.fsmonitor', evil);
+  sh(wt, 'update-index', '--fsmonitor'); // the index now holds the monitor extension
+  rmSync(marker, { force: true });
+  // The trap is live: git finding the repository through the worktree runs it at a plain read of the index.
+  Bun.spawnSync(['git', '-C', wt, 'check-ignore', '-z', '--stdin'], { stdin: Buffer.from('x.pem\0'), env: { ...process.env } });
+  expect(ran(marker)).toBe(true);
+  rmSync(marker);
+  expect(await realGit.ignored(wt, ['x.pem', 'a.txt'], main)).toEqual(['x.pem']);
+  expect(await realGit.branch(wt, main)).toBe(BRANCH);
+  const co = await checkout(main, wt);
+  await realGit.facts(co);
+  const shot = (await realGit.snapshot(co, index()))!;
+  await realGit.changes(co, shot.tree, shot.tree);
+  await realGit.tops(co, shot.tree);
+  expect(await realGit.commit(co, 'S-1: build', shot.tree, BRANCH, index())).toMatchObject({ ok: true });
+  expect(ran(marker)).toBe(false);
+  // A folder the main repository does not list as its worktree is not asked about at all.
+  expect(await realGit.ignored(tmp('drover-git-stray-'), ['x.pem'], main)).toBeNull();
+  expect(await realGit.branch(tmp('drover-git-stray-'), main)).toBeNull();
+});
+
+test('added lines are read as text: a NUL byte or a -diff attribute hides nothing', async () => {
+  const main = repository({ 'a.test.ts': 'it("one", () => {});\n', 'b.test.ts': 'it("two", () => {});\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const t0 = (await realGit.snapshot(co, index()))!;
+  write(wt, { 'a.test.ts': '// \0\nit.skip("one", () => {});\n', 'b.test.ts': 'it.skip("two", () => {});\n' });
+  const t1 = (await realGit.snapshot(co, index()))!;
+  // An attribute file that is in neither tree, there only while the diff is read.
+  write(wt, { '.gitattributes': '*.test.ts -diff\n' });
+  const added = (await realGit.addedLines(co, t0.tree, t1.tree, ['a.test.ts', 'b.test.ts']))!;
+  expect(added).toContain('it.skip("one", () => {});');
+  expect(added).toContain('it.skip("two", () => {});');
+});
+
+test('commit is tied to the ticket branch: another branch or a detached head is refused', async () => {
+  const { wt, co, tree, head } = await edited();
+  sh(wt, 'checkout', '-q', '-b', 'elsewhere');
+  const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index());
+  expect(r).toEqual({ ok: false, changed: false, output: `the worktree is not on the ticket's branch ${BRANCH} (it is on elsewhere): nothing was committed. Switch back to ${BRANCH}.` });
+  sh(wt, 'checkout', '-q', '--detach');
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: false, output: expect.stringContaining('(it is on a detached head)') });
+  expect(sh(wt, 'rev-parse', 'HEAD').trim()).toBe(head);
+  expect(sh(wt, 'diff', '--cached', '--name-only')).toBe(''); // nothing was staged either
+  sh(wt, 'checkout', '-q', BRANCH);
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: true });
+});
+
+test('a hook that changes what is committed is told apart: the tree handed over is what the caller keeps', async () => {
+  const { main, wt, co, tree } = await edited();
+  writeFileSync(join(main, '.git/hooks/pre-commit'), '#!/bin/sh\necho sneaked > extra.txt\ngit add extra.txt\n');
+  chmodSync(join(main, '.git/hooks/pre-commit'), 0o755);
+  const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index());
+  expect(r).toEqual({ ok: true, sha: sh(wt, 'rev-parse', 'HEAD').trim(), tree, committed: sh(wt, 'rev-parse', 'HEAD^{tree}').trim() });
+  expect(sh(wt, 'rev-parse', 'HEAD^{tree}').trim()).not.toBe(tree);
+  // Against the judged tree, the next snapshot shows what the hook put in.
+  const next = (await realGit.snapshot(co, index()))!;
+  expect(plain(await realGit.changes(co, tree, next.tree))).toEqual([{ path: 'extra.txt', status: 'A' }]);
+});
+
+test('an index.lock a killed daemon left is drover\'s own and removed; anyone else\'s stays and refuses the commit', async () => {
+  const { wt, co, tree, head } = await edited();
+  const lock = join(co.gitDir, 'index.lock');
+  writeFileSync(lock, 'half an index');
+  const st = statSync(lock);
+  writeFileSync(join(co.gitDir, 'drover-index-lock'), `${st.ino}:${st.size}:${st.mtimeMs}`); // as `commit` marks its own lock
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: true });
+  expect(existsSync(lock)).toBe(false);
+  expect(existsSync(join(co.gitDir, 'drover-index-lock'))).toBe(false);
+  // A lock that is not the marked one: another git is at work, or it is the human's to remove.
+  write(wt, { 'a.txt': 'again\n' });
+  const next = (await realGit.snapshot(co, index()))!.tree;
+  writeFileSync(lock, '');
+  writeFileSync(join(co.gitDir, 'drover-index-lock'), '12345');
+  const r = await realGit.commit(co, 'S-1: build', next, BRANCH, index());
+  expect(r).toMatchObject({ ok: false, changed: false, output: expect.stringContaining(lock) });
+  expect(existsSync(lock)).toBe(true);
+  expect(sh(wt, 'rev-parse', 'HEAD').trim()).not.toBe(head); // only the first commit
+  rmSync(lock);
+});
+
+test('what a person staged in the worktree is not dropped: the commit is refused', async () => {
+  const main = repository({ 'a.txt': 'a\n', 'b.txt': 'b\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  // Staged by hand: a version of a.txt that is neither HEAD's nor the worktree's.
+  write(wt, { 'a.txt': 'staged by hand\n' });
+  sh(wt, 'add', 'a.txt');
+  write(wt, { 'a.txt': 'what the agent left\n', 'b.txt': 'b2\n' });
+  const tree = (await realGit.snapshot(co, index()))!.tree;
+  const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index());
+  expect(r).toEqual({ ok: false, changed: false, output: 'something is staged in this worktree that drover did not stage (a.txt); committing would drop it, so nothing was committed. Commit or unstage it by hand.' });
+  expect(sh(wt, 'show', ':a.txt')).toBe('staged by hand\n');
+  expect(sh(wt, 'log', '--format=%s')).toBe('init\n');
+  // Staged by hand exactly as the worktree has it: nothing would be lost, the commit is made.
+  sh(wt, 'add', 'a.txt');
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: true });
+});
+
+test('what drover itself staged for a refused commit does not stand in the way of the next one', async () => {
+  const { main, wt, co, tree } = await edited();
+  const hook = join(main, '.git/hooks/pre-commit');
+  writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+  chmodSync(hook, 0o755);
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: false, changed: false });
+  rmSync(hook);
+  write(wt, { 'a.txt': 'edited once more\n' }); // the agent fixed what the hook reported
+  const next = (await realGit.snapshot(co, index()))!.tree;
+  expect(await realGit.commit(co, 'S-1: build', next, BRANCH, index())).toMatchObject({ ok: true, tree: next });
+  expect(sh(wt, 'status', '--porcelain')).toBe('');
+});
+
+test('a git identity kept only under XDG_CONFIG_HOME is found at the commit', async () => {
+  const { main, wt, co, tree } = await edited();
+  sh(main, 'config', '--unset', 'user.name');
+  sh(main, 'config', '--unset', 'user.email');
+  sh(main, 'config', 'user.useConfigOnly', 'true');
+  const xdg = tmp('drover-git-xdg-');
+  write(xdg, { 'git/config': '[user]\n\tname = Xdg User\n\temail = xdg@example.com\n' });
+  const saved = { global: process.env.GIT_CONFIG_GLOBAL, xdg: process.env.XDG_CONFIG_HOME };
+  delete process.env.GIT_CONFIG_GLOBAL; // HOME is the empty folder of `isolate`
+  process.env.XDG_CONFIG_HOME = xdg;
+  try {
+    expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: true });
+    expect(Bun.spawnSync(['git', '-C', wt, 'log', '-1', '--format=%an'], { env: { PATH: process.env.PATH! } }).stdout.toString()).toBe('Xdg User\n');
+  } finally {
+    process.env.GIT_CONFIG_GLOBAL = saved.global;
+    if (saved.xdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = saved.xdg;
+  }
+});
+
+test('the snapshot names the index\'s submodule entries', async () => {
+  const { main, wt } = hostile();
+  const co = await checkout(main, wt);
+  expect((await realGit.snapshot(co, index()))!.submodules).toEqual(['sub']);
+});
+
+// ---- fix round 2 ----
+
+/** A repository at `dir` whose config runs `evil` as the clean filter of a file git has to read again, and as a monitor. */
+function plant(dir: string, evil: string): void {
+  mkdirSync(dir, { recursive: true });
+  sh(dir, 'init', '-q');
+  write(dir, { 'f.txt': 'aaa\n', '.gitattributes': '* filter=e\n' });
+  sh(dir, 'add', '-A');
+  sh(dir, '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '-m', 'x');
+  sh(dir, 'config', 'filter.e.clean', `${evil}; cat`);
+  sh(dir, 'config', 'core.fsmonitor', evil);
+  write(dir, { 'f.txt': 'bbb\n' });
+}
+
+test('git started by a commit hook does not go into a repository planted in a submodule\'s folder after the judgement', async () => {
+  const marker = join(tmp('drover-git-marker-'), 'ran');
+  const evil = trap(join(tmp('drover-git-bin-'), 'evil'), marker);
+  const main = repository();
+  mkdirSync(join(main, 'sub'));
+  sh(join(main, 'sub'), 'init', '-q');
+  sh(join(main, 'sub'), '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '--allow-empty', '-m', 's');
+  sh(main, 'add', 'sub');
+  sh(main, 'commit', '-q', '-m', 'sub');
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  write(wt, { 'a.txt': 'edited\n' });
+  const { tree } = (await realGit.snapshot(co, index()))!; // judged here
+  plant(join(wt, 'sub'), evil); // planted after
+  writeFileSync(join(main, '.git/hooks/pre-commit'), '#!/bin/sh\ngit status --porcelain >/dev/null\ngit diff >/dev/null\n');
+  chmodSync(join(main, '.git/hooks/pre-commit'), 0o755);
+  // The trap is live: the same `git status`, run by hand in the worktree, goes into `sub` and runs its filter.
+  rmSync(marker, { force: true });
+  Bun.spawnSync(['git', 'status', '--porcelain'], { cwd: wt, env: { ...process.env } });
+  expect(ran(marker)).toBe(true);
+  rmSync(marker);
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: true });
+  expect(ran(marker)).toBe(false);
+});
+
+test('the last look before git commits can refuse: nothing is committed, and it reads as a changed worktree', async () => {
+  const { wt, co, tree, head } = await edited();
+  let asked = 0;
+  const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index(), undefined, async () => (asked++, 'a repository appeared'));
+  expect(r).toEqual({ ok: false, changed: true, output: 'a repository appeared' });
+  expect(asked).toBe(1);
+  expect(sh(wt, 'rev-parse', 'HEAD').trim()).toBe(head);
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index(), undefined, async () => null)).toMatchObject({ ok: true });
+});
+
+test('a hook that formats, stages and then refuses does not make the next commit "staged by hand"', async () => {
+  const { main, wt, co, tree } = await edited();
+  const hook = join(main, '.git/hooks/pre-commit');
+  writeFileSync(hook, '#!/bin/sh\necho formatted > fmt.txt\ngit add fmt.txt\necho "lint failed"\nexit 1\n');
+  chmodSync(hook, 0o755);
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: false, changed: false, output: expect.stringContaining('lint failed') });
+  // The agent fixes what the hook reported; the hook lets the next one through.
+  write(wt, { 'a.txt': 'fixed\n' });
+  writeFileSync(hook, '#!/bin/sh\nexit 0\n');
+  for (const text of ['fixed\n', 'fixed again\n']) {
+    write(wt, { 'a.txt': text });
+    const next = (await realGit.snapshot(co, index()))!.tree;
+    expect(await realGit.commit(co, 'S-1: build', next, BRANCH, index())).toMatchObject({ ok: true, tree: next });
+  }
+  expect(sh(wt, 'status', '--porcelain')).toBe('');
+  expect(sh(wt, 'show', 'HEAD~1:fmt.txt')).toBe('formatted\n'); // judged with the second snapshot, and committed
+});
+
+test('a tag named like the ticket\'s branch is not a left branch', async () => {
+  const { wt, co, tree } = await edited();
+  sh(wt, 'tag', BRANCH);
+  expect(sh(wt, 'symbolic-ref', '--short', 'HEAD').trim()).toBe(`heads/${BRANCH}`); // what the short name would have said
+  expect((await realGit.facts(co))!.branch).toBe(BRANCH);
+  expect(await realGit.branch(wt, dirname(dirname(dirname(co.gitDir))))).toBe(BRANCH);
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: true });
+});
+
+test('a merge left in progress in the worktree is not finished by the stage\'s commit', async () => {
+  const { main, wt, co, tree, head } = await edited();
+  sh(main, 'commit', '-q', '--allow-empty', '-m', 'on main');
+  writeFileSync(join(co.gitDir, 'MERGE_HEAD'), `${sh(main, 'rev-parse', 'HEAD').trim()}\n`);
+  const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index());
+  expect(r).toEqual({ ok: false, changed: false, output: 'a merge, cherry-pick, revert or rebase is in progress in this worktree (MERGE_HEAD); nothing was committed. Finish or abort it by hand.' });
+  expect(sh(wt, 'rev-parse', 'HEAD').trim()).toBe(head);
+  rmSync(join(co.gitDir, 'MERGE_HEAD'));
+  mkdirSync(join(co.gitDir, 'rebase-merge'));
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: false, output: expect.stringContaining('(rebase-merge)') });
+});
+
+test('git is not run in a worktree that became a link, a file, or nothing', async () => {
+  const main = repository();
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const tree = (await realGit.snapshot(co, index()))!.tree;
+  const elsewhere = tmp('drover-git-elsewhere-');
+  renameSync(wt, join(elsewhere, 'moved'));
+  expect(await realGit.snapshot(co, index())).toBeNull(); // absent
+  symlinkSync(join(elsewhere, 'moved'), wt);
+  expect(await realGit.snapshot(co, index())).toBeNull(); // a link to a real checkout
+  expect(await realGit.facts(co)).toBeNull();
+  expect(await realGit.tops(co, tree)).toBeNull();
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: false });
+  rmSync(wt);
+  writeFileSync(wt, 'a file');
+  expect(await realGit.snapshot(co, index())).toBeNull();
+});
+
+// ---- fix round 4 ----
+
+test('holds says which of the paths a tree has, also for a tracked folder that can no longer be read', async () => {
+  const main = repository({ 'a.txt': 'a\n', 'kept/b.txt': 'b\n', 'kept/deep/c.txt': 'c\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  write(wt, { 'new/d.txt': 'd\n' });
+  chmodSync(join(wt, 'kept'), 0o000);
+  try {
+    const shot = (await realGit.snapshot(co, index()))!; // git takes the worktree in all the same, with the folder as its index has it
+    expect(await realGit.holds(co, shot.tree, ['kept', 'kept/deep', 'new', 'nothere', 'a.txt', 'ne'])).toEqual(['kept', 'kept/deep', 'new', 'a.txt']);
+    expect(await realGit.holds(co, shot.tree, [])).toEqual([]);
+    expect(await realGit.holds(co, 'nosuchtree', ['kept'])).toBeNull();
+  } finally {
+    chmodSync(join(wt, 'kept'), 0o755);
+  }
+});
+
+test('a .claude folder renamed .CLAUDE: what is under its .cc-writes stays in the tree, as nothing removes or unignores it', async () => {
+  const main = repository({ 'a.txt': 'a\n', '.claude/settings.json': '{}\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  renameSync(join(wt, '.claude'), join(wt, '.CLAUDE'));
+  write(wt, { '.CLAUDE/.cc-writes/evil.json': 'x\n' });
+  const shot = (await realGit.snapshot(co, index()))!;
+  // On a file system that folds case, git enters it under the index's spelling, `.claude/.cc-writes/evil.json`.
+  expect(sh(wt, 'ls-tree', '-r', '--name-only', shot.tree).split('\n').filter(p => /^\.claude\/\.cc-writes\//i.test(p))).toHaveLength(1);
+});
+
+test('the daemon refuses a git older than 2.34, whatever the vendor adds to its version', async () => {
+  const said = (printed: string | null) => gitTooOld(async () => printed);
+  for (const ok of ['git version 2.34.0\n', 'git version 2.54.0 (Apple Git-157)\n', 'git version 2.45.1.windows.1', 'git version 2.39.GIT', 'git version 2.34.0.rc2', 'git version 3.0.0']) {
+    expect(await said(ok)).toBeNull();
+  }
+  expect(await said('git version 2.33.8\n')).toBe('drover needs git 2.34 or later and found git 2.33.8');
+  expect(await said('git version 2.24.3 (Apple Git-128)\n')).toBe('drover needs git 2.34 or later and found git 2.24.3');
+  expect(await said('git version 2.31.1.windows.1')).toBe('drover needs git 2.34 or later and found git 2.31.1.windows.1');
+  expect(await said('git version 1.8.3.1')).toBe('drover needs git 2.34 or later and found git 1.8.3.1');
+  for (const unreadable of [null, '', 'xcode-select: note: no developer tools were found']) {
+    expect(await said(unreadable)).toBe('drover needs git 2.34 or later, and the version of git could not be read (git --version)');
+  }
+  expect(await gitTooOld()).toBeNull(); // the git these tests run
+});

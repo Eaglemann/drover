@@ -1,42 +1,62 @@
+import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname } from 'node:path';
-import { ConfigError } from '../config/project';
-import { fakePersona } from '../engine/control';
+import { kindsOf, otherWorktrees, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
+import { ConfigError, loadProject, unsupportedFields } from '../config/project';
+import { budgetView } from '../engine/budget';
 import { EngineError } from '../engine/errors';
 import type { Engine } from '../engine/engine';
-import { runDir } from '../engine/folder';
-import { orderedWorktrees } from '../engine/worktrees';
 import { HerdrError } from '../herdr/driver';
-import { ticketDir } from '../paths';
-import { LIVE_RUN_STATES, type Repo } from '../store/repo';
+import { stateDir } from '../paths';
+import type { Repo } from '../store/repo';
 import type { ProjectConfig, Ticket } from '../types';
 import { MAX_LINE, type Request, type Response } from './protocol';
 
-export interface ServerDeps { engine: Engine; repo: Repo; onStop?: () => void }
+/** `probe`: what the preflight asks of this machine; the installed programs when left out. */
+export interface ServerDeps { engine: Engine; repo: Repo; key: string; onStop?: () => void; probe?: Probe }
 
 const SOCKET_PATH_LIMIT = 100; // bytes; macOS allows 104, Linux 108
 
-class BadParams extends Error {}
-type Params = Record<string, unknown>;
+export class BadParams extends Error {}
+export type Params = Record<string, unknown>;
 
-const bad = (name: string, want: string): never => { throw new BadParams(`${name} must be ${want}`); };
-const str = (p: Params, name: string): string => (typeof p[name] === 'string' ? p[name] as string : bad(name, 'a string'));
-const optStr = (p: Params, name: string): string | undefined => (p[name] === undefined ? undefined : str(p, name));
+export const bad = (name: string, want: string): never => { throw new BadParams(`${name} must be ${want}`); };
+export const str = (p: Params, name: string): string => (typeof p[name] === 'string' ? p[name] as string : bad(name, 'a string'));
+export const optStr = (p: Params, name: string): string | undefined => (p[name] === undefined ? undefined : str(p, name));
 const int = (p: Params, name: string): number => (Number.isInteger(p[name]) ? p[name] as number : bad(name, 'an integer'));
-const optInt = (p: Params, name: string): number | undefined => (p[name] === undefined ? undefined : int(p, name));
-const oneOf = <T extends string>(p: Params, name: string, values: readonly T[]): T =>
-  (values as readonly unknown[]).includes(p[name]) ? p[name] as T : bad(name, `one of ${values.join(', ')}`);
-const optStrings = (p: Params, name: string): string[] | undefined => {
-  const v = p[name];
-  if (v === undefined) return undefined;
-  return Array.isArray(v) && v.every(x => typeof x === 'string') ? v as string[] : bad(name, 'a list of strings');
-};
 
-/** Real agents need the policy layer, not built yet: a flow with a stage owned by a persona that is not fake runs only dry. */
-function refuseRealAgents(config: ProjectConfig): void {
-  const real = config.stages.some(s => s.owner !== undefined && s.owner !== 'human' && !fakePersona(config, s.owner));
-  if (real) throw new EngineError('unsupported_flow', 'real agents need the policy layer, which is not built yet; start this ticket with --dry');
+/**
+ * A ticket that will run real agents starts only where they can be contained (`preflight`); every
+ * problem is said at once. It is asked outside the engine's queue (its probes start programs and may
+ * take seconds), on the project as it is read here; the returned text is that reading, which the
+ * start, in the queue, must find unchanged. Undefined when there is nothing to ask: the ticket is not
+ * new, is unknown, or its flow cannot run at all, which the start itself says; a start that then finds
+ * a flow with real agents refuses it (the state changed between the two reads). The agents' homes are
+ * made first, so that what a refusal tells the human to run (a login for drover's Claude Code folder)
+ * has its folder; what was taken out of them is logged (`home.clean`).
+ */
+async function vetRealAgents(probe: Probe, repo: Repo, key: string): Promise<string | undefined> {
+  const ticket = repo.getTicket(key);
+  const project = ticket?.state === 'new' ? repo.getProject(ticket.project) : undefined;
+  if (!project) return undefined;
+  const config = loadProject(project.path);
+  if (unsupportedFields(config).length) return undefined;
+  const homes = prepareHomes(kindsOf(config));
+  if (homes.removed.length) repo.log({ ticket: key, actor: 'daemon', action: 'home.clean', reason: homes.removed.join(', ') });
+  const problems = await preflight(config, probe, stateDir(), homes, otherWorktrees(repo, key));
+  if (problems.length) throw new EngineError('preflight_failed', problems.join('; '));
+  return JSON.stringify(config);
+}
+
+/**
+ * Personas whose token usage drover cannot read, so their stages run without a token cap (spec
+ * section 12): `opencode` and `cursor` keep no session record drover reads. A run whose record is
+ * never found is logged as `usage.unknown`.
+ */
+function usageWarnings(config: ProjectConfig): string[] {
+  return Object.values(config.personas).flatMap(p => (p.agent === 'opencode' || p.agent === 'cursor'
+    ? [`persona ${p.name} (${p.agent}): token usage is unknown, so the token budget does not apply to its stages; its model and effort settings are not passed on`] : []));
 }
 
 /** The ticket without its config snapshot (large) unless the caller asked for it. */
@@ -48,6 +68,8 @@ const view = (t: Ticket, p: Params): Partial<Ticket> => {
 
 export function startServer(deps: ServerDeps, socket: string): Promise<{ close(): Promise<void> }> {
   const { engine, repo } = deps;
+  // An empty key would let a request with `key: ''` pass as the human.
+  if (deps.key === '') return Promise.reject(new Error('the daemon cannot serve without its human key'));
   if (Buffer.byteLength(socket) > SOCKET_PATH_LIMIT) {
     return Promise.reject(new Error(`socket path is too long (${Buffer.byteLength(socket)} bytes, limit ${SOCKET_PATH_LIMIT}): ${socket}; use a shorter DROVER_STATE_DIR`));
   }
@@ -57,12 +79,19 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     return t;
   };
   const ok = { ok: true };
+  const key = Buffer.from(deps.key);
+  /** Whether a request carries the human key; a missing, empty or wrong key is the same no. */
+  const human = (k: unknown): boolean => {
+    if (typeof k !== 'string') return false;
+    const given = Buffer.from(k);
+    return given.length === key.length && timingSafeEqual(given, key);
+  };
 
   const methods: Record<string, (p: Params) => unknown> = {
     ping: () => ({ type: 'pong' }),
     'project.add': async p => {
       const c = await engine.addProject(str(p, 'path'));
-      return { name: c.name, path: c.root };
+      return { name: c.name, path: c.root, warnings: usageWarnings(c) };
     },
     'project.list': () => repo.listProjects(),
     'ticket.add': async p => view(await engine.addTicket({
@@ -70,13 +99,21 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     }), p),
     'ticket.start': async p => {
       const dry = p.dry === true;
-      await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : refuseRealAgents });
+      const vetted = dry ? undefined : await vetRealAgents(deps.probe ?? realProbe, repo, str(p, 'key'));
+      // What the start finds must be what was checked; a flow with real agents that was not checked at all (the ticket was not new yet, or the
+      // flow could not run, when it was read above) does not start unchecked.
+      await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : config => {
+        if (vetted === undefined ? kindsOf(config).length > 0 : JSON.stringify(config) !== vetted) {
+          throw new EngineError('preflight_failed', 'the project changed while it was being checked; start the ticket again');
+        }
+      } });
       return ok;
     },
-    'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length })),
+    'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length, ...budgetView(repo, t) })),
     'ticket.show': p => {
       const ticket = ticketOrThrow(str(p, 'key'));
       return {
+        ...budgetView(repo, ticket),
         ticket: view(ticket, p),
         runs: repo.runsFor(ticket.key),
         asks: repo.openAsks().filter(a => a.ticket === ticket.key),
@@ -89,30 +126,12 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     'ticket.move': async p => (await engine.moveTicket(str(p, 'key'), str(p, 'stage')), ok),
     'ticket.close': p => engine.closeTicket(str(p, 'key')),
     inbox: () => repo.openAsks(),
-    // A failed ticket raises no ask: the inbox lists it with why it failed (its last `stage.fail` or `ticket.fail`).
+    // Failed tickets with why they failed (their last `stage.fail` or `ticket.fail`); failing also raises a `failed` ask.
     failed: () => repo.ticketRows().filter(t => t.state === 'failed').map(t => ({
       key: t.key, stageId: repo.getTicket(t.key)!.stageId,
       reason: repo.logFor(t.key).filter(e => e.action === 'stage.fail' || e.action === 'ticket.fail').at(-1)?.reason ?? '',
     })),
     'ask.answer': async p => (await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note') }), ok),
-    'agent.done': async p => {
-      await engine.agentDone({ paneId: optStr(p, 'paneId'), runId: optInt(p, 'runId') }, {
-        status: oneOf(p, 'status', ['pass', 'reject']), summary: str(p, 'summary'), artifact: optStr(p, 'artifact'),
-      });
-      return ok;
-    },
-    'agent.ask': async p => engine.raiseAsk({ paneId: optStr(p, 'paneId'), runId: optInt(p, 'runId') }, {
-      type: oneOf(p, 'type', ['approve', 'question', 'task', 'choice']), title: str(p, 'title'),
-      body: optStr(p, 'body'), options: optStrings(p, 'options'),
-    }),
-    'agent.context': p => {
-      const run = repo.getRun(int(p, 'runId'));
-      if (!run || !LIVE_RUN_STATES.includes(run.state)) throw new EngineError('no_active_run', 'no live stage run has this id');
-      return {
-        ticket: run.ticket, stageId: run.stageId, runDir: runDir(run.ticket, run.n, run.stageId), ticketDir: ticketDir(run.ticket),
-        worktrees: orderedWorktrees(repo, ticketOrThrow(run.ticket)).map(w => ({ repo: w.repo, path: w.path })),
-      };
-    },
     log: p => repo.logFor(str(p, 'ticket')),
   };
 
@@ -128,6 +147,8 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     } catch {
       return { response: fail('', 'bad_request', 'each line must be a JSON object {id, method, params}') };
     }
+    // Every method but `ping`, `daemon.stop` and unknown ones included, is for the human only.
+    if (req.method !== 'ping' && !human(req.key)) return { response: fail(req.id, 'forbidden', 'this command is for the human at the terminal') };
     const fn = Object.hasOwn(methods, req.method) ? methods[req.method] : undefined;
     if (req.method === 'daemon.stop') return { response: { id: req.id, result: ok }, stop: true };
     if (!fn) return { response: fail(req.id, 'unknown_method', `unknown method: ${req.method}`) };

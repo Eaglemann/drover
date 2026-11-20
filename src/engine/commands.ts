@@ -1,0 +1,111 @@
+import { join } from 'node:path';
+import { ctlDir } from '../agents/channel';
+import type { Repo } from '../store/repo';
+import type { Persona, Stage, StageRun, Ticket } from '../types';
+import { CHECK_PGID, type CheckRunner } from './check';
+import { endRun } from './control';
+import type { Core } from './core';
+import { note } from './folder';
+import { type CheckOutcome, type CheckStep, runCheckSteps, setupSteps } from './loop';
+
+/*
+ * The project's commands, a stage's `setup` and its `check`, run outside the engine's queue: what
+ * they find is applied by a queued operation. A run has at most one of them in flight.
+ */
+
+/** Work in flight outside the queue: what it finds, and a way to end it now. */
+export interface Job<T> { outcome: Promise<T>; kill(): void }
+
+/** The commands in flight, by run id; each entry is dropped when its outcome is applied. */
+export class InFlight {
+  private runs = new Map<number, { job: Promise<void>; kill(): void }>();
+
+  constructor(private runCheck: CheckRunner, private enqueue: (op: () => Promise<void>) => Promise<void>) {}
+
+  /** Runs `steps` for the run; `apply` gets the outcome in the queue, null when it was killed. `look`: see `runCheckSteps`. */
+  start(runId: number, steps: CheckStep[], timeoutMs: number, apply: (outcome: CheckOutcome | null) => Promise<void>, look?: Parameters<typeof runCheckSteps>[4]): void {
+    const pgidFile = join(ctlDir(runId), CHECK_PGID); // where no agent can name a process group to kill
+    this.startJob(runId, runCheckSteps(this.runCheck, steps, timeoutMs, pgidFile, look), apply);
+  }
+
+  /** `start` for any work done outside the queue (the git work of stage-diff.ts): `running.outcome` must not reject. */
+  startJob<T>(runId: number, running: Job<T>, apply: (outcome: T | null) => Promise<void>): void {
+    let killed = false;
+    const job = running.outcome
+      .then(outcome => this.enqueue(() => {
+        this.runs.delete(runId);
+        return apply(killed ? null : outcome);
+      }))
+      .catch(e => console.error('drover: applying a check failed:', e));
+    const kill = () => {
+      killed = true;
+      running.kill();
+    };
+    this.runs.set(runId, { job, kill });
+  }
+
+  has(runId: number): boolean {
+    return this.runs.has(runId);
+  }
+
+  /** Kills the run's command; its outcome will be discarded. */
+  kill(runId: number): void {
+    this.runs.get(runId)?.kill();
+  }
+
+  killAll(): void {
+    for (const r of this.runs.values()) r.kill();
+  }
+
+  /** What is in flight, settled once applied. */
+  jobs(): Promise<void>[] {
+    return [...this.runs.values()].map(r => r.job);
+  }
+}
+
+/**
+ * A worktree of the ticket is no longer a real folder at its recorded path (a link, a file, or
+ * nothing: under some sandboxes an agent can replace a root it may write). The daemon runs nothing
+ * there, no check, setup, git or commit; the run ends as one whose pane vanished, and the ticket
+ * fails with the reason, which its ask shows the human.
+ */
+export function rootGone(core: Core, ticket: Ticket, run: StageRun, name: string): void {
+  const wt = core.deps.repo.worktreesFor(ticket.key).find(w => w.repo === name);
+  const why = `the worktree for ${name}${wt ? ` at ${wt.path}` : ''} is no longer a folder of its own (it is a link, a file, or gone): nothing was run there`;
+  endRun(core, run, why);
+  core.failTicket(core.ticket(ticket.key), why);
+}
+
+/** The setup steps due before the stage's agent starts: when its persona edits code or the stage has a check. */
+export function setupBefore(repo: Repo, ticket: Ticket, stage: Stage, persona: Persona): CheckStep[] {
+  return stage.check || persona.can.includes('edit_code') ? setupSteps(repo, ticket) : [];
+}
+
+/**
+ * A finished setup, applied inside the queue; its run stayed `starting` meanwhile. Discarded when it
+ * was killed (`outcome` null) or its run or ticket moved on. Otherwise the worktrees set up are marked
+ * and the agent starts (`launch`), or at a failure the ticket fails with the output in a note.
+ * Whatever throws goes to `failed`.
+ */
+export async function applySetup(
+  core: Core, runId: number, outcome: CheckOutcome | null,
+  launch: (ticket: Ticket, run: StageRun) => Promise<void>, failed: (ticket: Ticket, run: StageRun, e: unknown) => Promise<void>,
+): Promise<void> {
+  const { repo } = core.deps;
+  const run = repo.getRun(runId)!;
+  const ticket = core.ticket(run.ticket);
+  if (!outcome || run.state !== 'starting' || ticket.state !== 'active') {
+    const reason = `setup of run ${run.id}${outcome ? '' : ' (killed)'}: run is ${run.state}, ticket is ${ticket.state}`;
+    return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'setup.discard', reason });
+  }
+  if (outcome.gone !== undefined) return rootGone(core, ticket, run, outcome.gone);
+  try {
+    for (const wt of repo.worktreesFor(ticket.key)) if (outcome.passed.includes(wt.repo)) repo.upsertWorktree({ ...wt, setupDone: true });
+    const { failure } = outcome;
+    if (!failure) return await launch(ticket, run);
+    const file = note(ticket.key, run.n, 'setup-output', failure.output);
+    core.failTicket(ticket, `setup failed in ${failure.repo}; its output is in ${file}`, run);
+  } catch (e) {
+    await failed(ticket, run, e);
+  }
+}

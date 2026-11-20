@@ -3,6 +3,7 @@ import { closeSync, fstatSync, mkdirSync, openSync, readFileSync } from 'node:fs
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { socketPath, stateDir } from '../paths';
+import { readKey } from './key';
 import { pidAlive, readLockPid } from './lock';
 import { type Response, RpcError } from './protocol';
 
@@ -10,9 +11,13 @@ const CONNECT_TIMEOUT_MS = 2000;
 const CALL_TIMEOUT_MS = 30_000;
 let nextId = 0;
 
-/** One request on one connection. Rejects with the socket's own error (`code` ECONNREFUSED, ENOENT, ...) when it cannot connect. */
+/**
+ * One request on one connection, with the human key read from its file each time (none when there is
+ * no file). Rejects with the socket's own error (`code` ECONNREFUSED, ENOENT, ...) when it cannot connect.
+ */
 function exchange(method: string, params: object, timeoutMs = CALL_TIMEOUT_MS): Promise<Response> {
   return new Promise((resolve, reject) => {
+    const key = readKey(stateDir());
     const conn = createConnection(socketPath());
     let buffer = '';
     let settled = false;
@@ -29,7 +34,7 @@ function exchange(method: string, params: object, timeoutMs = CALL_TIMEOUT_MS): 
     conn.on('connect', () => {
       clearTimeout(timer);
       timer = setTimeout(() => settle(() => reject(new RpcError('timeout', `the drover daemon did not answer within ${Math.round(timeoutMs / 1000)}s`))), timeoutMs);
-      conn.write(`${JSON.stringify({ id: String(++nextId), method, params })}\n`);
+      conn.write(`${JSON.stringify({ id: String(++nextId), method, params, ...(key === null ? {} : { key }) })}\n`);
     });
     conn.on('data', (chunk: string) => {
       buffer += chunk;
@@ -78,7 +83,8 @@ async function startDaemon(): Promise<void> {
   let child;
   let exited = false;
   try {
-    child = spawn(process.execPath, [join(import.meta.dir, 'main.ts')], { detached: true, stdio: ['ignore', log, log] });
+    // In the state directory, with no `.env` and no `bunfig.toml` (a preload among them) read: the caller's directory may be a worktree.
+    child = spawn(process.execPath, ['--no-env-file', '--config=/dev/null', join(import.meta.dir, 'main.ts')], { cwd: dir, env: { ...process.env, DROVER_STATE_DIR: dir }, detached: true, stdio: ['ignore', log, log] });
   } finally {
     closeSync(log);
   }

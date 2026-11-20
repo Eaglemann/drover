@@ -1,18 +1,21 @@
 import { afterEach, expect, test } from 'bun:test';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { cliPath } from '../../src/agents/channel';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
+import { readTicketRepos, writeRepos } from '../../src/engine/folder';
+import { pruneWorktrees } from '../../src/engine/worktrees';
 import type { Repo } from '../../src/store/repo';
 import { ticketDir } from '../../src/paths';
-import { answer, atStage, checks, liveRun, runDirOf, setup, started, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, liveRun, resultPath, runDirOf, setup, started, teardown, writeDefaultScope } from './helpers';
 
 afterEach(teardown);
 
 const pass = { status: 'pass', summary: 'built it' } as const;
 const MIN = 60_000;
 const OPTIONS = ['more rounds', 'take over', 'cancel'];
-const NUDGE = 'If you are finished, run drover done. If you are stuck, run drover ask.';
+const NUDGE = (id: number) => `If you are finished, run ${cliPath(id)} done. If you are stuck, run ${cliPath(id)} ask.`;
 const actions = (repo: Repo, key = 'SHOP-1') => repo.logFor(key).map(e => e.action);
 const worktree = (repo: Repo, name: string, key = 'SHOP-1') => repo.worktreesFor(key).find(w => w.repo === name)!;
 
@@ -68,7 +71,10 @@ async function twoAtBuild(runner?: CheckRunner) {
   for (const key of ['SHOP-1', 'SHOP-2']) {
     while (repo.getTicket(key)!.stageId !== 'build') {
       if (repo.getTicket(key)!.state === 'waiting_human') await answer(engine, repo, key, 'approve'); // the spec gate
-      else await done(engine, runOf(key).id);
+      else {
+        if (runOf(key).stageId === 'spec') writeDefaultScope(runOf(key));
+        await done(engine, runOf(key).id);
+      }
     }
   }
   return { ...env, runOf };
@@ -183,7 +189,7 @@ test('a check result arriving after the ticket left active is discarded', async 
   const { engine, repo } = await atStage('SHOP-1', 'build', runner);
   const run = liveRun(repo);
   await engine.agentDone({ runId: run.id }, pass);
-  repo.updateTicket('SHOP-1', { state: 'paused' });
+  repo.setTicketState('SHOP-1', 'paused');
   release();
   await engine.idle();
   expect(repo.getRun(run.id)).toMatchObject({ state: 'checking', proof: null });
@@ -219,7 +225,7 @@ test('a stopping daemon kills checks in flight; the run stays checking and the n
   expect(actions(repo)).not.toContain('check.fail'); // a killed check is not a failed one
   expect(herdr.prompts(run.paneId!)).toEqual([]);
   const next = checks();
-  const restarted = new Engine({ repo, herdr, clock, runCheck: next, fakeAgentCommand: id => `fake --run ${id}` });
+  const restarted = new Engine({ repo, herdr, clock, runCheck: next, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) });
   await restarted.reconcile();
   await tick(restarted);
   expect(next.calls).toHaveLength(2);
@@ -276,7 +282,7 @@ test('a check outcome that cannot be applied fails the run instead of re-checkin
   await done(engine, run.id);
   expect(repo.getRun(run.id)!.state).toBe('failed');
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
   await tick(engine);
   expect(runner.calls.length).toBe(1);
 });
@@ -287,7 +293,9 @@ test('failure is fed back to the same pane and the round increases', async () =>
   const run = liveRun(repo);
   await done(engine, run.id);
   expect(liveRun(repo)).toMatchObject({ id: run.id, paneId: run.paneId, round: 2, state: 'working', lastOutput: 'api\nboom in api' });
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe('The check failed in api:\nboom in api\nFix it, then run drover done again.');
+  const file = join(ticketDir('SHOP-1'), 'notes', '03-01-check-output.txt');
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(`The check failed in api. Its output is in ${file}. Fix it, then run ${cliPath(run.id)} done again.`);
+  expect(readFileSync(file, 'utf8')).toBe('boom in api');
   expect(herdr.calls.filter(c => c.method === 'prompt').at(-1)!.args[2]).toEqual({ fake: true }); // the fixture's personas are fake
   expect(herdr.calls.some(c => c.method === 'closePane' && c.args[0] === run.paneId)).toBe(false);
   expect(repo.logFor('SHOP-1').find(e => e.action === 'check.fail')).toMatchObject({ actor: 'daemon', reason: 'api' });
@@ -302,7 +310,7 @@ test('pass after a failure is verified', async () => {
   await done(engine, run.id, { status: 'pass', summary: 'fixed' });
   expect(runner.calls.map(c => c.command)).toEqual(['true', 'true', 'true']);
   expect(repo.getRun(run.id)).toMatchObject({ state: 'passed', proof: 'verified', round: 2, summary: 'fixed' });
-  expect(JSON.parse(readFileSync(join(runDirOf(run), 'result.json'), 'utf8'))).toEqual({ status: 'pass', summary: 'fixed', proof: 'verified', rounds: 2 });
+  expect(JSON.parse(readFileSync(resultPath(run), 'utf8'))).toEqual({ status: 'pass', summary: 'fixed', proof: 'verified', rounds: 2 });
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('review');
   expect(actions(repo).filter(a => a === 'check.pass').length).toBe(2);
 });
@@ -351,40 +359,162 @@ test('three different failures stop for rounds', async () => {
   expect(herdr.prompts(run.paneId!).length).toBe(2);
 });
 
-test('setup runs once per worktree before the first check', async () => {
-  const runner = checks(['pass', 'pass', 'pass', 'fail:web broken']);
-  const { engine, repo, projectRoot } = await atStage('SHOP-1', 'build', runner, { setup: 'scripts/setup.sh' });
-  const run = liveRun(repo);
-  const api = worktree(repo, 'api').path;
-  const web = worktree(repo, 'web').path;
-  // The copy taken when the ticket started runs, from the ticket folder: later edits of the live file do not reach it.
-  writeFileSync(join(projectRoot, 'scripts/setup.sh'), 'echo edited after the ticket started\n');
-  const setupCmd = `sh '${join(ticketDir('SHOP-1'), 'setup.sh')}'`;
-  await done(engine, run.id);
+const SETUP = { setup: 'scripts/setup.sh' };
+const setupCmd = () => `sh '${join(ticketDir('SHOP-1'), 'setup.sh')}'`;
+
+/** SHOP-1 with `setup`, its builder a claude persona, passed through intake and spec up to the build stage's start. */
+async function toBuild(runner: CheckRunner, wait = true) {
+  const env = await setup(SETUP, runner);
+  const { engine, repo, projectRoot } = env;
+  writeFileSync(`${projectRoot}/personas/minimalist.md`, '---\nagent: claude\ncan: [read_code, edit_code, run_tests, commit]\n---\nYou build.\n');
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  await engine.startTicket('SHOP-1');
+  await done(engine, liveRun(repo).id); // intake
+  writeDefaultScope(liveRun(repo));
+  await done(engine, liveRun(repo).id); // spec, to its gate
+  const gate = repo.openAsks()[0]!;
+  if (wait) await answer(engine, repo, 'SHOP-1', 'approve');
+  else await engine.answerAsk(gate.id, { answer: 'approve' });
+  return env;
+}
+
+test('setup runs before the builder starts, not before the planner', async () => {
+  const order: string[] = [];
+  const runner: CheckRunner = (command, cwd) => {
+    order.push(`${command} in ${cwd}`);
+    return { result: Promise.resolve({ code: 0, output: '', timedOut: false }), kill() {} };
+  };
+  const env = await setup(SETUP, runner);
+  const { engine, herdr, repo, projectRoot } = env;
+  writeFileSync(`${projectRoot}/personas/minimalist.md`, '---\nagent: claude\ncan: [read_code, edit_code, run_tests, commit]\n---\nYou build.\n');
+  const startAgent = herdr.startAgent.bind(herdr);
+  herdr.startAgent = async (paneId, kind, args) => {
+    order.push(`startAgent ${kind}`);
+    return startAgent(paneId, kind, args);
+  };
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  await engine.startTicket('SHOP-1');
+  await done(engine, liveRun(repo).id); // intake
+  writeDefaultScope(liveRun(repo));
+  await done(engine, liveRun(repo).id); // spec, to its gate
+  expect(order).toEqual([]);
+  await answer(engine, repo, 'SHOP-1', 'approve');
+  expect(order).toEqual([`${setupCmd()} in ${worktree(repo, 'api').path}`, `${setupCmd()} in ${worktree(repo, 'web').path}`, 'startAgent claude']);
+  // The copy taken when the ticket started runs, from the ticket folder.
   expect(readFileSync(join(ticketDir('SHOP-1'), 'setup.sh'), 'utf8')).toContain('fixture setup script');
-  expect(repo.getRun(run.id)!.round).toBe(2);
-  await done(engine, run.id);
-  expect(runner.calls).toEqual([
-    { command: setupCmd, cwd: api }, { command: 'true', cwd: api },
-    { command: setupCmd, cwd: web }, { command: 'true', cwd: web },
-    { command: 'true', cwd: api }, { command: 'true', cwd: web },
-  ]);
   expect(repo.worktreesFor('SHOP-1').map(w => w.setupDone)).toEqual([true, true]);
-  expect(repo.getRun(run.id)!.state).toBe('passed');
+  expect(liveRun(repo)).toMatchObject({ stageId: 'build', state: 'working' });
+  await done(engine, liveRun(repo).id);
+  expect(order.slice(3)).toEqual([`true in ${worktree(repo, 'api').path}`, `true in ${worktree(repo, 'web').path}`]); // set up already: the check only
 });
 
-test('a setup failure is a check failure and setup runs again next round', async () => {
-  const runner = checks(['fail:no deps']);
-  const { engine, herdr, repo } = await atStage('SHOP-1', 'build', runner, { setup: 'scripts/setup.sh' });
+test('a failing setup fails the ticket with the output in a note', async () => {
+  const { herdr, repo } = await toBuild(checks(['pass', 'fail:no deps in web']));
+  const run = repo.runsFor('SHOP-1').at(-1)!;
+  expect(run).toMatchObject({ stageId: 'build', n: 3, state: 'failed', paneId: null });
+  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
+  const file = join(ticketDir('SHOP-1'), 'notes', '03-01-setup-output.txt');
+  expect(readFileSync(file, 'utf8')).toBe('no deps in web');
+  expect(repo.openAsks()).toEqual([expect.objectContaining({ kind: 'failed', body: `setup failed in web; its output is in ${file}` })]);
+  expect(repo.worktreesFor('SHOP-1').map(w => [w.repo, w.setupDone])).toEqual([['api', true], ['web', false]]);
+  expect(herdr.calls.some(c => c.method === 'startAgent')).toBe(false);
+});
+
+test('cancel during setup kills it and starts no agent', async () => {
+  const { runner, calls, kills } = blockedFirst();
+  const { engine, herdr, repo } = await toBuild(runner, false);
+  await until(() => calls.length === 1);
   const run = liveRun(repo);
-  await done(engine, run.id);
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe('The check failed in api:\n[setup failed]\nno deps\nFix it, then run drover done again.');
-  expect(repo.getRun(run.id)!.lastOutput).toBe('api\n[setup failed]\nno deps');
-  expect(worktree(repo, 'api').setupDone).toBe(false);
-  await done(engine, run.id);
-  const setupCmd = `sh '${join(ticketDir('SHOP-1'), 'setup.sh')}'`;
-  expect(runner.calls.map(c => c.command)).toEqual([setupCmd, setupCmd, 'true', setupCmd, 'true']);
-  expect(repo.getRun(run.id)!.state).toBe('passed');
+  expect(run).toMatchObject({ stageId: 'build', state: 'starting', paneId: null });
+  const splits = herdr.calls.filter(c => c.method === 'splitPane').length;
+  await engine.cancelTicket('SHOP-1');
+  await engine.idle();
+  expect(kills).toHaveLength(1);
+  expect(calls).toHaveLength(1); // the second worktree's setup never started
+  expect(repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(repo.getTicket('SHOP-1')!.state).toBe('cancelled');
+  expect(herdr.calls.filter(c => c.method === 'splitPane').length).toBe(splits);
+  expect(herdr.calls.some(c => c.method === 'startAgent')).toBe(false);
+  expect(actions(repo)).toContain('setup.discard');
+});
+
+test('pause during setup kills it; resume starts the stage again, setup first', async () => {
+  const { runner, calls, kills } = blockedFirst();
+  const { engine, herdr, repo } = await toBuild(runner, false);
+  await until(() => calls.length === 1);
+  const run = liveRun(repo);
+  await engine.pauseTicket('SHOP-1');
+  await engine.idle();
+  expect(kills).toHaveLength(1);
+  expect(repo.getRun(run.id)!.state).toBe('starting');
+  expect(herdr.calls.some(c => c.method === 'startAgent')).toBe(false);
+  await engine.resumeTicket('SHOP-1');
+  await engine.idle();
+  expect(repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(liveRun(repo)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
+  expect(calls).toHaveLength(3); // api killed, then api and web again
+  expect(herdr.calls.filter(c => c.method === 'startAgent')).toHaveLength(1);
+});
+
+test('move during setup kills it and the moved-to stage starts', async () => {
+  const { runner, calls, kills } = blockedFirst();
+  const { engine, repo } = await toBuild(runner, false);
+  await until(() => calls.length === 1);
+  const run = liveRun(repo);
+  await engine.moveTicket('SHOP-1', 'spec');
+  await engine.idle();
+  expect(kills).toHaveLength(1);
+  expect(repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(liveRun(repo)).toMatchObject({ stageId: 'spec', state: 'working' });
+});
+
+test('a reconcile while setup runs leaves it to go on', async () => {
+  const { runner, calls, kills, release } = blockedFirst();
+  const { engine, repo } = await toBuild(runner, false);
+  await until(() => calls.length === 1);
+  const run = liveRun(repo);
+  await engine.reconcile('reconnect');
+  expect(kills).toEqual([]);
+  release();
+  await engine.idle();
+  expect(liveRun(repo)).toMatchObject({ id: run.id, state: 'working' });
+});
+
+test('setup is not run again in a worktree already set up, and not at all without `setup`', async () => {
+  const runner = checks();
+  const { engine, repo } = await toBuild(runner);
+  const run = liveRun(repo);
+  await engine.moveTicket('SHOP-1', 'build');
+  await engine.idle();
+  expect(liveRun(repo)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
+  expect(runner.calls.map(c => c.command)).toEqual([setupCmd(), setupCmd()]);
+  const plain = checks();
+  await atStage('SHOP-2', 'build', plain);
+  expect(plain.calls).toEqual([]);
+});
+
+test('a crash after the intake pass still prunes', async () => {
+  const { herdr, repo, clock } = await started('SHOP-1');
+  const run = liveRun(repo);
+  // What the daemon leaves when it dies right after recording the pass: the list kept, nothing pruned.
+  writeRepos('SHOP-1', ['api']);
+  repo.setRunState(run.id, 'passed', { proof: 'reported', summary: 'ok', endedAt: 0 });
+  expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'intake' });
+  expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api', 'web']);
+  const fresh = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) });
+  await fresh.reconcile();
+  await fresh.idle();
+  expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api']);
+  expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'spec' });
+  expect(liveRun(repo)).toMatchObject({ stageId: 'spec', state: 'working' });
+});
+
+test('an intake pass keeps its repo list in the ticket folder before it prunes', async () => {
+  const { engine, repo } = await started('SHOP-1');
+  writeFileSync(`${runDirOf(liveRun(repo))}/repos.json`, '["web", "nope"]');
+  await done(engine, liveRun(repo).id);
+  expect(readTicketRepos('SHOP-1')).toEqual(['web']);
+  expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['web']);
 });
 
 test('second repo is not checked when the first fails', async () => {
@@ -399,11 +529,33 @@ test('a repo pruned at intake is not checked', async () => {
   const { engine, repo } = await started('SHOP-1', {}, runner);
   writeFileSync(`${runDirOf(liveRun(repo))}/repos.json`, '["web"]');
   await done(engine, liveRun(repo).id);
+  writeDefaultScope(liveRun(repo));
   await done(engine, liveRun(repo).id);
   await answer(engine, repo, 'SHOP-1', 'approve'); // the spec gate
   await done(engine, liveRun(repo).id);
   expect(runner.calls).toEqual([{ command: 'true', cwd: worktree(repo, 'web').path }]);
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('review');
+});
+
+test('a worktree list that cannot be written at the intake prune is logged, and the next stage starts', async () => { // Task 8 re-review, minor 2
+  const { engine, herdr, repo } = await started('SHOP-1');
+  writeFileSync(`${runDirOf(liveRun(repo))}/repos.json`, '["web"]');
+  const list = join(ticketDir('SHOP-1'), 'worktrees.txt');
+  const remove = herdr.removeWorktree.bind(herdr);
+  herdr.removeWorktree = async id => {
+    await remove(id);
+    rmSync(list, { force: true });
+    mkdirSync(join(list, 'blocked'), { recursive: true }); // a directory in the list's place: it cannot be written now
+  };
+  const snapshot = herdr.snapshot.bind(herdr);
+  herdr.snapshot = async () => {
+    if (lstatSync(list, { throwIfNoEntry: false })?.isDirectory()) rmSync(list, { recursive: true }); // it can be written again by the next launch
+    return snapshot();
+  };
+  await done(engine, liveRun(repo).id); // intake: does not throw
+  expect(repo.logFor('SHOP-1').filter(e => e.action === 'worktree.list_error')).toHaveLength(1);
+  expect(liveRun(repo)).toMatchObject({ stageId: 'spec', state: 'working' });
+  expect(readFileSync(list, 'utf8')).toBe(`web: ${worktree(repo, 'web').path}\n`);
 });
 
 test('a runner that throws counts as a failed check', async () => {
@@ -412,7 +564,7 @@ test('a runner that throws counts as a failed check', async () => {
   const run = liveRun(repo);
   await done(engine, run.id);
   expect(repo.getRun(run.id)).toMatchObject({ state: 'working', round: 2 });
-  expect(herdr.prompts(run.paneId!).at(-1)).toContain('[check runner error] spawn failed: no such directory');
+  expect(readFileSync(join(ticketDir('SHOP-1'), 'notes', '03-01-check-output.txt'), 'utf8')).toBe('[check runner error] spawn failed: no such directory');
 });
 
 test('a failed feedback prompt fails the run and the ticket', async () => {
@@ -423,7 +575,7 @@ test('a failed feedback prompt fails the run and the ticket', async () => {
   await done(engine, run.id);
   expect(repo.getRun(run.id)!.state).toBe('failed');
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail', actor: 'daemon' });
   expect(repo.liveRuns()).toEqual([]);
 });
 
@@ -436,7 +588,7 @@ test('round timeout nudges once, then stops', async () => {
   clock.t += 31 * MIN;
   await tick(engine);
   await tick(engine);
-  expect(herdr.prompts(run.paneId!)).toEqual([`You have been working for 61 minutes. ${NUDGE}`]);
+  expect(herdr.prompts(run.paneId!)).toEqual([`You have been working for 61 minutes. ${NUDGE(run.id)}`]);
   expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.nudge', actor: 'daemon' });
   clock.t += 61 * MIN;
   await tick(engine);
@@ -453,13 +605,13 @@ test('a quiet nudge does not shorten the round', async () => {
   await changed(engine);
   clock.t += 60_000;
   await changed(engine);
-  expect(herdr.prompts(run.paneId!)).toEqual([`You have been working for 1 minutes. ${NUDGE}`]);
+  expect(herdr.prompts(run.paneId!)).toEqual([`You have been working for 1 minutes. ${NUDGE(run.id)}`]);
   herdr.setStatus(run.paneId!, 'working');
   clock.t = 2 * MIN;
   await changed(engine);
   clock.t = 61 * MIN;
   await tick(engine);
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe(`You have been working for 61 minutes. ${NUDGE}`);
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(`You have been working for 61 minutes. ${NUDGE(run.id)}`);
   clock.t = 119 * MIN;
   await tick(engine);
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
@@ -507,10 +659,10 @@ test('a broken ticket does not stop the review of the others', async () => {
   clock.t += 61 * MIN;
   await tick(engine);
   // Its run fails, once, instead of an error logged on every tick.
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail', actor: 'daemon', reason: expect.stringContaining('build') });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail', actor: 'daemon', reason: expect.stringContaining('build') });
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
   expect(repo.getRun(broken.id)!.state).toBe('failed');
-  expect(herdr.prompts(runOf('SHOP-2').paneId!)).toEqual([`You have been working for 61 minutes. ${NUDGE}`]);
+  expect(herdr.prompts(runOf('SHOP-2').paneId!)).toEqual([`You have been working for 61 minutes. ${NUDGE(runOf('SHOP-2').id)}`]);
   const entries = repo.logFor('SHOP-1').length;
   await tick(engine);
   await tick(engine);
@@ -540,14 +692,14 @@ test('a new round restarts the round timer', async () => {
   expect(herdr.prompts(run.paneId!).length).toBe(1); // the feedback only
   clock.t += 41 * MIN;
   await tick(engine);
-  expect(herdr.prompts(run.paneId!).at(-1)).toBe(`You have been working for 61 minutes. ${NUDGE}`);
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(`You have been working for 61 minutes. ${NUDGE(run.id)}`);
 });
 
 test('a new engine on an existing store starts the round timer from now', async () => {
   const { herdr, repo, clock } = await atStage('SHOP-1', 'build');
   const run = liveRun(repo);
   clock.t += 100 * MIN;
-  const engine = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: id => `fake --run ${id}` });
+  const engine = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) });
   await tick(engine);
   expect(herdr.prompts(run.paneId!)).toEqual([]);
   clock.t += 61 * MIN;
@@ -566,7 +718,7 @@ test('quiet agent is nudged, then stops', async () => {
   clock.t += 30_000;
   herdr.setStatus(run.paneId!, 'done');
   await changed(engine);
-  expect(herdr.prompts(run.paneId!)).toEqual([`You have been working for 1 minutes. ${NUDGE}`]);
+  expect(herdr.prompts(run.paneId!)).toEqual([`You have been working for 1 minutes. ${NUDGE(run.id)}`]);
   clock.t += 4 * MIN;
   await tick(engine);
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
@@ -602,7 +754,7 @@ test('a failed nudge fails the run and the ticket', async () => {
   await tick(engine);
   expect(repo.getRun(run.id)!.state).toBe('failed');
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(repo.logFor('SHOP-1').at(-1)).toMatchObject({ action: 'stage.fail' });
+  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail' });
 });
 
 test('a stage without check passes as reported', async () => {
@@ -613,4 +765,12 @@ test('a stage without check passes as reported', async () => {
   expect(runner.calls).toEqual([]);
   expect(repo.getRun(run.id)).toMatchObject({ state: 'passed', proof: 'reported' });
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
+});
+
+test('an intake prune rewrites the worktree list', async () => {
+  const { herdr, repo } = await started('SHOP-1');
+  const list = join(ticketDir('SHOP-1'), 'worktrees.txt');
+  expect(readFileSync(list, 'utf8')).toBe(repo.worktreesFor('SHOP-1').map(w => `${w.repo}: ${w.path}\n`).join('')); // written at launch
+  await pruneWorktrees({ repo, herdr }, repo.getTicket('SHOP-1')!, ['api'], await herdr.snapshot());
+  expect(readFileSync(list, 'utf8')).toBe(`api: ${worktree(repo, 'api').path}\n`);
 });
