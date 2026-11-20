@@ -175,10 +175,23 @@ test('prompt with fake sends only the fixed continue line and Enter, never the t
   expect(f.calls()).toEqual([`pane send-text w1:p1 ${FAKE_CONTINUE}`, 'pane send-keys w1:p1 enter']);
 });
 
-test('sendKeys presses each key in the agent through herdr agent send-keys', async () => {
+test('sendKeys presses each key in the agent through herdr agent send-keys, with no separator', async () => {
   const f = await fakeHerdr(['w1:p1']);
-  await f.h.sendKeys('w1:p1', ['1', 'enter']);
-  expect(f.calls()).toEqual(['agent send-keys w1:p1 1 enter']);
+  await f.h.sendKeys('w1:p1', ['1', 'Y', 'enter', 'esc', 'tab', 'space', 'backspace', 'up']);
+  await f.h.sendKeys('w1:p1', ['down', 'left', 'right']);
+  expect(f.calls()).toEqual(['agent send-keys w1:p1 1 Y enter esc tab space backspace up', 'agent send-keys w1:p1 down left right']);
+});
+
+test.each([[['ctrl+c']], [['--session']], [['-x']], [['--']], [['hello']], [[]]])('sendKeys refuses %p without calling herdr', async keys => {
+  const f = await fakeHerdr(['w1:p1']);
+  await expect(f.h.sendKeys('w1:p1', keys)).rejects.toMatchObject({ code: 'failed', message: 'not a key drover sends' });
+  expect(f.calls()).toEqual([]);
+});
+
+test('a prompt herdr refuses because the agent is blocked is agent_blocked; other refusals stay failed', async () => {
+  const f = await fakeHerdr(['w1:p1'], { cases: `  "agent prompt w1:p1 blocked"*) echo '{"error":{"code":"agent_blocked","message":"agent w1:p1 is blocked"}}' >&2; exit 1 ;;\n${NOT_FOUND}` });
+  await expect(f.h.prompt('w1:p1', 'blocked')).rejects.toMatchObject({ code: 'agent_blocked', message: 'agent w1:p1 is blocked' });
+  await expect(f.h.prompt('w1:p1', 'other')).rejects.toMatchObject({ code: 'failed' });
 });
 
 test('an error on stdout, a missing result and non-JSON output are failures', async () => {

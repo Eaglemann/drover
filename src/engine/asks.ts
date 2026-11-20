@@ -1,4 +1,5 @@
 import { cliPath } from '../agents/channel';
+import { isKey, KEY_NAMES, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
 import { cancel, closePane, fakeRun, findRun, move, pause, promptRun, restartStage } from './control';
@@ -7,7 +8,7 @@ import { EngineError } from './errors';
 import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
-import { hasOpenAsk, notReconciled } from './recovery';
+import { hasOpenAsk, interrupt, notReconciled } from './recovery';
 import { deferAnswer, keepFeedback, pendingFeedback, slotFree, undelivered } from './schedule';
 import { runTo, ticketTo } from './transitions';
 
@@ -36,13 +37,34 @@ export function unapplied(ask: Ask): boolean {
   return ask.state === 'answered' && ask.answer !== 'superseded' && ask.appliedAt === null;
 }
 
-const KEY = /^[A-Za-z0-9_+-]{1,16}$/;
 const SCREEN_LINES = 40;
+const SCREEN_BYTES = 4096;
+const KEYS_REFUSED = `answer with 1 to 8 keys separated by spaces, each a single letter or digit or one of: ${KEY_NAMES.join(', ')}`;
 
-/** The keys an answer to a block ask names: 1 to 8 key names separated by spaces, or null when it is not one. */
+/** The keys an answer to a block ask names: 1 to 8 keys separated by spaces, each one `isKey` allows; else null. */
 export function keysOf(answer: string): string[] | null {
   const keys = answer.trim().split(/\s+/);
-  return keys.length <= 8 && keys.every(k => KEY.test(k)) ? keys : null;
+  return keys.length <= 8 && keys.every(isKey) ? keys : null;
+}
+
+/**
+ * The screen as a block ask shows it: each line marked `| `, so nothing the agent printed can pass for
+ * drover's own text, and at most SCREEN_BYTES of it, the last lines kept (`| …` says lines were cut).
+ */
+function screenText(screen: string): string {
+  const lines = screen.split(/\r?\n/);
+  const out: string[] = [];
+  let bytes = 0;
+  while (lines.length) {
+    const line = `| ${lines.at(-1)!}`;
+    bytes += Buffer.byteLength(line) + 1;
+    if (bytes > SCREEN_BYTES - 8) break;
+    out.unshift(line);
+    lines.pop();
+  }
+  if (!out.length) out.push(`| ${lines.pop()!.slice(-(SCREEN_BYTES / 4 - 8))}`); // one line longer than the cap: its end, 4 bytes a character at most
+  if (lines.length) out.unshift('| …');
+  return out.join('\n');
 }
 
 function validAnswer(ask: Ask, answer: string): boolean {
@@ -84,14 +106,23 @@ export function raise(
 /**
  * A real agent's working run whose pane herdr has shown `blocked` long enough (`RoundTimers.blocked`):
  * it waits on a dialog, perhaps one shown in spite of its hook. Unless the ticket has an open ask, the
- * last 40 lines of the pane go to the human in a block ask, the ticket waits on the human and the
- * run's timers stop; the answer is a few key names (`keysOf`), pressed in the pane when it is
- * delivered. The screen text goes into the ask only, never to a pane. Returns whether it was raised.
+ * last 40 lines of the pane (`screenText`) go to the human in a block ask, the ticket waits on the
+ * human and the run's timers stop; the answer is a few keys (`keysOf`), pressed in the pane when it is
+ * delivered. The screen text goes into the ask only, never to a pane. A pane gone by the time it is
+ * read is interrupted, as `review` does with any pane gone. Returns whether the run was dealt with.
  */
 export async function raiseBlock(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Promise<boolean> {
   const { repo, herdr } = core.deps;
   if (fakeRun(ticket, run.persona!) || hasOpenAsk(repo, ticket.key)) return false;
-  const screen = await herdr.read(run.paneId!, SCREEN_LINES);
+  let screen: string;
+  try {
+    screen = screenText(await herdr.read(run.paneId!, SCREEN_LINES));
+  } catch (e) {
+    const panes = await core.snapshot();
+    if (!panes || core.runPane(ticket, run, panes)) throw e;
+    await interrupt(core, ticket, run, false, 'running');
+    return true;
+  }
   core.dropTimers(run.id);
   repo.atomically(() => {
     ticketTo(repo, ticket.key, 'waiting_human');
@@ -196,7 +227,9 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const ask = repo.getAsk(askId);
   if (!ask) throw new EngineError('unknown_ask', `unknown ask: ${askId}`);
   if (ask.state === 'answered') throw new EngineError('already_answered', `ask ${askId} is already answered`);
-  if (!validAnswer(ask, a.answer)) throw new EngineError('bad_answer', `not an answer to this ${ask.type} ask: ${a.answer}`);
+  if (!validAnswer(ask, a.answer)) {
+    throw new EngineError('bad_answer', ask.kind === 'block' ? KEYS_REFUSED : `not an answer to this ${ask.type} ask: ${a.answer}`);
+  }
   const ticket = core.ticket(ask.ticket);
   const run = ask.runId === null ? null : repo.getRun(ask.runId)!;
   const { kind } = ask;
@@ -300,22 +333,41 @@ export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask
 }
 
 /**
- * The run's latest answered ask when its answer is for the agent (its own ask, a block's keys, or
- * `more rounds` on a stopped stage) and was never delivered: no `deliveredAt`, not superseded. Else null.
+ * The run's latest answered ask whose answer is for the agent (its own ask, a block's keys, or `more
+ * rounds` on a stopped stage) and was never delivered: no `deliveredAt`, not superseded, not dropped
+ * (`appliedAt`, see `dropKeys`). An older one than the run's last answer is one herdr refused while
+ * the agent was blocked (`deliver`). Else null.
  */
 export function undeliveredAnswer(repo: Repo, run: StageRun): Ask | null {
-  const ask = repo.lastAnsweredAsk(run.id);
-  if (!ask || (isStopAsk(ask) && ask.answer !== 'more rounds')) return null;
-  return ask.deliveredAt === null && ask.answer !== 'superseded' ? ask : null;
+  const forAgent = (a: Ask) => a.kind === 'agent' || a.kind === 'block' || (isStopAsk(a) && a.answer === 'more rounds');
+  return repo.asksFor(run.id).filter(a => a.state === 'answered' && forAgent(a)).findLast(a =>
+    a.deliveredAt === null && a.appliedAt === null && a.answer !== 'superseded') ?? null;
+}
+
+/** A block's keys whose pane is gone: they were for a dialog that no longer exists, so they are dropped, not passed on. */
+export function dropKeys(repo: Repo, ask: Ask): void {
+  repo.log({ ticket: ask.ticket, actor: 'daemon', action: 'ask.drop', reason: `${ask.id}: the pane the keys were for is gone` });
+  repo.markAsk(ask.id, 'applied');
+}
+
+/**
+ * A working run of an active ticket with an answer herdr refused while the agent was blocked
+ * (`undeliveredAnswer`): delivered again, unless herdr shows the pane `blocked` now. Returns whether there was one.
+ */
+export async function deliverPending(core: Core, ticket: Ticket, run: StageRun, pane: PaneInfo): Promise<boolean> {
+  const ask = pane.status === 'blocked' ? null : undeliveredAnswer(core.deps.repo, run);
+  if (ask) await deliver(core, ticket, run, ask);
+  return ask !== null;
 }
 
 /**
  * Delivers an answered ask (an agent's own, a block's keys, which are pressed in the pane instead of
  * typing any text, or `more rounds` on a stopped stage, which also resets its rounds) to the run's
  * pane: the ticket is active and the round timer starts now. When the pane is gone the stage starts
- * again with the text as feedback. The caller has made sure of a slot.
- * `ask.deliver` is logged, and `deliveredAt` set, just before the text goes out, so an answer is
- * delivered at most once.
+ * again with the text as feedback (a block's keys are dropped instead: `dropKeys`). The caller has
+ * made sure of a slot. `ask.deliver` is logged, and `deliveredAt` set, just before the text goes out,
+ * so an answer is delivered at most once; a prompt herdr refused because the agent is blocked typed
+ * nothing, so `deliveredAt` is cleared again and the answer is delivered later (`deliverPending`).
  *
  * While herdr cannot be read, or was never read by this engine, nothing is known about the pane and
  * nothing is typed: the answer is deferred (`ask.defer`), not spent, and the scheduler delivers it
@@ -336,6 +388,10 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
     return;
   }
   if (!core.runPane(ticket, run, panes)) {
+    if (ask.kind === 'block') {
+      dropKeys(repo, ask);
+      return restartStage(core, ticket, run, 'pane gone when the answer came');
+    }
     const text = deliveryText(core, ticket, run, ask, false);
     delivered();
     return restartStage(core, ticket, run, 'pane gone when the answer came', text);
@@ -347,7 +403,7 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
   delivered();
   try {
     if (ask.kind === 'block') await core.deps.herdr.sendKeys(run.paneId!, keysOf(ask.answer!)!); // the pane is the run's own (above)
-    else await promptRun(core, ticket, run, text, panes);
+    else if (!(await promptRun(core, ticket, run, text, panes))) repo.markAsk(ask.id, 'delivered', null);
   } catch (e) {
     core.failRun(ticket, run, e);
   }

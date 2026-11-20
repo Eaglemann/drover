@@ -3,8 +3,12 @@ import type { Ask, LogEntry, StageRun, Ticket, Worktree } from '../types';
 
 export type TicketRow = Omit<Ticket, 'config'> & { runCount?: number };
 
-/** Text from tickets, agents and logs is data: no control character may reach a plain-output line or the terminal. */
-export const plain = (text: string): string => String(text).replace(/[\x00-\x1f\x7f-\x9f]/g, '?');
+/**
+ * Text from tickets, agents and logs is data: no control character may reach a plain-output line or
+ * the terminal, and neither may an invisible format character (bidi overrides, zero-width marks) or a
+ * Unicode line or paragraph separator.
+ */
+export const plain = (text: string): string => String(text).replace(/[\x00-\x1f\x7f-\x9f\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
 
 const stateLabel = (t: TicketRow): string => (t.state === 'queued' && t.runCount ? 'queued (slot)' : t.state);
 
@@ -43,12 +47,13 @@ const BODY_CAP = 40;
 /**
  * An ask's body, indented four spaces, each line cleaned on its own, capped at BODY_CAP lines. In a
  * gate ask, drover's own text above the agent's summary (the scope a human approves) is never cut:
- * the cap counts from SUMMARY_HEADING on.
+ * the cap counts from SUMMARY_HEADING on. A block ask is shown whole: its screen's last lines and the
+ * answer hint are what the human answers from (its screen is capped in bytes when it is raised).
  */
 function bodyLines(ask: Ask): string[] {
   const all = ask.body.split(/\r\n|\r|\n/);
   while (all.length && all[all.length - 1] === '') all.pop();
-  const head = ask.kind === 'gate' ? all.indexOf(SUMMARY_HEADING) + 1 : 0;
+  const head = ask.kind === 'gate' ? all.indexOf(SUMMARY_HEADING) + 1 : ask.kind === 'block' ? all.length : 0;
   const rest = all.length - head;
   const out = all.slice(0, head + BODY_CAP).map(l => plain(`    ${l}`));
   if (rest > BODY_CAP) out.push(`    … (${rest - BODY_CAP} more lines; use --json)`);

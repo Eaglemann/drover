@@ -183,9 +183,9 @@ export class Repo {
     this.db.query(`UPDATE asks SET state = 'answered', answer = ?, note = ?, answered_at = ? WHERE id = ?`)
       .run(answer, note, Date.now(), id);
   }
-  /** Records when the ask's answer was carried out, delivered to the agent, or deferred. */
-  markAsk(id: number, what: 'applied' | 'delivered' | 'deferred'): void {
-    this.db.query(`UPDATE asks SET ${what}_at = ? WHERE id = ?`).run(Date.now(), id);
+  /** Records when the ask's answer was carried out, delivered to the agent, or deferred; `at` null clears that record. */
+  markAsk(id: number, what: 'applied' | 'delivered' | 'deferred', at: number | null = Date.now()): void {
+    this.db.query(`UPDATE asks SET ${what}_at = ? WHERE id = ?`).run(at, id);
   }
 
   upsertWorktree(w: Worktree): void {

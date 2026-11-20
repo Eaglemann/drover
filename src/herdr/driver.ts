@@ -13,8 +13,17 @@ export interface WorktreeInfo { path: string; workspaceId: string; rootPaneId: s
 /** The only line sent to drover's fake agent in place of a prompt; harmless if a shell reads it. */
 export const FAKE_CONTINUE = 'drover-continue';
 
+/**
+ * The keys drover presses in an agent's pane, the only ones a block ask's answer may name: one letter
+ * or digit, or one of these names, matched exactly. No chord, no modifier, nothing that starts with `-`.
+ */
+export const KEY_NAMES = ['enter', 'esc', 'tab', 'space', 'backspace', 'up', 'down', 'left', 'right'] as const;
+export type KeyName = (typeof KEY_NAMES)[number];
+export const isKey = (k: string): boolean => /^[A-Za-z0-9]$/.test(k) || (KEY_NAMES as readonly string[]).includes(k);
+
+/** `agent_blocked`: herdr refused a prompt because the agent is blocked, before any input was sent. */
 export class HerdrError extends Error {
-  constructor(public code: 'not_running' | 'protocol_mismatch' | 'dirty' | 'failed', message: string) {
+  constructor(public code: 'not_running' | 'protocol_mismatch' | 'dirty' | 'agent_blocked' | 'failed', message: string) {
     super(message);
     this.name = 'HerdrError';
   }
@@ -31,8 +40,9 @@ export interface HerdrDriver {
   runInPane(paneId: string, command: string): Promise<void>;
   // To a recognised agent only. With `fake` (the pane runs drover's fake agent) `text` is ignored and
   // FAKE_CONTINUE plus Enter is sent instead: untrusted text is never typed into a plain program.
+  // Throws HerdrError('agent_blocked') when herdr refuses it because the agent is blocked.
   prompt(paneId: string, text: string, opts?: { fake?: boolean }): Promise<void>;
-  // To a recognised agent only: herdr's key names (`enter`, `esc`, `y`, ...), each pressed in turn; never text.
+  // To a recognised agent only: keys that pass `isKey`, each pressed in turn; never text.
   sendKeys(paneId: string, keys: string[]): Promise<void>;
   read(paneId: string, lines: number): Promise<string>;
   snapshot(): Promise<PaneInfo[]>; // every pane herdr has

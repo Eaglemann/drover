@@ -5,7 +5,8 @@ import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import {
-  answer, FAILED_OPTIONS, holdAtGate, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, STOP_OPTIONS, startHumanStage, stopRejects,
+  answer, deliverPending, FAILED_OPTIONS, holdAtGate, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, STOP_OPTIONS, startHumanStage,
+  stopRejects,
 } from './asks';
 import { type CheckRunner, normalise } from './check';
 import { applySetup, InFlight, setupBefore } from './commands';
@@ -453,7 +454,8 @@ export class Engine {
    * All pass: the stage passes as verified. A failure with the same repo and output as the last
    * round stops for no progress; at `maxAttempts` it stops for rounds; otherwise the output goes to
    * the same pane and a new round starts. A pane gone by then interrupts the run, as `review` would,
-   * in the round it was in: the new one never started.
+   * in the round it was in: the new one never started. A prompt herdr refuses because the agent is
+   * blocked is logged (`promptRun`), not sent again: the agent meets the failure at its next `done`.
    */
   private async checkOutcome(ticket: Ticket, run: StageRun, outcome: CheckOutcome): Promise<void> {
     const { repo, clock } = this.deps;
@@ -503,9 +505,10 @@ export class Engine {
 
   /**
    * One herdr snapshot against every live run of an active ticket: waiting checks may start, working
-   * runs' timers fire, a real agent seen blocked long enough is asked about (`raiseBlock`). A run
-   * whose pane is gone from the snapshot (closed, or no longer the ticket's own, or back on a new
-   * terminal after herdr restarted) will not finish: it is interrupted at once,
+   * runs' timers fire (a pane shown `blocked` is never nudged), a real agent seen blocked long enough
+   * is asked about (`raiseBlock`), an answer herdr refused while the agent was blocked goes again
+   * (`deliverPending`). A run whose pane is gone from the snapshot (closed, or no longer the ticket's
+   * own, or back on a new terminal after herdr restarted) will not finish: it is interrupted at once,
    * as recovery does, and its stage starts again within its rounds. Without a snapshot nothing is
    * concluded about panes: only the forced start of a waiting check can happen.
    */
@@ -525,6 +528,7 @@ export class Engine {
           await this.considerCheck(ticket, run, stage, pane ? pane.status : 'working');
         } else if (run.state === 'working' && panes) {
           if (this.timers.blocked(run.id, pane!.status, clock.now()) && await raiseBlock(this.core, ticket, run, stage)) continue;
+          if (await deliverPending(this.core, ticket, run, pane!)) continue;
           const verdict = this.timers.observe(run.id, pane!.status, clock.now(), stage.timeoutMin * 60_000);
           if (verdict === 'nudge') await this.nudge(ticket, run, panes);
           if (verdict === 'stop') this.stopStage(ticket, run, stage, 'timed out', this.timers.feedback(run.id) ?? run.lastOutput ?? '');
@@ -545,7 +549,7 @@ export class Engine {
     const n = this.timers.minutes(run.id, this.deps.clock.now());
     const cli = cliPath(run.id);
     try {
-      await promptRun(this.core, ticket, run, `You have been working for ${n} minutes. If you are finished, run ${cli} done. If you are stuck, run ${cli} ask.`, panes);
+      if (!(await promptRun(this.core, ticket, run, `You have been working for ${n} minutes. If you are finished, run ${cli} done. If you are stuck, run ${cli} ask.`, panes))) return;
     } catch (e) {
       return this.failRun(ticket, run, e);
     }

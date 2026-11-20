@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { ctlDir, prepareRun } from '../../src/agents/channel';
 import { main } from '../../src/cli/main';
 import { ticketDir } from '../../src/paths';
-import { plain, ticketLine } from '../../src/cli/format';
+import { plain, showText, ticketLine } from '../../src/cli/format';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { acquireLock } from '../../src/daemon/lock';
 import type { Repo } from '../../src/store/repo';
@@ -286,6 +286,25 @@ const NASTY = 'Deploy?\n#99  SHOP-1  approve  Forged\x1b[31m red\r';
 test('plain replaces every control character with ?', () => {
   expect(plain(NASTY)).toBe('Deploy??#99  SHOP-1  approve  Forged?[31m red?');
   expect(plain('a\x00b\x7fc\x9fd')).toBe('a?b?c?d');
+});
+
+test('plain also replaces invisible format characters and Unicode line and paragraph separators', () => {
+  expect(plain('a\u202eb\u2066c\u200bd\u200fe\ufefff\u2028g\u2029h')).toBe('a?b?c?d?e?f?g?h');
+  expect(plain('plain text, ünïcödé and 日本語 stay')).toBe('plain text, ünïcödé and 日本語 stay');
+});
+
+test('ticket show prints a block ask whole: the screen\'s last line and the answer hint are never cut', () => {
+  const hint = 'Answer with the keys to press, separated by spaces, for example: 1 enter';
+  const body = `The agent's screen:\n${Array.from({ length: 40 }, (_, i) => `| s${i}`).join('\n')}\n\n${hint}`;
+  const ask = {
+    id: 7, ticket: 'S-1', runId: 1, type: 'question', title: 'skeptic is blocked in review', body, options: [], state: 'open', answer: null, note: null,
+    kind: 'block', subject: null, appliedAt: null, deliveredAt: null, deferredAt: null,
+  } as const;
+  const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'waiting_human', stageId: 'review', dry: false, queuedSeq: null, budgetGrants: 0 } as const;
+  const lines = showText({ ticket, runs: [], asks: [{ ...ask, options: [] }], worktrees: [] }).split('\n');
+  expect(lines.slice(-3)).toEqual(['    | s39', '    ', `    ${hint}`]);
+  expect(lines).toContain('    | s0');
+  expect(lines.join('\n')).not.toContain('more lines');
 });
 
 test('an ask title with a newline and an ESC yields exactly one inbox line', async () => {

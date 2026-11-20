@@ -4,7 +4,7 @@ import type { PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Ask, Stage, StageRun, Ticket, TicketState, Worktree } from '../types';
 import {
-  applyFailed, applyGateAnswer, applyRejectLimit, backToWork, deliver, deliveryText, holdAtGate, insertAsk, isStopAsk, logApplied,
+  applyFailed, applyGateAnswer, applyRejectLimit, backToWork, deliver, deliveryText, dropKeys, holdAtGate, insertAsk, isStopAsk, logApplied,
   restartLostScope, STOP_OPTIONS, startHumanStage, unapplied, undeliveredAnswer,
 } from './asks';
 import { CHECK_PGID, killRecordedCheck } from './check';
@@ -326,11 +326,14 @@ async function continueTicket(core: Core, ticket: Ticket, sentence?: string): Pr
 
 /**
  * The feedback a stage restarted after interrupting `run` is given: `sentence`, then the feedback
- * `run` was started with, then an answer it was given but never delivered (now marked delivered).
+ * `run` was started with, then an answer it was given but never delivered (now marked delivered). A
+ * block's keys are not passed on: they were for a dialog in the pane that is gone (`dropKeys`).
  */
 function feedbackAfter(core: Core, ticket: Ticket, run: StageRun, sentence: string): (string | undefined)[] {
   const given = readKept(feedbackFile(ticket.key, run.n, run.stageId))?.trimEnd(); // the daemon's own copy, not the run directory's
-  const ask = undeliveredAnswer(core.deps.repo, run);
+  const pending = undeliveredAnswer(core.deps.repo, run);
+  if (pending?.kind === 'block') dropKeys(core.deps.repo, pending);
+  const ask = pending?.kind === 'block' ? null : pending;
   const text = ask ? deliveryText(core, ticket, run, ask, false) : undefined; // first: it may write a note, which may throw
   if (ask) {
     log(core, ticket.key, 'ask.deliver', String(ask.id));
@@ -356,7 +359,7 @@ async function startWithFeedback(
 
 async function nudge(core: Core, ticket: Ticket, run: StageRun, panes: PaneInfo[]): Promise<void> {
   try {
-    await promptRun(core, ticket, run, nudgeText(run), panes);
+    if (!(await promptRun(core, ticket, run, nudgeText(run), panes))) return; // the agent is blocked: logged, a block ask follows
   } catch (e) {
     return core.failRun(ticket, run, e);
   }

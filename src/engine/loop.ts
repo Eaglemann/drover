@@ -133,6 +133,8 @@ export class RoundTimers {
    * timers, each nudging once. Round: nudge after `timeoutMs`, stop after twice that. Quiet: nudge
    * when the pane shows idle or done on snapshots at least a minute apart, stop when it is still
    * quiet five minutes after that nudge; seeing the agent `working` resets the quiet timer entirely.
+   * A pane shown `blocked` is never nudged (herdr refuses a prompt to a blocked agent): its nudge waits,
+   * unspent, for another status; a stop still applies.
    */
   observe(runId: number, status: AgentStatus | undefined, now: number, timeoutMs: number): 'nudge' | 'stop' | null {
     if (!this.timers.has(runId)) this.start(runId, now);
@@ -143,6 +145,7 @@ export class RoundTimers {
     const round = now - t.roundStart;
     if (t.roundNudged && round > 2 * timeoutMs) return 'stop';
     if (quiet && t.quietNudgedAt !== null && now - Math.max(t.quietSince!, t.quietNudgedAt) >= QUIET_STOP_MS) return 'stop';
+    if (status === 'blocked') return null;
     if (!t.roundNudged && round > timeoutMs) {
       t.roundNudged = true;
       return 'nudge';

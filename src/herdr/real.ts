@@ -51,9 +51,16 @@
  *   drover's fake agent, a plain program reading stdin: `text` is ignored and the fixed line
  *   FAKE_CONTINUE goes in with `pane send-text <pane> drover-continue` then `pane send-keys <pane> enter`
  *   (no canonical-limit check; a shell that reads it just reports command not found).
- * - `agent send-keys <target> <key>...` presses herdr's named keys (`esc` is the canonical Escape) in an
- *   agent's pane; `sendKeys` uses it, so like `agent prompt` it addresses an agent, not a plain pane. Seen
- *   by hand: a key that starts with `-` (`--help`, `-x`) is passed on as a key, not parsed as a flag.
+ * - `agent send-keys <target> <key>...`: "Send key presses to an agent". On key names its help says only
+ *   "Use esc as the canonical Escape key name; escape is also accepted": it names no other key, does not
+ *   say what an unknown name does (refused, or typed as text: V12 in the plan), and says nothing about a
+ *   blocked agent (V11; `agent prompt`'s help says a prompt to one is refused with `agent_blocked`
+ *   before any input is sent, which `prompt` maps to HerdrError('agent_blocked')). `pane send-keys
+ *   <pane_id> <key>...` ("Send key presses to a pane") has the same note. Seen by hand: every argument
+ *   after the target is a key, `--` included (`send-keys <t> --` reaches the server, while `send-keys
+ *   <t>` alone is a usage error), and so are `--help` and `-x`; so no `--` separator is used.
+ *   `sendKeys` sends only keys that pass `isKey` (driver.ts), none of which starts with `-`, each in
+ *   herdr's spelling (HERDR_KEYS).
  * - `agent read <target> [--source --lines --format --ansi]` addresses agents; `read()` uses
  *   `pane read <pane> --source recent --lines <n>` instead, which works for any pane and prints plain text
  *   (ANSI stripped) plus a trailing newline; a missing pane is `pane_not_found`.
@@ -101,7 +108,7 @@
  */
 import { connect, type Socket } from 'node:net';
 import type { AgentKind } from '../types';
-import { type AgentStatus, FAKE_CONTINUE, type HerdrDriver, HerdrError, type PaneInfo, type WorktreeInfo } from './driver';
+import { type AgentStatus, FAKE_CONTINUE, type HerdrDriver, HerdrError, isKey, type KeyName, type PaneInfo, type WorktreeInfo } from './driver';
 
 export const SUPPORTED_PROTOCOLS: number[] = [22];
 
@@ -112,6 +119,11 @@ const BACKOFF_MAX_MS = 10_000;
 const RESUBSCRIBE_MIN_MS = 250; // new panes come in bursts; each resubscription costs two herdr commands
 const LIFECYCLE = ['pane.created', 'pane.closed', 'pane.exited', 'pane.agent_detected', 'workspace.created', 'workspace.closed'];
 const STATUSES = new Set<AgentStatus>(['working', 'blocked', 'done', 'idle', 'unknown']);
+// herdr's spelling of drover's key names; a letter or digit is sent as it is. Only `esc` is named by
+// herdr's help; the others are herdr's usual names, unverified (V12).
+const HERDR_KEYS: Record<KeyName, string> = {
+  enter: 'enter', esc: 'esc', tab: 'tab', space: 'space', backspace: 'backspace', up: 'up', down: 'down', left: 'left', right: 'right',
+};
 
 /** A failed herdr command; keeps herdr's own error code for the methods that map it. */
 class CommandError extends HerdrError {
@@ -237,7 +249,12 @@ export class RealHerdr implements HerdrDriver {
 
   async prompt(paneId: string, text: string, opts: { fake?: boolean } = {}): Promise<void> {
     if (!opts.fake) {
-      await this.herdr(['agent', 'prompt', paneId, text], 'none');
+      try {
+        await this.herdr(['agent', 'prompt', paneId, text], 'none');
+      } catch (e) {
+        if (isCode(e, 'agent_blocked')) throw new HerdrError('agent_blocked', (e as Error).message);
+        throw e;
+      }
       return;
     }
     // drover's fake agent is a plain program: it never gets `text`, only the fixed continue line.
@@ -246,7 +263,8 @@ export class RealHerdr implements HerdrDriver {
   }
 
   async sendKeys(paneId: string, keys: string[]): Promise<void> {
-    await this.herdr(['agent', 'send-keys', paneId, ...keys], 'none');
+    if (!keys.length || !keys.every(isKey)) throw new HerdrError('failed', 'not a key drover sends');
+    await this.herdr(['agent', 'send-keys', paneId, ...keys.map(k => HERDR_KEYS[k as KeyName] ?? k)], 'none');
   }
 
   async read(paneId: string, lines: number): Promise<string> {

@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentKind } from '../types';
-import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from './driver';
+import { type AgentStatus, type HerdrDriver, HerdrError, isKey, type PaneInfo } from './driver';
 
 export class MockHerdr implements HerdrDriver {
   calls: { method: string; args: unknown[] }[] = [];
@@ -109,7 +109,8 @@ export class MockHerdr implements HerdrDriver {
 
   async prompt(paneId: string, text: string, opts?: { fake?: boolean }): Promise<void> {
     this.record('prompt', opts === undefined ? [paneId, text] : [paneId, text, opts]);
-    this.pane(paneId);
+    // As herdr's `agent prompt` does, before any input is sent; the fake agent's line goes to the pane.
+    if (!opts?.fake && this.pane(paneId).status === 'blocked') throw new HerdrError('agent_blocked', `agent ${paneId} is blocked`);
     const h = this.history(paneId);
     h.prompts.push(text);
     h.lines.push(text);
@@ -118,10 +119,12 @@ export class MockHerdr implements HerdrDriver {
   async sendKeys(paneId: string, keys: string[]): Promise<void> {
     this.record('sendKeys', [paneId, keys]);
     this.pane(paneId);
+    if (!keys.every(isKey)) throw new HerdrError('failed', 'not a key drover sends');
   }
 
   async read(paneId: string, lines: number): Promise<string> {
     this.record('read', [paneId, lines]);
+    this.pane(paneId);
     return this.history(paneId).lines.slice(-lines).join('\n');
   }
 
