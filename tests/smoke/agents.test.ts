@@ -48,7 +48,7 @@ const ctx = {
   workspaces: [] as string[],
   panes: [] as string[],
   homes: agentHomes(STATE),
-  codexModel: 'gpt-6-luna' as string | null,
+  codexModel: null as string | null, // chosen from Codex's own list in part B (pickCodexModel)
   a4: null as null | (() => { lines: string[]; out: string }),
   b2: { keys: {} as Record<string, string[]>, pane2: '', launch2: null as any, removed: [] as string[][], argv: [] as string[] },
   claude: null as TicketRun | null,
@@ -229,7 +229,8 @@ function pickCodexModel(): void {
     const models = (JSON.parse(readFileSync(join(CODEX_HOME, 'models_cache.json'), 'utf8')).models as { slug: string; visibility?: string; description?: string }[])
       .filter(m => m.visibility !== 'hide');
     const pick = models.find(m => m.slug === 'gpt-6-luna') ?? models.find(m => /affordable|mini|easier/i.test(m.description ?? ''));
-    if (pick) ctx.codexModel = pick.slug; // none listed this time: keep the last one chosen
+    // Only a model Codex lists now (run 5: a model kept from an earlier list was refused, model_not_found); none listed: Codex's default.
+    ctx.codexModel = pick?.slug ?? null;
     console.log(`[smoke] Codex models in drover's home: ${models.map(m => m.slug).join(', ')}; the Codex persona uses ${ctx.codexModel ?? 'the default'}`);
   } catch { /* none fetched: the persona keeps its model */ }
 }
