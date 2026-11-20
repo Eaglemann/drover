@@ -472,9 +472,10 @@ test('no spelling of a path leaves the worktree unseen', () => {
   outside(`${wt}/src/link/../x.ts`, `${root}/x.ts`);                         // the kernel: `..` of the link's target
   outside(`${wt}/src/deep/out/../x`, `${root}/x`);
   outside(`${unreal(wt)}/src/link/x.ts`, `${outsideDir}/x.ts`);
+  outside('/etc/hosts', realpathSync('/etc/hosts'));                          // the system's folders are looked into
   // round 5: a file tool's path that starts where drover does not look is refused, not judged by its spelling
-  expect(actionsOf('claude', 'Write', { file_path: '/etc/hosts', content: '' }, wt)).toEqual([{ kind: 'write', path: '/etc/hosts' }]);
-  for (const tool of ['Write', 'Edit', 'Read']) expect(call('claude', tool, { file_path: '/etc/hosts', content: '' }, p)).toMatchObject({ reason: 'hard', message: expect.stringContaining('does not resolve') });
+  expect(actionsOf('claude', 'Write', { file_path: '/srv/x/hosts', content: '' }, wt)).toEqual([{ kind: 'write', path: '/srv/x/hosts' }]);
+  for (const tool of ['Write', 'Edit', 'Read']) expect(call('claude', tool, { file_path: '/srv/x/hosts', content: '' }, p)).toMatchObject({ reason: 'hard', message: expect.stringContaining('does not resolve') });
   expect(call('claude', 'Write', { file_path: `${wt}/..`, content: '' }, p)).toMatchObject({ decision: 'deny' }); // the folder above: drover's files are in it
   outside(wt, wt);                                                           // the worktree itself is not a file in it
   outside(`${wt}/`, wt);

@@ -624,7 +624,7 @@ test('one call is quick and asks the file system a bounded number of times, what
 });
 
 test('a place drover does not look into costs no lookup: a file tool is refused it, a shell word is what it is spelled', () => {
-  for (const path of ['/home/x/y', '/net/host/share/f', '/Volumes/Backup/f.txt', '/mnt/a', '/media/b', '/proc/1/status', '/sys/x', '/dev/disk0', '/etc/hosts', '/opt/x/y']) {
+  for (const path of ['/home/x/y', '/net/host/share/f', '/Volumes/Backup/f.txt', '/mnt/a', '/media/b', '/proc/1/status', '/sys/x', '/dev/disk0', '/srv/x/hosts', '/data/x/y']) {
     const count = (run: () => unknown) => {
       const before = lookups([wt], () => lookupsUsed());
       return lookups([wt], () => {

@@ -45,8 +45,9 @@ const top = (path: string): string => fold(path.split('/').find(part => part !==
 /**
  * Runs `fn` as one call of the policy: every question to the file system inside it goes through
  * the one counter, and an answer is asked for once. `roots` are the folders the caller vouches for
- * (the worktrees, drover's folders, the working directory); with the home folder and the temp
- * folders they decide where paths are looked up at all. Anywhere else (another volume, `/home` on
+ * (the worktrees, drover's folders, the working directory); with the home folder, the temp
+ * folders and the system's own folders (`/usr`, `/etc`, `/opt`, ...) they decide where paths are
+ * looked up at all. Anywhere else (another volume, `/home` on
  * macOS, `/net`, `/proc`, `/dev`) a path is what it is spelled, and the file system is not asked: an
  * automounter there can take minutes to answer. A call inside a call shares its counter.
  */
@@ -54,6 +55,8 @@ export function lookups<T>(roots: string[], fn: () => T): T {
   const outer = session;
   session ??= { used: 0, kinds: new Map(), reals: new Map(), lists: new Map(), tops: new Set() };
   try {
+    // where the system and its tools live: local, read-only to an agent, and what an agent may fairly read
+    for (const name of SYSTEM) session.tops.add(name);
     for (const root of [...roots, homedir(), tmpdir(), '/tmp']) {
       if (typeof root !== 'string' || !isAbsolute(root) || session.reals.has(`!${root}`)) continue;
       session.tops.add(top(root));
@@ -76,6 +79,8 @@ export const looksInto = (path: string): boolean => path === '/' || (session?.to
 const ALIASES = ['volumes', 'system', 'proc', 'dev', '.vol', 'net', 'home', 'mnt', 'media', 'cores'];
 /** Whether `path` starts in such a place, and drover does not look into it. */
 export const elsewhere = (path: string): boolean => ALIASES.includes(top(path)) && !looksInto(path);
+
+const SYSTEM = ['usr', 'opt', 'bin', 'sbin', 'lib', 'lib64', 'etc', 'nix', 'library', 'applications', 'snap'];
 
 /** How many times the running call has asked the file system. For tests. */
 export const lookupsUsed = (): number => session?.used ?? 0;

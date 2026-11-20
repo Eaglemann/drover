@@ -331,7 +331,7 @@ test('every kind of line break starts a marked line, and a title is at most 200 
   expect(ask.body.split('\n').slice(1)).toEqual(['| tool: Bash', '| shell:git push a', '| b', '| c', '| d', '| e', '| f', '| g', '| h']);
   expect(ask.body).not.toMatch(/[\r\v\f\u0085\u2028\u2029]/);
   await answer(env.engine, env.repo, 'S-1', 'reject');
-  const outside = `/nonexistent/${'d'.repeat(200)}/${'e'.repeat(200)}/${'f'.repeat(200)}/x.txt`;
+  const outside = `${realpathSync(tmpdir())}/nonexistent-drover/${'d'.repeat(200)}/${'e'.repeat(200)}/${'f'.repeat(200)}/x.txt`;
   await env.call('Write', { file_path: outside, content: 'x' });
   const long = openAsk(env.repo, 'S-1');
   expect(long.title).toHaveLength(200);

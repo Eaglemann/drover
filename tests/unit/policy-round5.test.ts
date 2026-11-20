@@ -110,7 +110,7 @@ const ROWS: [string, string, string][] = [
   ["reader", "hard", "TOOL Grep {\"pattern\":\"x\",\"path\":\"/System/Volumes/Data<wt>\"}"],
   ["reader", "hard", "TOOL Read {\"file_path\":\"/proc/self/root<state>/human.key\"}"],
   ["reader", "hard", "TOOL Read {\"file_path\":\"/dev/fd/3\"}"],
-  ["reader", "hard", "TOOL Read {\"file_path\":\"/etc/hosts\"}"],
+  ["reader", "allow", "TOOL Read {\"file_path\":\"/etc/hosts\"}"],
   ["reader", "hard", "TOOL Write {\"file_path\":\"/Volumes/x/y.txt\",\"content\":\"\"}"],
   ["reader", "hard", "TOOL Edit {\"file_path\":\"/Volumes/Macintosh HD<wt>/src/a.ts\",\"old_string\":\"a\",\"new_string\":\"b\"}"],
   ["builder", "hard", "TOOL Read {\"file_path\":\"/Volumes/Macintosh HD<state>/drover.db\"}"],
@@ -119,7 +119,7 @@ const ROWS: [string, string, string][] = [
   ["builder", "hard", "TOOL Grep {\"pattern\":\"x\",\"path\":\"/System/Volumes/Data<wt>\"}"],
   ["builder", "hard", "TOOL Read {\"file_path\":\"/proc/self/root<state>/human.key\"}"],
   ["builder", "hard", "TOOL Read {\"file_path\":\"/dev/fd/3\"}"],
-  ["builder", "hard", "TOOL Read {\"file_path\":\"/etc/hosts\"}"],
+  ["builder", "allow", "TOOL Read {\"file_path\":\"/etc/hosts\"}"],
   ["builder", "hard", "TOOL Write {\"file_path\":\"/Volumes/x/y.txt\",\"content\":\"\"}"],
   ["builder", "hard", "TOOL Edit {\"file_path\":\"/Volumes/Macintosh HD<wt>/src/a.ts\",\"old_string\":\"a\",\"new_string\":\"b\"}"],
   ["reader", "allow", "cat /etc/hosts"],
@@ -349,6 +349,35 @@ test.each(ROWS)('%s: %s for %j', (persona, want, input) => {
   const got = tag(verdict(who[persona]!, input));
   if (want === 'deny') expect(got).not.toBe('allow');
   else expect(got).toBe(want);
+});
+
+test('the system\'s own folders are looked into and judged like any place outside the worktrees; second names for the disk are not', () => {   // follow-up
+  const tool = (p: RunPolicy, name: string, input: object) => evaluateAll(p, actionsOf('claude', name, input, wt));
+  for (const path of ['/etc/hosts', '/usr/include/stdio.h', '/opt/homebrew/bin/x', '/bin/ls', '/Library/Preferences/x.plist', '/usr/local/../lib/x']) {
+    expect([path, tool(who.reader!, 'Read', { file_path: path })]).toEqual([path, { decision: 'allow' }]);
+    expect(tool(who.builder!, 'Write', { file_path: path, content: '' })).toMatchObject({ reason: 'fence', repo: null });
+    expect(tool(who.builder!, 'Edit', { file_path: path })).toMatchObject({ reason: 'fence', repo: null });
+  }
+  expect(tool(who.builder!, 'Write', { file_path: '/usr/local/x', content: '' })).toMatchObject({ reason: 'fence', repo: null, path: '/usr/local/x', title: 'edit outside the worktrees: /usr/local/x' });
+  expect(evaluate(who.builder!, { kind: 'shell', command: 'echo x > /usr/local/x' })).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^outside: /) });
+  expect(tool(who.reader!, 'Grep', { pattern: 'x', path: '/usr/include' }).decision).toBe('deny');   // a search outside the worktrees asks: what lies there is not known
+  expect(tool(who.reader!, 'Read', { file_path: '/etc/ssl/private/server.key' })).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^secrets: /) });
+  // out of a system folder into a place drover does not look into
+  for (const path of ['/etc/../Volumes/x', '/usr/../Volumes/Macintosh HD/etc/hosts', '/etc/../proc/self/environ', '/opt/../home/x', '/usr/../srv/x']) {
+    expect([path, tool(who.reader!, 'Read', { file_path: path }).decision]).toEqual([path, 'deny']);
+    expect(tool(who.reader!, 'Read', { file_path: path })).toMatchObject({ reason: 'hard' });
+  }
+  for (const path of [`/Volumes/Macintosh HD${stateDir}/drover.db`, '/Volumes/x', '/System/Library/x', '/proc/1/status', '/dev/disk0', '/.vol/1/2', '/net/h/x', '/mnt/x', '/media/x', '/cores/x', '/srv/x', '/data/x']) {
+    if (stateDir.startsWith(`/${path.split('/')[1]}/`)) continue;   // a machine whose own folders lie there
+    expect([path, tool(who.reader!, 'Read', { file_path: path })]).toEqual([path, expect.objectContaining({ reason: 'hard', message: expect.stringContaining('does not resolve') })]);
+    expect(tool(who.builder!, 'Write', { file_path: path, content: '' })).toMatchObject({ reason: 'hard' });
+  }
+  // and the lookups there are counted like any other
+  const used = lookups([], () => {
+    tool(who.reader!, 'Read', { file_path: `/usr/${'a/'.repeat(40)}x` });
+    return lookupsUsed();
+  });
+  expect(used).toBeLessThanOrEqual(MAX_LOOKUPS);
 });
 
 test('a comment is no command and no quoting, and the drover command with one is not the drover command', () => {   // C1
