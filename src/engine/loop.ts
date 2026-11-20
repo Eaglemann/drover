@@ -15,8 +15,11 @@ const BLOCKED_MS = 10_000;
 const shellQuote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 
 export interface CheckStep { repo: string; cwd: string; command: string; setup: string | null }
-/** `gone`: the repo whose worktree was no longer a folder of its own when its command was due (nothing was run there, nor after). */
-export interface CheckOutcome { setUp: string[]; passed: string[]; failure: { repo: string; output: string } | null; gone?: string }
+/**
+ * `gone`: the repo whose worktree was no longer a folder of its own when its command was due (nothing was run there, nor after).
+ * `trees`: what `look` gave right before the first check command (null: it could not be told); left out without a `look` or a command.
+ */
+export interface CheckOutcome { setUp: string[]; passed: string[]; failure: { repo: string; output: string } | null; gone?: string; trees?: string | null }
 
 /**
  * The command that runs the project's `setup`: the copy of the script taken when the ticket started,
@@ -60,13 +63,17 @@ export function setupSteps(repo: Repo, ticket: Ticket): CheckStep[] {
  * Runs the steps in order and stops at the first failure. It touches no store, so it runs outside
  * the queue. A runner that throws counts as a failure; a setup failure is reported for its repo.
  * `kill()` kills the command that is running and starts no further one; the outcome that follows is
- * a failure the caller must discard. `pgidFile` is passed to each command (see check.ts).
+ * a failure the caller must discard. `pgidFile` is passed to each command (see check.ts). `look`
+ * runs once, after the first step's setup and right before its check command: what the check runs on
+ * (`trees`). A later step's setup comes after it, and what that changes is not what was looked at.
  */
 export function runCheckSteps(
   runCheck: CheckRunner, steps: CheckStep[], timeoutMs: number, pgidFile?: string,
+  look?: (ctl: { signal: AbortSignal; until: number }) => Promise<string | null>,
 ): { outcome: Promise<CheckOutcome>; kill(): void } {
   let current: RunningCheck | undefined;
   let killed = false;
+  const abort = new AbortController();
   const run = async (command: string, cwd: string): Promise<string | null> => {
     if (killed) return '[check killed]';
     try {
@@ -87,6 +94,7 @@ export function runCheckSteps(
         if (out !== null) return { ...outcome, failure: { repo: step.repo, output: `[setup failed]\n${out}` } };
         outcome.setUp.push(step.repo);
       }
+      if (look && outcome.trees === undefined) outcome.trees = killed ? null : await look({ signal: abort.signal, until: Date.now() + timeoutMs }).catch(() => null);
       const out = await run(step.command, step.cwd);
       if (out !== null) return { ...outcome, failure: { repo: step.repo, output: out } };
       outcome.passed.push(step.repo);
@@ -97,6 +105,7 @@ export function runCheckSteps(
     outcome: all(),
     kill() {
       killed = true;
+      abort.abort();
       current?.kill();
     },
   };

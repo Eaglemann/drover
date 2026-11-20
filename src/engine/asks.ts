@@ -1,7 +1,7 @@
 import { cliPath } from '../agents/channel';
 import { isKey, KEY_NAMES } from '../herdr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
-import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
+import type { Actor, Ask, AskKind, AskType, Proof, Stage, StageRun, Ticket } from '../types';
 import { applyBudget, budgetGate, startHeld } from './budget';
 import { cancel, closePane, fakeRun, findRun, move, pause, restartStage } from './control';
 import type { Core } from './core';
@@ -100,6 +100,8 @@ export function raise(
   const { repo } = core.deps;
   const run = findRun(repo, ref);
   if (run?.state !== 'working' && run?.state !== 'checking') throw new EngineError('no_active_run', 'no working stage run matches this ask');
+  // Its pane was closed for the stage's commit: its agent is gone, and nothing can wait on the answer.
+  if (run.state === 'checking' && run.paneId === null) throw new EngineError('no_active_run', 'this stage run\'s agent was closed for its commit');
   const ticket = core.ticket(run.ticket);
   if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
   // The stop options are the daemon's: an agent's ask may not look like a stopped stage's.
@@ -238,6 +240,8 @@ export async function applyFailed(core: Core, ticket: Ticket, ask: Ask): Promise
   return move(core, ticket, ticket.stageId ?? ticket.config!.stages[0]!.id, ask);
 }
 
+const RUN_BOUND: AskKind[] = ['agent', 'block', 'grant', 'diff', 'gate', 'human_stage', 'stopped_stage'];
+
 /**
  * Records the human's answer, then acts on it according to the kind of ask, as stored when it was
  * raised. The ask is refused, if it cannot be handled, before anything is written. While the ticket
@@ -262,6 +266,10 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not ${allowed[0]}`);
   const runless = kind === 'missing_worktree' || kind === 'failed' || (kind === 'budget' && ask.runId === null); // a stage held before it started
   if (!runless && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);
+  // An answer to one of these goes to its run, which must still be open: one that ended (it failed) can act on nothing.
+  if (run && RUN_BOUND.includes(kind) && ![...LIVE_RUN_STATES, 'waiting_gate'].includes(run.state)) {
+    throw new EngineError('bad_state', `ask ${ask.id} is about run ${run.id}, which has ended (${run.state}): its answer would go nowhere`);
+  }
   if (kind !== 'missing_worktree' && missingWorktreeOpen(repo, ticket.key)) {
     throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   }

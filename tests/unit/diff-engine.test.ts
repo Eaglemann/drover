@@ -113,15 +113,79 @@ test('a reject with no round left stops the stage for the human', async () => {
   expect(liveRun(env.repo)).toMatchObject({ state: 'working', round: 3 });
 });
 
+test('an edit made after the check passed, while the human decides on the diff, is checked before it is committed as verified', async () => {
+  const runner = checks();
+  const env = await atBuild({}, runner);
+  const before = runner.calls.length;
+  env.git.edit(env.api, OUTSIDE);
+  await done(env);
+  expect(openAsk(env.repo, 'S-1').kind).toBe('diff');
+  env.git.edit(env.api, [{ path: 'src/late.ts', status: 'A' }]); // the agent is still live, and edits after its check
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(actions(env.repo).at(-1)).toBe('check.stale');
+  expect(liveRun(env.repo)).toMatchObject({ state: 'checking', proof: null });
+  expect(env.git.calls.filter(c => c.startsWith('commit'))).toEqual([]);
+  await env.engine.tick();
+  await env.engine.idle();
+  // The check ran a second time, on what is committed; then the stage passed, verified.
+  expect(runner.calls.length - before).toBe(2 * 2);
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
+  expect(env.git.calls.filter(c => c.startsWith(`commit ${env.api}`))).toHaveLength(1);
+});
+
+test('a check that changes the worktree each time it runs stops the stage at its second stale run, not for ever', async () => {
+  const runner = checks();
+  let edit = (_cwd: string) => {};
+  const writing = Object.assign((command: string, cwd: string, ms: number, pgid?: string) => {
+    edit(cwd); // a snapshot test that writes a file git does not ignore
+    return runner(command, cwd, ms, pgid);
+  }, { calls: runner.calls });
+  const env = await atBuild({}, writing);
+  edit = cwd => { if (cwd === env.api) env.git.edit(env.api, [{ path: `src/__snapshots__/${runner.calls.length}.snap`, status: 'A' }]); };
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  await done(env);
+  expect(actions(env.repo).filter(a => a === 'check.stale')).toHaveLength(1);
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(actions(env.repo).filter(a => a === 'check.stale')).toHaveLength(1);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'stopped_stage', title: 'build stopped: the worktree changed while its check ran', body: expect.stringContaining('.gitignore') });
+  expect(liveRun(env.repo)).toMatchObject({ state: 'working', proof: null });
+  expect(env.git.calls.filter(c => c.startsWith('commit'))).toEqual([]);
+  // More rounds: the count starts again.
+  await answer(env.engine, env.repo, 'S-1', 'more rounds');
+  edit = () => {};
+  await done(env);
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
+});
+
+test('a diff ask of a run that failed is superseded by the retry: approving it later grants nothing', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, OUTSIDE);
+  await done(env);
+  const diffAsk = openAsk(env.repo, 'S-1');
+  expect(diffAsk.kind).toBe('diff');
+  await env.engine.failAgent(env.run.id, 'misplaced');
+  await env.engine.idle();
+  await env.engine.answerAsk(env.repo.openAsks().find(a => a.kind === 'failed')!.id, { answer: 'retry' });
+  await env.engine.idle();
+  const run2 = liveRun(env.repo);
+  expect(env.repo.getAsk(diffAsk.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
+  const q = await env.engine.raiseAsk({ runId: run2.id }, { type: 'question', title: 'q' });
+  await expect(env.engine.answerAsk(diffAsk.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'already_answered' });
+  expect(env.repo.grantsForTicket('S-1').filter(g => g.key.startsWith('diff:'))).toEqual([]);
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
+  expect(env.repo.openAsks().map(a => a.id)).toEqual([q.id]);
+});
+
 test('check runs before the diff check, the gate after', async () => {
   const runner = checks(['fail:boom']);
   const env = await atBuild({}, runner);
   env.git.edit(env.api, OUTSIDE);
   const snapshots = env.git.calls.length;
   await done(env);
-  // The check failed: nothing was read of the diff.
+  // The check failed: nothing was read of the diff. (The check took each worktree's tree once, right before its commands.)
   expect(liveRun(env.repo)).toMatchObject({ state: 'working', round: 2 });
-  expect(env.git.calls.length).toBe(snapshots);
+  expect(env.git.calls.slice(snapshots)).toEqual([`snapshot ${env.api}`, `snapshot ${env.web}`]);
   await done(env);
   expect(openAsk(env.repo, 'S-1').kind).toBe('diff');
   expect(actions(env.repo).filter(a => ['check.pass', 'diff.hold', 'gate.wait'].includes(a)).slice(-3)).toEqual(['check.pass', 'check.pass', 'diff.hold']);
@@ -309,7 +373,7 @@ test('the diff is read outside the queue: a ticket command is taken meanwhile an
   const held = new Promise<void>(r => (release = r));
   const snapshot = env.git.snapshot;
   env.git.snapshot = async (co, index) => {
-    await held;
+    if (env.repo.getRun(env.run.id)!.proof !== null) await held; // the diff's snapshots, not the check's
     return snapshot(co, index);
   };
   env.git.edit(env.api, OUTSIDE);

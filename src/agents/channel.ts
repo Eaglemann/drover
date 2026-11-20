@@ -220,9 +220,10 @@ export const codexHookFile = (ctl: string): string => join(ctl, 'codex-hook');
  * agent's pane, where a shell that is still starting reads 1024 bytes a line at most (F11), so the script is not in it: the line runs the
  * run's `codexHookFile`, whose path is its one quoted word (`$0` of the inner shell). As in `hookArgv`, the first word is
  * `/usr/bin/env` by its absolute path and `-i` drops the caller's environment, and every failure is exit 2: a script that cannot be run
- * (the run ended and its control directory went) is a denial. The file is written whole, through a rename, before the agent starts.
+ * (the run ended and its control directory went) is a denial, and so is an empty one, which `sh` would run as an exit 0 with no output:
+ * Codex's allow. The file is written whole, through a rename, and read back before the agent starts.
  */
-export const codexHookCommand = (ctl: string): string => `/usr/bin/env -i /bin/sh -c '/bin/sh "$0" codex || exit 2' ${quote(codexHookFile(ctl))}`;
+export const codexHookCommand = (ctl: string): string => `/usr/bin/env -i /bin/sh -c '[ -s "$0" ] && /bin/sh "$0" codex || exit 2' ${quote(codexHookFile(ctl))}`;
 
 /**
  * What a run needs before its agent starts: the control directory with `res` and `req` (0700), `.rpc`

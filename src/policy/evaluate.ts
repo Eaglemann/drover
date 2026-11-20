@@ -117,8 +117,9 @@ function bounded(p: RunPolicy, fn: () => Verdict): Verdict {
 }
 
 const roots = (p: RunPolicy): string[] => [p.stateDir, p.ticketDir, p.runDir, p.projectRoot, p.cwd, ...p.worktrees.map(w => w.path)];
-/** What an ask says when a name filter outside the simple grammar made a search the widest it could be. Under 200 code points, on purpose. */
+/** What the agent is told when a name filter outside the simple grammar made a search of secret files the widest it could be. */
 export const UNREAD_FILTER = 'secrets: name pattern not readable by drover. Use letters, digits, `. _ - / @ + ( ) =`, `*`, `{a,b}`, no spaces, at most 16 path parts and 4 star-only parts; or narrow `path`';
+const COMMITS = 'drover commits this stage\'s changes itself when the stage passes: do not stage or commit with git (git add, git commit).';
 const UNPLACED = (path: string, under: string): string => `That path is under a location drover does not resolve: ${path.slice(0, 80)}. Use the file's path under ${under} or your home folder.`;
 
 /**
@@ -213,9 +214,9 @@ function judge(p: RunPolicy, a: Action): Verdict {
     if (p.grants.includes(key)) return { decision: 'allow', uses: key };
     const subject = path.length > 80 ? `…${path.slice(-79)}` : path;
     const rule = neverAuto(judged, never);
-    // A filter drover does not read made the search the widest it could be. The ask says what would not ask, as one fixed sentence short
-    // enough to arrive whole wherever a title is shown (the daemon cuts a title at 200 code points); the folder is in the ask's body.
-    if (rule === 'secrets' && file.kind === 'read' && file.wide) return { decision: 'deny', reason: 'never_auto', key, title: UNREAD_FILTER };
+    // A filter drover does not read made the search the widest it could be: no ask, since a human could not be shown what it lets in.
+    // The agent is told what would not be denied.
+    if (rule === 'secrets' && file.kind === 'read' && file.wide) return hard(UNREAD_FILTER);
     if (rule) return { decision: 'deny', reason: 'never_auto', key, title: `${rule}: ${subject}` };
     if (file.kind === 'write') return judgeWrite(path, key, subject, false, file.remove === true);
     return p.can.includes('read_code') ? { decision: 'allow' } : { decision: 'deny', reason: 'power', key, title: `outside powers (read_code): ${subject}` };
@@ -317,7 +318,9 @@ function judge(p: RunPolicy, a: Action): Verdict {
     if (denied) return denied;
   }
 
-  const key = actionKey(a);
+  // Agents never commit: the daemon does, when the stage passes. No grant changes that.
+  if (parsed.commands.some(c => c.cls === 'commit')) return hard(COMMITS);
+  const key = actionKey({ ...a, cwd }); // where it runs is part of what a human approves
   if (p.grants.includes(key)) return { decision: 'allow', uses: key };
   const subject = a.command.trim().slice(0, 80);
   const rule = neverAuto(a, never, parsed);

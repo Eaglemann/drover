@@ -1,16 +1,17 @@
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, spyOn, test } from 'bun:test';
+import * as nodeFs from 'node:fs';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync as real, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { cliPath, codexHookCommand, codexHookFile, ctlDir, hookArgv, hookScript } from '../../src/agents/channel';
-import { agentHomes, codexLogin, KEPT_FEATURES, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, type Probe, realProbe, TOOL_ENV } from '../../src/agents/launch';
+import { agentHomes, codexLogin, KEPT_FEATURES, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, prepareLaunch, type Probe, realProbe, TOOL_ENV } from '../../src/agents/launch';
 import { parsePersona } from '../../src/config/persona';
-import { agentHandlers, decide, REWRAPPED } from '../../src/daemon/agents';
+import { agentHandlers, ASTRAY, decide, REWRAPPED } from '../../src/daemon/agents';
 import { startJudge } from '../../src/daemon/judge';
 import { agentFileDrift, CC_WRITES } from '../../src/engine/agent-files';
 import { Engine } from '../../src/engine/engine';
 import { PANE_TO_CLOSE } from '../../src/engine/launching';
-import { realGit } from '../../src/engine/git';
+import { type GitReader, realGit } from '../../src/engine/git';
 import { stateDir, ticketDir } from '../../src/paths';
 import { secretsOf } from '../../src/daemon/secrets';
 import { agentFile, neverAuto, NOT_SECRET, SECRET_FILES } from '../../src/policy/never';
@@ -57,7 +58,8 @@ const CLAUDE_ARGS = ['--permission-mode', 'dontAsk', '--settings', '/s/runs/9/cl
 test('claude, builder: every flag, the environment and every settings key', () => {
   const l = launch({ ...base, persona: persona('claude', BUILDER, { model: 'opus', effort: 'high' }) });
   expect(l.cwd).toBe('/w/api');
-  expect(l.env).toEqual({ CLAUDE_CONFIG_DIR: '/s/claude-home' }); // drover's own Claude Code folder: none of the user's settings, hooks, plugins or allow rules
+  // drover's own Claude Code folder: none of the user's settings, hooks, plugins or allow rules; and no self-update from drover's pane
+  expect(l.env).toEqual({ CLAUDE_CONFIG_DIR: '/s/claude-home', DISABLE_AUTOUPDATER: '1' });
   expect(l.args).toEqual(['--model', 'opus', '--effort', 'high', ...CLAUDE_ARGS]);
   expect(l.files.map(f => f.path)).toEqual(['/s/runs/9/claude-settings.json']);
   const s = JSON.parse(l.files[0]!.text);
@@ -75,8 +77,8 @@ test('claude, builder: every flag, the environment and every settings key', () =
   expect(fs.allowWrite).toEqual(['/s/tickets/S-1/03-build', '/w/api', '/w/web']);
   // Claude Code lets a sandboxed command in a linked worktree write the shared git directory: every git directory is denied, and what agents and shells load.
   expect(fs.denyWrite).toEqual([...GIT_DIRS, ...loadedIn(['/w/api', '/w/web'])]);
-  // The whole state directory, the user's own session records, other tickets' worktrees, then the secret files.
-  const own = ['/s', '/s/tickets/S-1/scopes', '/s/tickets/S-1/diffs', '/h/.claude/projects', '/h/.codex/sessions', '/w/other-ticket'];
+  // The whole state directory, the user's own Claude Code and Codex folders (history, session records, settings), other tickets' worktrees, then the secret files.
+  const own = ['/s', '/s/tickets/S-1/scopes', '/s/tickets/S-1/diffs', '/h/.claude', '/h/.codex', '/w/other-ticket'];
   expect(fs.denyRead.slice(0, own.length)).toEqual(own);
   const home = BELOW.filter(p => p !== '**/.gitconfig');
   const trees = ['/w/api', '/w/web', '/m/api', '/m/web'];
@@ -105,7 +107,7 @@ test('claude, builder: every flag, the environment and every settings key', () =
   expect(s.permissions).toMatchObject({ defaultMode: 'dontAsk', disableBypassPermissionsMode: 'disable' });
   expect(s.permissions.deny).toEqual([
     'WebFetch', 'WebSearch', 'mcp__*',
-    'Read(//s/human.key)', 'Read(//s/drover.db*)', 'Read(//s/daemon.log)', 'Read(//s/claude-home/**)', 'Read(//s/codex-home/**)', 'Read(//s/tickets/S-1/scopes/**)', 'Read(//s/tickets/S-1/diffs/**)',
+    'Read(//s/human.key)', 'Read(//s/drover.db*)', 'Read(//s/daemon.log)', 'Read(//s/claude-home/**)', 'Read(//s/codex-home/**)', 'Read(//s/tickets/S-1/scopes/**)', 'Read(//s/tickets/S-1/diffs/**)', 'Read(//h/.claude/**)', 'Read(//h/.codex/**)',
     ...fs.denyRead.slice(own.length).map((p: string) => `Read(/${p})`), // the same paths, in the same order
     'Edit(//s/human.key)', 'Edit(//s/drover.db*)', 'Edit(//s/runs/**)',
     'Edit(//s/tickets/*/scope.json)', 'Edit(//s/tickets/*/repos.json)', 'Edit(//s/tickets/*/worktrees.txt)', 'Edit(//s/tickets/*/setup.sh)', 'Edit(//s/tickets/*/notes/**)',
@@ -113,6 +115,26 @@ test('claude, builder: every flag, the environment and every settings key', () =
   ]);
   // No Read rule covers the run's own control directory: its `drover` command lies there.
   expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(//s/runs'))).toEqual([]);
+});
+
+test('a launch file that does not read back as written refuses the launch', async () => {
+  const root = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
+  temps.push(root);
+  process.env.DROVER_STATE_DIR = join(root, 'state');
+  const wt = join(root, 'wt');
+  const gitDir = join(root, 'git');
+  const runDir = join(ticketDir('S-1'), '01-build');
+  for (const d of [wt, gitDir, runDir, ctlDir(1)]) mkdirSync(d, { recursive: true });
+  const git = { gitDir: async () => gitDir } as unknown as GitReader;
+  const o = { persona: persona('claude', BUILDER), runId: 1, runDir, ticketDir: ticketDir('S-1'), worktrees: [{ repo: 'api', path: wt }] as any, mains: { api: root }, others: [], git, features: [] };
+  expect((await prepareLaunch(o)).files.map(f => f.path)).toEqual([join(real(ctlDir(1)), 'claude-settings.json')]);
+  const write = nodeFs.writeFileSync;
+  const cut = spyOn(nodeFs, 'writeFileSync').mockImplementation(((p: string, t: string, m: any) => write(p, String(p).includes('claude-settings') ? t.slice(0, 10) : t, m)) as any);
+  try {
+    await expect(prepareLaunch(o)).rejects.toThrow(`drover could not write ${join(real(ctlDir(1)), 'claude-settings.json')} whole`);
+  } finally {
+    cut.mockRestore();
+  }
 });
 
 test('herdr\'s variables are taken from sandboxed commands by name, also when the daemon itself was started outside herdr', () => {
@@ -127,7 +149,7 @@ test('claude, reviewer: worktrees are write-denied, the run directory is not; no
   expect(s.sandbox.filesystem.allowWrite).toEqual(['/s/tickets/S-1/03-build']);
   expect(s.sandbox.filesystem.denyWrite).toEqual(['/w/api', '/w/web', ...GIT_DIRS, ...loadedIn(['/w/api', '/w/web'])]);
   expect(l.args).toEqual(CLAUDE_ARGS);
-  expect(l.env).toEqual({ CLAUDE_CONFIG_DIR: '/s/claude-home' });
+  expect(l.env).toEqual({ CLAUDE_CONFIG_DIR: '/s/claude-home', DISABLE_AUTOUPDATER: '1' });
   // Everything else is what a builder gets.
   const b = settingsOf({ ...base, persona: persona('claude', BUILDER) });
   expect({ ...s, sandbox: { ...s.sandbox, filesystem: { ...s.sandbox.filesystem, allowWrite: 0, denyWrite: 0 } } })
@@ -166,8 +188,11 @@ const CODEX_ENV = (state: string, home: string) => ({
   CODEX_HOME: home, ZDOTDIR: `${state}/no-start-files`, BASH_ENV: '', ENV: '', SHELLOPTS: '', PS4: '',
   CODEX_EXEC_SERVER_URL: '', CODEX_EXEC_SERVER_NOISE_REGISTRY_URL: '', CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID: '', CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN: '', CODEX_EXEC_SERVER_NOISE_CHATGPT_ACCOUNT_ID: '',
 });
-/** The command line holds no pin of drover's `config.toml` (`CODEX_PINS`): the two Codex was seen to start with and no trust dialog (V6). */
-const CODEX_FIXED = ['--sandbox', 'workspace-write', '--ask-for-approval', 'never'];
+/**
+ * The command line holds no pin of drover's `config.toml` (`CODEX_PINS`): the two Codex was seen to start with and no trust dialog (V6),
+ * after the workspace root, the first worktree, named whatever directory the pane's shell is in.
+ */
+const CODEX_FIXED = ['--cd', '/w/api', '--sandbox', 'workspace-write', '--ask-for-approval', 'never'];
 
 test('codex, builder: every argument, in order, the environment, and the hook script in the control directory', () => {
   const C = codexHook(base);
@@ -242,7 +267,7 @@ test('a path with a quote, a space, a dollar or a line break survives both quoti
     const l = launch({ ...i, persona: persona('codex', BUILDER, { effort: 'high' }) });
     for (const event of ['PreToolUse', 'PermissionRequest']) {
       const arg = l.args.find(a => a.startsWith(`hooks.${event}=`))!;
-      expect(codexHookWords(arg)).toEqual(['/usr/bin/env', '-i', '/bin/sh', '-c', '/bin/sh "$0" codex || exit 2', `${runDir}/ctl/codex-hook`]);
+      expect(codexHookWords(arg)).toEqual(['/usr/bin/env', '-i', '/bin/sh', '-c', '[ -s "$0" ] && /bin/sh "$0" codex || exit 2', `${runDir}/ctl/codex-hook`]);
     }
     expect(l.files).toEqual([{ path: `${runDir}/ctl/codex-hook`, text: hookScript(runDir, `${runDir}/ctl`, { bun: `${runDir}/bun`, hook: `${runDir}/hook.ts` }) }]);
     const overrides = l.args.flatMap((a, k) => (l.args[k - 1] === '-c' && !a.startsWith('hooks.') ? [a] : []));
@@ -262,7 +287,9 @@ test('the Codex command line stays well under the 1024 bytes herdr can type into
   });
   // As a POSIX shell line: `codex` and every argument single-quoted, each `'` in one written as `'\''`.
   const line = ['codex', ...l.args].map(a => `'${a.replaceAll("'", `'\\''`)}'`).join(' ');
-  expect(Buffer.byteLength(line)).toBeLessThan(850); // 817 here; run 3's was 3249
+  // 942 here (817 before the empty-script guard of the hook command and `--cd`); run 3's was 3249. herdr's own quoting is lighter, and a
+  // line it refuses while the shell starts is typed again once the shell is ready (real.ts).
+  expect(Buffer.byteLength(line)).toBeLessThan(960);
   expect(l.args.filter(a => a === '--disable')).toEqual([]);
 });
 
@@ -679,8 +706,8 @@ test('what an agent would load from its home beside drover\'s settings is remove
   mkdirSync(join(outside, 'rules'), { recursive: true });
   writeFileSync(join(outside, 'rules', 'default.rules'), 'prefix_rule(pattern=["git"], decision="allow")');
   prepareHomes(['claude', 'codex'], [], state, '/nowhere/auth.json');
-  const codexNames = ['.env', 'environments.toml', 'agents', 'models_cache.json', 'cloud-config-bundle-cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins', 'version.json'];
-  const claudeNames = ['CLAUDE.md', 'rules', 'agents', 'agent-memory', 'commands', 'skills', 'workflows', 'output-styles', 'plugins', 'hooks', 'keybindings.json', 'themes', 'remote-settings.json'];
+  const codexNames = ['.env', 'environments.toml', 'agents', 'models_cache.json', 'cloud-config-bundle-cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins', 'version.json', 'cache'];
+  const claudeNames = ['CLAUDE.md', 'rules', 'agents', 'agent-memory', 'commands', 'skills', 'workflows', 'output-styles', 'plugins', 'hooks', 'keybindings.json', 'themes', 'remote-settings.json', 'dev-mods'];
   for (const [home, names] of [[homes.codex, codexNames], [homes.claude, claudeNames]] as const) {
     for (const name of names) {
       if (name.includes('.')) writeFileSync(join(home, name), 'x');
@@ -963,7 +990,7 @@ test('a real agent is split in its worktree, started with its arguments, then pr
   const [api, web] = env.repo.worktreesFor('S-1').sort((a, b) => a.repo.localeCompare(b.repo));
   const calls = env.herdr.calls.filter(c => ['splitPane', 'startAgent', 'prompt'].includes(c.method));
   expect(calls.map(c => c.method)).toEqual(['splitPane', 'startAgent', 'prompt']);
-  expect(calls[0]!.args).toEqual([api!.rootPaneId, { cwd: real(api!.path), env: { CLAUDE_CONFIG_DIR: real(join(stateDir(), 'claude-home')) } }]);
+  expect(calls[0]!.args).toEqual([api!.rootPaneId, { cwd: real(api!.path), env: { CLAUDE_CONFIG_DIR: real(join(stateDir(), 'claude-home')), DISABLE_AUTOUPDATER: '1' } }]);
   const file = join(real(ctlDir(run.id)), 'claude-settings.json');
   expect(calls[1]!.args).toEqual([run.paneId, 'claude', ['--model', 'opus', '--permission-mode', 'dontAsk', '--settings', file, '--setting-sources', 'user', '--strict-mcp-config', '--disable-slash-commands']]);
   expect(settingsAtStart).toBe(true);
@@ -1429,6 +1456,34 @@ test('a claude hook call in another permission mode than drover started it with 
       teardown();
     }
     expect(REWRAPPED).toBe('the agent is not running with the flags drover started it with (its permission mode is not dontAsk): check for an alias, function or wrapper script named claude that changes its arguments');
+  } finally {
+    judge.stop();
+  }
+}, 20_000);
+
+test('a hook call from a working directory outside the ticket\'s worktrees denies the call and fails the run, for either agent', async () => {
+  const judge = startJudge(fakeGit(new Repo(openDb(':memory:'))));
+  try {
+    for (const [agent, cwd] of [['claude', homedir()], ['claude', 'relative'], ['claude', undefined], ['codex', homedir()], ['claude', '<ticket>'], ['codex', '<wt>/../x']] as const) {
+      const env = agent === 'claude' ? await claudeBuild() : await codexReview();
+      const run = liveRun(env.repo);
+      const wt = env.repo.worktreesFor('S-1')[0]!.path;
+      const record = agent === 'claude' ? join(stateDir(), 'claude-home/projects/x/s.jsonl') : join(stateDir(), 'codex-home/sessions/2026/11/20/rollout-x-s.jsonl');
+      const call = (at: unknown) => decide({ repo: env.repo, engine: env.engine, judge }, env.repo.getRun(run.id)!, { agent, payload: {
+        hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: at, transcript_path: record, session_id: 's', ...(agent === 'claude' ? { permission_mode: 'dontAsk' } : {}) } });
+      // In a worktree, a folder of it, or the worktree by its real path: judged as any call.
+      mkdirSync(join(wt, 'src'), { recursive: true });
+      for (const fine of [wt, join(wt, 'src'), real(wt)]) expect(await call(fine)).toEqual({ decision: 'allow' });
+      const bad = cwd === '<ticket>' ? ticketDir('S-1') : cwd === '<wt>/../x' ? `${wt}/../x` : cwd;
+      expect(await call(bad)).toEqual({ decision: 'deny', message: `drover: ${ASTRAY}. The action is denied.` });
+      await env.engine.idle();
+      expect(env.repo.getRun(run.id)!.state).toBe('failed');
+      expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: ASTRAY });
+      expect(env.herdr.calls.filter(c => c.method === 'closePane').map(c => c.args[0])).toEqual([run.paneId]);
+      expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny').at(-1)).toMatchObject({ source: 'cwd' });
+      teardown();
+    }
+    expect(ASTRAY).toBe('the agent did not start in the ticket\'s worktree: check your shell start files for a cd');
   } finally {
     judge.stop();
   }

@@ -28,7 +28,7 @@ export const HERDR_DIR = join(TMP, 'herdr');
 export const HERDR_CONFIG = join(HERDR_DIR, 'config.toml');
 /** A variable whose name reads as a secret, set for herdr's server (so every pane has it) and for the daemon. */
 export const TOKEN_VAR = 'SMOKE_PROBE_TOKEN';
-/** Prompts one run may send: what is left of the owner's 13 after runs 1 to 5 (8 counted). */
+/** Prompts one run may send. A full run gives the Codex ticket, C17 and V11 theirs first, and P claude what is left (agents.test.ts `RESERVED`); `-t 'P claude'` runs that one alone. */
 export const MAX_PROMPTS = 5;
 export const herdrApi = new RealHerdr({ session: SESSION });
 

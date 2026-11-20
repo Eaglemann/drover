@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ctlDir } from '../../src/agents/channel';
 import { CHECK_PGID, type CheckResult, type CheckRunner, runCheck } from '../../src/engine/check';
@@ -31,6 +31,8 @@ test('reconcile does not kill a check this daemon started', async () => {
   env.clock.t += 61_000;
   await env.engine.tick(); // the reconcile fails again; the check is forced
   expect(entries(env.repo, 'check.forced')).toHaveLength(1);
+  // the check job takes the worktrees' trees first, then starts the command
+  for (let i = 0; i < 200 && !existsSync(join(ctlDir(run.id), CHECK_PGID)); i++) await Bun.sleep(5);
   const [pid] = readFileSync(join(ctlDir(run.id), CHECK_PGID), 'utf8').split(' ');
   try {
     down = false;

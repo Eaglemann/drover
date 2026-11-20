@@ -59,13 +59,15 @@ export function budgetView(repo: Repo, ticket: Ticket): { tokens: number | null;
 }
 
 /**
- * Reads the session records of live runs, and once more those of runs that ended since the last pass, and
+ * Reads the session records of live runs, and once more those of runs that ended since the last pass (again
+ * on every pass while the reader is still behind in one: a large record is read a part at a time), and
  * stores what they say (never less than what is stored: see above); then has the engine look at every
  * such ticket that is over its cap with no open ask (`checkBudget`). Called on every daemon tick. It
  * does not throw: a failure is logged once while it lasts, and the next tick tries again.
  */
 export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget'>, reader = new UsageReader()): { refresh(): Promise<void> } {
   let last: number[] = [];
+  const behind = new Set<number>(); // runs whose record was last read only in part
   let failing = false;
   const unread = new Set<number>(); // runs whose read failed, said once
   const fail = (what: string, e: unknown) => console.error(`drover: ${what} failed: ${message(e)}`);
@@ -83,6 +85,8 @@ export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget'>, re
             if (!run.transcript || (agent !== 'claude' && agent !== 'codex')) continue;
             const usage = reader.read(agent, run.transcript);
             unread.delete(id);
+            if (usage?.behind) behind.add(id);
+            else behind.delete(id);
             if (!usage) continue;
             // Behind, the number counts a first part of the file only; caught up, a smaller one (a file shrunk or replaced) is not stored either.
             const tokens = Math.max(usage.tokens, run.tokens ?? 0);
@@ -93,7 +97,7 @@ export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget'>, re
             unread.add(id);
           }
         }
-        last = live;
+        last = [...new Set([...live, ...behind])];
         const checks: Promise<void>[] = [];
         for (const key of tickets) {
           const ticket = repo.getTicket(key);

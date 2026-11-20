@@ -54,14 +54,16 @@ async function hook(agent: string, stdin: string, answer: object | string | null
   const env: Record<string, string> = opts.limit ? { DROVER_TEST: '1', DROVER_HOOK_LIMIT_MS: String(opts.limit) } : {};
   const proc = Bun.spawn([process.execPath, HOOK, ...(opts.args ?? [agent, p.runDir, p.ctl])], { stdin: new Blob([stdin]), stdout: 'pipe', stderr: 'pipe', env });
   const seen: any[] = [];
+  const swapped = new Set<string>(); // with `swap`, only a request already swapped is answered: one that arrives between the two reads waits a turn
   const timer = setInterval(() => {
     if (opts.swap !== undefined) {
       for (const name of readdirSync(hookRequestDir(p.ctl)).filter(n => /^[0-9a-f]{16}\.json$/.test(n) && !seen.some(s => `${s.id}.json` === n))) {
         writeFileSync(join(hookRequestDir(p.ctl), 'swap.tmp'), opts.swap);
         renameSync(join(hookRequestDir(p.ctl), 'swap.tmp'), join(hookRequestDir(p.ctl), name));
+        swapped.add(name.slice(0, -'.json'.length));
       }
     }
-    for (const { id, request, digest } of pendingHooks(p.ctl, i => seen.some(s => s.id === i))) {
+    for (const { id, request, digest } of pendingHooks(p.ctl, i => seen.some(s => s.id === i) || (opts.swap !== undefined && !swapped.has(i)))) {
       seen.push({ id, request, digest });
       if (answer === null) continue;
       setTimeout(() => {
@@ -410,6 +412,11 @@ test('the Codex hook command runs the run\'s hook script from its control direct
   // The run ended and its control directory went, or the script is missing: exit 2, which Codex takes as a denial.
   rmSync(codexHookFile(ctl));
   expect(Bun.spawnSync(['/bin/sh', '-c', codexHookCommand(ctl)], { cwd }).exitCode).toBe(2);
+  // An empty script would run as exit 0 with no output, Codex's allow: exit 2 instead, under each shell.
+  writeFileSync(codexHookFile(ctl), '');
+  for (const shell of ['/bin/zsh', '/bin/bash', '/bin/sh'].filter(s => existsSync(s))) {
+    expect([shell, Bun.spawnSync([shell, '-c', codexHookCommand(ctl)], { cwd }).exitCode]).toEqual([shell, 2]);
+  }
   rmSync(ctl, { recursive: true });
   expect(Bun.spawnSync(['/bin/sh', '-c', codexHookCommand(ctl)], { cwd }).exitCode).toBe(2);
   // The script's own failures stay exit 2 too: bun missing.

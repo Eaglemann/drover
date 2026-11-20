@@ -393,6 +393,11 @@ function known(agent: string, tool: string, toolInput: unknown, hookCwd: string)
   if (stray !== undefined && (agent === 'codex' ? ['Bash', 'apply_patch'] : [...Object.keys(OWN_PLACES), 'Bash', 'Monitor']).includes(tool)) {
     throw new Refused(`drover does not know the argument \`${stray}\` of ${tool}. Leave it out.`);
   }
+  // A command asking to run outside the agent's sandbox: drover's settings forbid it, but settings managed above drover's may not.
+  const other = (name: string, ...plain: unknown[]): boolean => ![undefined, ...plain].includes(field(name));
+  const escapes = agent === 'claude' ? (tool === 'Bash' || tool === 'Monitor') && other('dangerouslyDisableSandbox', false)
+    : tool === 'Bash' && (other('sandbox_permissions', null, 'use_default') || other('with_escalated_permissions', null, false));
+  if (escapes) throw new Refused(`drover runs every command inside the sandbox: leave out ${agent === 'claude' ? '`dangerouslyDisableSandbox`' : '`sandbox_permissions` and `with_escalated_permissions`'}.`);
   // Codex may name the folder a call runs in: that, then, is where its relative paths start. `null` is no folder named.
   const named = agent === 'codex' ? field('workdir') ?? undefined : undefined;
   const workdir = named === undefined ? undefined : plainPath(named, true, 'Give `workdir` as an absolute path without `~`, quotes or surrounding spaces.');
@@ -467,10 +472,14 @@ export function patchActions(patch: string, cwd: string): Action[] {
  * all, less one new line at its end: a tab against a space can change what a command does (with
  * `<<-` a tab-indented delimiter ends a here-document, a space-indented one does not), so what a
  * human approved serves that text only. Deleting a file has its own name: leave to write is not
- * leave to delete.
+ * leave to delete. A command run in a folder (the policy gives the one it was judged in) names it, as a last line no command text can
+ * end in: the same text elsewhere is another action. A read names its shape too (a search, its name filters, a listing): leave to
+ * search a folder is not leave to search it with another filter, which may let in what git ignores.
  */
 export function actionKey(a: Action): string {
-  if (a.kind === 'shell') return `shell:${a.command.replace(/\n$/, '')}`;
+  if (a.kind === 'shell') return `shell:${a.command.replace(/\n$/, '')}${a.cwd === undefined ? '' : `\nin ${JSON.stringify(a.cwd)}`}`;
   if (a.kind === 'tool') return `tool:${a.name}`;
-  return `${a.kind === 'write' && a.remove ? 'delete' : a.kind}:${a.path}`;
+  if (a.kind === 'write') return `${a.remove ? 'delete' : 'write'}:${a.path}`;
+  return [`read:${a.path}`, ...(a.search === undefined ? [] : [`search=${a.search}`]), ...(a.names ? [`names=${[...new Set(a.names)].sort().join(',')}`] : []),
+    ...(a.wide ? ['wide'] : []), ...(a.spaced ? ['spaced'] : []), ...(a.list ? ['list'] : [])].join('\n');
 }

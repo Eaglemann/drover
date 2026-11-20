@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join, resolve } from 'node:path';
 import { call } from '../../src/daemon/client';
@@ -532,6 +532,30 @@ test('auto-start: call starts a daemon, reuses it, and daemon.stop removes socke
   for (let i = 0; i < 100 && (existsSync(join(dir, 'drover.sock')) || existsSync(join(dir, 'daemon.lock'))); i++) await Bun.sleep(50);
   expect(existsSync(join(dir, 'drover.sock'))).toBe(false);
   expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
+}), 15000);
+
+test('auto-start runs the daemon in the state directory and reads no .env or bunfig.toml from the caller\'s directory', () => withFreshDir(async dir => {
+  const here = mkdtempSync('/tmp/drv-cwd-');
+  const marker = join(here, 'preload-ran');
+  writeFileSync(join(here, 'bunfig.toml'), 'preload = ["./x.ts"]\n');
+  writeFileSync(join(here, 'x.ts'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'x');\n`);
+  writeFileSync(join(here, '.env'), 'DROVER_ENV_PROBE=fromenv\n');
+  writeFileSync(join(here, '.env.development'), 'DROVER_ENV_PROBE=fromenv\n');
+  const was = process.cwd();
+  process.chdir(here);
+  try {
+    expect(await call('ping', {})).toEqual({ type: 'pong' });
+  } finally {
+    process.chdir(was);
+  }
+  const pid = Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'));
+  const ps = Bun.spawnSync(['ps', 'eww', '-o', 'command=', '-p', String(pid)]).stdout.toString();
+  expect(ps).toContain('--no-env-file --config=/dev/null');
+  expect(ps).not.toContain('DROVER_ENV_PROBE');
+  const cwd = Bun.spawnSync(['lsof', '-a', '-p', String(pid), '-d', 'cwd', '-Fn']).stdout.toString();
+  expect(cwd.split('\n').find(l => l.startsWith('n'))).toBe(`n${realpathSync(dir)}`);
+  expect(existsSync(marker)).toBe(false);
+  rmSync(here, { recursive: true, force: true });
 }), 15000);
 
 test('two concurrent calls on a fresh state dir end with exactly one daemon and both succeed', () => withFreshDir(async dir => {

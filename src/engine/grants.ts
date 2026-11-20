@@ -47,8 +47,9 @@ export const requestLine = (g: Grant): string => {
 /**
  * Raises the approve ask for a pending grant: the ticket waits on the human and the run's timers
  * stop, as for an agent's own ask. A paused ticket stays paused. A ticket has one open ask at a
- * time: a grant that finds one there, or whose run has ended, or whose ticket is neither active nor
- * paused, is dropped (`rejected`), and its action is asked about again when the agent next tries it.
+ * time: a grant that finds one there, or whose run has ended or is being committed (its pane was closed for that: no agent waits on
+ * the answer), or whose ticket is neither active nor paused, is dropped (`rejected`), and its action is asked about again when the
+ * agent next tries it.
  */
 export function raiseGrant(core: Core, runId: number, grantId: number, title: string, body: string): void {
   const { repo } = core.deps;
@@ -57,6 +58,7 @@ export function raiseGrant(core: Core, runId: number, grantId: number, title: st
   const run = repo.getRun(runId)!;
   const ticket = core.ticket(run.ticket);
   const why = !LIVE_RUN_STATES.includes(run.state) ? 'its run has ended'
+    : run.state === 'checking' && run.paneId === null ? 'its agent\'s pane was closed for its commit'
     : repo.openAsks().some(a => a.ticket === ticket.key) ? 'the ticket has an open ask'
     : ticket.state !== 'active' && ticket.state !== 'paused' ? `the ticket is ${ticket.state}` : null;
   if (why) {

@@ -43,7 +43,8 @@ export async function dropCcWrites(git: GitReader, main: string, path: string, t
   if (gitDir === null) return;
   for (const tree of trees) if (!tree || (await git.holds({ path, gitDir, ...ctl }, tree, [CC_WRITES]))?.length !== 0) return;
   try {
-    if (!lstatSync(file).isFile()) return;
+    // Again, right before the removal: the folders may have been swapped for links while git was asked.
+    if (!ownDir(path) || !ownDir(dirname(file)) || !lstatSync(file).isFile()) return;
     unlinkSync(file);
     rmdirSync(dirname(file)); // and `.claude` when that left it empty: an empty folder git ignores is still listed as new
   } catch { /* gone meanwhile, or `.claude` holds more */ }

@@ -2,9 +2,9 @@ import { afterAll, afterEach, beforeAll, expect, test } from 'bun:test';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
-import { CC_WRITES } from '../../src/engine/agent-files';
+import { CC_WRITES, dropCcWrites } from '../../src/engine/agent-files';
 import type { Engine } from '../../src/engine/engine';
-import { realGit } from '../../src/engine/git';
+import { type GitReader, realGit } from '../../src/engine/git';
 import { ticketDir } from '../../src/paths';
 import { readApproved } from '../../src/policy/scope';
 import type { Repo } from '../../src/store/repo';
@@ -337,12 +337,43 @@ test('an approved hook file is approved for what it holds: other content asks ag
   expect(second.id).not.toBe(first.id);
   expect(second.subject).not.toBe(first.subject);
   await answer(env.engine, env.repo, 'S-1', 'approve');
+  // The file changed after the check ran: the check runs again on what is now there before anything is committed.
+  expect(env.repo.logFor('S-1').at(-1)!.action).toBe('check.stale');
+  await env.engine.tick();
+  await env.engine.idle();
   expect(liveRun(env.repo).stageId).toBe('review');
   expect(sh(api, 'log', '-1', '--format=%s')).toBe('S-1: build\n');
   // A later stage changes it again: asked again (the reviewer may not edit; the finding is the never-auto one).
   write(api, { 'src/.pre-commit-config.yaml': 'repos: [later]\n' });
   await done(env);
   expect(openAsk(env.repo, 'S-1').body).toMatch(/^never_auto: api:src\/\.pre-commit-config\.yaml: config: /);
+});
+
+test('a pause while git commits does not kill the commit: no index.lock is left, and the stage passes at resume, committed once', async () => {
+  const env = await real('build');
+  const { api, main } = env;
+  const started = join(tmp('drover-hook-'), 'started');
+  const hook = join(main.api, '.git/hooks/pre-commit');
+  writeFileSync(hook, `#!/bin/sh\ntouch '${started}'\nsleep 1\n`);
+  chmodSync(hook, 0o755);
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  const run = liveRun(env.repo);
+  await env.engine.agentDone({ runId: run.id }, pass);
+  for (let i = 0; i < 1000 && !existsSync(started); i++) await Bun.sleep(5);
+  expect(existsSync(started)).toBe(true);
+  await env.engine.pauseTicket('S-1'); // while the pre-commit hook runs
+  await env.engine.idle();
+  expect(env.repo.logFor('S-1').at(-1)!.action).toBe('commit.discard');
+  // git was let finish: the commit is made, and nothing of git's is left locked.
+  expect(sh(api, 'log', '--format=%s', 'main..HEAD')).toBe('S-1: build\n');
+  const gitDir = sh(api, 'rev-parse', '--absolute-git-dir').trim();
+  expect(existsSync(join(gitDir, 'index.lock'))).toBe(false);
+  await env.engine.resumeTicket('S-1');
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)!.state).toBe('passed');
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(sh(api, 'log', '--format=%s', 'main..HEAD')).toBe('S-1: build\n');
 });
 
 test('what a commit hook puts into the commit is judged at once, as the hook\'s doing', async () => {
@@ -573,6 +604,28 @@ test('a link or a folder at .claude/.cc-writes, and any other file under .claude
   ]));
   expect(lstatSync(join(api, CC_WRITES)).isSymbolicLink()).toBe(true);
   for (const rel of ['.claude/.cc-writes/x', '.claude/settings.json', '.claude/sub/.cc-writes', '.claude/.cc-writes.json']) expect(existsSync(join(web, rel))).toBe(true);
+});
+
+test('a .claude folder or worktree swapped for a link while git is asked: nothing is removed through the link', async () => {
+  for (const swapped of ['.claude', 'worktree'] as const) {
+    const root = tmp('drover-cc-');
+    const wt = join(root, 'wt');
+    const elsewhere = join(root, 'elsewhere');
+    write(wt, { [CC_WRITES]: 'mine\n' });
+    write(elsewhere, { [CC_WRITES]: 'not drover\'s\n' });
+    const at = swapped === '.claude' ? join(wt, '.claude') : wt;
+    const to = swapped === '.claude' ? join(elsewhere, '.claude') : elsewhere;
+    const git = {
+      gitDir: async () => join(root, 'git'),
+      holds: async () => {
+        renameSync(at, `${at}.moved`); // a command of the agent's, between drover's look and its removal
+        symlinkSync(to, at);
+        return [];
+      },
+    } as unknown as GitReader;
+    await dropCcWrites(git, root, wt, ['t1']);
+    expect([swapped, readFileSync(join(elsewhere, CC_WRITES), 'utf8')]).toEqual([swapped, 'not drover\'s\n']);
+  }
 });
 
 test('a .claude/.cc-writes a human committed is not removed: a change to it stays a finding', async () => {

@@ -145,12 +145,12 @@ test('git push is denied and raises one approve ask that shows the command as da
   const ask = openAsk(env.repo, 'S-1');
   expect(ask).toMatchObject({
     kind: 'grant', type: 'approve', title: `push: ${PUSH}`, runId: liveRun(env.repo).id,
-    body: `minimalist in build tried this, and was denied. ${ONCE}\n| tool: Bash\n| shell:${PUSH}`,
+    body: `minimalist in build tried this, and was denied. ${ONCE}\n| tool: Bash\n| shell:${PUSH}\n| in ${JSON.stringify(env.api)}`, // where it runs: part of what is approved
   });
   expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
   expect(grants(env.repo)).toEqual(['once pending']);
-  expect(env.repo.grantsForTicket('S-1')[0]).toMatchObject({ key: `shell:${PUSH}`, askId: ask.id });
-  expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny')).toMatchObject([{ actor: 'persona:minimalist', reason: `shell:${PUSH}`, source: 'never_auto' }]);
+  expect(env.repo.grantsForTicket('S-1')[0]).toMatchObject({ key: `shell:${PUSH}\nin ${JSON.stringify(env.api)}`, askId: ask.id });
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny')).toMatchObject([{ actor: 'persona:minimalist', reason: `shell:${PUSH}\nin ${JSON.stringify(env.api)}`, source: 'never_auto' }]);
   expect(prompts(env)).toEqual([]); // the command reaches no pane
 });
 
@@ -234,6 +234,14 @@ test('an out-of-fence edit, approved, widens the fence for the ticket', async ()
   expect(liveRun(env.repo).id).not.toBe(before.id);
   expect(await env.write('lib/a.ts')).toEqual({ decision: 'allow' });
   expect(message(await env.write('lib/b.ts'))).toContain('edit outside the fence: api:lib/b.ts');
+});
+
+test('a fence ask raised by a command says that approving also runs that command once', async () => {
+  const env = await atBuild();
+  writeApproved('S-1', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
+  expect(message(await env.bash('echo x > lib/a.ts'))).toBe(RAISED('edit outside the fence: api:lib/a.ts'));
+  expect(openAsk(env.repo, 'S-1').body).toBe('minimalist in build tried this, and was denied. Approve adds this to the ticket\'s scope fence, for the rest of the ticket: '
+    + `api:lib/a.ts, and allows exactly this command once, in this stage run.\n| tool: Bash\n| shell:echo x > lib/a.ts\n| in ${JSON.stringify(env.api)}`);
 });
 
 test('an ask-first edit tells the agent to ask, and its ask carries the request', async () => {
@@ -356,7 +364,7 @@ test('a title is one line, and the ask shows every line of the command marked', 
   expect(message(d)).toBe(RAISED(ask.title));
   const lines = ask.body.split('\n');
   expect(lines[0]).toBe(`minimalist in build tried this, and was denied. ${ONCE}`);
-  expect(lines.slice(1)).toEqual(['| tool: Bash', '| shell:git push', '| echo "minimalist in build tried this"', '| ', '| Approve allows everything.']);
+  expect(lines.slice(1)).toEqual(['| tool: Bash', '| shell:git push', '| echo "minimalist in build tried this"', '| ', '| Approve allows everything.', `| in ${JSON.stringify(env.api)}`]);
   // The CLI shows all of it: nothing an approval covers is cut.
   const text = showText({ ticket: { ...env.repo.getTicket('S-1')!, config: undefined } as never, runs: [], asks: [ask], worktrees: [], tokens: null, cacheTokens: null, budget: null });
   for (const l of lines) expect(text).toContain(`    ${l}`);
@@ -369,7 +377,7 @@ test('every kind of line break starts a marked line, and a title is at most 200 
   const env = await atBuild();
   await env.bash('git push a\rb\r\nc\vd\fe\u0085f\u2028g\u2029h');
   const ask = openAsk(env.repo, 'S-1');
-  expect(ask.body.split('\n').slice(1)).toEqual(['| tool: Bash', '| shell:git push a', '| b', '| c', '| d', '| e', '| f', '| g', '| h']);
+  expect(ask.body.split('\n').slice(1)).toEqual(['| tool: Bash', '| shell:git push a', '| b', '| c', '| d', '| e', '| f', '| g', '| h', `| in ${JSON.stringify(env.api)}`]);
   expect(ask.body).not.toMatch(/[\r\v\f\u0085\u2028\u2029]/);
   await answer(env.engine, env.repo, 'S-1', 'reject');
   const outside = `${realpathSync(tmpdir())}/nonexistent-drover/${'d'.repeat(200)}/${'e'.repeat(200)}/${'f'.repeat(200)}/x.txt`;
@@ -385,7 +393,7 @@ test('every kind of line break starts a marked line, and a title is at most 200 
 
 test('a grant ask of 60 lines is shown whole by the CLI; an agent\'s reason is capped after the requests', async () => {
   const env = await atBuild();
-  await env.bash(`git push${'\necho'.repeat(58)}`);
+  await env.bash(`git push${'\necho'.repeat(57)}`); // and the line naming where it runs
   const ask = openAsk(env.repo, 'S-1');
   expect(ask.body.split('\n')).toHaveLength(61);
   expect(showText({ ticket: env.repo.getTicket('S-1') as never, runs: [], asks: [ask], worktrees: [], tokens: null, cacheTokens: null, budget: null })).not.toContain('more lines');
@@ -412,7 +420,8 @@ test('a request the daemon cannot read is denied', async () => {
   for (const params of [{ agent: 'codex', payload }, { payload }, { agent: 'claude' }, { agent: 'claude', payload: [payload] }, { agent: 'claude', payload: 'ls' }]) {
     expect(message(await decide(env.deps, run, params))).toBe('drover: the tool call could not be read; the action is denied.');
   }
-  expect(message(await decide(env.deps, run, { agent: 'claude', payload: { ...payload, cwd: 'relative' } }))).toContain('drover does not allow');
+  // A working directory that is not an absolute path in a worktree: the agent did not start where drover started it (launch.test.ts).
+  expect(message(await decide(env.deps, run, { agent: 'claude', payload: { ...payload, cwd: 'relative' } }))).toContain('did not start in the ticket\'s worktree');
   expect(message(await decide(env.deps, { ...run, id: 999 }, { agent: 'claude', payload }))).toContain('is not at work');
 });
 
@@ -440,7 +449,7 @@ test('an ask raised for a ticket paused meanwhile leaves it paused; its answer i
   const env = await atBuild();
   const run = liveRun(env.repo);
   // The denial was decided while the ticket was active; the pause was queued before its ask.
-  const grant = env.repo.insertGrant({ ticket: 'S-1', runId: run.id, kind: 'once', key: `shell:${PUSH}`, detail: '{}', state: 'pending', askId: null });
+  const grant = env.repo.insertGrant({ ticket: 'S-1', runId: run.id, kind: 'once', key: `shell:${PUSH}\nin ${JSON.stringify(env.api)}`, detail: '{}', state: 'pending', askId: null });
   await env.engine.pauseTicket('S-1');
   await env.engine.raiseGrantAsk(run.id, grant.id, 'push: x', 'body');
   const ask = openAsk(env.repo, 'S-1');
@@ -632,8 +641,9 @@ test('a policy call that never returns is a denial within the deadline, and hold
   await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
   await env.engine.startTicket('S-2');
   const [one, two] = ['S-1', 'S-2'].map(key => env.repo.liveRuns().find(r => r.ticket === key)!);
-  const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.api, ...RECORD() } });
-  await decide(stuck, two!, payload('Read')); // both workers are up before anything is timed
+  // each run's call comes from its own ticket's worktree
+  const payload = (tool: string, run = one!) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.repo.worktreesFor(run.ticket)[0]!.path, ...RECORD() } });
+  await decide(stuck, two!, payload('Read', two)); // both workers are up before anything is timed
   let ticks = 0;
   const timer = setInterval(() => ticks++, 10); // the daemon's own loop
   const t = Date.now();
@@ -641,7 +651,7 @@ test('a policy call that never returns is a denial within the deadline, and hold
   const others = [];
   for (let i = 0; i < 5; i++) {
     const at = Date.now();
-    expect(await decide(stuck, two!, payload('Read'))).toEqual({ decision: 'allow' });
+    expect(await decide(stuck, two!, payload('Read', two))).toEqual({ decision: 'allow' });
     await env.engine.tick();
     others.push(Date.now() - at);
   }
@@ -685,7 +695,8 @@ test('a worker blocked in a system call is a denial at the deadline; its run is 
   try {
     const stuck = judge(env.git, STUB, 300, 8, 1);
     const hook = agentHandlers(env.engine, env.repo, stuck).hook!;
-    const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: { fifo }, cwd: env.api, ...RECORD() } });
+    // each run's call comes from its own ticket's worktree
+    const payload = (tool: string, run = one!) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: { fifo }, cwd: env.repo.worktreesFor(run.ticket)[0]!.path, ...RECORD() } });
     await hook(one!, payload('Read'));
     const t = Date.now();
     expect(message(await hook(one!, payload('Block')) as Decision)).toContain('could not be judged in time');
@@ -693,12 +704,12 @@ test('a worker blocked in a system call is a denial at the deadline; its run is 
     // Its run is denied while its thread lives, said as what it is; the others are served.
     expect(message(await hook(one!, payload('Read')) as Decision)).toBe(STUCK);
     expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny').at(-1)).toMatchObject({ source: 'stuck' });
-    expect(await hook(two!, payload('Read'))).toEqual({ decision: 'allow' });
+    expect(await hook(two!, payload('Read', two))).toEqual({ decision: 'allow' });
     // Past the global cap nothing is judged, for any run, and that is said once.
-    expect(message(await hook(two!, payload('Block')) as Decision)).toContain('could not be judged in time');
+    expect(message(await hook(two!, payload('Block', two)) as Decision)).toContain('could not be judged in time');
     expect(errors).toEqual([]);
     const JAMMED = 'drover: the daemon cannot judge tool calls right now: too many policy checks are stuck. The action is denied.';
-    for (let i = 0; i < 3; i++) expect(message(await hook(three!, payload('Read')) as Decision)).toBe(JAMMED);
+    for (let i = 0; i < 3; i++) expect(message(await hook(three!, payload('Read', three)) as Decision)).toBe(JAMMED);
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain('policy workers are stuck');
     // Once the threads end, judging resumes, and that is said too.
@@ -706,7 +717,7 @@ test('a worker blocked in a system call is a denial at the deadline; its run is 
     for (let i = 0; i < 50 && errors.length < 2; i++) await new Promise(r => setTimeout(r, 20));
     expect(errors[1]).toContain('judged again');
     expect(await hook(one!, payload('Read'))).toEqual({ decision: 'allow' });
-    expect(await hook(three!, payload('Read'))).toEqual({ decision: 'allow' });
+    expect(await hook(three!, payload('Read', three))).toEqual({ decision: 'allow' });
   } finally {
     console.error = stderr;
     release(fifo);

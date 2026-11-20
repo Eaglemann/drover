@@ -213,7 +213,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
       deny: [
         'WebFetch', 'WebSearch', 'mcp__*',
         ...['human.key', 'drover.db*', 'daemon.log', 'claude-home/**', 'codex-home/**'].map(f => rule('Read', `${state}/${f}`)),
-        rule('Read', `${i.ticketDir}/scopes/**`), rule('Read', `${i.ticketDir}/diffs/**`),
+        rule('Read', `${i.ticketDir}/scopes/**`), rule('Read', `${i.ticketDir}/diffs/**`), rule('Read', `${i.home}/.claude/**`), rule('Read', `${i.home}/.codex/**`),
         ...secrets.deny.map(p => rule('Read', p)),
         rule('Edit', `${state}/human.key`), rule('Edit', `${state}/drover.db*`), rule('Edit', `${state}/runs/**`),
         ...TICKET_FILES.map(f => rule('Edit', `${state}/tickets/*/${f}`)),
@@ -226,7 +226,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
         disabled: false,
         allowWrite: [i.runDir, ...(writable ? worktrees : [])],
         denyWrite: [...(writable ? [] : worktrees), ...i.gitDirs, ...i.loaded],
-        denyRead: [state, `${i.ticketDir}/scopes`, `${i.ticketDir}/diffs`, `${i.home}/.claude/projects`, `${i.home}/.codex/sessions`, ...i.others, ...secrets.deny],
+        denyRead: [state, `${i.ticketDir}/scopes`, `${i.ticketDir}/diffs`, `${i.home}/.claude`, `${i.home}/.codex`, ...i.others, ...secrets.deny],
         // The narrower path wins: this run's control directory and this ticket's folder, inside the state directory.
         allowRead: [i.ctl, i.ticketDir, ...secrets.allow],
       },
@@ -239,7 +239,8 @@ function claude(i: LaunchInput, writable: boolean): Launch {
   };
   const file = join(i.ctl, 'claude-settings.json');
   return {
-    cwd: worktrees[0]!, env: { CLAUDE_CONFIG_DIR: i.agentHome }, files: [{ path: file, text: `${JSON.stringify(settings, null, 2)}\n` }],
+    // `DISABLE_AUTOUPDATER`: Claude Code would otherwise update itself from drover's pane, a global install nothing judged.
+    cwd: worktrees[0]!, env: { CLAUDE_CONFIG_DIR: i.agentHome, DISABLE_AUTOUPDATER: '1' }, files: [{ path: file, text: `${JSON.stringify(settings, null, 2)}\n` }],
     args: [
       ...(i.persona.model === undefined ? [] : ['--model', i.persona.model]), ...(i.persona.effort === undefined ? [] : ['--effort', i.persona.effort]),
       '--permission-mode', 'dontAsk', '--settings', file, '--setting-sources', 'user', '--strict-mcp-config', '--disable-slash-commands',
@@ -269,7 +270,8 @@ function codex(i: LaunchInput, writable: boolean): Launch {
     args: [
       ...(i.persona.model === undefined ? [] : ['--model', i.persona.model]),
       ...(i.persona.effort === undefined ? [] : ['-c', `model_reasoning_effort=${JSON.stringify(i.persona.effort)}`]),
-      '--sandbox', 'workspace-write', '--ask-for-approval', 'never',
+      // The workspace root, which the sandbox lets commands write, is the first worktree whatever directory the pane's shell ended up in.
+      '--cd', first!, '--sandbox', 'workspace-write', '--ask-for-approval', 'never',
       '--add-dir', i.runDir, ...(writable ? others : []).flatMap(w => ['--add-dir', w]),
       ...hooks('PreToolUse'), ...hooks('PermissionRequest'),
       // Lets Codex run the hook defined on this command line without a review step nobody is there to make; it switches no check off.
@@ -316,14 +318,16 @@ const CODEX_KEPT = new Map<string, (v: unknown) => boolean>([
  * whose signing key is in Codex's source: its config and requirements layers, hooks and MCP servers
  * among them, would load below `config.toml`: cloud-config/src/cache.rs, config/src/loader/mod.rs),
  * instructions, command rules, hooks, skills, prompts, plugins, and `version.json` (the latest release
- * it found, which brings up its update dialog at startup: tui/src/updates.rs, updates_cache.rs).
+ * it found, which brings up its update dialog at startup: tui/src/updates.rs, updates_cache.rs), and
+ * `cache` (what its app tools cached, filled when features are on).
  * Claude Code 2.1.328 (the `claude-directory` page): instructions, rules, subagents and their
- * memory, commands, skills, workflows, output styles, plugins, hooks, key bindings, themes, and
- * `remote-settings.json`, a cached copy of server-managed settings it fetches again.
+ * memory, commands, skills, workflows, output styles, plugins, hooks, key bindings, themes,
+ * `remote-settings.json`, a cached copy of server-managed settings it fetches again, and `dev-mods`
+ * (mods, which can approve a call drover's hook denied).
  */
 const FOREIGN = {
-  codex: ['.env', 'environments.toml', 'agents', 'models_cache.json', 'cloud-config-bundle-cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins', 'version.json'],
-  claude: ['CLAUDE.md', 'rules', 'agents', 'agent-memory', 'commands', 'skills', 'workflows', 'output-styles', 'plugins', 'hooks', 'keybindings.json', 'themes', 'remote-settings.json'],
+  codex: ['.env', 'environments.toml', 'agents', 'models_cache.json', 'cloud-config-bundle-cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins', 'version.json', 'cache'],
+  claude: ['CLAUDE.md', 'rules', 'agents', 'agent-memory', 'commands', 'skills', 'workflows', 'output-styles', 'plugins', 'hooks', 'keybindings.json', 'themes', 'remote-settings.json', 'dev-mods'],
 };
 const MAX_CONFIG = 1024 * 1024;
 
@@ -466,7 +470,10 @@ export async function prepareLaunch(o: {
     mains: Object.values(o.mains).map(m => realpathSync(m)), others: o.others.flatMap(p => (existsSync(p) ? [realpathSync(p)] : [])),
     features: o.features, envNames: Object.keys(process.env), bun: process.execPath, hook: HOOK,
   });
-  for (const f of made.files) writeAtomic(f.path, f.text, 0o600);
+  for (const f of made.files) {
+    writeAtomic(f.path, f.text, 0o600);
+    if (readRegular(f.path, MAX_CONFIG) !== f.text) throw new Error(`drover could not write ${f.path} whole`);
+  }
   return { ...made, removed: homes.removed };
 }
 
@@ -541,7 +548,8 @@ export async function preflight(config: ProjectConfig, probe: Probe, stateDir: s
     }
     if (kind === 'codex' && (await probe.codexFeatures(homes.codex)) === null) problems.push('codex features list could not be read, so drover cannot switch off the Codex tools that run outside the sandbox');
     if (kind === 'codex') {
-      // Codex runs drover's hook with the account's shell, inside the pane herdr starts with the daemon's `SHELL`. An account shell that is
+      // Codex runs drover's hook with the account's shell, inside the pane herdr starts with its server's `SHELL`. herdr gives no way to read
+      // that, so the daemon's `SHELL` stands in for it (README: start both with zsh); a herdr server started with another is not caught. An account shell that is
       // no file Codex replaces with another (shell-command/src/shell_detect.rs: `which zsh`, `/bin/zsh`, then bash on Linux): refused.
       const account = await probe.accountShell();
       const pane = probe.env('SHELL');

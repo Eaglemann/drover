@@ -241,11 +241,11 @@ const ROWS: [string, string, string][] = [
   ["committer", "allow", "git diff \"$BASE\"...HEAD"],
   ["committer", "allow", "git log --since=\"$(date -v-7d)\""],
   ["committer", "allow", "git checkout -b \"feat/$NAME\""],
-  ["committer", "allow", "git commit -m \"$(cat <<'EOF'\nfix(policy): push the fix (again)\n\nmerge later\nEOF\n)\""],
-  ["builder", "power", "git commit -m \"$(cat <<'EOF'\nfix(policy): x\nEOF\n)\""],
-  ["builder", "power", "git add -A"],
-  ["builder", "power", "git commit -m \"x\""],
-  ["builder", "power", "git add src/push.ts"],
+  ["committer", "hard", "git commit -m \"$(cat <<'EOF'\nfix(policy): push the fix (again)\n\nmerge later\nEOF\n)\""],
+  ["builder", "hard", "git commit -m \"$(cat <<'EOF'\nfix(policy): x\nEOF\n)\""],
+  ["builder", "hard", "git add -A"],
+  ["builder", "hard", "git commit -m \"x\""],
+  ["builder", "hard", "git add src/push.ts"],
   ["builder", "push", "git $X"],
   ["builder", "push", "git $(echo push)"],
   ["builder", "push", "git -c \"$X\" diff"],
@@ -579,7 +579,7 @@ test('what the denials say', () => {   // flood rulings E and F
   expect(evaluate({ ...who.reader!, agent: 'codex' }, { kind: 'shell', command: doc })).toMatchObject({ message: expect.stringContaining(`Write files with the apply_patch tool, into your run directory ${runDir}.`) });
   expect(evaluate(who.reader!, { kind: 'shell', command: 'echo "$X" > notes.md' })).toMatchObject({ message: expect.stringContaining('Write files with the Write tool') });
   expect((evaluate(who.reader!, { kind: 'shell', command: 'ls $(pwd)' }) as { message: string }).message).not.toContain('Write tool');
-  expect(evaluate(who.builder!, { kind: 'shell', command: 'npm test > /tmp/test.log 2>&1' })).toEqual({ decision: 'deny', reason: 'never_auto', key: 'shell:npm test > /tmp/test.log 2>&1',
+  expect(evaluate(who.builder!, { kind: 'shell', command: 'npm test > /tmp/test.log 2>&1' })).toEqual({ decision: 'deny', reason: 'never_auto', key: `shell:npm test > /tmp/test.log 2>&1\nin ${JSON.stringify(realNearest(wt))}`,
     title: `outside: npm test > /tmp/test.log 2>&1: writes outside the worktrees; scratch files belong in ${runDir}` });
   expect(evaluate(who.builder!, { kind: 'shell', command: 'rm -rf /tmp/other' })).toMatchObject({ title: 'delete-outside: rm -rf /tmp/other' });
   // the new-folder rule is for making one: taking away or reading what is not there makes none

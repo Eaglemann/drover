@@ -14,10 +14,9 @@ const POWERS: Power[] = ['read_code', 'edit_code', 'edit_docs', 'write_vault', '
 const READ_ONLY: Power[] = ['read_code', 'comment', 'reject_stage'];
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']; // `claude --effort`
 /**
- * Codex runs a hook command through the user's shell (`$SHELL -lc`, by its source; its documentation
- * does not say), in an environment no real session has shown yet. Until the smoke suite shows that
- * drover's hook is reached there with nothing of the worktree read first, a Codex persona may hold
- * read-only powers only. Set to true once shown (task-15-report.md, smoke checklist).
+ * Codex runs a hook command through the account's shell with `-c` (launch.ts), and the smoke suite has
+ * shown drover's hook reached that way with nothing of the worktree read first (C8). No Codex agent
+ * that edits has run under drover yet, so a Codex persona may hold read-only powers only until one has.
  */
 const CODEX_MAY_WRITE = false;
 

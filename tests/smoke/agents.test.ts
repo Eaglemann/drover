@@ -7,6 +7,11 @@
  * id; a line that cannot run is a SKIP with the reason printed; a line whose fallback is to stop, when it fails, stops
  * the run (every later line is skipped and no prompt is sent). The suite ends with a table of every line.
  *
+ * A full run spends the Codex ticket's, C17's and V11's prompts first and runs the Claude Code builder ticket (P claude: the one
+ * end-to-end look at a real agent's commit) only if prompts are left. To run that one alone, one prompt:
+ * `bun run test:smoke -t 'P claude'`. The lines of parts A and B, which gate every prompt in a full run, do not run then: run the
+ * full suite after a change to how agents are launched.
+ *
  * Throwaway places only: repositories under `<tmp>/drover-smoke`, drover's state in `~/.cache/drover-smoke/state`
  * (outside every temp directory, as preflight requires), herdr's `drover-test` session. The state directory is
  * emptied at the start of each run except `claude-home`, which keeps the one Claude Code login the human gives drover.

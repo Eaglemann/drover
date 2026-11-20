@@ -676,3 +676,26 @@ test('an answer given while herdr cannot be read is deferred, not spent, and del
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
   expect(repo.logFor('SHOP-1').filter(e => e.action === 'ask.deliver' && e.reason === String(ask.id))).toHaveLength(1);
 });
+
+test('an open ask of a run that failed is superseded by the retry, and an ask of an ended run is not answered', async () => {
+  const env = await atStage('SHOP-1', 'build');
+  const run = liveRun(env.repo);
+  const q = await env.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'which db?' });
+  await env.engine.failAgent(run.id, 'misplaced');
+  await env.engine.idle();
+  expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed');
+  await env.engine.answerAsk(env.repo.openAsks().find(a => a.kind === 'failed')!.id, { answer: 'retry' });
+  await env.engine.idle();
+  const run2 = liveRun(env.repo);
+  expect(env.repo.getAsk(q.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
+  const q2 = await env.engine.raiseAsk({ runId: run2.id }, { type: 'question', title: 'second' });
+  await expect(env.engine.answerAsk(q.id, { answer: 'postgres' })).rejects.toMatchObject({ code: 'already_answered' });
+  expect(env.repo.openAsks().map(a => a.id)).toEqual([q2.id]);
+  // An ask of an ended run still open (from a store written before retries superseded them): refused, nothing written.
+  const stale = env.repo.insertAsk({ ticket: 'SHOP-1', runId: run.id, type: 'question', title: 'old', body: '', options: [], kind: 'agent', subject: null });
+  await expect(env.engine.answerAsk(stale.id, { answer: 'x' })).rejects.toMatchObject({ code: 'bad_state', message: `ask ${stale.id} is about run ${run.id}, which has ended (failed): its answer would go nowhere` });
+  expect(env.repo.getAsk(stale.id)!.state).toBe('open');
+  await answer(env.engine, env.repo, 'SHOP-1', 'postgres'); // the new run's own question is answered as usual
+  expect(env.repo.getAsk(q2.id)!.answer).toBe('postgres');
+  expect(env.repo.getRun(run2.id)!.state).toBe('working');
+});

@@ -22,10 +22,10 @@ export class InFlight {
 
   constructor(private runCheck: CheckRunner, private enqueue: (op: () => Promise<void>) => Promise<void>) {}
 
-  /** Runs `steps` for the run; `apply` gets the outcome in the queue, null when it was killed. */
-  start(runId: number, steps: CheckStep[], timeoutMs: number, apply: (outcome: CheckOutcome | null) => Promise<void>): void {
+  /** Runs `steps` for the run; `apply` gets the outcome in the queue, null when it was killed. `look`: see `runCheckSteps`. */
+  start(runId: number, steps: CheckStep[], timeoutMs: number, apply: (outcome: CheckOutcome | null) => Promise<void>, look?: Parameters<typeof runCheckSteps>[4]): void {
     const pgidFile = join(ctlDir(runId), CHECK_PGID); // where no agent can name a process group to kill
-    this.startJob(runId, runCheckSteps(this.runCheck, steps, timeoutMs, pgidFile), apply);
+    this.startJob(runId, runCheckSteps(this.runCheck, steps, timeoutMs, pgidFile, look), apply);
   }
 
   /** `start` for any work done outside the queue (the git work of stage-diff.ts): `running.outcome` must not reject. */

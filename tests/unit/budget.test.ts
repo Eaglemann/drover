@@ -335,6 +335,19 @@ test('a restarted daemon, or a reader that forgot the file, never lowers a store
   expect(env.repo.getRun(env.run.id)!.tokens).toBe(1_500_000);
 });
 
+test('a run that ended while the reader was behind in its record is read on, to its end', async () => {
+  const env = await atBuild('S-1', { limits: { tokens_per_ticket: 10_000_000 } });
+  env.say(Array.from({ length: 90_000 }, (_, i) => asst(`m${i}`, 50)).join('')); // over 12 MiB: read 4 MiB a pass
+  const budget = budgetReader(env.repo, env.engine);
+  await budget.refresh();
+  expect(env.repo.getRun(env.run.id)!.tokens).toBeLessThan(4_500_000); // behind
+  await env.engine.agentDone({ runId: env.run.id }, { status: 'pass', summary: 'ok' });
+  await env.engine.idle();
+  expect(env.repo.liveRuns().map(r => r.id)).not.toContain(env.run.id);
+  for (let i = 0; i < 4; i++) await budget.refresh();
+  expect(env.repo.getRun(env.run.id)!.tokens).toBe(4_500_000);
+});
+
 test('a store that fails makes refresh log once and try again next tick, never throw', async () => {
   const env = await atBuild();
   env.say(asst('m1', 10));

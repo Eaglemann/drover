@@ -20,7 +20,7 @@ import { nudge, PendingPrompts, sendWaiting } from './pending';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { failedRound, stopStage } from './rounds';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
-import { carried, closeAwaited, closeWaitOver, diffCheck, recordBase, resumeCommit } from './stage-diff';
+import { carried, checkedTrees, closeAwaited, closeWaitOver, diffCheck, forgetClose, recordBase, resumeCommit } from './stage-diff';
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
@@ -434,6 +434,7 @@ export class Engine {
    */
   private async afterReportedPass(ticket: Ticket, run: StageRun, stage: Stage, summary: string): Promise<void> {
     const { repo, clock } = this.deps;
+    forgetClose(this.core, run.id); // a pane meant to go for an earlier pass's commit is not meant to go for this one
     runTo(repo, run.id, 'checking', { summary, proof: null });
     if (!stage.check) return diffCheck(this.core, ticket, run, stage, 'reported', summary);
     this.checkWaits.set(run.id, clock.now());
@@ -464,7 +465,7 @@ export class Engine {
       if (clock.now() - since < CHECK_WAIT_MS) return;
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.forced', reason: `agent still shown working after ${CHECK_WAIT_MS / 1000} s` });
     }
-    this.inFlight.start(run.id, steps, stage.timeoutMin * 60_000, outcome => this.applyCheck(run.id, run.round, outcome));
+    this.inFlight.start(run.id, steps, stage.timeoutMin * 60_000, outcome => this.applyCheck(run.id, run.round, outcome), checkedTrees(this.core, ticket, run));
   }
 
   /**
@@ -501,7 +502,7 @@ export class Engine {
     for (const wt of repo.worktreesFor(ticket.key)) if (outcome.setUp.includes(wt.repo)) repo.upsertWorktree({ ...wt, setupDone: true });
     for (const name of outcome.passed) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.pass', reason: name });
     const { failure } = outcome;
-    if (!failure) return diffCheck(this.core, ticket, run, stage, 'verified', run.summary ?? '');
+    if (!failure) return diffCheck(this.core, ticket, run, stage, 'verified', run.summary ?? '', outcome.trees);
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.fail', reason: failure.repo });
     return failedRound(this.core, ticket, run, stage, {
       key: failure.repo, output: failure.output, name: 'check-output',

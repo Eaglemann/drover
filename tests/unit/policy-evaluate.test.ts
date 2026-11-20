@@ -11,6 +11,8 @@ const { root, wt, stateDir, ticketDir, runDir, projectRoot, outsideDir, cli, pol
 afterAll(l.remove);
 
 const shell = (command: string): Action => ({ kind: 'shell', command });
+/** The grant key of a command run in the worktree, where `policy()` runs it. */
+const sk = (command: string): string => actionKey({ kind: 'shell', command, cwd: realpathSync(wt) });
 /** The verdict on a tool call: every action it yields must pass, as in the hook. */
 const call = (agent: 'claude' | 'codex', tool: string, input: unknown, p = policy(), cwd = wt): Verdict =>
   actionsOf(agent, tool, input, cwd).map(a => evaluate(p, a)).find(v => v.decision === 'deny') ?? { decision: 'allow' };
@@ -47,21 +49,21 @@ test('edit_docs reaches only the two places', () => {
 });
 
 test('a grant allows the exact action once named', () => {
-  const p = policy({ grants: ['shell:git push origin HEAD'] });
-  expect(evaluate(p, { kind: 'shell', command: 'git push origin HEAD' })).toEqual({ decision: 'allow', uses: 'shell:git push origin HEAD' });
+  const p = policy({ grants: [sk('git push origin HEAD')] });
+  expect(evaluate(p, { kind: 'shell', command: 'git push origin HEAD' })).toEqual({ decision: 'allow', uses: sk('git push origin HEAD') });
   expect(evaluate(p, { kind: 'shell', command: 'git push origin main' })).toMatchObject({ reason: 'never_auto' });
 });
 
 test('a grant is for one spelling of one action and never for drover\'s own files', () => {
-  const p = policy({ grants: ['shell:git push origin HEAD', `write:${wt}/lib/a.ts`, `read:${wt}/.env`, `read:${stateDir}/human.key`, `shell:cat ${stateDir}/human.key`,
-    'tool:WebFetch', 'shell:echo deploying git push'] });
+  const p = policy({ grants: [sk('git push origin HEAD'), `write:${wt}/lib/a.ts`, `read:${wt}/.env`, `read:${stateDir}/human.key`, sk(`cat ${stateDir}/human.key`),
+    'tool:WebFetch', sk('echo deploying git push')] });
   for (const c of ['git push origin HEAD --force', 'git push origin HEAD; rm -rf /', 'git push origin HEAD\nrm -rf /', 'git push\norigin HEAD', 'git push origin head',
     'echo deploying\ngit push', 'echo deploying; git push',
     // Task 11 review: a grant is for the exact text; white space can change what a command does
     'git  push origin HEAD', 'git\tpush origin HEAD', ' git push origin HEAD', 'git push origin HEAD ', 'git push origin HEAD\n\n', 'git push origin\tHEAD']) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'deny' });
-  expect(evaluate(p, shell('git push origin HEAD\n'))).toMatchObject({ decision: 'allow', uses: 'shell:git push origin HEAD' });   // one new line at the end is dropped
+  expect(evaluate(p, shell('git push origin HEAD\n'))).toMatchObject({ decision: 'allow', uses: sk('git push origin HEAD') });   // one new line at the end is dropped
   const doc = 'cat <<-EOF > src/x.txt\n\tEOF\ngit push\nEOF';   // a tab before the delimiter ends the here-document, and `git push` runs
-  expect(evaluate(policy({ grants: [`shell:${doc.replace('\t', ' ')}`] }), shell(doc))).toMatchObject({ decision: 'deny' });
+  expect(evaluate(policy({ grants: [sk(doc.replace('\t', ' '))] }), shell(doc))).toMatchObject({ decision: 'deny' });
   expect(evaluate(p, write('lib/a.ts'))).toEqual({ decision: 'allow', uses: `write:${wt}/lib/a.ts` });
   expect(evaluate(p, write('lib/b.ts'))).toMatchObject({ reason: 'fence' });
   // leave to write a file is not leave to delete it
@@ -72,10 +74,10 @@ test('a grant is for one spelling of one action and never for drover\'s own file
   expect(evaluate(p, { kind: 'read', path: `${stateDir}/human.key` })).toMatchObject({ reason: 'hard' });
   expect(evaluate(p, shell(`cat ${stateDir}/human.key`))).toMatchObject({ reason: 'hard' });
   expect(evaluate(p, { kind: 'tool', name: 'WebFetch' })).toMatchObject({ reason: 'hard' });
-  expect(evaluate(policy({ grants: ['shell:git push'], overBudget: true }), shell('git push'))).toMatchObject({ reason: 'hard' });
+  expect(evaluate(policy({ grants: [sk('git push')], overBudget: true }), shell('git push'))).toMatchObject({ reason: 'hard' });
   // the key of a denial is the key a grant for it carries
   const denied = evaluate(policy(), shell('git  push   origin HEAD')) as { key: string };
-  expect(denied.key).toBe('shell:git  push   origin HEAD');
+  expect(denied.key).toBe(sk('git  push   origin HEAD'));
   expect(evaluate(policy({ grants: [denied.key] }), shell('git  push   origin HEAD')).decision).toBe('allow');
   expect(evaluate(policy({ grants: [denied.key] }), shell('git push origin HEAD')).decision).toBe('deny');
   const fenced = evaluate(policy(), write('lib/a.ts')) as { key: string };
@@ -340,7 +342,7 @@ test('a hostile command of the largest size is judged quickly', () => {
 });
 
 test('over budget denies all but the drover command', () => {
-  const p = policy({ overBudget: true, grants: ['shell:ls', `write:${wt}/src/a.ts`, `read:${wt}/src/a.ts`] });
+  const p = policy({ overBudget: true, grants: [sk('ls'), `write:${wt}/src/a.ts`, `read:${wt}/src/a.ts`] });
   const stop: Verdict = { decision: 'deny', reason: 'hard', message: 'This ticket is over its token budget. Stop and wait.' };
   for (const a of [write('src/a.ts'), { kind: 'read', path: `${wt}/src/a.ts` }, { kind: 'read', path: `${ticketDir}/ticket.md` }, { kind: 'write', path: `${runDir}/x` },
     shell('ls'), shell('git status'), shell('npm test'), shell(`${cli} context`), shell(`${cli} done --status pass --summary x; ls`), shell(`${cli} done $(ls)`),
@@ -366,7 +368,7 @@ test('the drover command needs no power and is not read for never-auto words', (
 
 test('never-auto holds for every power and names its rule', () => {
   const all = policy({ can: ['read_code', 'edit_code', 'edit_docs', 'write_vault', 'run_tests', 'commit', 'comment', 'reject_stage', 'nudge_agent', 'restart_agent', 'pause_ticket'], fence: { api: ['.'] } });
-  expect(evaluate(all, shell('git push origin HEAD'))).toEqual({ decision: 'deny', reason: 'never_auto', key: 'shell:git push origin HEAD', title: 'push: git push origin HEAD' });
+  expect(evaluate(all, shell('git push origin HEAD'))).toEqual({ decision: 'deny', reason: 'never_auto', key: sk('git push origin HEAD'), title: 'push: git push origin HEAD' });
   const long = `git push origin ${'x'.repeat(200)}`;
   expect((evaluate(all, shell(long)) as { title: string }).title).toBe(`push: ${long.slice(0, 80)}`);
   for (const [c, rule] of [['git -C . push', 'push'], ['bash -c "git push"', 'push'], ['gh pr create', 'pr'], ['git merge main', 'merge'], ['git reset --hard', 'reset'],
@@ -391,7 +393,6 @@ test('powers', () => {
   const none = policy({ can: [], secretFiles: [] });
   expect(evaluate(none, { kind: 'read', path: `${wt}/src/a.ts` })).toMatchObject({ reason: 'power', key: `read:${wt}/src/a.ts`, title: `outside powers (read_code): ${tail(`${wt}/src/a.ts`)}` });
   expect(evaluate(none, shell('ls'))).toMatchObject({ reason: 'power', title: 'outside powers (read_code): ls' });
-  expect(evaluate(none, shell('git commit -m x'))).toMatchObject({ reason: 'power', title: 'outside powers (commit): git commit -m x' });
   expect(evaluate(none, shell('npm test'))).toMatchObject({ reason: 'power', title: 'outside powers (run_tests): npm test' });
   const reader = policy({ can: ['read_code'], secretFiles: [] });
   expect(evaluate(reader, { kind: 'read', path: `${wt}/src/a.ts` })).toEqual({ decision: 'allow' });
@@ -401,16 +402,17 @@ test('powers', () => {
     'git diff --ext-diff', 'sort -o src/a.ts src/a.ts', 'sort --output=f in', 'find . -exec touch x +', 'find . -name x -delete', 'find . -fprint f', 'sed -i s/a/b/ src/a.ts',
     `awk 'BEGIN{system("touch x")}'`, 'echo x | tee src/a.ts', 'echo x > src/a.ts', 'echo x >> src/a.ts', 'cat a >b', 'less src/a.ts', 'tree -o f', 'uniq a b', 'file -C -m x',
     'git -c core.pager=./x.sh log', 'ls | sh', 'cat x.sh | bash', './push.sh', 'sh push.sh', 'bash -c ls', 'python3 -c 1', 'node -e 1', 'perl -e 1', 'ruby -e 1',
-    'X=1 ls', 'ls &', 'command ls', 'env ls', 'xargs ls', 'git add -A', 'git commit -m x', 'git checkout -b x', 'git stash', 'touch x', 'mkdir d', 'cd .. && ls', 'cd /tmp', 'echo evil | uniq - src/a.ts', 'echo x | uniq -c - out.txt']) {
+    'X=1 ls', 'ls &', 'command ls', 'env ls', 'xargs ls', 'git checkout -b x', 'git stash', 'touch x', 'mkdir d', 'cd .. && ls', 'cd /tmp', 'echo evil | uniq - src/a.ts', 'echo x | uniq -c - out.txt']) {
     expect(evaluate(reader, shell(c))).toMatchObject({ decision: 'deny', reason: 'power' });
     expect(evaluate(none, shell(c))).toMatchObject({ decision: 'deny', reason: 'power' });
   }
   for (const c of ['ls -la', 'cat src/a.ts | head -3', 'git log --oneline -5', 'rg TODO src', 'git diff -- src && git status']) expect(evaluate(reader, shell(c))).toEqual({ decision: 'allow' });
-  const committer = policy({ can: ['read_code', 'commit'] });
-  expect(evaluate(committer, shell('git add -A && git commit -m "x"'))).toEqual({ decision: 'allow' });
-  expect(evaluate(committer, shell('git add -A && git commit -m x && git push'))).toMatchObject({ reason: 'never_auto' });
-  expect(evaluate(committer, shell('git add -A && npm test'))).toMatchObject({ reason: 'power', title: expect.stringContaining('(run_tests)') });
-  expect(evaluate(policy({ can: ['commit'] }), shell('git status && git commit -m x'))).toEqual({ decision: 'allow' }); // the most demanding class is the one asked
+  // Agents never commit, whatever their powers and whatever else the line does: drover commits a passing stage itself.
+  const COMMITS = 'drover commits this stage\'s changes itself when the stage passes: do not stage or commit with git (git add, git commit).';
+  const committer = policy({ can: ['read_code', 'commit', 'run_tests'] });
+  for (const c of ['git add -A', 'git commit -m x', 'git add -A && git commit -m "x"', 'git add -A && git commit -m x && git push', 'git add -A && npm test', 'git status && git commit -m x']) {
+    for (const p of [committer, reader, none, policy({ can: ['commit'], grants: [sk(c)] })]) expect([c, evaluate(p, shell(c))]).toEqual([c, { decision: 'deny', reason: 'hard', message: COMMITS }]);
+  }
   const tester = policy({ can: ['run_tests'] });
   expect(evaluate(tester, shell('npm test'))).toEqual({ decision: 'allow' });
   expect(evaluate(tester, shell('ls'))).toMatchObject({ reason: 'power' });
@@ -651,11 +653,14 @@ test('the hook input of each claude tool becomes the actions the table names', (
   expect(actionsOf('claude', 'LSP', { operation: 'hover', filePath: 'src/a.ts' }, wt)).toEqual([{ kind: 'read', path: wt }, { kind: 'read', path: `${wt}/src/a.ts` }]);
   expect(actionsOf('codex', 'Bash', { command: 'ls' }, wt)).toEqual([{ kind: 'shell', command: 'ls' }]);
   expect(call('claude', 'Bash', { command: 'git   push --force' })).toMatchObject({ reason: 'never_auto', title: 'push: git   push --force' });
-  expect(call('claude', 'Bash', { command: 'npm test', dangerouslyDisableSandbox: true })).toEqual({ decision: 'allow' }); // the launch settings make the agent ignore that field
+  // the launch settings make the agent ignore that field, but settings managed above drover's may not: refused (policy-filetools.test.ts)
+  expect(call('claude', 'Bash', { command: 'npm test', dangerouslyDisableSandbox: true })).toMatchObject({ reason: 'hard', message: expect.stringContaining('leave out `dangerouslyDisableSandbox`') });
 });
 
 test('action keys', () => {
   expect(actionKey({ kind: 'read', path: '/a/b' })).toBe('read:/a/b');
+  // a read's shape is part of its name: a grant for one search is not one for another
+  expect(actionKey({ kind: 'read', path: '/a/b', search: '**', names: ['*.ts', '.e*', '*.ts'], wide: true, spaced: true, list: true })).toBe('read:/a/b\nsearch=**\nnames=*.ts,.e*\nwide\nspaced\nlist');
   expect(actionKey({ kind: 'write', path: '/a/b' })).toBe('write:/a/b');
   expect(actionKey({ kind: 'write', path: '/a/b', remove: true })).toBe('delete:/a/b');
   expect(actionKey({ kind: 'tool', name: 'WebFetch' })).toBe('tool:WebFetch');
@@ -664,6 +669,20 @@ test('action keys', () => {
   expect(actionKey(shell('git push\n\n'))).toBe('shell:git push\n');
   expect(actionKey(shell('echo a\ngit push'))).toBe('shell:echo a\ngit push');
   expect(actionKey(shell('echo a\ngit push'))).not.toBe(actionKey(shell('echo a git push')));
+  // where a command runs is part of it: the same text in another folder is another action, and no text can pass for a folder
+  expect(actionKey({ kind: 'shell', command: 'rm -rf build', cwd: '/w/api' })).toBe('shell:rm -rf build\nin "/w/api"');
+  expect(actionKey({ kind: 'shell', command: 'rm -rf build\nin "/w/web"', cwd: '/w/api' })).not.toBe(actionKey({ kind: 'shell', command: 'rm -rf build', cwd: '/w/web' }));
+});
+
+test('a grant for a command is for that command in that folder', () => {
+  const sub = join(wt, 'src');
+  mkdirSync(sub, { recursive: true });
+  const granted = policy({ grants: [sk('git push origin HEAD')] });
+  expect(evaluate(granted, shell('git push origin HEAD'))).toEqual({ decision: 'allow', uses: sk('git push origin HEAD') });
+  expect(evaluate({ ...granted, cwd: sub }, shell('git push origin HEAD'))).toMatchObject({ decision: 'deny', key: actionKey({ kind: 'shell', command: 'git push origin HEAD', cwd: realpathSync(sub) }) });
+  // Codex names the folder in the call (`workdir`): that one
+  expect(evaluate(granted, { kind: 'shell', command: 'git push origin HEAD', cwd: sub })).toMatchObject({ decision: 'deny' });
+  expect(evaluate(granted, { kind: 'shell', command: 'git push origin HEAD', cwd: wt })).toEqual({ decision: 'allow', uses: sk('git push origin HEAD') });
 });
 
 // ---- Fix round 1: the review's bypass table, each row with the verdict it must have ----
@@ -735,7 +754,7 @@ test('a word that cannot be resolved, or too many of them, is a command drover d
   symlinkSync('loop2', join(wt, 'loop1'));
   symlinkSync('loop1', join(wt, 'loop2'));
   for (const c of ['cat loop1/x', 'ls loop1', 'npm test -- loop1/x', `cat ${'a '.repeat(300)}`, 'cd a; cd b; cd c; cd d; cd e; cd f; ls']) {
-    for (const p of [policy(), policy({ can: [] }), policy({ grants: [`shell:${c.trim()}`] })]) {
+    for (const p of [policy(), policy({ can: [] }), policy({ grants: [sk(c.trim())] })]) {
       expect(evaluate(p, shell(c))).toMatchObject({ decision: 'deny', reason: 'hard', message: expect.stringContaining('Write it plainly') });
     }
   }
@@ -775,13 +794,13 @@ test('a command that cannot be read: refused to a persona without run_tests, jud
   // what a variable or a substitution holds is run: it may be anything, so the human is asked
   for (const c of ['eval "$CMD"', 'eval $CMD', 'eval "ls $X"', 'source "$F"', '. "$F"', 'exec "$@"', 'sh -c "$VAR"', 'bash -lc "$CMD"', 'bash -c "echo $X"', 'echo x | sh -c "cat > $OUT"',
     'if true; then eval "$X"; fi', 'x=1; eval "$Y"']) {
-    expect([c, evaluate(builder, shell(c))]).toEqual([c, { decision: 'deny', reason: 'never_auto', key: `shell:${c}`, title: `delete-outside: ${c}` }]);
+    expect([c, evaluate(builder, shell(c))]).toEqual([c, { decision: 'deny', reason: 'never_auto', key: sk(c), title: `delete-outside: ${c}` }]);
     expect(evaluate(reader, shell(c))).toMatchObject(refused);
   }
   for (const c of ['source ./env.sh', 'eval ls src', 'cp a src && echo $X', 'echo $A && . ./env.sh']) expect(evaluate(builder, shell(c))).toEqual({ decision: 'allow' });   // literal, or no such program at all
   // the names of drover's own files are enough where a path may be put together
   for (const c of ['cat "$D/human.key"', 'cat $D/HUMAN.KEY', 'sqlite3 "$S/drover.db" .dump', 'ls $S/runs/', 'cat "$T/scopes/01-spec.json"', 'x=human.key; cat $D/$x', 'for f in human.key; do cat "$D/$f"; done']) {
-    for (const p of [builder, reader, policy({ grants: [`shell:${c}`] })]) expect(evaluate(p, shell(c))).toMatchObject({ reason: 'hard', message: expect.stringContaining("drover's own files are not yours to touch") });
+    for (const p of [builder, reader, policy({ grants: [sk(c)] })]) expect(evaluate(p, shell(c))).toMatchObject({ reason: 'hard', message: expect.stringContaining("drover's own files are not yours to touch") });
   }
   for (const c of ['for b in main; do git push origin $b; done', 'git push "$REMOTE"']) {
     expect(evaluate(builder, shell(c))).toMatchObject({ reason: 'never_auto', title: `push: ${c}` });
@@ -790,7 +809,7 @@ test('a command that cannot be read: refused to a persona without run_tests, jud
   for (const [c, rule] of [['git push $REMOTE', 'push'], ['echo $(git merge x)', 'merge'], ['x=$(gh pr view)', 'pr'], ['rm -rf "$DIR"', 'delete-outside'], ['cat "$D/.env"', 'secrets'],
     ['echo "$(terraform output)"', 'deploy'], ['sed -i s/a/b/ "$F" CLAUDE.md', 'config'], ['echo "$X"; env', 'secrets'], ['cat $D/*.pem', 'secrets']]) expect(evaluate(all, shell(c!))).toMatchObject({ reason: 'never_auto', title: `${rule}: ${c}` });
   // what a human granted is theirs to allow
-  expect(evaluate(policy({ grants: ['shell:git push $REMOTE'] }), shell('git push $REMOTE'))).toEqual({ decision: 'allow', uses: 'shell:git push $REMOTE' });
+  expect(evaluate(policy({ grants: [sk('git push $REMOTE')] }), shell('git push $REMOTE'))).toEqual({ decision: 'allow', uses: sk('git push $REMOTE') });
   // quoted text handed to a program is that program's business: the command itself is read
   for (const c of [`awk '{print $1}' src/a.ts`, `sed -n 's/(a)/b/p' src/a.ts`, `node -e "console.log(process.env.HOME)"`, `python3 -c "print('a (b)')"`, `jq '.a | {b}' package.json`]) {
     expect(evaluate(policy({ fence: { api: ['.'] }, approved: [{ repo: 'api', path: 'package.json' }] }), shell(c))).toEqual({ decision: 'allow' });
@@ -833,9 +852,9 @@ test('what a command says it writes in a worktree is judged as that write', () =
   for (const [c, rel] of [['git restore docs/a.md', 'docs/a.md'], ['git checkout -- docs/a.md', 'docs/a.md'], ['git checkout .', '.'], ['git checkout -- .', '.'], ['git restore .', '.'],
     ['rm -rf dist', 'dist'], ['rm -rf dist 2>/dev/null', 'dist'], ['find . -name "*.pyc" -delete', '.'], ['mv src/a.ts docs/a.ts', 'docs/a.ts'], ['cp src/a.ts README.md', 'README.md'],
     ['npm test > out.log 2>&1', 'out.log'], ['cd docs && rm x.md', 'docs/x.md']]) {
-    expect(evaluate(fenced, shell(c!))).toEqual({ decision: 'deny', reason: 'fence', key: `shell:${c}`, title: `edit outside the fence: api:${rel}`, repo: 'api', path: rel! });
+    expect(evaluate(fenced, shell(c!))).toEqual({ decision: 'deny', reason: 'fence', key: sk(c), title: `edit outside the fence: api:${rel}`, repo: 'api', path: rel! });
     expect(evaluate(whole, shell(c!))).toEqual({ decision: 'allow' });
-    expect(evaluate(policy({ fence: { api: ['src'] }, grants: [`shell:${c}`] }), shell(c!))).toEqual({ decision: 'allow', uses: `shell:${c}` });
+    expect(evaluate(policy({ fence: { api: ['src'] }, grants: [sk(c)] }), shell(c!))).toEqual({ decision: 'allow', uses: sk(c) });
   }
   // ask-first, and the power to edit, hold for a shell command as for the Write tool
   // round 4: what was committed is put back, so nothing unapproved can come of it: the power to edit and the fence only
@@ -849,7 +868,7 @@ test('what a command says it writes in a worktree is judged as that write', () =
   for (const [c, path] of [['git checkout main -- package.json', 'package.json'], ['git checkout HEAD~1 -- package.json', 'package.json'], ['git checkout main package.json', 'package.json'],
     ['git restore --source=main package.json', 'package.json'], ['git restore -s HEAD~2 package.json', 'package.json'], ['git restore -sv1 package.json', 'package.json'], ['git restore --source main .', 'package.json'],
     ['git checkout main -- .', 'package.json'], ['git checkout "$REV" -- package.json', 'package.json'], ['git restore --source=main docs', 'docs/decisions/0001.md'], ['git checkout v1 -- docs/decisions', 'docs/decisions/0001.md']]) {
-    expect([c, evaluate(whole, shell(c!))]).toEqual([c, { decision: 'deny', reason: 'ask_first', key: `shell:${c}`, category: path === 'package.json' ? 'dependencies' : 'architecture', repo: 'api', path: path! }]);
+    expect([c, evaluate(whole, shell(c!))]).toEqual([c, { decision: 'deny', reason: 'ask_first', key: sk(c), category: path === 'package.json' ? 'dependencies' : 'architecture', repo: 'api', path: path! }]);
   }
   for (const c of ['rm -rf docs', 'git rm -r docs', 'mv docs old', 'find docs -delete']) expect(evaluate(whole, shell(c))).toMatchObject({ reason: 'ask_first' });   // folders taken away keep asking
   expect(evaluate(whole, shell('echo "{}" > package.json'))).toMatchObject({ reason: 'ask_first' });

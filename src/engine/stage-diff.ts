@@ -51,9 +51,10 @@ interface State { tree: string | null; ignored: string[]; watched: Record<string
 interface Base extends State { head: string | null; setupDone: boolean }
 /**
  * `hooked`: per repo, the tree a commit hook made of the judged one, whose difference the open ask is about. `checked`: the trees
- * (`trees`) the diff check first accepted after the stage's check last passed, the ones that check vouches for.
+ * (`trees`) the stage's check last passed on, taken in its job right before its commands (`checkedTrees`): the ones that check vouches
+ * for. `stale`: the round in which a judged tree last differed from `checked` and the check was run again (`applyDiff`).
  */
-interface Rec { base: Record<string, Base>; end?: Record<string, State>; asked?: Violation[]; hooked?: Record<string, string>; checked?: string }
+interface Rec { base: Record<string, Base>; end?: Record<string, State>; asked?: Violation[]; hooked?: Record<string, string>; checked?: string; stale?: number }
 /** `gone`: the worktree is no longer a folder of its own. `listed`: its watched files, to stand in for a base that has none. */
 type Found = Record<string, { diff: StageDiff; end: State; gone?: true; listed?: Record<string, string> }>;
 /** What a diff job found; `same`: every worktree is as the run's accepted end has it (asked only while the run's pane waits to be closed). */
@@ -313,14 +314,40 @@ function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage, quick:
 }
 
 /**
+ * What `look` of a check job (loop.ts `runCheckSteps`) gives: the trees of the ticket's worktrees as
+ * the check is about to run on them, after Claude Code's own record of its writes is dropped (as the
+ * diff job drops it), in the form `trees` gives a judged end. Null when one cannot be taken. Built
+ * inside the queue; the function it returns runs in the check job, and does git work only.
+ */
+export function checkedTrees(core: Core, ticket: Ticket, run: StageRun): (ctl: Ctl) => Promise<string | null> {
+  const { git } = core.deps;
+  const worktrees = orderedWorktrees(core.deps.repo, ticket).map(wt => ({ wt, main: ticket.config!.repos[wt.repo]!, index: indexFile(ticket, run, wt.repo) }));
+  const rec = readRec(ticket, run);
+  return async ctl => {
+    const end: Record<string, State> = {};
+    for (const { wt, main, index } of worktrees) {
+      await dropCcWrites(git, main, wt.path, [rec?.base[wt.repo]?.tree], ctl);
+      const gitDir = ownDir(wt.path) ? await git.gitDir(main, wt.path) : null;
+      if (gitDir === null) return null;
+      mkdirSync(dirname(index), { recursive: true });
+      const shot = await git.snapshot({ path: wt.path, gitDir, ...ctl }, index);
+      rmSync(index, { force: true });
+      if (!shot) return null;
+      end[wt.repo] = { tree: shot.tree, ignored: [], watched: null, dir: '' };
+    }
+    return trees(end);
+  };
+}
+
+/**
  * The stage's condition holds (its check passed, or it has none): its diff is read, outside the
  * queue, and judged (`applyDiff`). The proof is kept on the run, which stays `checking`: a daemon
- * that stops meanwhile goes on from here without running the check again.
+ * that stops meanwhile goes on from here without running the check again. `checked`: for a check
+ * that has just passed, the trees it ran on (`checkedTrees`).
  */
-export function diffCheck(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string): void {
-  // The check has just passed (the run had no proof): it vouches for the trees judged next (`applyDiff`), which are judged in full.
-  const rec = proof === 'verified' && run.proof === null ? readRec(ticket, run) : null;
-  if (rec && (rec.checked !== undefined || rec.end)) writeRec(ticket, run, { ...rec, checked: undefined, end: undefined });
+export function diffCheck(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, checked?: string | null): void {
+  // The check has just passed (the run had no proof): it vouches for the trees it ran on, and only those (`applyDiff`).
+  if (proof === 'verified' && run.proof === null) writeRec(ticket, run, { ...(readRec(ticket, run) ?? { base: {} }), checked: checked ?? undefined, end: undefined });
   core.deps.repo.updateRun(run.id, { proof, summary });
   if (core.hasCheck(run.id)) return;
   core.startJob(run.id, diffJob(core, ticket, run, stage, closeAwaited(core, run.id)), found => applyDiff(core, run.id, run.round, found));
@@ -381,11 +408,14 @@ const granted = (core: Core, ticket: Ticket): string[] =>
  * stage goes on, to its gate or to its commit and pass. Findings: the run stays `checking`, the ticket
  * waits on the human, and one ask lists them (`raise`).
  *
- * The stage's check passed on the worktree as it was then, and vouches for the trees accepted first
- * after it (`Rec.checked`). Other trees judged later, which the agent made since (it runs until its
- * pane is closed for the commit), are not committed or gated on that proof: it is cleared, and the
+ * The stage's check passed on the trees it ran on (`Rec.checked`), and vouches for those only. Other
+ * trees, which the agent made since its check started (it runs until its pane is closed for the
+ * commit) or the check itself wrote, are not committed or gated on that proof once they have no
+ * finding left: it is cleared, and the
  * next review runs the check again (engine.ts `considerCheck`), whose pass has the diff judged again.
- * A check that fails then sends the run back as any failed check.
+ * A check that fails then sends the run back as any failed check. The second time in a row in one
+ * round, the stage stops for the human: a check that writes files git does not ignore makes every
+ * tree differ from the one it ran on, and would run again for ever.
  */
 async function applyDiff(core: Core, runId: number, round: number, found: Read | null): Promise<void> {
   const { repo } = core.deps;
@@ -408,13 +438,18 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
       for (const wt of worktrees) if (found[wt.repo]?.listed && rec.base[wt.repo]) rec.base[wt.repo] = { ...rec.base[wt.repo]!, watched: found[wt.repo]!.listed!, unwatched: undefined };
       const end = Object.fromEntries(worktrees.flatMap(wt => (found[wt.repo] ? [[wt.repo, found[wt.repo]!.end]] : [])));
       const vouched = !!stage.check && run.proof === 'verified';
-      if (vouched && rec.checked !== undefined && rec.checked !== trees(end)) {
-        repo.updateRun(run.id, { proof: null });
-        return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.stale', reason: `run ${run.id}: the worktree changed after its check passed; the check runs again` });
-      }
       const checked = vouched ? rec.checked : undefined;
       if (all.length) return raise(core, ticket, run, `${stage.id}: ${all.length} change(s) need your approval`, all, { base: rec.base, checked });
-      writeRec(ticket, run, { base: rec.base, end, checked: vouched ? trees(end) : undefined });
+      if (vouched && rec.checked !== trees(end)) {
+        if (rec.stale === run.round) {
+          writeRec(ticket, run, { ...rec, stale: undefined });
+          return stopStage(core, ticket, run, stage, STALE, STALE_BODY);
+        }
+        writeRec(ticket, run, { ...rec, stale: run.round });
+        repo.updateRun(run.id, { proof: null });
+        return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.stale', reason: `run ${run.id}: the worktree changed after its check started; the check runs again` });
+      }
+      writeRec(ticket, run, { base: rec.base, end, checked });
     }
     const proof = run.proof ?? 'reported';
     const summary = run.summary ?? '';
@@ -430,6 +465,10 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
   }
 }
 
+const STALE = 'the worktree changed while its check ran';
+const STALE_BODY = 'Twice in a row the worktree was not what the stage\'s check ran on when the diff was read after it passed. Either the agent kept '
+  + 'changing files while the check ran, or the check itself writes files git does not ignore (snapshots, generated code, coverage): '
+  + 'add those to .gitignore, then choose more rounds.';
 const FIXED = 'Some of these cannot be approved. When their cause is gone, answer "look again" (the changes are read again; the agent is not told). Reject has the agent revert them all. Or cancel the ticket.';
 const HOOK_FIXED = 'A commit hook made these changes, they are committed, and some cannot be approved. Reject stops the stage for you to take over, or cancel the ticket.';
 const HOOK_STOP = 'a commit hook changed files that were not approved';
@@ -534,10 +573,13 @@ function commitJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job
       if (!judged?.tree || !judged.watched || !gitDir) return { ...done, failed: { repo: wt.repo, changed: false, output: 'the worktree could not be read' } };
       // The run's pane is gone (`finishStage`): what Claude Code wrote there since the diff check is not held against the commit.
       await dropCcWrites(git, ticket.config!.repos[wt.repo]!, wt.path, [rec?.base[wt.repo]?.tree, judged.tree], ctl);
-      const co = { path: wt.path, gitDir, ...ctl };
+      // From here the work is not ended by a kill (a pause, a cancel): git killed in the middle of a commit leaves its own `index.lock`,
+      // which no later commit gets past. It keeps its time limit. A killed job's outcome is discarded, and the next look finds the tree
+      // committed (`resumeCommit`).
+      const co = { path: wt.path, gitDir, until: ctl.until };
       const before = async (): Promise<string | null> => {
         const hooks = hooksDir(wt, await git.facts(co));
-        const now = await look(policy, hooks ? [hooks] : [], ctl);
+        const now = await look(policy, hooks ? [hooks] : [], { until: ctl.until });
         if (!('files' in now)) return 'the files git does not track could not be looked at again';
         const listed = withRepositories(wt, now.files[wt.path] ?? {}, Object.keys(judged.watched!).filter(isGitEntry));
         return same(listed, judged.watched!) ? null : 'a repository, or a secret, agent or hook file that git ignores, changed after it was judged';
@@ -585,6 +627,9 @@ export const closeWaitOver = (core: Core, runId: number): void => void closing.g
  */
 const meantToGo = new WeakMap<Core, Map<number, string>>();
 const mark = (run: StageRun): string => `${run.round} ${run.stops}`;
+
+/** A new reported pass of the run: a close meant for an earlier pass is not meant for this one (`meantToGo`). */
+export const forgetClose = (core: Core, runId: number): void => void meantToGo.get(core)?.delete(runId);
 
 /** Whether the run's pane is meant to go for its commit (`meantToGo`): a review, a resume or the scheduler finding it gone does not interrupt the run, and the next look confirms the close. */
 export function closeAwaited(core: Core, runId: number): boolean {

@@ -83,7 +83,8 @@ async function startDaemon(): Promise<void> {
   let child;
   let exited = false;
   try {
-    child = spawn(process.execPath, [join(import.meta.dir, 'main.ts')], { detached: true, stdio: ['ignore', log, log] });
+    // In the state directory, with no `.env` and no `bunfig.toml` (a preload among them) read: the caller's directory may be a worktree.
+    child = spawn(process.execPath, ['--no-env-file', '--config=/dev/null', join(import.meta.dir, 'main.ts')], { cwd: dir, detached: true, stdio: ['ignore', log, log] });
   } finally {
     closeSync(log);
   }

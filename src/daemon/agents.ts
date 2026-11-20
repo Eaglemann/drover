@@ -48,6 +48,8 @@ const SPENT = 'the approval for this action was used by another call. Try it aga
 const UNWIRED = 'no tool call of this stage run has reached drover\'s check yet, so nothing is taken from it. Run the same command again.';
 /** A Claude Code agent whose permission mode is not the one drover started it with. */
 export const REWRAPPED = 'the agent is not running with the flags drover started it with (its permission mode is not dontAsk): check for an alias, function or wrapper script named claude that changes its arguments';
+/** An agent whose working directory is not in the ticket's worktrees: its sandbox's write root is where it started. */
+export const ASTRAY = 'the agent did not start in the ticket\'s worktree: check your shell start files for a cd';
 const MAX_SHOWN = 4096;
 const MAX_SHOWN_LINES = 60;
 const MAX_TITLE = 200;
@@ -122,6 +124,11 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   if (!inHome) return misfit(MISPLACED, 'home');
   // Claude Code says its permission mode in every hook call: drover starts it in `dontAsk`; any other was set by what stands between herdr and it.
   if (agent === 'claude' && payload.permission_mode !== 'dontAsk') return misfit(REWRAPPED, 'mode');
+  // Claude Code's sandbox writes its working directory, and Codex's its workspace root: a `cd` in the user's shell start files would have
+  // moved that out of the worktrees (to the home folder, say). Compared as written, against each worktree as stored and by its real path.
+  const cwd = payload.cwd;
+  const trees = repo.worktreesFor(at.ticket.key).flatMap(w => [w.path, realNearest(w.path)]);
+  if (typeof cwd !== 'string' || !isAbsolute(cwd) || !trees.some(dir => resolve(cwd) === dir || resolve(cwd).startsWith(`${dir}/`))) return misfit(ASTRAY, 'cwd');
   // The stored token total (budget.ts), and an over-budget ask still open: only a human's answer lifts it.
   const over = overBudget(repo, at.ticket) || repo.openAsks().some(a => a.ticket === at.ticket.key && a.kind === 'budget');
   const base = policyFor(deps, at.ticket, at.run, over);
@@ -173,7 +180,9 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   const tried = shown(tool, v.key);
   if (tried === null) return denied(TOO_LONG, v.key, v.reason);
   const title = [...v.title.replace(UNPRINTABLE, ' ')].slice(0, MAX_TITLE).join(''); // cut between code points
+  // A command's grant is the command itself: what else it writes is not judged when it runs on that grant (the diff check still is).
   const grants = file ? `Approve adds this to the ticket's scope fence, for the rest of the ticket: ${file.repo}:${file.path}`
+    + (v.key.startsWith('shell:') ? ', and allows exactly this command once, in this stage run.' : '')
     : 'Approve allows exactly this action once, in this stage run.';
   const body = `${run.persona} in ${run.stageId} tried this, and was denied. ${grants}\n${tried}`;
   const grant = insert(file ? 'file' : 'once', { title, body, ...file });
