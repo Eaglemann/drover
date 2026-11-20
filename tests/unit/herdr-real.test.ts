@@ -188,26 +188,33 @@ test.each([[['ctrl+c']], [['--session']], [['-x']], [['--']], [['hello']], [[]]]
   expect(f.calls()).toEqual([]);
 });
 
-test('agent start refused because the pane\'s shell is still starting is tried once more after a pause; no other refusal is', async () => {
+test('agent start refused because the pane\'s shell is still starting is retried with a growing pause until a deadline; no other refusal is', async () => {
   const dir = mkdtempSync('/tmp/drv-');
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  const refusal = (n: number, error: object) => `  "agent start drover-w1-p${n}"*) if [ -e '${dir}/${n}' ]; then echo '{"id":"x","result":{"agent":{}}}'; else : > '${dir}/${n}'; echo '${JSON.stringify({ error })}' >&2; exit 1; fi ;;`;
-  // As herdr 0.9.5 refused a launch in the smoke suite's run 3. Pane 3 refuses always; pane 2 with another error.
+  // Pane n refuses `n` times with the given error, then succeeds (a counter file per pane).
+  const refusal = (n: number, error: object, times: number) => `  "agent start drover-w1-p${n}"*) c=$(cat '${dir}/${n}' 2>/dev/null || echo 0); if [ "$c" -ge ${times} ]; then echo '{"id":"x","result":{"agent":{}}}'; else echo $((c+1)) > '${dir}/${n}'; echo '${JSON.stringify({ error })}' >&2; exit 1; fi ;;`;
   const canonical = { code: 'pane_send_failed', message: 'input contains a 1100-byte line but the terminal is in canonical mode with a 1024-byte limit; wait for the shell prompt and retry' };
+  const noShell = { code: 'agent_start_failed', message: 'agent target pane w1:p2 is not an available shell' };
   const f = await fakeHerdr(['w1:p1'], { cases: [
-    refusal(1, canonical), refusal(2, { code: 'agent_start_failed', message: 'agent did not become ready' }),
-    `  "agent start drover-w1-p3"*) echo '${JSON.stringify({ error: canonical })}' >&2; exit 1 ;;`,
+    refusal(1, canonical, 2), refusal(2, noShell, 2), refusal(3, { code: 'agent_start_failed', message: 'agent did not become ready' }, 1),
+    `  "agent start drover-w1-p4"*) echo '${JSON.stringify({ error: noShell })}' >&2; exit 1 ;;`,
   ].join('\n') });
-  (f.h as any).restartAgentMs = 300;
-  const t = Date.now();
-  await f.h.startAgent('w1:p1', 'codex', ['--x', 'a b']);
-  expect(Date.now() - t).toBeGreaterThanOrEqual(300);
+  (f.h as any).restartAgentMs = 100;
   const start = (n: number) => `agent start drover-w1-p${n} --kind codex --pane w1:p${n} --timeout 25000 -- --x a b`;
-  expect(f.calls()).toEqual([start(1), start(1)]);
-  await expect(f.h.startAgent('w1:p2', 'codex', ['--x', 'a b'])).rejects.toMatchObject({ code: 'failed', message: 'agent did not become ready' });
-  expect(f.calls().slice(2)).toEqual([start(2)]);
-  await expect(f.h.startAgent('w1:p3', 'codex', ['--x', 'a b'])).rejects.toMatchObject({ code: 'failed', message: canonical.message });
-  expect(f.calls().slice(3)).toEqual([start(3), start(3)]); // once more only
+  let t = Date.now();
+  await f.h.startAgent('w1:p1', 'codex', ['--x', 'a b']);
+  expect(Date.now() - t).toBeGreaterThanOrEqual(300); // pauses of 100 ms and 200 ms
+  expect(f.calls()).toEqual([start(1), start(1), start(1)]);
+  await f.h.startAgent('w1:p2', 'codex', ['--x', 'a b']);
+  expect(f.calls().slice(3)).toEqual([start(2), start(2), start(2)]);
+  await expect(f.h.startAgent('w1:p3', 'codex', ['--x', 'a b'])).rejects.toMatchObject({ code: 'failed', message: 'agent did not become ready' });
+  expect(f.calls().slice(6)).toEqual([start(3)]); // another refusal: one attempt
+  (f.h as any).restartAgentTotalMs = 500;
+  t = Date.now();
+  await expect(f.h.startAgent('w1:p4', 'codex', ['--x', 'a b'])).rejects.toMatchObject({ code: 'failed', message: noShell.message });
+  expect(Date.now() - t).toBeLessThan(2000);
+  expect(f.calls().slice(7).length).toBeGreaterThan(1);
+  expect(new Set(f.calls().slice(7))).toEqual(new Set([start(4)]));
 });
 
 test('a prompt herdr refuses because the agent is blocked is agent_blocked; other refusals stay failed', async () => {

@@ -49,7 +49,9 @@
  *   line but the terminal is in canonical mode with a 1024-byte limit; wait for the shell prompt and retry"
  *   (seen in the smoke run, a Codex launch). Nothing in herdr tells when a pane's shell is at its prompt
  *   (`pane get`, `pane process-info` and the API schema give no such state; the shell is the foreground
- *   process both while it starts and at its prompt), so `startAgent` tries once more after a pause.
+ *   process both while it starts and at its prompt), so `startAgent` retries after a growing pause (250 ms
+ *   doubling, cap 2 s) for up to 15 s. herdr has a second refusal for the same cause, seen in smoke run 6:
+ *   `agent target pane <id> is not an available shell`; it is retried the same way. Any other refusal fails at once.
  * - `agent prompt <target> <text>` (also --wait, --until, --timeout; never waits here). Untrusted text is
  *   never typed into a pane without a recognised agent: `agent_not_found` (a plain pane, or a shell left
  *   after an agent exited), `agent_not_ready` (an agent herdr does not treat as a named supported agent,
@@ -120,7 +122,9 @@ export const SUPPORTED_PROTOCOLS: number[] = [22];
 
 const COMMAND_TIMEOUT_MS = 30_000;
 const AGENT_START_TIMEOUT_MS = 25_000;
-const CANONICAL = /terminal is in canonical mode/; // herdr's refusal of a long line to a shell not yet at its prompt
+// herdr's two refusals of `agent start` while the pane's login shell is still starting: a long line typed to a shell not yet at its prompt, and no shell available yet
+const SHELL_STARTING = /terminal is in canonical mode|is not an available shell/;
+const RESTART_AGENT_MAX_MS = 2000; // cap of the doubling pause between `agent start` attempts
 const BACKOFF_MIN_MS = 500;
 const BACKOFF_MAX_MS = 10_000;
 const RESUBSCRIBE_MIN_MS = 250; // new panes come in bursts; each resubscription costs two herdr commands
@@ -144,7 +148,8 @@ type Output = 'result' | 'status' | 'text' | 'none';
 export class RealHerdr implements HerdrDriver {
   private supported = SUPPORTED_PROTOCOLS;
   private startTimeoutMs = 10_000; // from connecting to `subscription_started`
-  private restartAgentMs = 2000; // before the one more `agent start` after a refusal for canonical mode
+  private restartAgentMs = 250; // first pause before another `agent start` after a refusal for a starting shell; doubles up to RESTART_AGENT_MAX_MS
+  private restartAgentTotalMs = 15_000; // after this long from the first attempt, the last refusal is final
   private readonly session?: string;
   private readonly bin: string;
   private listeners: (() => void)[] = [];
@@ -245,12 +250,14 @@ export class RealHerdr implements HerdrDriver {
   async startAgent(paneId: string, kind: Exclude<AgentKind, 'fake'>, args: string[]): Promise<void> {
     const name = `drover-${paneId.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`.slice(0, 32);
     const start = () => this.herdr(['agent', 'start', name, '--kind', kind, '--pane', paneId, '--timeout', String(AGENT_START_TIMEOUT_MS), '--', ...args], 'none');
-    try {
-      await start();
-    } catch (e) {
-      if (!(e instanceof CommandError && CANONICAL.test(e.message))) throw e;
-      await Bun.sleep(this.restartAgentMs); // the shell was still starting: herdr says to wait for its prompt and retry
-      await start();
+    const began = Date.now();
+    for (let pause = this.restartAgentMs; ; pause = Math.min(pause * 2, RESTART_AGENT_MAX_MS)) {
+      try {
+        return await start();
+      } catch (e) {
+        if (!(e instanceof CommandError && SHELL_STARTING.test(e.message)) || Date.now() - began + pause > this.restartAgentTotalMs) throw e;
+      }
+      await Bun.sleep(pause); // the shell was still starting: herdr says to wait for its prompt and retry
     }
   }
 
