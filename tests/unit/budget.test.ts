@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
@@ -14,7 +14,7 @@ import type { StageRun } from '../../src/types';
 import { call } from '../../src/daemon/client';
 import { main } from '../../src/cli/main';
 import { serve, stopServers } from './helpers-server';
-import { answer, checks, fakeGit, liveRun, openAsk, setup, teardown } from './helpers';
+import { answer, checks, fakeGit, feedbackPath, liveRun, openAsk, setup, teardown } from './helpers';
 
 const judges: Judge[] = [];
 const temps: string[] = [];
@@ -569,4 +569,159 @@ test('a budget ask stays answerable while its ticket waits for a slot', async ()
     }
     teardown();
   }
+});
+
+// ---- fix round 3 ----
+
+const BUILD = (stage: Record<string, unknown> = {}) => ({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', timeout: 1, ...stage }] });
+const delivered = (repo: Repo, id: number) => repo.logFor('S-1').filter(e => e.action === 'ask.deliver' && e.reason === String(id)).length;
+
+test('resumed with its pane gone, a run\'s answer held at the cap and its budget rejected becomes the new run\'s feedback', async () => {
+  const env = await atBuild('S-1', BUILD());
+  const stop = await stopped(env);
+  env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 });
+  await answer(env.engine, env.repo, 'S-1', 'more rounds'); // held at the cap
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  expect(env.repo.getTicket('S-1')!.state).toBe('paused');
+  env.herdr.killPane(env.run.paneId!);
+  await env.engine.resumeTicket('S-1');
+  await env.engine.idle();
+  expect(env.repo.getRun(env.run.id)!.state).toBe('interrupted');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'budget', runId: null }); // still at its cap: the restarted stage is held
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const again = liveRun(env.repo);
+  expect(again.n).toBe(env.run.n + 1);
+  expect(readFileSync(feedbackPath(again), 'utf8')).toContain('You have 3 more rounds.');
+  expect(delivered(env.repo, stop.id)).toBe(1);
+});
+
+test('resumed with its pane gone, answers whose delivery was deferred for a slot after the approval become the new run\'s feedback', async () => {
+  const env = await atBuild('S-1', { ...BUILD(), limits: { tokens_per_ticket: 1000, max_active_tickets: 1 } });
+  const stop = await stopped(env);
+  env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 });
+  await answer(env.engine, env.repo, 'S-1', 'more rounds');
+  const budget = openAsk(env.repo, 'S-1');
+  await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-2'); // takes the only slot
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.getTicket('S-1')!.state).toBe('queued');
+  await env.engine.pauseTicket('S-1');
+  env.herdr.killPane(env.run.paneId!);
+  await env.engine.cancelTicket('S-2');
+  await env.engine.resumeTicket('S-1');
+  await env.engine.idle();
+  const again = liveRun(env.repo);
+  expect(again).toMatchObject({ ticket: 'S-1', n: env.run.n + 1 });
+  const feedback = readFileSync(feedbackPath(again), 'utf8');
+  expect(feedback).toContain('You have 3 more rounds.');
+  expect(feedback).toContain('The token budget was extended. Carry on.');
+  expect([delivered(env.repo, stop.id), delivered(env.repo, budget.id)]).toEqual([1, 1]);
+});
+
+test('a check that fails at the cap: its prompt is not typed until the budget is approved, then once', async () => {
+  const env = await setup({ ...BUILD({ check: { api: 'true' }, timeout: 60 }), limits: { tokens_per_ticket: 1000 } }, checks(['fail:x']));
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE());
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  const run = liveRun(env.repo);
+  env.repo.updateRun(run.id, { tokens: 1000, cacheTokens: 0 });
+  await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)!.state).toBe('working'); // a new round
+  expect(promptsTo(env, run)).toEqual([]);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'budget', runId: run.id });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(promptsTo(env, run)).toEqual([expect.stringMatching(/^The check failed in api\./), 'The token budget was extended. Carry on.']);
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(promptsTo(env, run)).toHaveLength(2);
+});
+
+test('a nudge at the cap is dropped and the budget ask is raised', async () => {
+  const env = await atBuild();
+  env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 }); // stored; the reader's pass has not raised the ask yet
+  env.clock.t += 61 * 60_000;
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(promptsTo(env, env.run)).toEqual([]);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'budget', runId: env.run.id });
+  expect(env.repo.logFor('S-1').some(e => e.action === 'stage.nudge')).toBe(false);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(promptsTo(env, env.run)).toEqual(['The token budget was extended. Carry on.']); // the nudge is not sent late
+});
+
+test('the recovery nudge at the cap is not typed: the budget ask is raised', async () => {
+  const env = await atBuild();
+  env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+  await engine.reconcile();
+  await engine.idle();
+  expect(promptsTo(env, env.run)).toEqual([]);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'budget', runId: env.run.id });
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
+});
+
+test('block keys answered at the cap are held, and pressed once after the approval', async () => {
+  const env = await atBuild();
+  env.herdr.setStatus(env.run.paneId!, 'blocked');
+  await env.engine.tick();
+  env.clock.t += 11_000;
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(openAsk(env.repo, 'S-1').kind).toBe('block');
+  env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 });
+  await answer(env.engine, env.repo, 'S-1', '1 enter');
+  expect(sentKeys(env)).toEqual([]);
+  expect(openAsk(env.repo, 'S-1').kind).toBe('budget');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(sentKeys(env)).toEqual([{ method: 'sendKeys', args: [env.run.paneId, ['1', 'enter']] }]);
+});
+
+test('a held more rounds keeps its stop output for the round\'s timer after the approval', async () => {
+  const env = await setup({ ...BUILD({ check: { api: 'true' }, max_attempts: 1 }), limits: { tokens_per_ticket: 1000 } }, checks(['fail:the output']));
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE());
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  const run = liveRun(env.repo);
+  await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
+  await env.engine.idle();
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'stopped_stage', body: 'the output' });
+  env.repo.updateRun(run.id, { tokens: 1000, cacheTokens: 0 });
+  await answer(env.engine, env.repo, 'S-1', 'more rounds');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  for (let i = 0; i < 20 && !env.repo.openAsks().length; i++) {
+    env.clock.t += 20_000;
+    await env.engine.tick();
+    await env.engine.idle();
+  }
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'stopped_stage', title: 'build stopped: timed out', body: 'the output' });
+});
+
+test('a budget ask of a run that ended is never answered into it', async () => {
+  const env = await atBuild();
+  env.say(asst('m1', 1000));
+  await env.tick();
+  const ask = openAsk(env.repo, 'S-1');
+  // Its run failed meanwhile (a run's failure keeps its asks open).
+  env.repo.setRunState(env.run.id, 'failed');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.getAsk(ask.id)!.deliveredAt).toBeNull();
+  expect(promptsTo(env, env.run)).toEqual([]);
+  expect(env.repo.getTicket('S-1')!.budgetGrants).toBe(1);
+  expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', n: env.run.n + 1 }); // the ticket goes on at its stage
+});
+
+test('a retry supersedes a failed run\'s budget ask; the stage is held again with a new one', async () => {
+  const env = await atBuild();
+  env.say(asst('m1', 1000));
+  await env.tick();
+  const ask = openAsk(env.repo, 'S-1');
+  env.repo.setRunState(env.run.id, 'failed');
+  env.repo.setTicketState('S-1', 'failed');
+  await expect(env.engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'bad_state' });
+  await env.engine.moveTicket('S-1', 'build');
+  await env.engine.idle();
+  expect(env.repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'budget', runId: null });
+  expect(env.repo.openAsks()).toHaveLength(1);
 });

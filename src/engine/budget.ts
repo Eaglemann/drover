@@ -27,6 +27,7 @@ import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, Stage, StageRun, Ticket } from '../types';
 import { insertAsk, logApplied } from './asks';
 import { fakeRun, openRun, pause } from './control';
+import type { Waiting } from './pending';
 import { keepFeedback, pendingFeedback } from './schedule';
 import type { Core } from './core';
 import type { Engine } from './engine';
@@ -166,18 +167,27 @@ export function holdForBudget(core: Core, ticket: Ticket, stage: Stage, feedback
 }
 
 /**
- * Delivering an answer to a live run of a ticket at its cap would prompt its agent: the ticket waits
- * on the human instead, with the budget ask raised on the run (unless one is open), and the answer
- * stays undelivered until the budget ask is approved (its answer delivers every waiting one, asks.ts).
- * Returns whether it was held. drover's fake agent is never held.
+ * The one gate before anything is typed or pressed in a run's pane after its launch (`sendPrompt`,
+ * `sendWaiting` in pending.ts; a block's keys in `deliver`): while the ticket is at its cap nothing
+ * goes out. A prompt `w` waits in the run's queue instead (a nudge is dropped: it says nothing a
+ * later prompt does not), an answer keeps its `deliveredAt` unset, and unless a budget ask is open or
+ * the run is `checking` (it reported done: its check finishes first) the ticket waits on the human
+ * with the budget ask raised on the run and its timers stopped. Approving the ask sends what waits,
+ * in order (asks.ts); rejecting it pauses the ticket, and what waits stays so (an answer becomes the
+ * feedback of a stage started again in the run's place). drover's fake agent is never held.
+ * Returns whether it held.
  */
-export function holdAnswer(core: Core, ticket: Ticket, run: StageRun): boolean {
+export function budgetGate(core: Core, ticket: Ticket, run: StageRun, w?: Waiting): boolean {
   const { repo } = core.deps;
-  if (fakeRun(ticket, run.persona!) || !overBudget(repo, core.ticket(ticket.key))) return false;
+  const now = core.ticket(ticket.key);
+  if (fakeRun(now, run.persona!) || !overBudget(repo, now)) return false;
+  if (w && w.kind !== 'nudge') core.prompts.add(run.id, w);
+  const open = repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'budget');
+  if (open || repo.getRun(run.id)!.state === 'checking') return true;
   repo.atomically(() => {
     ticketTo(repo, ticket.key, 'waiting_human');
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'budget.hold', reason: `run ${run.id}: its answer waits for the budget` });
-    if (!repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'budget')) insertBudgetAsk(core, core.ticket(ticket.key), run.id);
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'budget.hold', reason: `run ${run.id}: nothing is typed to its agent at the cap` });
+    insertBudgetAsk(core, now, run.id);
   });
   core.dropTimers(run.id);
   return true;

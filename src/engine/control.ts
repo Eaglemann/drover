@@ -4,7 +4,7 @@ import { ctlDir } from '../agents/channel';
 import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, TicketState } from '../types';
-import { answersAsFeedback, applyGateAnswer, logApplied, unapplied } from './asks';
+import { answersAsFeedback, applyGateAnswer, logApplied, unapplied, undeliveredAnswers } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { realInside, resultFile, runPath, writeResult } from './folder';
@@ -229,15 +229,16 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
     ticketTo(repo, ticket.key, 'waiting_human');
     return;
   }
-  if (!undelivered(repo, run)) {
-    if (run.state === 'starting') {
-      // Its agent never had its instructions: its waiting answers go with the restart, and its pane is closed.
-      const feedback = answersAsFeedback(core, ticket, run);
-      if (run.paneId) await closePane(core, ticket.key, run.paneId);
-      return restartStage(core, ticket, run, 'paused before its agent started', feedback);
-    }
+  if (!undelivered(repo, run) && run.state === 'starting') {
+    // Its agent never had its instructions: its waiting answers go with the restart, and its pane is closed.
+    const feedback = answersAsFeedback(core, ticket, run);
+    if (run.paneId) await closePane(core, ticket.key, run.paneId);
+    return restartStage(core, ticket, run, 'paused before its agent started', feedback);
+  }
+  // Any answer still waiting (deferred for a slot, or held at the token budget) is delivered by `proceed`, which copes with a gone pane.
+  if (!undeliveredAnswers(repo, run).length) {
     const panes = await core.snapshot();
-    if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone at resume');
+    if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone at resume', answersAsFeedback(core, ticket, run));
     repo.updateRun(run.id, { round: 1, lastOutput: null });
   }
   if (slotFree(repo, ticket)) await proceed(core, ticket);
@@ -291,7 +292,7 @@ export async function close(core: Core, ticket: Ticket): Promise<CloseReport> {
 /**
  * Ends the open run, closes its pane and starts `stageId`; also the way out of `failed`. A ticket
  * that never got a run first gets the worktrees its failed activation did not create. An open
- * failed or reject-limit ask is superseded, and so is the budget ask of a stage held before it started. `answered` is the failed ask whose `retry` this carries
+ * failed or reject-limit ask is superseded, and so is any budget ask (of a held stage, or of a run that failed). `answered` is the failed ask whose `retry` this carries
  * out (see `logApplied`); when the worktrees cannot be created that answer is over too.
  */
 export async function move(core: Core, ticket: Ticket, stageId: string, answered?: Ask): Promise<void> {
@@ -315,8 +316,8 @@ export async function move(core: Core, ticket: Ticket, stageId: string, answered
   const run = openRun(repo, ticket.key);
   if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, `ticket moved to ${stageId}`);
-  // A budget ask that held a stage before it started is over with that hold; a target still held asks again (`holdForBudget`).
-  const over = (a: Ask) => a.kind === 'failed' || a.kind === 'reject_limit' || (a.kind === 'budget' && a.runId === null);
+  // A budget ask is over with its hold or its run (one that failed keeps its asks open); a target still held asks again (`holdForBudget`).
+  const over = (a: Ask) => a.kind === 'failed' || a.kind === 'reject_limit' || a.kind === 'budget';
   supersede(core, ticket.key, over, `ticket moved to ${stageId}`);
   ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });

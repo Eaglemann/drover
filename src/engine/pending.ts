@@ -1,6 +1,7 @@
 import { cliPath } from '../agents/channel';
 import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { StageRun, Ticket } from '../types';
+import { budgetGate } from './budget';
 import { promptRun } from './control';
 import type { Core } from './core';
 import { runTo } from './transitions';
@@ -77,10 +78,11 @@ async function send(core: Core, ticket: Ticket, run: StageRun, w: Waiting, panes
 
 /**
  * Sends `w` to the run's pane, or makes it wait: behind the run's waiting prompts, so the agent
- * reads them in order, or because herdr refused it (`prompt.blocked`, once per refused prompt).
- * Returns whether it was sent now. Errors other than the refusal are thrown, as `promptRun` throws them.
+ * reads them in order, or because herdr refused it (`prompt.blocked`, once per refused prompt), or
+ * because the ticket is at its token budget (`budgetGate`). Returns whether it was sent now. Errors other than the refusal are thrown, as `promptRun` throws them.
  */
 export async function sendPrompt(core: Core, ticket: Ticket, run: StageRun, w: Waiting, panes?: PaneInfo[]): Promise<boolean> {
+  if (budgetGate(core, ticket, run, w)) return false; // at the ticket's token budget nothing is typed: it waits (budget.ts)
   if (core.prompts.has(run.id)) {
     core.prompts.add(run.id, w); // behind the others, never refused itself: not logged
     return false;
@@ -114,6 +116,7 @@ export async function sendLaunch(core: Core, ticket: Ticket, run: StageRun, text
  */
 export async function sendWaiting(core: Core, ticket: Ticket, run: StageRun, panes: PaneInfo[]): Promise<void> {
   const { repo } = core.deps;
+  if (core.prompts.has(run.id) && budgetGate(core, ticket, run)) return; // at the ticket's token budget nothing goes out (budget.ts)
   for (let w = core.prompts.first(run.id); w; w = core.prompts.first(run.id)) {
     if (!(await send(core, ticket, run, w, panes))) return;
     core.prompts.shift(run.id);

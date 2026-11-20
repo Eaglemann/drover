@@ -2,14 +2,14 @@ import { cliPath } from '../agents/channel';
 import { isKey, KEY_NAMES } from '../herdr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
-import { applyBudget, holdAnswer, startHeld } from './budget';
+import { applyBudget, budgetGate, startHeld } from './budget';
 import { cancel, closePane, fakeRun, findRun, move, pause, restartStage } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
 import { applyGrant, marked, requestLine, unasked } from './grants';
-import { sendPrompt } from './pending';
+import { sendPrompt, sendWaiting } from './pending';
 import { answerDiff, finishStage } from './stage-diff';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { hasOpenAsk, interrupt, notReconciled } from './recovery';
@@ -270,7 +270,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const answered = repo.getAsk(ask.id)!;
   if (kind === 'missing_worktree') return answerMissingWorktree(core, ticket, answered);
   if (kind === 'failed') return applyFailed(core, ticket, answered);
-  if (kind === 'budget' && !run) return startHeld(core, answered);
+  // A budget ask without a run (a held stage), or of a run that ended since (it failed): never delivered into an ended run.
+  if (kind === 'budget' && (!run || !LIVE_RUN_STATES.includes(run.state))) return startHeld(core, answered);
   if (!run || !stage) return;
 
   switch (kind) {
@@ -296,7 +297,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
       applyBudget(core, answered); // a reject pauses the ticket
       // An approval is told when a paused ticket is resumed, or a queued one has its slot (the scheduler delivers it).
       if (a.answer === 'reject' || ticket.state === 'paused' || ticket.state === 'queued') return;
-      return deliverAll(core, ticket, run, undeliveredAnswers(repo, run)); // with any answer held for the budget, in order
+      await deliverAll(core, ticket, run, undeliveredAnswers(repo, run)); // with any answer held for the budget, in order
+      return sendHeld(core, ticket.key, run.id);
   }
 }
 
@@ -331,6 +333,21 @@ export async function restartLostScope(core: Core, ticket: Ticket, run: StageRun
   if (run.paneId) await closePane(core, ticket.key, run.paneId);
   if (ask) logApplied(core.deps.repo, ask);
   return restartStage(core, ticket, run, 'no scope was kept for the spec gate', SCOPE_LOST);
+}
+
+/** After a budget approval: what waited in the run's queue at the cap (a check failure, held answers) goes out now, in order. */
+async function sendHeld(core: Core, key: string, runId: number): Promise<void> {
+  const ticket = core.ticket(key);
+  const run = core.deps.repo.getRun(runId)!;
+  if (ticket.state !== 'active' || !LIVE_RUN_STATES.includes(run.state) || !core.prompts.has(run.id)) return;
+  const panes = await core.snapshot();
+  const pane = panes && core.runPane(ticket, run, panes);
+  if (!pane || pane.status === 'blocked') return; // `review` sends them once it can
+  try {
+    await sendWaiting(core, ticket, run, panes!);
+  } catch (e) {
+    core.failRun(ticket, run, e);
+  }
 }
 
 /** The same run works on once the ticket has a slot; until then the answer waits undelivered (see schedule.ts). */
@@ -437,8 +454,8 @@ function staleKeys(repo: Repo, ask: Ask): void {
  *
  * While herdr cannot be read, or was never read by this engine, nothing is known about the pane and
  * nothing is typed: the answer is deferred (`ask.defer`), not spent, and the scheduler delivers it
- * once herdr is read. While the ticket is at its token budget nothing is typed either: the budget ask
- * is raised in its place and the answer waits for its approval (`holdAnswer`, budget.ts).
+ * once herdr is read. While the ticket is at its token budget nothing is typed or pressed either: the
+ * budget ask is raised in its place and the answer waits for its approval (`budgetGate`, budget.ts).
  */
 export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
   const { repo } = core.deps;
@@ -459,11 +476,13 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
     if (lost) await closePane(core, ticket.key, run.paneId!, panes);
     return restartStage(core, ticket, run, lost ? 'its launch prompt was never sent' : 'pane gone when the answer came', feedback);
   }
-  if (holdAnswer(core, ticket, run)) return; // at its token budget: the agent is not prompted, the budget ask comes first
+  if (ask.kind === 'block' && budgetGate(core, ticket, run)) return; // keys: held at the cap (a text answer is held by `sendPrompt`)
   const text = ask.kind === 'block' ? '' : deliveryText(core, ticket, run, ask);
+  // A budget answer starts no round of its own: a `more rounds` round keeps its stop's output (it has no other: `lastOutput` is cleared).
+  const kept = ask.kind === 'budget' && run.lastOutput === null ? repo.asksFor(run.id).filter(a => isStopAsk(a) && a.answer === 'more rounds').at(-1)?.body : undefined;
   if (stopped) repo.updateRun(run.id, { round: 1, lastOutput: null });
   ticketTo(repo, ticket.key, 'active');
-  core.startTimer(run.id, stopped ? ask.body : null);
+  core.startTimer(run.id, stopped ? ask.body : kept ?? null);
   try {
     if (ask.kind !== 'block') {
       await sendPrompt(core, ticket, run, { kind: 'answer', text, askId: ask.id }, panes);
