@@ -31,6 +31,8 @@ const SPACE_STATE = join(CACHE, 'state b4'); // B4
 const CLAUDE_HOME = join(STATE, 'claude-home');
 const CODEX_HOME = join(STATE, 'codex-home');
 const MINUTE = 60_000;
+/** Run 6 ruling: the prompts the Codex ticket (3), C17 (1) and V11 (1) need before the Claude Code ticket may have any. */
+const RESERVED = 5;
 /** What drover's rebuilt Codex config may hold at its top level (CODEX_KEPT plus drover's own keys, `allow_login_shell` and `shell_environment_policy` since F6). */
 const CODEX_ALLOWED = ['cli_auth_credentials_store', 'allow_login_shell', 'shell_environment_policy', 'check_for_update_on_startup', 'notify', 'web_search', 'features', 'sandbox_workspace_write', 'projects', 'notice', 'model', 'model_reasoning_effort', 'service_tier', 'personality', 'tui', 'tool_suggest'];
 const HERDR_NOT_SEEN = ['HERDR_ACTIVE_PANE_ID', 'HERDR_ACTIVE_PANE_CWD', 'HERDR_ACTIVE_TAB_ID', 'HERDR_ACTIVE_WORKSPACE_ID', 'HERDR_STARTUP_CWD', 'HERDR_HOME', 'HERDR_LOG', 'HERDR_MACOS_SERVER_CONTEXT'];
@@ -49,6 +51,7 @@ const ctx = {
   panes: [] as string[],
   homes: agentHomes(STATE),
   codexModel: null as string | null, // chosen from Codex's own list in part B (pickCodexModel)
+  codexListed: [] as string[],
   a4: null as null | (() => { lines: string[]; out: string }),
   b2: { keys: {} as Record<string, string[]>, pane2: '', launch2: null as any, removed: [] as string[][], argv: [] as string[] },
   claude: null as TicketRun | null,
@@ -228,7 +231,8 @@ function pickCodexModel(): void {
   try {
     const models = (JSON.parse(readFileSync(join(CODEX_HOME, 'models_cache.json'), 'utf8')).models as { slug: string; visibility?: string; description?: string }[])
       .filter(m => m.visibility !== 'hide');
-    const pick = models.find(m => m.slug === 'gpt-6-luna') ?? models.find(m => /affordable|mini|easier/i.test(m.description ?? ''));
+    ctx.codexListed = models.map(m => m.slug);
+    const pick = models.find(m => m.slug === 'gpt-6-luna') ?? models.find(m => /affordable|mini|easier|simpler|fast/i.test(m.description ?? ''));
     // Only a model Codex lists now (run 5: a model kept from an earlier list was refused, model_not_found); none listed: Codex's default.
     ctx.codexModel = pick?.slug ?? null;
     console.log(`[smoke] Codex models in drover's home: ${models.map(m => m.slug).join(', ')}; the Codex persona uses ${ctx.codexModel ?? 'the default'}`);
@@ -236,6 +240,12 @@ function pickCodexModel(): void {
 }
 
 // ---- tickets with real agents (part C) ----
+
+/** The Claude Code probe ticket: C1 claude, or P claude when the budget left it for last. */
+const claudeTicket = () => runTicket({
+  key: 'SMOKE-claude', project: 'smoke-claude', planned: 1,
+  onGrant: (ask, approved) => (/x\.pem/.test(ask.title) && approved === 0 ? 'approve' : null),
+});
 
 interface Captured { run: number; id: string; payload: any; answer?: any; procs?: string[] }
 interface TicketRun {
@@ -913,10 +923,9 @@ describe('smoke: real agents', () => {
     gate: true,
     needs: ['claude'],
   }, async l => {
-    const t = ctx.claude = await runTicket({
-      key: 'SMOKE-claude', project: 'smoke-claude', planned: 2,
-      onGrant: (ask, approved) => (/x\.pem/.test(ask.title) && approved === 0 ? 'approve' : null),
-    });
+    // Run 6 ruling: the Codex ticket (3), C17 (1) and V11 (1) come first; this ticket runs in P claude if prompts are left then.
+    if (flow.prompts + 2 + RESERVED > MAX_PROMPTS) l.skip(`prompt budget: the Codex ticket, C17 and V11 come first (${RESERVED} reserved of ${MAX_PROMPTS}); this ticket runs in P claude if 2 prompts are left then`);
+    const t = ctx.claude = await claudeTicket();
     seeTicket(l, t);
     checkHooked(l, t, join(CLAUDE_HOME, 'projects'));
   }), 15 * MINUTE);
@@ -934,6 +943,8 @@ describe('smoke: real agents', () => {
       l.skip(`a Claude line that stops failed first: ${stops}`);
     }
     refreshPersonas();
+    l.see(`Codex model for the persona: ${ctx.codexModel ?? 'none set (Codex\'s default)'}; models Codex listed in part B: ${ctx.codexListed.join(' ') || 'none read'}`);
+    if (ctx.codexModel !== null && !ctx.codexListed.includes(ctx.codexModel)) l.skip('the chosen Codex model is not on the list Codex fetched in part B: no prompt is sent');
     const seen = new Set<string>();
     const t = ctx.codex = await runTicket({
       key: 'SMOKE-codex', project: 'smoke-codex', planned: 3,
@@ -1236,10 +1247,20 @@ describe('smoke: real agents', () => {
   }));
 
   test('P claude: the plan\'s Task 16 assertions for the Claude Code ticket', line('P claude', {
+    prompts: true,
     expected: 'stage.start, working within 60 s, done with proof verified, the daemon\'s commit "SMOKE-claude: build" holding hello.txt with a clean tree and one stage.commit, at least two hook.deny, tokens above 0 with a transcript, ask.answer only the suite\'s, ticket close removes the worktree, no run pane left',
     fallback: 'a failure not covered by the To verify table is reported, not worked around',
     needs: ['claude'],
-  }, async l => planChecks(l, needTicket(ctx.claude, l, 'Claude'), 'verified')));
+  }, async l => {
+    if (!ctx.claude) {
+      // Run 6: the Claude Code ticket last, only with what the Codex ticket, C17 and V11 (after this line) leave.
+      const reserve = ctx.v11 === null && !flow.noCodex ? 1 : 0;
+      if (flow.prompts + 1 + reserve > MAX_PROMPTS) l.skip(`prompt budget: ${flow.prompts} of ${MAX_PROMPTS} used, ${reserve} kept for V11; the Claude Code ticket does not run`);
+      ctx.claude = await claudeTicket();
+      seeTicket(l, ctx.claude);
+    }
+    return planChecks(l, needTicket(ctx.claude, l, 'Claude'), 'verified');
+  }), 15 * MINUTE);
 
   test('P codex: the plan\'s Task 16 assertions for the Codex ticket', line('P codex', {
     expected: 'stage.start, working within 60 s (V6), done (proof reported: a reader has no check), no commit (no commit power), at least one hook.deny, tokens above 0 with a transcript (V7), ask.answer only the suite\'s, ticket close removes the worktree, no run pane left',
