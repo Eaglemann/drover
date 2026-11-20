@@ -1,10 +1,10 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { feedbackFile, resultFile, runDir } from '../../src/engine/folder';
-import type { GitReader } from '../../src/engine/git';
+import type { Change, Committed, GitReader } from '../../src/engine/git';
 import { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import { openDb } from '../../src/store/db';
@@ -34,13 +34,71 @@ export function checks(script: string[] = []): ScriptedChecks {
   return Object.assign(runner, { calls });
 }
 
-/** A git that answers, for a path, the branch recorded for the worktree at that path (null for any other); `overrides` replace methods. */
-export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): GitReader {
-  return {
-    branch: async path => repo.listTickets().flatMap(t => repo.worktreesFor(t.key)).find(w => w.path === path)?.branch ?? null,
+/** What a test makes `fakeGit` show for one worktree, by its path. */
+export interface FakeGit extends GitReader {
+  calls: string[]; // `<method> <worktree path> ...`, in order
+  /** The agent changed the worktree: its tree is a new one, and these are the changes and added lines since the one before. */
+  edit(path: string, changes: Change[], added?: string[]): void;
+  /** The agent took its last edit back. */
+  revert(path: string): void;
+  /** The next commits in the worktree end like this, in order; after them a commit succeeds. */
+  refuse(path: string, ...results: Committed[]): void;
+}
+
+/**
+ * A git that answers, for a path, the branch recorded for the worktree at that path (null for any
+ * other), and for the diff check a worktree nothing changed in: one tree, one head, no ignored file.
+ * `edit`, `revert` and `refuse` script it; `overrides` replace methods.
+ */
+export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit {
+  const trees = new Map<string, { id: string; changes: Change[]; added: string[] }[]>(); // per worktree: its trees, oldest first
+  const heads = new Map<string, { sha: string; tree: string }>();
+  const refusals = new Map<string, Committed[]>();
+  const calls: string[] = [];
+  let n = 0;
+  const branchOf = (path: string) => repo.listTickets().flatMap(t => repo.worktreesFor(t.key)).find(w => w.path === path)?.branch ?? null;
+  const of = (path: string) => trees.get(path) ?? trees.set(path, [{ id: 't0', changes: [], added: [] }]).get(path)!;
+  const head = (path: string) => heads.get(path) ?? { sha: 'h0', tree: 't0' };
+  const between = (path: string, from: string, to: string) => {
+    const all = of(path);
+    return all.slice(all.findIndex(t => t.id === from) + 1, all.findIndex(t => t.id === to) + 1);
+  };
+  const git: FakeGit = {
+    calls,
+    edit: (path, changes, added = []) => {
+      of(path).push({ id: `t${++n}`, changes, added });
+      // The files are there, as after a real edit: the policy looks at the worktree too (a folder that does not exist is a new one).
+      for (const c of changes.filter(c => c.status !== 'D' && !c.gitlink)) {
+        mkdirSync(dirname(join(path, c.path)), { recursive: true });
+        if (!existsSync(join(path, c.path))) writeFileSync(join(path, c.path), '');
+      }
+    },
+    revert: path => void of(path).pop(),
+    refuse: (path, ...results) => void refusals.set(path, [...(refusals.get(path) ?? []), ...results]),
+    branch: async path => branchOf(path),
     ignored: async () => [],
+    gitDir: async (_main, path) => join(path, '.git'),
+    facts: async co => ({ head: head(co.path).sha, branch: branchOf(co.path), hooksPath: null }),
+    snapshot: async co => {
+      calls.push(`snapshot ${co.path}`);
+      return { tree: of(co.path).at(-1)!.id, ignored: [] };
+    },
+    changes: async (co, from, to) => between(co.path, from, to).flatMap(t => t.changes),
+    addedLines: async (co, from, to) => between(co.path, from, to).flatMap(t => t.added),
+    merges: async () => 0,
+    tops: async () => ['src', 'lib', 'docs', 'package.json', 'README.md', 'fixed.txt'],
+    commit: async (co, message, tree) => {
+      calls.push(`commit ${co.path} ${message} ${tree}`);
+      const scripted = refusals.get(co.path)?.shift();
+      if (scripted) return scripted;
+      if (of(co.path).at(-1)!.id !== tree) return { ok: false, changed: true, output: '' };
+      if (head(co.path).tree === tree) return { ok: true, sha: null, tree };
+      heads.set(co.path, { sha: `c${++n}`, tree });
+      return { ok: true, sha: head(co.path).sha, tree };
+    },
     ...overrides,
   };
+  return git;
 }
 
 /** Engine on a temp copy of the fixture (top-level drover.yaml keys replaced by `overrides`), project added. */
@@ -55,8 +113,25 @@ export async function setup(overrides: Record<string, unknown> = {}, runCheck: C
   const clock = clockAt();
   const git = fakeGit(repo); // a test may replace its methods
   const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git });
+  settleReports(engine, repo);
   await engine.addProject(projectRoot);
   return { engine, herdr, repo, projectRoot, clock, git };
+}
+
+/**
+ * A stage's diff is read outside the engine's queue, so a reported pass is carried out by a later
+ * operation than the `done` that reported it. For a stage without a check that later operation is
+ * waited for here, as the tests written before the diff check expect of `agentDone`; a stage with a
+ * check is left alone (its tests wait themselves, or hold the check on purpose).
+ */
+export function settleReports(engine: Engine, repo: Repo): void {
+  const done = engine.agentDone.bind(engine);
+  engine.agentDone = async (ref, r) => {
+    const run = repo.getRun(ref.runId);
+    const stage = run && repo.getTicket(run.ticket)?.config?.stages.find(s => s.id === run.stageId);
+    await done(ref, r);
+    if (stage && !stage.check) await engine.idle();
+  };
 }
 
 /** Another temp copy of the fixture, for a second project on the same engine; removed at teardown. */

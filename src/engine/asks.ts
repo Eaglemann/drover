@@ -9,6 +9,7 @@ import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
 import { applyGrant, marked, requestLine, unasked } from './grants';
 import { sendPrompt } from './pending';
+import { answerDiff, finishStage } from './stage-diff';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { hasOpenAsk, interrupt, notReconciled } from './recovery';
 import { deferAnswer, keepFeedback, pendingFeedback, slotFree } from './schedule';
@@ -286,6 +287,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
       applyGrant(core, answered);
       if (ticket.state === 'paused') return; // told when the ticket is resumed (`resume` delivers a deferred answer)
       return backToWork(core, ticket, run, answered);
+    case 'diff':
+      return answerDiff(core, ticket, run, stage, answered);
   }
 }
 
@@ -298,11 +301,12 @@ export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun,
   ticketTo(core.deps.repo, ticket.key, 'active');
   const reason = ask.note ?? ask.answer!;
   if (ask.type === 'task') {
-    if (ask.answer === 'pass') return passByHuman(core, ticket, run, stage, 'verified', reason, ask);
+    if (ask.answer === 'pass') return finishStage(core, ticket, run, stage, 'verified', reason, 'human', ask);
     return core.rejectRun(ticket, run, stage, reason, 'human', ask);
   }
   if (ask.answer === 'approve' && stage.id === 'spec' && !scopeKept(ticket, run)) return restartLostScope(core, ticket, run, ask);
-  if (ask.answer === 'approve') return passByHuman(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '', ask);
+  // The stage's commit, for a persona that holds `commit`, is made before the pass (stage-diff.ts).
+  if (ask.answer === 'approve') return finishStage(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '', 'human', ask);
   if (run.paneId) await closePane(core, ticket.key, run.paneId);
   return core.rejectRun(ticket, run, stage, reason, 'human', ask);
 }
@@ -321,21 +325,6 @@ export async function restartLostScope(core: Core, ticket: Ticket, run: StageRun
   return restartStage(core, ticket, run, 'no scope was kept for the spec gate', SCOPE_LOST);
 }
 
-/**
- * passRun can refuse before it changes anything (a bad intake repos.json), or throw after the pass is
- * recorded; the ticket then fails rather than stay active without a run, and the answer is over all
- * the same, recorded once. (A next stage that cannot start fails the ticket itself: `startStage`.)
- */
-async function passByHuman(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, ask: Ask): Promise<void> {
-  const { repo } = core.deps;
-  try {
-    await core.passRun(ticket, run, stage, proof, summary, 'human', ask);
-  } catch (e) {
-    core.failRun(ticket, run, e);
-    if (unapplied(repo.getAsk(ask.id)!)) logApplied(repo, ask);
-  }
-}
-
 /** The same run works on once the ticket has a slot; until then the answer waits undelivered (see schedule.ts). */
 export async function backToWork(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
   if (slotFree(core.deps.repo, ticket)) return deliver(core, ticket, run, ask);
@@ -344,12 +333,18 @@ export async function backToWork(core: Core, ticket: Ticket, run: StageRun, ask:
 
 /**
  * What delivering an answered ask types to the run's agent (see `deliver`): the human's answer as
- * given, or for `more rounds` the stop's last output as a note. With `typed` false the text is the
+ * given, for `more rounds` the stop's last output as a note, or for a rejected diff ask the list of
+ * what to revert as a note. With `typed` false the text is the
  * feedback of another run, which has its own command: the sentence naming the run's is left out.
  */
 export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask, typed = true): string {
   const noted = ask.note === null ? '' : `\nNote: ${ask.note}`;
   if (ask.kind === 'grant') return `${ask.answer === 'approve' ? `Approved: your ask ${ask.id}. Retry what was denied.` : `Rejected: your ask ${ask.id}.`}${noted}`;
+  if (ask.kind === 'diff') {
+    // The list holds file names an agent chose, and the human's note stays with it: both go in a note, never into the pane.
+    const file = note(ticket.key, run.n, 'revert', `${ask.body}${ask.note === null ? '' : `\n\nNote from the human: ${ask.note}`}\n`);
+    return `These changes were not approved. The list is in ${file}. Revert them${typed ? `, then run ${cliPath(run.id)} done again` : ''}.`;
+  }
   if (!isStopAsk(ask)) return `Your ask ${ask.id} was answered: ${ask.answer}${noted}`;
   const last = ask.body === '' ? '' : ` The last output is in ${note(ticket.key, run.n, 'check-output', ask.body)}.`;
   const end = typed ? ` When you are finished, run ${cliPath(run.id)} done.` : '';
@@ -357,16 +352,17 @@ export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask
 }
 
 /**
- * The run's answered asks whose answer is for the agent (its own ask, a grant once carried out, a
- * block's keys, or `more rounds` on a stopped stage) and was never delivered: no `deliveredAt`, not
+ * The run's answered asks whose answer is for the agent (its own ask, a grant or a rejected diff ask
+ * once carried out, a block's keys, or `more rounds` on a stopped stage) and was never delivered: no `deliveredAt`, not
  * superseded, not dropped (`appliedAt`, see `dropKeys`). In ask-id order: several wait in a row when
  * herdr refused them while the agent was blocked (pending.ts) and the daemon stopped.
  */
 export function undeliveredAnswers(repo: Repo, run: StageRun): Ask[] {
-  const forAgent = (a: Ask) => a.kind === 'agent' || a.kind === 'block' || a.kind === 'grant' || (isStopAsk(a) && a.answer === 'more rounds');
-  // A grant's answer is carried out first (`appliedAt`, grants.ts) and then told to the agent.
+  const first = (a: Ask) => a.kind === 'grant' || (a.kind === 'diff' && a.answer === 'reject');
+  const forAgent = (a: Ask) => a.kind === 'agent' || a.kind === 'block' || first(a) || (isStopAsk(a) && a.answer === 'more rounds');
+  // A grant's answer, and a diff ask's reject, is carried out first (`appliedAt`: grants.ts, stage-diff.ts) and then told to the agent.
   return repo.asksFor(run.id).filter(a => a.state === 'answered' && forAgent(a) && a.deliveredAt === null
-    && (a.kind === 'grant' ? a.appliedAt !== null : a.appliedAt === null) && a.answer !== 'superseded');
+    && (first(a) ? a.appliedAt !== null : a.appliedAt === null) && a.answer !== 'superseded');
 }
 
 /**

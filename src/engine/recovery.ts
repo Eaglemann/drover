@@ -16,6 +16,7 @@ import { scopeKept } from './gates';
 import { applyGrant, raiseUnraised } from './grants';
 import { present } from './ownership';
 import { sendPrompt } from './pending';
+import { answerDiff } from './stage-diff';
 import { discardPendingFeedback, park, pendingFeedback, slotFree, undelivered } from './schedule';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, worktreeAsks } from './worktree-recovery';
@@ -132,8 +133,8 @@ async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<voi
  * the ask is only marked applied (`logApplied`). The same goes for a worktree `approve` whose
  * worktree is there and for a gate's or human stage's answer whose run has ended; while those two
  * are still due they are `handleMissing`'s and `settleGate`'s.
- * A reject-limit or failed ticket's answer is carried out by the function `answer` uses, which marks
- * it applied with its first state write; on an ended ticket it is only marked applied.
+ * A reject-limit, failed ticket's or diff ask's answer is carried out by the function `answer` uses,
+ * which marks it applied with its first state write; on an ended ticket it is only marked applied.
  * Returns whether the ticket was cancelled, or a stage started, here: nothing else is left to settle.
  */
 async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promise<boolean> {
@@ -168,13 +169,21 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
     applyGrant(core, ask);
   }
   for (const ask of repo.asksForTicket(key)) {
-    if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed') || !unapplied(ask)) continue;
+    if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed' && ask.kind !== 'diff') || !unapplied(ask)) continue;
     const ticket = core.ticket(key);
-    if (ticket.state === 'done' || ticket.state === 'cancelled') {
+    const of = ask.runId === null ? null : repo.getRun(ask.runId);
+    // A diff ask's answer is for its run as the ask left it: on one that has ended, or on a ticket no longer waiting, it is over.
+    const over = ask.kind === 'diff' && (ticket.state !== 'waiting_human' || openRun(repo, key)?.id !== of?.id);
+    if (ticket.state === 'done' || ticket.state === 'cancelled' || over) {
       logApplied(repo, ask);
       continue;
     }
     log(core, key, 'recover.apply', `ask ${ask.id}: ${ask.answer}`);
+    if (ask.kind === 'diff') {
+      await answerDiff(core, ticket, of!, core.stage(ticket, of!.stageId), ask);
+      if (ask.answer === 'cancel') return true;
+      continue;
+    }
     await (ask.kind === 'failed' ? applyFailed : applyRejectLimit)(core, ticket, ask);
     if (ask.answer !== 'take over') return true;
   }
@@ -280,7 +289,7 @@ function raiseStop(core: Core, ticket: Ticket, run: StageRun, cause: string, bod
  */
 function gateAsk(repo: Repo, run: StageRun): Ask | undefined {
   const ask = repo.asksFor(run.id).at(-1);
-  if (!ask || ask.deliveredAt !== null) return undefined;
+  if (!ask || ask.deliveredAt !== null || ask.kind === 'diff') return undefined; // a diff ask is of type approve too, and is carried out by `answerDiff`
   if (run.persona === null) return ask.type === 'task' ? ask : undefined;
   return ask.type === 'approve' && run.gateAt !== null ? ask : undefined;
 }

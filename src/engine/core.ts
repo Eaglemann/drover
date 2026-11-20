@@ -1,5 +1,6 @@
 import type { PaneInfo } from '../herdr/driver';
 import type { Actor, Ask, Proof, Stage, StageRun, Ticket } from '../types';
+import type { Job } from './commands';
 import type { EngineDeps } from './engine';
 import type { PendingPrompts } from './pending';
 
@@ -16,7 +17,9 @@ export interface Core {
   foreign: Set<string>; // `<ticket> <paneId>` of panes already logged as `pane.foreign` by this engine (ownership.ts)
   startTimer(runId: number, feedback?: string | null): void; // the round timer, from now
   dropTimers(runId: number): void; // round, quiet and pre-check timers, and the run's check in flight (killed)
-  hasCheck(runId: number): boolean; // whether this engine has a check of the run in flight
+  hasCheck(runId: number): boolean; // whether this engine has a check of the run in flight, or other work of it outside the queue
+  // Work of the run outside the queue, one piece at a time; `apply` gets what it found inside the queue, null when it was killed (commands.ts).
+  startJob<T>(runId: number, job: Job<T>, apply: (outcome: T | null) => Promise<void>): void;
   // A stage that cannot start fails the ticket instead of throwing; only an error in recording that is thrown (engine.ts).
   startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void>;
   // `answered`: the gate or human-stage ask this carries out; its `ask.apply` is logged with the run's new state.

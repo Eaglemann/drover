@@ -4,7 +4,7 @@ import { ctlDir } from '../agents/channel';
 import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, TicketState } from '../types';
-import { logApplied } from './asks';
+import { applyGateAnswer, logApplied, unapplied } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { realInside, resultFile, runPath, writeResult } from './folder';
@@ -221,6 +221,9 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
     return;
   }
   if (!run) return park(repo, ticket.key);
+  // Paused while its approved gate's commit was being made (stage-diff.ts): the approval is carried out again.
+  const gate = run.state === 'waiting_gate' ? repo.asksFor(run.id).at(-1) : undefined;
+  if (gate?.kind === 'gate' && unapplied(gate)) return applyGateAnswer(core, ticket, run, core.stage(ticket, run.stageId), gate);
   if (run.state === 'waiting_gate' || repo.openAsks().some(a => a.runId === run.id)) {
     ticketTo(repo, ticket.key, 'waiting_human');
     return;

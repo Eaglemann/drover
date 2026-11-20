@@ -12,6 +12,9 @@ import { type CheckOutcome, type CheckStep, runCheckSteps, setupSteps } from './
  * they find is applied by a queued operation. A run has at most one of them in flight.
  */
 
+/** Work in flight outside the queue: what it finds, and a way to end it now. */
+export interface Job<T> { outcome: Promise<T>; kill(): void }
+
 /** The commands in flight, by run id; each entry is dropped when its outcome is applied. */
 export class InFlight {
   private runs = new Map<number, { job: Promise<void>; kill(): void }>();
@@ -21,7 +24,11 @@ export class InFlight {
   /** Runs `steps` for the run; `apply` gets the outcome in the queue, null when it was killed. */
   start(runId: number, steps: CheckStep[], timeoutMs: number, apply: (outcome: CheckOutcome | null) => Promise<void>): void {
     const pgidFile = join(ctlDir(runId), CHECK_PGID); // where no agent can name a process group to kill
-    const running = runCheckSteps(this.runCheck, steps, timeoutMs, pgidFile);
+    this.startJob(runId, runCheckSteps(this.runCheck, steps, timeoutMs, pgidFile), apply);
+  }
+
+  /** `start` for any work done outside the queue (the git work of stage-diff.ts): `running.outcome` must not reject. */
+  startJob<T>(runId: number, running: Job<T>, apply: (outcome: T | null) => Promise<void>): void {
     let killed = false;
     const job = running.outcome
       .then(outcome => this.enqueue(() => {

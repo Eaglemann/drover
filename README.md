@@ -50,7 +50,7 @@ next:
   4. drover ticket start DEMO-1 --dry
 ```
 
-Edit `my-shop/drover.yaml` and replace `repos: {}` with your repos. Paths are relative to the project folder, or absolute, or start with `~`. Each repo must be a git repository with at least one commit.
+Edit `my-shop/drover.yaml` and replace `repos: {}` with your repos. Paths are relative to the project folder, or absolute, or start with `~`. Each repo must be a git repository with at least one commit, and git must know who commits there (`user.name` and `user.email`).
 
 ```yaml
 repos:
@@ -216,7 +216,7 @@ All commands also accept `--json`. `done` and `ask` find their run from the herd
 
 One daemon per state directory holds the store, runs the flow and talks to herdr. The CLI connects to it over a Unix socket and starts it if needed.
 
-The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock, `daemon.log` (look here when the daemon will not start) and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs. Next to those, the daemon keeps what it writes for agents and about runs, which no agent can change: `results/<run>.json` and `feedback/<run>.md` for each stage run, `notes/` (check and setup output an agent is pointed to), `worktrees.txt` (the ticket's worktrees) and `repos.json` (the repos intake kept).
+The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock, `daemon.log` (look here when the daemon will not start) and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs. Next to those, the daemon keeps what it writes for agents and about runs, which no agent can change: `results/<run>.json` and `feedback/<run>.md` for each stage run, `notes/` (check, setup and commit output, and lists of changes to revert, that an agent is pointed to), `worktrees.txt` (the ticket's worktrees), `repos.json` (the repos intake kept) and `diffs/` (what each stage run's changes are compared against).
 
 The daemon takes a snapshot of the project's flow, personas, prompts and `setup` script when a ticket starts. Editing `drover.yaml`, a persona, a prompt or the setup script later does not change tickets already started; the setup script a ticket runs is the copy in its ticket folder (`setup.sh`).
 
@@ -234,6 +234,10 @@ To stop the daemon, run `drover daemon stop`. A check command that is running is
 - drover closes, prompts and removes only panes and worktrees that herdr still shows in the ticket's own workspaces. herdr reuses ids after a restart, so drover does not trust a recorded id alone.
 - This is a pre-release. A state directory written by an earlier build may not work with this one: discard it (`rm -rf` the state directory) rather than carry it over.
 - `check` and `setup` commands run with an environment reduced to `PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `SHELL`, `USER`.
+- Agents do not commit. When a stage whose persona has the power `commit` has passed its check and its gate, the daemon commits that stage's changes on the ticket branch, in each worktree that changed, with the message `<ticket key>: <stage id>`. It commits as the git user configured for the repository, so each repo needs `user.name` and `user.email` (in the repo or in your own git config). A dry run commits too. A stage that is rejected, stopped or cancelled commits nothing; its changes stay in the worktree, uncommitted. A persona without `commit` commits nothing either.
+- Your commit hooks run at that commit (drover never passes `--no-verify`), in the daemon, with the reduced environment above. A commit that is refused (a hook says no, no git user, signing fails, it takes more than two minutes) does not pass the stage: git's output goes to the agent as a file, and the stage stops for you when the same refusal comes twice or the rounds are used up.
+- Before a stage passes, the daemon compares what the stage changed in each worktree with the ticket's scope and the never-auto list: files outside the scope fence, important changes nobody approved, deleted or skipped tests, secrets, agent instruction files, a file git or a hook manager reads at a commit (`.gitattributes`, `.gitmodules`, `.husky/`, `.pre-commit-config.yaml`, `lefthook.yml`, the folder `core.hooksPath` names), a submodule entry, a symlink that leads somewhere it may not, a commit, merge or branch switch by the agent. Anything found is one approve ask (`<stage>: <n> change(s) need your approval`). Approve lets those changes through for the rest of the ticket (a finding about the worktree as a whole: for that stage run only); reject sends the agent back to revert them. Some findings cannot be approved, and the ask then offers reject and cancel.
+- That comparison does not look inside a submodule's checkout, nor at changes to files git ignores, apart from new ignored files outside the fence and secrets, agent files and hook files anywhere outside dependency and build folders (`node_modules`, `vendor`, `target` and the like).
 - Nothing is pushed and no pull request is opened in this version.
 
 ## This is not a sandbox
@@ -241,6 +245,8 @@ To stop the daemon, run `drover daemon stop`. A check command that is running is
 drover's limits are rules the daemon enforces. They are not containment.
 
 In this version the daemon enforces flow rules: gates, limits, bounded rounds, the reduced environment for check commands, and the refusal of real agents. Persona powers (`can:`) are read and validated but not yet enforced, because no real agent runs. Containment for real agents is not built. When they run, they will run in their own sandbox modes. Check commands run code an agent has edited, on your machine, with your user's rights.
+
+The stage's commit has the same exposure as a check. Your repository's commit hooks run in the daemon, outside any sandbox, on code an agent edited, and what a hook goes on to run (`npm test`, a `lint-staged` entry in `package.json`, a script of the project) is that code. What a hook changes is committed by git as usual and is not judged again. drover asks you before the commit when a stage changed a hook file itself, but it cannot tell what your hooks execute. While it compares a stage's changes, before any commit, the daemon runs git so that nothing the repository's config or the worktree names is started: no hook, no filter, no file-system monitor, no external diff.
 
 ## Not built yet
 

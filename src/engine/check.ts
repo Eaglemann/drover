@@ -65,7 +65,12 @@ export function killRecordedCheck(pgidFile: string): void {
 export const runCheck: CheckRunner = (command, cwd, timeoutMs, pgidFile) => {
   const env: Record<string, string> = {};
   for (const k of KEEP_ENV) if (process.env[k] !== undefined) env[k] = process.env[k];
-  const proc = Bun.spawn(['sh', '-c', command], { cwd, env, stdout: 'pipe', stderr: 'pipe', detached: true });
+  return runGroup(['sh', '-c', command], cwd, env, timeoutMs, pgidFile);
+};
+
+/** `runCheck` for any program and environment: its own process group, merged and bounded output, killed whole at the time limit. */
+export function runGroup(argv: string[], cwd: string, env: Record<string, string>, timeoutMs: number, pgidFile?: string): RunningCheck {
+  const proc = Bun.spawn(argv, { cwd, env, stdout: 'pipe', stderr: 'pipe', detached: true });
   const killGroup = () => {
     try {
       process.kill(-proc.pid, 'SIGKILL');
@@ -108,7 +113,7 @@ export const runCheck: CheckRunner = (command, cwd, timeoutMs, pgidFile) => {
     return { code: proc.exitCode ?? -1, output, timedOut };
   };
   return { result: finish(), kill: killGroup };
-};
+}
 
 /** Output with ISO timestamps, clock times and durations (`12ms`, `1.4s`, `3m`) removed, for comparing rounds. */
 export function normalise(output: string): string {

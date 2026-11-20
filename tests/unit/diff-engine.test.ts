@@ -1,0 +1,377 @@
+import { afterEach, expect, test } from 'bun:test';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { cliPath } from '../../src/agents/channel';
+import { Engine } from '../../src/engine/engine';
+import type { Change } from '../../src/engine/git';
+import { ticketDir } from '../../src/paths';
+import { readApproved } from '../../src/policy/scope';
+import type { Repo } from '../../src/store/repo';
+import { answer, atStage, checks, type FakeGit, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+
+// The diff check in the engine, git scripted (`fakeGit`): what a stage changed is what the test says it changed.
+
+afterEach(teardown);
+
+const pass = { status: 'pass', summary: 'ok' } as const;
+type Env = Awaited<ReturnType<typeof setup>> & { git: FakeGit };
+const path = (repo: Repo, name: string): string => repo.worktreesFor('S-1').find(w => w.repo === name)!.path;
+const actions = (repo: Repo): string[] => repo.logFor('S-1').map(e => e.action);
+const OUTSIDE: Change[] = [{ path: 'lib/x.ts', status: 'A' }];
+
+async function done(env: { engine: Engine; repo: Repo }): Promise<void> {
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
+  await env.engine.idle();
+}
+
+/** A ticket at build, its spec approved with a scope fencing api to `src` and `package.json`. */
+async function atBuild(overrides: Record<string, unknown> = {}, runCheck = checks()) {
+  const env = await atStage('S-1', 'spec', runCheck, overrides) as Env;
+  writeFileSync(join(runDirOf(liveRun(env.repo)), 'scope.json'), JSON.stringify({ fence: { api: ['src', 'package.json'], web: ['.'] }, important: [] }));
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', state: 'working' });
+  return { ...env, api: path(env.repo, 'api'), web: path(env.repo, 'web'), run: liveRun(env.repo) };
+}
+
+/** A new engine on the same store, herdr and git, reconciled: the daemon was restarted. */
+async function restarted(env: Env): Promise<Engine> {
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: env.git });
+  await engine.reconcile();
+  await engine.idle();
+  await engine.tick();
+  await engine.idle();
+  return engine;
+}
+
+test('a stage with violations waits on the human before its gate', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, OUTSIDE);
+  await done(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({
+    kind: 'diff', type: 'approve', title: 'build: 1 change(s) need your approval', body: 'fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts',
+    subject: '["diff:api:lib/x.ts:fence"]', runId: env.run.id,
+  });
+  expect(liveRun(env.repo)).toMatchObject({ state: 'checking', proof: 'verified' });
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'waiting_human', stageId: 'build' });
+  expect(env.git.calls.filter(c => c.startsWith('commit'))).toEqual([]);
+  expect(actions(env.repo).slice(-2)).toEqual(['diff.hold', 'ask.raise']);
+});
+
+test('approve widens the fence and the stage passes', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, OUTSIDE);
+  await done(env);
+  const ask = openAsk(env.repo, 'S-1');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'review' });
+  expect(readApproved('S-1')!.fence.api).toEqual(['src', 'package.json', 'lib/x.ts']);
+  expect(env.repo.grantsForTicket('S-1').map(g => [g.key, g.state, g.kind, g.runId, g.askId])).toEqual([['diff:api:lib/x.ts:fence', 'granted', 'once', env.run.id, ask.id]]);
+  expect(env.repo.getAsk(ask.id)).toMatchObject({ appliedAt: expect.any(Number), deliveredAt: null });
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', proof: 'verified', round: 1 });
+  expect(env.git.calls.filter(c => c.startsWith('commit')).map(c => c.split(' ').slice(2).join(' '))).toEqual(['S-1: build t1', 'S-1: build t0']);
+});
+
+test('reject sends the agent back with the list in a file', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, OUTSIDE);
+  await done(env);
+  const ask = openAsk(env.repo, 'S-1');
+  await answer(env.engine, env.repo, 'S-1', 'reject', 'not that folder');
+  expect(liveRun(env.repo)).toMatchObject({ id: env.run.id, state: 'working', round: 2, proof: null });
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build' });
+  const file = join(ticketDir('S-1'), 'notes', '03-01-revert.txt');
+  expect(env.herdr.prompts(env.run.paneId!).at(-1)).toBe(`These changes were not approved. The list is in ${file}. Revert them, then run ${cliPath(env.run.id)} done again.`);
+  expect(readFileSync(file, 'utf8')).toBe('fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts\n\nNote from the human: not that folder\n');
+  expect(env.repo.getAsk(ask.id)).toMatchObject({ appliedAt: expect.any(Number), deliveredAt: expect.any(Number) });
+  expect(env.repo.grantsForTicket('S-1')).toEqual([]);
+  expect(readApproved('S-1')!.fence.api).toEqual(['src', 'package.json']);
+  expect(env.git.calls.filter(c => c.startsWith('commit'))).toEqual([]);
+  // Not reverted: asked again. Reverted: the stage passes and is committed.
+  await done(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff' });
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  expect(liveRun(env.repo)).toMatchObject({ state: 'working', round: 3 });
+  env.git.revert(env.api);
+  await done(env);
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'review' });
+});
+
+test('a reject with no round left stops the stage for the human', async () => {
+  const env = await atBuild(); // build has three rounds
+  env.git.edit(env.api, OUTSIDE);
+  for (const round of [1, 2]) {
+    await done(env);
+    await answer(env.engine, env.repo, 'S-1', 'reject');
+    expect(liveRun(env.repo)).toMatchObject({ state: 'working', round: round + 1 });
+  }
+  await done(env);
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'stopped_stage', title: 'build stopped: rounds used up', body: 'fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts' });
+  expect(liveRun(env.repo)).toMatchObject({ state: 'working', round: 3 });
+});
+
+test('check runs before the diff check, the gate after', async () => {
+  const runner = checks(['fail:boom']);
+  const env = await atBuild({}, runner);
+  env.git.edit(env.api, OUTSIDE);
+  const snapshots = env.git.calls.length;
+  await done(env);
+  // The check failed: nothing was read of the diff.
+  expect(liveRun(env.repo)).toMatchObject({ state: 'working', round: 2 });
+  expect(env.git.calls.length).toBe(snapshots);
+  await done(env);
+  expect(openAsk(env.repo, 'S-1').kind).toBe('diff');
+  expect(actions(env.repo).filter(a => ['check.pass', 'diff.hold', 'gate.wait'].includes(a)).slice(-3)).toEqual(['check.pass', 'check.pass', 'diff.hold']);
+  // A gated stage: the diff ask comes first, its gate once the diff is clean.
+  await answer(env.engine, env.repo, 'S-1', 'approve'); // build passes
+  await done(env); // review
+  await answer(env.engine, env.repo, 'S-1', 'pass'); // the human's test stage
+  env.git.edit(env.web, [{ path: 'README.md', status: 'M' }]);
+  await done(env); // pr, by the planner, who may not edit code
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', title: 'pr: 1 change(s) need your approval' });
+  expect(openAsk(env.repo, 'S-1').body).toStartWith('power: web:README.md: outside powers (edit_code): ');
+  expect(actions(env.repo).filter(a => a === 'gate.wait')).toHaveLength(1); // the spec's: pr is not at its gate yet
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'pr ready' });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.getTicket('S-1')!.state).toBe('done');
+});
+
+test('a stage without changes passes exactly as before', async () => {
+  const env = await atBuild();
+  await done(env);
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'review' });
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(actions(env.repo).filter(a => a.startsWith('diff.') || a === 'stage.commit')).toEqual([]);
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
+});
+
+test('approving a skipped test does not pass a later branch switch', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, [{ path: 'src/a.test.ts', status: 'M' }], ['  it.skip("works", () => {']);
+  await done(env);
+  const first = openAsk(env.repo, 'S-1');
+  expect(first).toMatchObject({ kind: 'diff', body: 'never_auto: api:.: a test was skipped or narrowed: it.skip("works", () => {' });
+  expect(first.subject).toBe(JSON.stringify([`diff:api:.:never_auto:${env.run.id}:a test was skipped or narrowed: it.skip("works", () => {`]));
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const review = liveRun(env.repo);
+  expect(review.stageId).toBe('review');
+  const facts = env.git.facts;
+  env.git.facts = async co => ({ ...(await facts(co))!, ...(co.path === env.api ? { branch: 'main' } : {}) });
+  await done(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', runId: review.id, body: 'never_auto: api:.: left the ticket branch for main' });
+});
+
+test('an ask-first change approved at the diff check is listed at the pr gate', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, [{ path: 'package.json', status: 'M' }]);
+  await done(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', body: 'ask_first: api:package.json: dependencies' });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(readApproved('S-1')!.important).toEqual([{ category: 'dependencies', repo: 'api', file: 'package.json', why: 'approved at the build diff check', approved: 'later' }]);
+  await done(env); // review: the change is in its base, and approved
+  await answer(env.engine, env.repo, 'S-1', 'pass');
+  await done(env); // pr
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'pr ready' });
+  expect(openAsk(env.repo, 'S-1').body).toStartWith('Important changes:\n- dependencies in api: approved at the build diff check\n    package.json\n');
+});
+
+test('an approval given between a spec pass and its gate answer survives the gate', async () => {
+  // The spec stage's agent changed a file in a worktree: its diff ask comes before its gate, and what is approved there is kept by the gate's approval.
+  const env = await atStage('S-1', 'spec') as Env;
+  const spec = liveRun(env.repo);
+  writeFileSync(join(runDirOf(spec), 'scope.json'), JSON.stringify({ fence: { api: ['src'], web: ['.'] }, important: [] }));
+  const api = path(env.repo, 'api');
+  env.git.edit(api, [{ path: 'docs/decisions/0001.md', status: 'A' }]); // the planner holds edit_docs
+  await env.engine.agentDone({ runId: spec.id }, pass);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', runId: spec.id, body: 'ask_first: api:docs/decisions/0001.md: architecture' });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'spec ready' });
+  expect(openAsk(env.repo, 'S-1').body).toContain('Approved earlier, kept:\nImportant changes:\n- architecture in api: approved at the spec diff check\n    docs/decisions/0001.md');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const scope = readApproved('S-1')!;
+  expect(scope.important).toEqual([{ category: 'architecture', repo: 'api', file: 'docs/decisions/0001.md', why: 'approved at the spec diff check', approved: 'later' }]);
+  expect(scope.fence.api).toEqual(['src', 'docs/decisions/0001.md']);
+  expect(liveRun(env.repo).stageId).toBe('build');
+});
+
+test('the next stage starts from the previous end tree when nothing was committed', async () => {
+  // review, by a persona without commit, changes a file after it was judged: the human's stage has no diff, pr's base is review's end.
+  const env = await atBuild();
+  await done(env); // build
+  const snapshots = () => env.git.calls.filter(c => c === `snapshot ${env.api}`).length;
+  const before = snapshots();
+  await done(env); // review: one snapshot, its end
+  expect(snapshots()).toBe(before + 1);
+  expect(env.git.calls.filter(c => c.startsWith('commit')).length).toBe(2); // build's only
+  await answer(env.engine, env.repo, 'S-1', 'pass');
+  expect(liveRun(env.repo).stageId).toBe('pr');
+  expect(snapshots()).toBe(before + 1); // no snapshot for pr's base
+  // What changed after review was judged shows in pr's diff, held against pr's agent.
+  env.git.edit(env.api, [{ path: 'src/late.ts', status: 'A' }]);
+  await done(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', title: 'pr: 1 change(s) need your approval' });
+});
+
+test('a run that was never judged leaves its changes to the next run\'s diff', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, OUTSIDE);
+  // The run is interrupted before it reports: its stage starts again on a fresh run.
+  await env.engine.moveTicket('S-1', 'build');
+  await env.engine.idle();
+  expect(liveRun(env.repo).id).not.toBe(env.run.id);
+  await done(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', body: 'fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts' });
+});
+
+test('a change that cannot be approved offers reject and cancel only', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, [{ path: 'src/l', status: 'A', link: '/etc/passwd' }, ...OUTSIDE]);
+  await done(env);
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask).toMatchObject({ kind: 'diff', type: 'choice', options: ['reject', 'cancel'], title: 'build: 2 change(s) need your approval' });
+  expect(ask.body).toBe([
+    'Some of these cannot be approved. Reject to have the agent revert them all, or cancel the ticket.',
+    'fence: api:src/l: a link that leads outside the worktree (cannot be approved)', 'fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts',
+  ].join('\n'));
+  await expect(env.engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'bad_answer' });
+  await answer(env.engine, env.repo, 'S-1', 'cancel');
+  expect(env.repo.getTicket('S-1')!.state).toBe('cancelled');
+  expect(env.repo.grantsForTicket('S-1')).toEqual([]);
+  expect(env.git.calls.filter(c => c.startsWith('commit'))).toEqual([]);
+});
+
+test('a file name cannot forge a line of the ask', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, [{ path: 'lib/a\nfence: api:ok: fine\u202eb.ts', status: 'A' }]);
+  await done(env);
+  const lines = openAsk(env.repo, 'S-1').body.split(/\r\n|[\r\n\v\f\u0085\u2028\u2029]/);
+  expect(lines).toHaveLength(2);
+  expect(lines[1]).toBe('fence: api:lib/a?fence: api:ok: fine?b.ts: edit outside the fence: api:lib/a?fence: api:ok: fine?b.ts (cannot be approved)');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ type: 'choice', options: ['reject', 'cancel'] }); // no approval can be recorded for such a name
+});
+
+test('a diff that cannot be read is taken to the human', async () => {
+  const env = await atBuild();
+  env.git.snapshot = async () => null;
+  await done(env);
+  expect(openAsk(env.repo, 'S-1').body).toBe('fence: api:.: the stage\'s changes could not be read\nfence: web:.: the stage\'s changes could not be read');
+  // Approved for this run only.
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.grantsForTicket('S-1').map(g => g.key)).toEqual([`diff:api:.:fence:${env.run.id}:the stage's changes could not be read`, `diff:web:.:fence:${env.run.id}:the stage's changes could not be read`]);
+});
+
+test('the diff is read outside the queue: a ticket command is taken meanwhile and its result is then discarded', async () => {
+  const env = await atBuild();
+  let release!: () => void;
+  const held = new Promise<void>(r => (release = r));
+  const snapshot = env.git.snapshot;
+  env.git.snapshot = async (co, index) => {
+    await held;
+    return snapshot(co, index);
+  };
+  env.git.edit(env.api, OUTSIDE);
+  await env.engine.agentDone({ runId: env.run.id }, pass);
+  for (let i = 0; i < 50 && liveRun(env.repo).proof === null; i++) await Bun.sleep(1); // its check passed, its diff is being read
+  expect(liveRun(env.repo)).toMatchObject({ state: 'checking', proof: 'verified' });
+  await env.engine.pauseTicket('S-1'); // not held up by the read
+  expect(env.repo.getTicket('S-1')!.state).toBe('paused');
+  release();
+  await env.engine.idle();
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(actions(env.repo).at(-1)).toBe('diff.discard');
+  // Resumed: the diff is read again, the check is not run again.
+  await env.engine.resumeTicket('S-1');
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(openAsk(env.repo, 'S-1').kind).toBe('diff');
+});
+
+// ---- a daemon that stops between the steps ----
+
+test('restart with the diff ask open: nothing changes, and it is still answered', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, OUTSIDE);
+  await done(env);
+  const ask = openAsk(env.repo, 'S-1');
+  const engine = await restarted(env);
+  expect(env.repo.openAsks().map(a => a.id)).toEqual([ask.id]);
+  expect(liveRun(env.repo)).toMatchObject({ state: 'checking' });
+  await answer(engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'review' });
+});
+
+test('restart before the diff was judged: it is read again, the check is not run again', async () => {
+  const runner = checks();
+  const env = await atBuild({}, runner);
+  env.git.edit(env.api, OUTSIDE);
+  const snapshot = env.git.snapshot;
+  env.git.snapshot = () => new Promise(() => {}); // the daemon dies while it reads the diff
+  await env.engine.agentDone({ runId: env.run.id }, pass);
+  for (let i = 0; i < 50 && liveRun(env.repo).proof === null; i++) await Bun.sleep(1);
+  const ran = runner.calls.length;
+  env.git.snapshot = snapshot;
+  await restarted(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', runId: env.run.id });
+  expect(runner.calls.length).toBe(ran);
+});
+
+test.each(['approve', 'reject', 'cancel'])('restart with %s stored and not carried out: it is carried out once', async word => {
+  const env = await atBuild();
+  env.git.edit(env.api, word === 'cancel' ? [{ path: 'src/l', status: 'A', link: '/etc/passwd' }] : OUTSIDE);
+  await done(env);
+  const ask = openAsk(env.repo, 'S-1');
+  env.repo.answerAsk(ask.id, word, null); // the answer reached the store, and the daemon died
+  const engine = await restarted(env);
+  expect(env.repo.getAsk(ask.id)).toMatchObject({ state: 'answered', appliedAt: expect.any(Number) });
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'ask.apply' && e.reason === String(ask.id))).toHaveLength(1);
+  if (word === 'approve') {
+    expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'review' });
+    expect(readApproved('S-1')!.fence.api).toContain('lib/x.ts');
+    expect(env.repo.grantsForTicket('S-1')).toHaveLength(1);
+  } else if (word === 'reject') {
+    expect(liveRun(env.repo)).toMatchObject({ id: env.run.id, state: 'working', round: 2 });
+    expect(env.herdr.prompts(env.run.paneId!).some(p => p.startsWith('These changes were not approved.'))).toBe(true);
+    expect(readdirSync(join(ticketDir('S-1'), 'notes')).filter(f => f.endsWith('-revert.txt'))).toHaveLength(1);
+  } else {
+    expect(env.repo.getTicket('S-1')!.state).toBe('cancelled');
+  }
+  // A second restart carries nothing out again.
+  const grants = env.repo.grantsForTicket('S-1').length;
+  await restarted({ ...env, engine });
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'ask.apply' && e.reason === String(ask.id))).toHaveLength(1);
+  expect(env.repo.grantsForTicket('S-1')).toHaveLength(grants);
+});
+
+test('restart after approve was carried out and before the diff was judged again', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, OUTSIDE);
+  await done(env);
+  const snapshot = env.git.snapshot;
+  env.git.snapshot = () => new Promise(() => {});
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build' });
+  expect(liveRun(env.repo).state).toBe('checking');
+  env.git.snapshot = snapshot;
+  await restarted(env);
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'review' });
+  expect(env.repo.grantsForTicket('S-1')).toHaveLength(1);
+});
+
+test('an approval is for the findings the ask listed, and nothing an agent wrote names more', async () => {
+  const env = await atBuild();
+  env.git.edit(env.api, OUTSIDE);
+  await done(env);
+  const ask = openAsk(env.repo, 'S-1');
+  // More changes after the ask was raised: approved are the listed ones; the rest is asked about.
+  env.git.edit(env.api, [{ path: 'lib/y.ts', status: 'A' }]);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.grantsForTicket('S-1').map(g => g.key)).toEqual(['diff:api:lib/x.ts:fence']);
+  const next = openAsk(env.repo, 'S-1');
+  expect(next.id).not.toBe(ask.id);
+  expect(next.body).toBe('fence: api:lib/y.ts: edit outside the fence: api:lib/y.ts');
+  // The record of what was asked is the daemon's, outside every run directory.
+  expect(existsSync(join(ticketDir('S-1'), 'diffs', '03-build.json'))).toBe(true);
+  expect(readdirSync(runDirOf(env.run)).filter(f => f !== '.rpc')).toEqual([]);
+});

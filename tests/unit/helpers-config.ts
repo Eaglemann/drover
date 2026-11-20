@@ -15,7 +15,9 @@ export function ensureFixtureRepos(): void {
       if (r.exitCode !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr.toString()}`);
     };
     run('init', '-q');
-    run('-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'init');
+    run('config', 'user.name', 'test'); // local: the daemon commits a stage as the repository's own user
+    run('config', 'user.email', 'test@example.com');
+    run('commit', '--allow-empty', '-qm', 'init');
   }
 }
 

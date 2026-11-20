@@ -43,8 +43,12 @@ export interface Found { groups: { root: string; real: string; files: string[] }
  * `groups: null` when they are not known: more than MAX_ENTRIES entries, or the walk took over
  * MAX_MS (what it read is kept, so a later call gets further). `version` changes whenever the list
  * does, or a `.gitignore` in the worktrees does: whoever keeps what git ignores asks git again then.
+ * `also`: more files to find with the secrets (the diff check's: agent and hook files); what is kept
+ * is kept per `owner`, so one owner always asks with the same `also`.
  */
-export function secretsOf(owner: string, roots: Roots, now = Date.now, limits = { entries: MAX_ENTRIES, ms: MAX_MS }): Found {
+export function secretsOf(
+  owner: string, roots: Roots, now = Date.now, limits = { entries: MAX_ENTRIES, ms: MAX_MS }, also?: (path: string) => boolean,
+): Found {
   const state = kept.get(owner) ?? { folders: new Map<string, Folder>(), tooLargeUntil: 0 };
   kept.delete(owner);
   kept.set(owner, state); // the latest asked about is last
@@ -53,7 +57,7 @@ export function secretsOf(owner: string, roots: Roots, now = Date.now, limits = 
   if (started < state.tooLargeUntil) return { groups: null, version: '' };
   const worktrees = roots.worktrees.map(w => ({ root: w.path, real: real(w.path) }));
   const ctx = { cwd: worktrees[0]?.real ?? '/', worktrees: worktrees.map(w => w.real), runDir: roots.runDir, projectRoot: roots.projectRoot, extra: [], secretFiles: null };
-  const isSecret = (path: string): boolean => neverAuto({ kind: 'read', path }, ctx) === 'secrets';
+  const isSecret = (path: string): boolean => neverAuto({ kind: 'read', path }, ctx) === 'secrets' || also?.(path) === true;
 
   const next = new Map<string, Folder>();
   const groups: Found['groups'] = [];

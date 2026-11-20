@@ -21,7 +21,7 @@ export const RUN_TRANSITIONS: Record<RunState, readonly RunState[]> = {
   starting: ['working', 'waiting_gate', 'failed', 'interrupted'],
   working: ['checking', 'waiting_gate', 'passed', 'rejected', 'failed', 'interrupted'],
   checking: ['working', 'waiting_gate', 'passed', 'failed', 'interrupted'],
-  waiting_gate: ['passed', 'rejected', 'failed', 'interrupted'],
+  waiting_gate: ['checking', 'passed', 'rejected', 'failed', 'interrupted'], // `checking`: its gate was approved and its commit could not be made
   passed: [], rejected: [], failed: [], interrupted: [],
 };
 
