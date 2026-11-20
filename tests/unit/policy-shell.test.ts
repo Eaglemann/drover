@@ -102,7 +102,7 @@ test.each([
   ['a > out 2>&1', [{ write: true, target: 'out' }]], ['a 2>/dev/null', [{ write: true, target: '/dev/null' }]], ['a < in >> out', [{ write: false, target: 'in' }, { write: true, target: 'out' }]],
   ['a &> "x y"', [{ write: true, target: 'x y' }]], ['a >&2', []], ['a 2>&-', []], ['a >&out', [{ write: true, target: 'out' }]], ['a>b', [{ write: true, target: 'b' }]],
 ] as [string, { write: boolean; target: string }[]][])('%j is redirected', (cmd, want) => {
-  expect(read(cmd)).toEqual([{ assigns: [], words: ['a'], redirects: want, redirected: true, next: '', plain: false }]);
+  expect(read(cmd)).toEqual([{ assigns: [], words: ['a'], redirects: want, redirected: true, next: '', plain: false, ...(cmd.includes('<') ? { stdin: true } : {}) }]);
 });
 test('what read gives: assignments, backslashes, `{}`, the operator after each command', () => {
   expect(read('A=1 B="x y" cmd a\\\\ b c\\ d')).toEqual([{ assigns: ['A=1', 'B=x y'], words: ['cmd', 'a\\', 'b', 'c d'], redirects: [], redirected: false, next: '', plain: false }]);

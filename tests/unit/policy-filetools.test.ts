@@ -5,7 +5,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { actionsOf, lookups, lookupsUsed, MAX_LOOKUPS } from '../../src/policy/actions';
-import { evaluate, evaluateAll, type RunPolicy, type Verdict } from '../../src/policy/evaluate';
+import { evaluate, evaluateAll, type RunPolicy, UNREAD_FILTER, type Verdict } from '../../src/policy/evaluate';
 import { layout } from './helpers-policy';
 
 const l = layout(true);
@@ -23,6 +23,7 @@ const who: Record<string, RunPolicy> = {
   none: l.policy({ ...base, can: ['read_code'], secretFiles: [] }),
   committer: l.policy({ ...base, can: ['read_code', 'edit_code', 'run_tests', 'commit'] }),
   comma: l.policy({ ...base, can: ['read_code'], secretFiles: [{ path: join(wt, 'a,b.pem'), ignored: true }] }),   // a secret file with a comma in its name
+  spacey: l.policy({ ...base, can: ['read_code'], secretFiles: [{ path: join(wt, 'my key.pem'), ignored: true }] }),   // a secret file with a space in its name
   withIgnore: l.policy({ ...base, can: ['read_code'], searchIgnores: true }),                                    // a `.ignore` file lies in the worktree
   blind: l.policy({ ...base, can: ['read_code'], secretFiles: null }),
 };
@@ -1018,16 +1019,16 @@ const ROWS: [string, string, string][] = [
   ["mixed", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"**/+page.svelte\"}"],
   ["reader", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c++\"}"],
   ["mixed", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c++\"}"],
-  ["reader", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c#\"}"],
-  ["mixed", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c#\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c#\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c#\"}"],
   ["reader", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"a=b*\"}"],
   ["mixed", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"a=b*\"}"],
-  ["reader", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.{ts, tsx}\"}"],
-  ["mixed", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.{ts, tsx}\"}"],
-  ["reader", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.{ts,  tsx, js}\"}"],
-  ["mixed", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.{ts,  tsx, js}\"}"],
-  ["reader", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"src/@scope/pkg+x/(a)/#b/c=d.ts\"}"],
-  ["mixed", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"src/@scope/pkg+x/(a)/#b/c=d.ts\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.{ts, tsx}\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.{ts, tsx}\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.{ts,  tsx, js}\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.{ts,  tsx, js}\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"src/@scope/pkg+x/(a)/#b/c=d.ts\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"src/@scope/pkg+x/(a)/#b/c=d.ts\"}"],
   ["reader", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"**/*.{c++,h}\"}"],
   ["mixed", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"**/*.{c++,h}\"}"],
   ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"\\\"*.ts\\\"\"}"],
@@ -1138,6 +1139,153 @@ const ROWS: [string, string, string][] = [
   ["reader", "allow", "git remote -v"],
   ["reader", "hard", "CODEX Bash {\"command\": \"ls\", \"workdir\": \"\"}"],
   ["reader", "hard", "CODEX Bash {\"command\": \"ls\", \"workdir\": \"src\"}"],
+  // fix round 3
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"##\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"##\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"##\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"##\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"##\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#*.ts\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#*.ts\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#*.ts\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#*.ts\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#*.ts\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#.env\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#.env\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#.env\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#.env\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#.env\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x,#y\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x,#y\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x,#y\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x,#y\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x,#y\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x #y\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x #y\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x #y\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x #y\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x #y\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x !*.md\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x !*.md\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x !*.md\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x !*.md\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x !*.md\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#notes/**\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#notes/**\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#notes/**\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#notes/**\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#notes/**\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"# x\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"# x\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"# x\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"# x\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"# x\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x,*.ts\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x,*.ts\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x,*.ts\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x,*.ts\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x,*.ts\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x *.ts\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x *.ts\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x *.ts\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x *.ts\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x *.ts\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts #x\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts #x\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts #x\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts #x\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts #x\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts,#x\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts,#x\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts,#x\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts,#x\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts,#x\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \" #x\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \" #x\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \" #x\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \" #x\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \" #x\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"{#x,*.ts}\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"{#x,*.ts}\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"{#x,*.ts}\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"{#x,*.ts}\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"{#x,*.ts}\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#{a,b}\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#{a,b}\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#{a,b}\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#{a,b}\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#{a,b}\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c#\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c#\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c#\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c#\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c#\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"a#b\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"a#b\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"a#b\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"a#b\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"a#b\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"src/#x/*.ts\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"src/#x/*.ts\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"src/#x/*.ts\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"src/#x/*.ts\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"src/#x/*.ts\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts a#b\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts a#b\", \"path\": \"<wt>\"}"],
+  ["mixed", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts a#b\"}"],
+  ["reader", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts a#b\"}"],
+  ["none", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts a#b\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#notes/**\", \"path\": \"src/..\"}"],
+  ["tracked", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"#x\", \"type\": \"ts\"}"],
+  ["tracked", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"@types/**\"}"],
+  ["tracked", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"app/(auth)/**\"}"],
+  ["tracked", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"**/+page.svelte\"}"],
+  ["tracked", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.c++\"}"],
+  ["tracked", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"a=b*\"}"],
+  ["spacey", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"{my k*,x}\"}"],
+  ["spacey", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.{pem, ts}\"}"],
+  ["spacey", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.{ts, tsx}\"}"],
+  ["spacey", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"{my key.pem,x}\"}"],
+  ["spacey", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"my key.pem\"}"],
+  ["spacey", "secrets", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"my k*\"}"],
+  ["spacey", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.{ts,tsx}\"}"],
+  ["spacey", "allow", "TOOL Grep {\"pattern\": \"KEY\", \"glob\": \"*.ts *.tsx\"}"],
+  ["builder", "hard", "CODEX Bash {\"command\": \"apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch' <> f\"}"],
+  ["builder", "hard", "CODEX Bash {\"command\": \"apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch' <&3\"}"],
+  ["builder", "hard", "CODEX Bash {\"command\": \"apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch' 0<&3\"}"],
+  ["builder", "hard", "CODEX Bash {\"command\": \"exec 3< f; apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch' <&3\"}"],
+  ["builder", "hard", "CODEX Bash {\"command\": \"{ apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch'; } < f\"}"],
+  ["builder", "hard", "CODEX Bash {\"command\": \"(apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch') < f\"}"],
+  ["builder", "hard", "CODEX Bash {\"command\": \"cat f | apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch'\"}"],
+  ["builder", "hard", "CODEX Bash {\"command\": \"apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch' < f\"}"],
+  ["builder", "hard", "CODEX Bash {\"command\": \"cat f | env apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch'\"}"],
+  ["builder", "hard", "CODEX Bash {\"command\": \"apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch' <<< x\"}"],
+  ["builder", "hard", "CODEX Bash {\"command\": \"apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch' <<'EOF'\\nx\\nEOF\"}"],
+  ["builder", "allow", "CODEX Bash {\"command\": \"apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch'\"}"],
+  ["builder", "allow", "CODEX Bash {\"command\": \"cd src && apply_patch '*** Begin Patch\\n*** Add File: ok.ts\\n+x\\n*** End Patch'\"}"],
+  ["builder", "allow", "CODEX Bash {\"command\": \"apply_patch <<'EOF'\\n*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch\\nEOF\"}"],
+  ["builder", "allow", "CODEX Bash {\"command\": \"apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch' && ls\"}"],
+  ["builder", "allow", "CODEX Bash {\"command\": \"apply_patch '*** Begin Patch\\n*** Add File: src/ok.ts\\n+x\\n*** End Patch' 2>&1\"}"],
+  ["withIgnore", "secrets", "rg KEY"],
+  ["withIgnore", "secrets", "rg -n KEY ."],
+  ["withIgnore", "secrets", "grep -rn KEY ."],
+  ["withIgnore", "secrets", "git grep KEY"],
+  ["withIgnore", "secrets", "rg KEY --hidden"],
+  ["withIgnore", "allow", "rg KEY src"],
+  ["withIgnore", "allow", "rg -g '*.ts' KEY"],
+  ["withIgnore", "allow", "grep -rn KEY src"],
+  ["reader", "allow", "rg KEY"],
+  ["reader", "allow", "git grep KEY"],
 ];
 
 test.each(ROWS)('%s: %s for %j', (persona, want, input) => expect(tag(verdict(who[persona]!, input))).toBe(want));
@@ -1174,10 +1322,15 @@ test('what the refusals say', () => {
   expect(verdict(who.reader!, 'TOOL WebFetch {"url":"x"}')).toMatchObject({ message: 'drover does not allow the WebFetch tool.' });
 });
 
-test('an ask for a filter drover does not read says what would not ask', () => {
-  expect(verdict(who.reader!, 'TOOL Grep {"pattern":"KEY","glob":"*.[jt]s"}')).toEqual({ decision: 'deny', reason: 'never_auto', key: `read:${wt}`,
-    title: expect.stringMatching(/^secrets: .*: the name pattern is not one drover reads, so any file there may be searched; use a simpler name pattern \(letters, digits, `\. _ - \/ @ \+ \( \) # =`, `\*`, `\{a,b\}`\), or narrow `path`$/) });
-  expect((verdict(who.tracked!, 'TOOL Grep {"pattern":"KEY"}') as { title: string }).title).not.toContain('simpler name pattern');
+test('an ask for a filter drover does not read says what would not ask, in a sentence that arrives whole', () => {
+  // the daemon cuts a title at 200 code points: the sentence is fixed, shorter than that, and carries no path
+  expect([...UNREAD_FILTER].length).toBeLessThanOrEqual(200);
+  expect(UNREAD_FILTER).toBe('secrets: name pattern not readable by drover. Use letters, digits, `. _ - / @ + ( ) =`, `*`, `{a,b}`, no spaces, at most 16 path parts and 4 star-only parts; or narrow `path`');
+  for (const glob of ['*.[jt]s', '*.{ts, tsx}', '#x', '*.c#', `${'*/'.repeat(5)}zz`, Array.from({ length: 17 }, (_, i) => `a${i}`).join('/')]) {
+    expect(verdict(who.reader!, `TOOL Grep ${JSON.stringify({ pattern: 'KEY', glob })}`)).toEqual({ decision: 'deny', reason: 'never_auto', key: `read:${wt}`, title: UNREAD_FILTER });
+  }
+  expect((verdict(who.tracked!, 'TOOL Grep {"pattern":"KEY"}') as { title: string }).title).not.toContain('name pattern');
+  expect((verdict(who.mixed!, 'TOOL Grep {"pattern":"KEY","glob":"*.pem"}') as { title: string }).title).not.toContain('name pattern');
 });
 
 test('the caps are decided before the work, and what is inside them is quick', () => {   // I1
@@ -1254,6 +1407,16 @@ test('the caps are decided before the work, and what is inside them is quick', (
     const [v, ms] = timed(p, c);
     if (process.env.DROVER_POLICY_TIMES) console.log(`${ms.toFixed(1)} ms  ${c.slice(0, 70)}`);
     expect([c.slice(0, 60), tag(v), ms < 500]).toEqual([c.slice(0, 60), want, true]);
+  }
+  // Fix round 3: names matched one part at a time count toward the same budget. 25,000 secret files with long names, a 355-character filter
+  // of one-part patterns with 26 stars each: past the work drover does, so taken to match.
+  const longNames = l.policy({ fence: { api: ['.'] }, secretFiles: Array.from({ length: 25000 }, (_, i) => ({ path: join(wt, `fixtures/certs/case-${i}/test-certificate-authority-${i}.pem`), ignored: false })) });
+  const stars = '*t*e*s*t*-*c*e*r*t*i*f*i*c*a*t*e*-*a*u*t*h*o*r*i*t*y*-*';
+  const heavy = `TOOL Grep ${JSON.stringify({ pattern: 'x', glob: `${stars}{${Array.from({ length: 63 }, (_, i) => `q${i}`).join(',')}} ${stars}z` })}`;
+  for (const p of [longNames, many]) {
+    const [v, ms] = timed(p, heavy);
+    if (process.env.DROVER_POLICY_TIMES) console.log(`${ms.toFixed(1)} ms  ${heavy.length} characters, ${p.secretFiles!.length} secret files: ${tag(v)}`);
+    expect([tag(v) === 'allow' || tag(v) === 'secrets', ms < 500]).toEqual([true, true]);
   }
   // a folder too large to look through is taken to hold what is asked about
   expect(tag(verdict(who.builder!, 'rm -rf big'))).toBe('tests');

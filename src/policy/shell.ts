@@ -101,7 +101,7 @@ export interface Command {
   /** The here-document or here-string it is given. `fedVague`: the shell expands variables and substitutions in it. */
   fed?: string;
   fedVague?: true;
-  /** It is redirected from a file. */
+  /** Its standard input is no terminal: it is redirected from a file or a descriptor, piped into, or inside a group that is. */
   fedFile?: true;
 }
 
@@ -177,6 +177,9 @@ export function parse(command: string, cli: string, cwd: string, runDir?: string
 function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDir: string | undefined): void {
   let planned = 0;
   let parts = 0;
+  // a group or a sub-shell on the line, and a redirect of standard input somewhere on it: which commands that redirect feeds is not followed
+  let grouped = false;
+  let stdinSomewhere = false;
   const wild = new Set<string>();
   let cds = 0;
   let hardest = 0;
@@ -291,7 +294,7 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
     c.namesOnly = NAMES_ONLY.has(name) || NOT_PATHS.has(name);
     if (s?.fed !== undefined) c.fed = s.fed;
     if (s?.fedVague) c.fedVague = true;
-    if (s?.redirects.some(r => !r.write)) c.fedFile = true;
+    if (s?.stdin || feeder !== undefined || (grouped && stdinSomewhere)) c.fedFile = true;
     const git = name === 'git' ? gitCall(args) : null;
     if (git) c.vagueSub = av.slice(0, git.at + 1).some(Boolean);
     if (git?.dir != null) {
@@ -571,6 +574,8 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
     return;
   }
   out.unread = line.odd || line.simples.some(s => s.odd && !loneVar(s));
+  grouped = line.odd;
+  stdinSomewhere = everySimple(line).some(s => s.stdin === true);
   out.writesFile = everySimple(line).some(s => s.fed !== undefined || s.redirects.some(r => r.write && !DEV.test(r.target)));
   run(line.simples, [cwd], false, 0);
   out.cls = line.simples.length ? ORDER[Math.max(1, hardest)]! : 'exec';

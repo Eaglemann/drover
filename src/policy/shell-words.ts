@@ -12,6 +12,8 @@ export interface Simple {
   redirects: { write: boolean; target: string; vague?: true }[];
   /** Some redirection was written, a copy of a descriptor included. */
   redirected: boolean;
+  /** Its standard input is redirected: `<`, `<>`, `<&3`. */
+  stdin?: true;
   next: '' | ';' | '|' | '&&' | '||' | '&';
   /** Nothing but quoted and bare words: no assignment, redirection, backslash, `{}` or `|&`. */
   plain: boolean;
@@ -284,6 +286,7 @@ function part(text: string, from: number, closer: ')' | null, out: Simple[], lin
       const then = text[i + 1];
       cur.plain = false;
       cur.redirected = true;
+      if (op === '<' && then !== '(' && then !== '<') cur.stdin = true;
       if (then === '(') {
         // <(...) and >(...): a command whose output or input stands in for a file
         odd();

@@ -104,22 +104,20 @@ export function canMeet(a: string, b: string): boolean {
 }
 
 /**
- * A name filter from the grammar every matcher reads alike: letters, digits, `_ . - / @ + ( ) # =`,
- * `*` and `**`, and brace lists of such text that are not nested (a space inside one is dropped).
- * Returns the patterns it stands for, in lower case; null for anything else (`[`, `?`, a
- * back-slash, a quote, `;`, `$`, `!`, white space outside braces, more than 16 parts, more than
- * four parts that are only stars), which the caller takes as the widest thing it could be.
+ * A name filter from the grammar every matcher reads alike: letters, digits, `_ . - / @ + ( ) =`,
+ * `*` and `**`, and brace lists of such text that are not nested. Returns the patterns it stands
+ * for, in lower case; null for anything else (`[`, `?`, a back-slash, a quote, `;`, `$`, `!`, `#`,
+ * which starts a comment for ripgrep, white space anywhere, more than 16 parts, more than four
+ * parts that are only stars), which the caller takes as the widest thing it could be.
  */
 export function simplePattern(piece: string): string[] | null {
-  if (!/^[A-Za-z0-9_.\-/*{},@+()#= ]+$/.test(piece)) return null;
+  if (!/^[A-Za-z0-9_.\-/*{},@+()=]+$/.test(piece)) return null;
   let open = false;
-  let text = '';
   for (const c of piece) {
-    if ((c === '{' && open) || (c === '}' && !open) || ((c === ',' || c === ' ') && !open)) return null;
+    if ((c === '{' && open) || (c === '}' && !open) || (c === ',' && !open)) return null;
     if (c === '{' || c === '}') open = c === '{';
-    if (c !== ' ') text += c;
   }
-  const each = open ? null : braces(text);
+  const each = open ? null : braces(piece);
   if (!each || each.some(p => p.split('/').length > 16 || p.split('/').filter(part => /^\*+$/.test(part)).length > 4)) return null;
   return each.map(p => p.toLowerCase());
 }
@@ -155,8 +153,9 @@ export function partMatches(want: SimplePart, name: string): boolean {
  * parts: by a folder above it, or by its path from any folder on the way. Wider than any one
  * matcher, on purpose. Each pair of a pattern part and a path part is tried once: the work is
  * their product, whatever the pattern. (A pattern of one part is a name at any depth: the caller
- * tries it against each name once.) `budget`: how many such tries the caller has left for all its
- * patterns and files; once they are spent the answer is yes, the stricter one.
+ * tries it against each name once.) `budget`: how much matching the caller has left for all its
+ * patterns and files, counted in the pieces of text between stars that are looked for; once it is
+ * spent the answer is yes, the stricter one.
  */
 export function simpleMatches(want: SimplePart[], parts: string[], budget: { left: number } = { left: Infinity }): boolean {
   const width = parts.length + 1;
@@ -164,7 +163,7 @@ export function simpleMatches(want: SimplePart[], parts: string[], budget: { lef
   const go = (i: number, j: number): boolean => {
     if (i === want.length || budget.left <= 0) return true;
     if (failed[i * width + j]) return false;
-    budget.left--;
+    budget.left -= want[i]!.chunks.length;
     const found = anyRun(want[i]!) ? go(i + 1, j) || (j < parts.length && go(i, j + 1)) : j < parts.length && partMatches(want[i]!, parts[j]!) && go(i + 1, j + 1);
     if (!found) failed[i * width + j] = 1;
     return found;

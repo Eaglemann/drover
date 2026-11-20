@@ -286,8 +286,9 @@ const balanced = (text: string): boolean => {
  * The name filters in `glob` of Grep or `pattern` of Glob. The tool may take the value as one
  * pattern, cut it at white space, or cut those pieces at commas outside braces, a filter each:
  * drover does not guess which, it judges every reading. It does not guess what a matcher makes of
- * a clever pattern either: only `simplePattern` text is matched; anything else makes the search
- * the widest it could be. A negation (`!*.md`) narrows nothing. Refused, each with its own
+ * a clever pattern either: only `simplePattern` text is matched; anything else (a `#`, a space
+ * inside a brace list) makes the search the widest it could be. A negation (`!*.md`) narrows
+ * nothing, and a reading that starts with `#` is no filter at all. Refused, each with its own
  * sentence: no pattern at all, a format character, an open brace, a piece that is a path of its
  * own (`/x`, `~/x`, `..`), more than 64 patterns once the brace lists of the pieces are written out.
  */
@@ -296,7 +297,7 @@ function filters(v: unknown): Filters {
   if (typeof v !== 'string' || v.trim() === '') throw new Refused(EMPTY);
   if (v.length > 4096) throw new Refused('Give a shorter name pattern: at most 4096 characters.');
   if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(v)) throw new Refused('Take the invisible characters out of the name pattern.');
-  // The pieces: cut at white space and at commas, but not inside a brace list, where a space is only padding (`*.{ts, tsx}`).
+  // The pieces: cut at white space anywhere, and at commas outside a brace list.
   const pieces: string[] = [];
   let depth = 0;
   let piece = '';
@@ -304,10 +305,10 @@ function filters(v: unknown): Filters {
     if (c === '{') depth++;
     if (c === '}') depth--;
     if (depth < 0) break;
-    if ((/\s/u.test(c) || c === ',') && depth === 0) {
+    if (/\s/u.test(c) || (c === ',' && depth === 0)) {
       if (piece !== '') pieces.push(piece);
       piece = '';
-    } else if (!/\s/u.test(c)) {
+    } else {
       piece += c;
     }
   }
@@ -316,20 +317,22 @@ function filters(v: unknown): Filters {
   if (pieces.some(f => /\p{Cc}/u.test(f))) throw new Refused('Take the invisible characters out of the name pattern.');
   if ([v, ...pieces].some(f => /^!*[~/]/.test(f) || f.replace(/^!+/, '').split(/[/{},]/).includes('..'))) throw new Refused(ONE);
   const positive = pieces.filter(f => !f.startsWith('!'));
-  const out: Filters = { names: [], paths: [], wide: false, open: positive.length === 0 || v.trimStart().startsWith('!'), spaced: false };
+  // ripgrep reads a filter that starts with `#` as a comment: no filter at all, whichever reading has it there
+  const comment = [v.trimStart(), ...pieces, ...v.split(/\s+/u)].some(f => f.startsWith('#'));
+  const out: Filters = { names: [], paths: [], wide: false, open: positive.length === 0 || v.trimStart().startsWith('!') || comment, spaced: false };
   for (const f of positive) {
     const simple = simplePattern(f);
     if (!simple) out.wide = true;
     else out.names.push(...simple);
-    out.paths.push(...(braces(f) ?? [f]));
+    out.paths.push(...((balanced(f) ? braces(f) : null) ?? [f]));
   }
-  if (positive.some(f => !braces(f)) || out.names.length > 64 || out.paths.length > 64) throw new Refused('Give fewer name patterns: at most 64, counting each alternative of a brace list.');
+  if (positive.some(f => balanced(f) && !braces(f)) || out.names.length > 64 || out.paths.length > 64) throw new Refused('Give fewer name patterns: at most 64, counting each alternative of a brace list.');
   // The other readings: the whole value as one pattern, and each piece between white space as one (the tool keeps such a piece whole when
   // it has both braces). A space or a comma is then part of a name; written out when that is short, else kept as a fact about the search.
   if (!out.wide) {
     for (const joined of new Set([v, ...v.split(/\s+/u)])) {
       if (joined === '' || joined.startsWith('!') || pieces.includes(joined) || !balanced(joined)) continue;
-      const each = braces(joined.replace(/\{[^{}]*\}/g, list => list.replace(/\s/gu, '')));
+      const each = braces(joined);
       if (each && out.names.length + each.length <= 128) out.names.push(...each.map(p => p.toLowerCase()));
       else out.spaced = true;
     }

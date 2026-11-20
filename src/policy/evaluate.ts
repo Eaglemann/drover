@@ -117,6 +117,8 @@ function bounded(p: RunPolicy, fn: () => Verdict): Verdict {
 }
 
 const roots = (p: RunPolicy): string[] => [p.stateDir, p.ticketDir, p.runDir, p.projectRoot, p.cwd, ...p.worktrees.map(w => w.path)];
+/** What an ask says when a name filter outside the simple grammar made a search the widest it could be. Under 200 code points, on purpose. */
+export const UNREAD_FILTER = 'secrets: name pattern not readable by drover. Use letters, digits, `. _ - / @ + ( ) =`, `*`, `{a,b}`, no spaces, at most 16 path parts and 4 star-only parts; or narrow `path`';
 const UNPLACED = (path: string, under: string): string => `That path is under a location drover does not resolve: ${path.slice(0, 80)}. Use the file's path under ${under} or your home folder.`;
 
 /**
@@ -211,10 +213,9 @@ function judge(p: RunPolicy, a: Action): Verdict {
     if (p.grants.includes(key)) return { decision: 'allow', uses: key };
     const subject = path.length > 80 ? `…${path.slice(-79)}` : path;
     const rule = neverAuto(judged, never);
-    // a filter drover does not read made the search the widest it could be: the ask says so, and what would not ask
-    if (rule === 'secrets' && file.kind === 'read' && file.wide) {
-      return { decision: 'deny', reason: 'never_auto', key, title: `secrets: ${subject}: the name pattern is not one drover reads, so any file there may be searched; use a simpler name pattern (letters, digits, \`. _ - / @ + ( ) # =\`, \`*\`, \`{a,b}\`), or narrow \`path\`` };
-    }
+    // A filter drover does not read made the search the widest it could be. The ask says what would not ask, as one fixed sentence short
+    // enough to arrive whole wherever a title is shown (the daemon cuts a title at 200 code points); the folder is in the ask's body.
+    if (rule === 'secrets' && file.kind === 'read' && file.wide) return { decision: 'deny', reason: 'never_auto', key, title: UNREAD_FILTER };
     if (rule) return { decision: 'deny', reason: 'never_auto', key, title: `${rule}: ${subject}` };
     if (file.kind === 'write') return judgeWrite(path, key, subject, false, file.remove === true);
     return p.can.includes('read_code') ? { decision: 'allow' } : { decision: 'deny', reason: 'power', key, title: `outside powers (read_code): ${subject}` };
@@ -310,7 +311,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
     // one patch, in one place: with an argument and a here-document, or two arguments, which of them the program applies is its own business
     const bodies = [...(c.fed === undefined ? [] : [c.fed]), ...c.args];
     const body = bodies[0];
-    // (a file it is redirected from is a body too, and one drover does not read)
+    // (standard input that is no terminal is a body too, and one drover does not read: a file, a descriptor, a pipe)
     if (c.vague || c.fedVague || c.fedFile || body === undefined || bodies.length !== 1) return hard('drover could not read that as a patch. Give apply_patch its patch as one literal here-document or argument.');
     const denied = patchActions(body, c.bases[0] ?? cwd).map(w => judge(p, w)).find(v => v.decision === 'deny');
     if (denied) return denied;

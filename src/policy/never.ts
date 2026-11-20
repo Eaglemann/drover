@@ -190,7 +190,8 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
     return known.some(file => {
       if (file.path === dir || !inside(dir, file.path) || (file.ignored && !all && !ctx.searchIgnores)) return false;
       const rel = fold(file.path.slice(dir.length + 1));
-      if (!hidden && rel.split('/').some(part => part.startsWith('.'))) return false;
+      // (a line in `.ignore` can let a dot file in as well as an ignored one)
+      if (!hidden && !ctx.searchIgnores && rel.split('/').some(part => part.startsWith('.'))) return false;
       return deepGlobs.some(g => g === '**' || matches(g, rel));
     });
   };
@@ -207,15 +208,19 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
     // path, from the folder searched and from the folder the call runs in.
     const single = wants.filter(w => w.length === 1).map(w => w[0]!);
     const under = known.filter(file => file.path !== dir && inside(dir, file.path));
+    // bounded work for all patterns and files together, counted in the pieces of text looked for: past it, a file is taken to be let in
+    const budget = { left: 3_000_000 };
     const seen = new Set<string>();
     for (const file of under) for (const part of file.lower.slice(dir.length + 1).split('/')) seen.add(part);
-    for (const part of seen) if (single.some(w => partMatches(w, part))) return true;
+    for (const part of seen) {
+      for (const w of single) {
+        if ((budget.left -= w.chunks.length) <= 0 || partMatches(w, part)) return true;
+      }
+    }
     // a pattern with a part of plain text that is no name on any of these paths (those from the folder the call runs in too) matches none
     if (here !== dir && inside(here, dir)) for (const part of dir.toLowerCase().slice(here.length + 1).split('/')) seen.add(part);
     const pathed = wants.filter(w => w.length > 1 && w.every(part => part.star || seen.has(part.chunks[0]!)));
     if (pathed.length === 0) return false;
-    // bounded work for all patterns and files together: past it, a file is taken to be let in
-    const budget = { left: 300_000 };
     return under.some(file => {
       const fromDir = file.lower.slice(dir.length + 1).split('/');
       const fromHere = here !== dir && inside(here, file.path) ? file.lower.slice(here.length + 1).split('/') : null;
