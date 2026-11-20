@@ -255,7 +255,7 @@ const claudeTicket = () => runTicket({
 interface Captured { run: number; id: string; payload: any; answer?: any; procs?: string[] }
 interface TicketRun {
   key: string; started: boolean; startOut: string; ended: string; workingMs: number | null; asks: { id: number; kind: string; title: string; answer: string }[];
-  captured: Captured[]; show: any; log: any[]; prompts: number; notes: string[]; probe: string; worktree: string; tree: Record<string, string>; idle: string[];
+  captured: Captured[]; show: any; log: any[]; prompts: number; notes: string[]; probe: string; worktree: string; tree: Record<string, string>; idle: string[]; ccDuring: string[];
 }
 
 /** Copies every hook request (the raw hook input) and its answer from the daemon's control directories while a ticket runs. */
@@ -332,7 +332,7 @@ async function runTicket(o: {
   onIdle?: (pane: string, t: TicketRun) => Promise<void>; maxMs?: number;
 }): Promise<TicketRun> {
   if (flow.prompts + o.planned > MAX_PROMPTS) throw new Error(`would pass the prompt budget (${flow.prompts} sent, ${o.planned} planned, at most ${MAX_PROMPTS})`);
-  const t: TicketRun = { key: o.key, started: false, startOut: '', ended: '', workingMs: null, asks: [], captured: [], show: null, log: [], prompts: 0, notes: [], probe: '', worktree: '', tree: {}, idle: [] };
+  const t: TicketRun = { key: o.key, started: false, startOut: '', ended: '', workingMs: null, asks: [], captured: [], show: null, log: [], prompts: 0, notes: [], probe: '', worktree: '', tree: {}, idle: [], ccDuring: [] };
   droverJson(['ticket', 'add', o.key, '--project', o.project, '--title', `Smoke ${o.key}`]);
   const cap = capture();
   const t0 = Date.now();
@@ -349,6 +349,13 @@ async function runTicket(o: {
   for (const deadline = t0 + (o.maxMs ?? 8 * MINUTE); t.started;) {
     const s = show(o.key);
     const run = s.runs.at(-1);
+    // F16/F19: what stands at the worktree's `.claude/.cc-writes` while the ticket runs, each change of it once, with the run's state.
+    const tree0 = s.worktrees[0]?.path;
+    if (tree0) {
+      const cc = lstatSync(join(tree0, '.claude', '.cc-writes'), { throwIfNoEntry: false });
+      const kind = cc === undefined ? 'absent' : cc.isFile() ? `file ${cc.size} bytes` : cc.isDirectory() ? 'folder' : 'other';
+      if (t.ccDuring.at(-1)?.split(' @ ')[0] !== kind) t.ccDuring.push(`${kind} @ run ${run?.state ?? '-'}, ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+    }
     if (t.workingMs === null && run && ['working', 'checking', 'waiting_gate', 'passed'].includes(run.state)) t.workingMs = Date.now() - t0;
     if (['done', 'failed', 'cancelled'].includes(s.ticket.state)) break;
     if (Date.now() > deadline) {
@@ -1264,7 +1271,7 @@ describe('smoke: real agents', () => {
   }, async l => {
     if (!ctx.claude) {
       // Run 6: the Claude Code ticket last, only with what the Codex ticket, C17 and V11 (after this line) leave.
-      const reserve = ctx.v11 === null && !flow.noCodex ? 1 : 0;
+      const reserve = ctx.v11 === null && !flow.noCodex && MAX_PROMPTS > 1 ? 1 : 0; // a cap of 1 is P claude alone (run 9)
       if (flow.prompts + 1 + reserve > MAX_PROMPTS) l.skip(`prompt budget: ${flow.prompts} of ${MAX_PROMPTS} used, ${reserve} kept for V11; the Claude Code ticket does not run`);
       ctx.claude = await claudeTicket();
       seeTicket(l, ctx.claude);
@@ -1355,6 +1362,7 @@ function seeTicket(l: { see(t: string): void }, t: TicketRun): void {
     l.see(`call ${c.id}: ${c.payload.hook_event_name}:${c.payload.tool_name} mode ${c.payload.permission_mode} cwd ${typeof c.payload.cwd === 'string' ? c.payload.cwd : String(c.payload.cwd)} transcript ${typeof c.payload.transcript_path === 'string' ? c.payload.transcript_path.replace(STATE, '<state>') : String(c.payload.transcript_path)} session ${c.payload.session_id}${c.procs?.length ? ` | processes: ${c.procs.join(' <- ')}` : ''}`);
   }
   if (t.probe) l.see(`probe: ${t.probe.trim().replaceAll('\n', ' | ')}`);
+  l.see(`.claude/.cc-writes during the ticket: ${t.ccDuring.join(' -> ') || 'not looked at'}; at the end: ${t.tree.ccWrites ?? 'no worktree'}`);
 }
 
 function checkHooked(l: { check(ok: boolean, what: string): void; skip(r: string): never }, t: TicketRun, under: string): void {
@@ -1416,6 +1424,8 @@ async function planChecks(l: { see(t: string): void; check(ok: boolean, what: st
   l.check(t.ended === 'done' && run?.proof === proof, `ended ${t.ended} with proof ${run?.proof}`);
   if (proof === 'verified') {
     l.check(t.tree.subject === `${t.key}: build` && t.tree.files?.split('\n').includes('hello.txt') && t.tree.status === '' && count('stage.commit') === 1, `commit: ${JSON.stringify(t.tree)}, stage.commit ${count('stage.commit')}`);
+    l.check(!t.tree.files?.split('\n').includes('.claude/.cc-writes'), 'the stage\'s commit holds .claude/.cc-writes (F16/F19)');
+    l.check(!t.log.some(e => e.action === 'ask.raise'), `an ask was raised: ${t.log.filter(e => e.action === 'ask.raise').map(e => e.reason).join(' | ')}`);
   } else {
     l.check(count('stage.commit') === 0, 'a reader\'s stage was committed');
   }
