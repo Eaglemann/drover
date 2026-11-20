@@ -199,11 +199,15 @@ export class Engine {
     this.unwired.add(run.id);
   }
 
-  /** A hook call showed the run's agent is not what drover started (daemon/agents.ts): the run and its ticket fail with `reason`. */
+  /** A hook call showed the run's agent is not what drover started (daemon/agents.ts): the run and its ticket fail with `reason`, and its pane, still its own, is closed so it spends no more. */
   failAgent(runId: number, reason: string): Promise<void> {
-    return this.enqueue(() => {
+    return this.enqueue(async () => {
       const run = this.deps.repo.getRun(runId);
-      if (run && LIVE_RUN_STATES.includes(run.state)) this.failRun(this.ticket(run.ticket), run, new Error(reason));
+      if (!run || !LIVE_RUN_STATES.includes(run.state)) return;
+      const ticket = this.ticket(run.ticket);
+      this.failRun(ticket, run, new Error(reason));
+      const panes = run.paneId === null ? null : await this.snapshot();
+      if (panes && this.runPane(ticket, run, panes)) await closePane(this.core, ticket.key, run.paneId!, panes);
     });
   }
 

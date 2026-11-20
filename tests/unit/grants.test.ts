@@ -38,7 +38,7 @@ function judge(...args: Parameters<typeof startJudge>): Judge {
 }
 
 /** The session record a Claude Code hook call names: in drover's own Claude Code folder (a call that names one elsewhere fails its run). Not there, so none is stored. */
-const RECORD = () => ({ transcript_path: join(stateDir(), 'claude-home/projects/none/none.jsonl'), session_id: 'none' });
+const RECORD = () => ({ transcript_path: join(stateDir(), 'claude-home/projects/none/none.jsonl'), session_id: 'none', permission_mode: 'dontAsk' });
 
 /** Ticket `key` at its only stage, build, run by a `claude` minimalist with `can`; `src` exists in the api worktree. */
 async function atBuild(can = 'read_code, edit_code, run_tests', key = 'S-1') {

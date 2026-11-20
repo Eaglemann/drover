@@ -97,12 +97,47 @@ export const loadedPaths = (worktrees: string[], platform: string = process.plat
 export const KEPT_FEATURES = ['shell_tool', 'hooks'];
 /** What a Codex tool command inherits; `CI=1` is added. A test that needs another variable must set it itself. */
 export const TOOL_ENV = ['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USER', 'CI'];
-/** Paths written into Claude Code's rules hold only these: letters, digits, space and `._+@,=:~/-`. Anything else its rule or pattern syntax might read as more than itself. */
+/**
+ * herdr's own variables, as herdr 0.9.5 sets them in a pane (its binary, and `env` in a pane of the
+ * test session) and as it reads them: its socket takes commands for any pane and has no key. A fixed
+ * list, because a daemon started outside herdr has none of them while the agent's pane has them all.
+ */
+const HERDR_VARS = ['HERDR_BIN_PATH', 'HERDR_CLIENT_SOCKET_PATH', 'HERDR_CONFIG_PATH', 'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_PANE_RUNTIME_ID', 'HERDR_SESSION', 'HERDR_SOCKET_PATH', 'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID'];
+/**
+ * Paths written into an agent's settings hold only these: letters, digits, space and `._+@,=:~/-`.
+ * Anything else Claude Code's rule or pattern syntax might read as more than itself, and a control
+ * character (DEL included) is no TOML Codex reads.
+ */
 const PLAIN = /^[\p{L}\p{N} ._+@,=:~/-]+$/u;
 
 const oddPath = (paths: string[]): string | undefined => paths.find(p => !PLAIN.test(p));
-const ODD = (path: string): string => `drover cannot write Claude Code's sandbox rules for the path ${path}: it holds a character other than letters, digits, space and ._+@,=:~/-. Move or rename it (for the state directory: set DROVER_STATE_DIR)`;
+const ODD = (path: string): string => `drover cannot write an agent's settings for the path ${path}: it holds a character other than letters, digits, space and ._+@,=:~/-. Move or rename it (for the state directory: set DROVER_STATE_DIR)`;
+/**
+ * The paths a Claude Code launch writes into its settings that are known before any ticket starts.
+ * One list for `ticket start` (`preflight`) and for the launch (`claude`), so what the launch would
+ * refuse is refused when the ticket starts.
+ */
+const knownPaths = (i: Pick<LaunchInput, 'stateDir' | 'home' | 'agentHome' | 'mains' | 'bun' | 'hook'>): string[] => [i.stateDir, i.home, i.agentHome, ...i.mains, i.bun, i.hook];
 const within = (dir: string, path: string): boolean => path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
+
+type Table = Record<string, unknown>;
+const isTable = (v: unknown): v is Table => typeof v === 'object' && v !== null && !Array.isArray(v);
+/**
+ * A TOML string. Every control character, DEL and the two line separators as `\uXXXX`: TOML forbids
+ * the first two raw, Bun's reader fails on the separators, and it reads `\t` as a form feed and `\f`
+ * as a tab, so no short escape is written.
+ */
+const tomlString = (s: string): string => `"${s.replace(/[\u0000-\u001f\u007f\u2028\u2029"\\]/g, c => (c === '"' || c === '\\' ? `\\${c}` : `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`))}"`;
+const tomlValue = (v: unknown): string => (typeof v === 'string' ? tomlString(v) : typeof v === 'number' || typeof v === 'boolean' ? String(v)
+  : Array.isArray(v) ? `[${v.map(tomlValue).join(', ')}]` : `{ ${Object.entries(v as Table).map(([k, x]) => `${tomlString(k)} = ${tomlValue(x)}`).join(', ')} }`);
+/** `table` as TOML, as Bun read it: tables as `[a."b"]` sections, the rest inline, every key quoted. */
+function toml(table: Table, path: string[] = []): string {
+  const entries = Object.entries(table);
+  const own = entries.filter(([, v]) => !isTable(v));
+  const sub = entries.filter(([, v]) => isTable(v));
+  const head = path.length && (own.length || !sub.length) ? `\n[${path.map(tomlString).join('.')}]\n` : '';
+  return head + own.map(([k, v]) => `${tomlString(k)} = ${tomlValue(v)}\n`).join('') + sub.map(([k, v]) => toml(v as Table, [...path, k])).join('');
+}
 
 /** The policy's secret patterns, brace lists written out (neither the sandbox nor a permission rule reads them as alternatives). */
 const SECRETS = SECRET_FILES.flatMap(p => braces(p) ?? [p]);
@@ -135,7 +170,7 @@ function secretPaths(i: LaunchInput): { deny: string[]; allow: string[] } {
 
 function claude(i: LaunchInput, writable: boolean): Launch {
   const state = i.stateDir;
-  const odd = oddPath([state, i.runDir, i.ctl, i.ticketDir, i.home, i.agentHome, i.bun, i.hook, ...i.worktrees.map(w => w.path), ...i.gitDirs, ...i.mains, ...i.others, ...i.loaded]);
+  const odd = oddPath([...knownPaths(i), i.runDir, i.ctl, i.ticketDir, ...i.worktrees.map(w => w.path), ...i.gitDirs, ...i.others, ...i.loaded]);
   if (odd !== undefined) throw new Error(ODD(odd));
   const secrets = secretPaths(i);
   const worktrees = i.worktrees.map(w => w.path);
@@ -167,7 +202,9 @@ function claude(i: LaunchInput, writable: boolean): Launch {
         allowRead: [i.ctl, i.ticketDir, ...secrets.allow],
       },
       network: { allowedDomains: [], allowAllUnixSockets: false, allowLocalBinding: false },
-      credentials: { envVars: i.envNames.filter(n => (SECRET_NAME.test(n) || n.startsWith('HERDR_')) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(n)).sort().map(name => ({ name, mode: 'deny' })) },
+      credentials: {
+        envVars: [...new Set([...HERDR_VARS, ...i.envNames.filter(n => SECRET_NAME.test(n) || n.startsWith('HERDR_'))])].filter(n => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n)).sort().map(name => ({ name, mode: 'deny' })),
+      },
     },
     hooks: { PreToolUse: hook, PermissionRequest: hook },
   };
@@ -226,9 +263,11 @@ export const codexLogin = (): string => join(homedir(), '.codex', 'auth.json');
  * Code itself keeps its login, its trust records and its session records there. Codex's holds a
  * `config.toml` of drover's, no rules, no hooks, and `auth.json` as a link to the user's own login
  * file (`login`), so no secret is copied; a regular file found there (Codex wrote one) is kept, mode
- * 0600. The config marks every path in `projects` (a ticket's worktrees), and those marked before that
- * still exist, as untrusted: Codex then skips a project's own `.codex/` settings, hooks and rules. It
- * is written only when it would change, so what Codex itself notes in it between launches stays.
+ * 0600. drover owns two kinds of key in its `config.toml`: `cli_auth_credentials_store`, and
+ * `trust_level = "untrusted"` for every path in `projects` (a ticket's worktrees), so Codex skips a
+ * project's own `.codex/` settings, hooks and rules; a mark of drover's whose folder is gone is
+ * dropped. Every other key in the file is what Codex itself noted there (a notice seen, a model
+ * choice) and is kept. The file is written only when one of drover's keys changes.
  */
 export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state: string = stateDir(), login: string = codexLogin()): Homes {
   const homes = agentHomes(state);
@@ -243,23 +282,22 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
   if (!kinds.includes('codex')) return homes;
   make(homes.codex);
   const file = join(homes.codex, 'config.toml');
-  let had = '';
-  let before: string[] = [];
+  let had: Table | null = null;
   try {
-    had = readFileSync(file, 'utf8');
-    before = Object.keys((Bun.TOML.parse(had) as { projects?: Record<string, unknown> }).projects ?? {}).filter(p => existsSync(p));
-  } catch { /* none yet, or not TOML: written anew */ }
-  const marked = [...new Set([...before, ...projects])].sort();
-  const text = '# Written by drover for the Codex agents it starts. Not your own Codex settings.\ncli_auth_credentials_store = "file"\n'
-    + marked.map(p => `\n[projects.${JSON.stringify(p)}]\ntrust_level = "untrusted"\n`).join('');
-  const same = (t: string): unknown => {
-    try {
-      return JSON.stringify(Bun.TOML.parse(t));
-    } catch {
-      return null;
-    }
-  };
-  if (same(had) !== same(text)) writeFileSync(file, text, { mode: 0o600 });
+    had = Bun.TOML.parse(readFileSync(file, 'utf8')) as Table;
+  } catch { /* none yet, or no TOML Bun reads: written anew */ }
+  const MARK = { trust_level: 'untrusted' };
+  const marks = Object.entries(isTable(had?.projects) ? had.projects : {}).filter(([p, v]) => existsSync(p) || JSON.stringify(v) !== JSON.stringify(MARK));
+  for (const p of projects) {
+    const k = marks.findIndex(([q]) => q === p);
+    if (k < 0) marks.push([p, MARK]);
+    else marks[k] = [p, { ...(isTable(marks[k]![1]) ? marks[k]![1] : {}), ...MARK }];
+  }
+  const want: Table = { ...had, cli_auth_credentials_store: 'file', projects: Object.fromEntries(marks) };
+  if (!marks.length) delete want.projects;
+  if (had === null || JSON.stringify(had) !== JSON.stringify(want)) {
+    writeFileSync(file, `# Written by drover for the Codex agents it starts. Not your own Codex settings. drover sets cli_auth_credentials_store and the projects' trust_level; the rest is Codex's own.\n${toml(want)}`, { mode: 0o600 });
+  }
   const link = join(homes.codex, 'auth.json');
   const st = lstatSync(link, { throwIfNoEntry: false });
   if (st?.isFile()) chmodSync(link, 0o600);
@@ -281,7 +319,11 @@ export async function prepareLaunch(o: {
   persona: Persona; runId: number; runDir: string; ticketDir: string; worktrees: Worktree[]; mains: Record<string, string>; others: string[]; git: GitReader; features: string[];
 }): Promise<Launch> {
   const kind = o.persona.agent;
-  const homes = prepareHomes(kind === 'codex' || kind === 'claude' ? [kind] : [], o.worktrees.map(w => realpathSync(w.path)));
+  const worktrees = o.worktrees.map(w => ({ repo: w.repo, path: realpathSync(w.path) }));
+  // herdr names the worktrees: refused before they go into Codex's config or Claude Code's settings, by the rule the other paths meet.
+  const odd = kind === 'codex' || kind === 'claude' ? oddPath(worktrees.map(w => w.path)) : undefined;
+  if (odd !== undefined) throw new Error(ODD(odd));
+  const homes = prepareHomes(kind === 'codex' || kind === 'claude' ? [kind] : [], worktrees.map(w => w.path));
   if (kind === 'codex' && !existsSync(join(homes.codex, 'auth.json'))) throw new Error(NO_CODEX_LOGIN(homes.codex)); // logged out since the ticket started: the link leads nowhere
   const gitDirs: string[] = [];
   for (const w of o.worktrees) {
@@ -294,7 +336,6 @@ export async function prepareLaunch(o: {
     // What git names exists; a path that does not is no directory a command could write.
     for (const dir of [own, ...(common === null ? [] : [common])]) gitDirs.push(existsSync(dir) ? realpathSync(dir) : dir);
   }
-  const worktrees = o.worktrees.map(w => ({ repo: w.repo, path: realpathSync(w.path) }));
   const made = launch({
     persona: o.persona, runDir: realpathSync(o.runDir), ctl: realpathSync(ctlDir(o.runId)), stateDir: realpathSync(stateDir()), ticketDir: realpathSync(o.ticketDir),
     home: realpathSync(homedir()), agentHome: kind === 'codex' ? realpathSync(homes.codex) : kind === 'claude' ? realpathSync(homes.claude) : '',
@@ -382,8 +423,11 @@ export async function preflight(config: ProjectConfig, probe: Probe, stateDir: s
       }
     }
   }
-  // Known now, so said now and not when a stage starts: the paths Claude Code's rules will be written from.
-  const odd = kinds.includes('claude') ? oddPath([stateDir, homedir(), ...repos]) : undefined;
+  // Known now, so said now and not when a stage starts: the paths Claude Code's rules will be written from, as the launch gives them (real paths).
+  const real = (p: string): string => (existsSync(p) ? realpathSync(p) : p);
+  const odd = kinds.includes('claude')
+    ? oddPath(knownPaths({ stateDir: real(stateDir), home: real(homedir()), agentHome: real(homes.claude), mains: repos.map(real), bun: process.execPath, hook: HOOK }))
+    : undefined;
   if (odd !== undefined) problems.push(ODD(odd));
   if (kinds.length && probe.tempRoots().some(root => within(root, existsSync(stateDir) ? realpathSync(stateDir) : stateDir))) {
     problems.push(`the drover state directory ${stateDir} is inside a temporary directory an agent sandbox can write; set DROVER_STATE_DIR elsewhere`);
@@ -392,9 +436,9 @@ export async function preflight(config: ProjectConfig, probe: Probe, stateDir: s
 }
 
 /** Runs a program off the daemon's thread, its output read whole; null when it fails or takes over 10 s. */
-async function run(argv: string[], env: Record<string, string> = {}): Promise<string | null> {
+async function run(argv: string[], env: Record<string, string> = {}, cwd?: string): Promise<string | null> {
   try {
-    const proc = Bun.spawn(argv, { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', env: { ...process.env, ...env } });
+    const proc = Bun.spawn(argv, { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', env: { ...process.env, ...env }, cwd });
     const timer = setTimeout(() => proc.kill(), 10_000);
     const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
     clearTimeout(timer);
@@ -435,9 +479,15 @@ export const realProbe: Probe = {
   },
   exists: existsSync,
   env: name => process.env[name],
-  // `<name>  <stage>  true|false` per line.
+  // `<name>  <stage>  true|false` per line. Asked in an empty folder of drover's, in no project whose `.codex/` could change the list.
   codexFeatures: async home => {
-    const out = await run(['codex', 'features', 'list'], { CODEX_HOME: home });
+    const cwd = join(home, 'empty');
+    try {
+      mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    } catch {
+      return null;
+    }
+    const out = await run(['codex', 'features', 'list'], { CODEX_HOME: home }, cwd);
     const on = out?.split('\n').map(line => line.trim().split(/\s+/)).filter(w => w.length >= 3 && w.at(-1) === 'true').map(w => w[0]!);
     return on?.includes('shell_tool') && on.includes('hooks') ? on : null; // without these two drover's hook would not be called
   },

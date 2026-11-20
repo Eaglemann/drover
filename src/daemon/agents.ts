@@ -46,6 +46,8 @@ const BAD_NAME = 'this needs a human\'s approval, and drover cannot record an ap
 const TOO_MANY = 'too many important changes are waiting for an ask. Raise the ask for them first, as you were told, then stop and wait.';
 const SPENT = 'the approval for this action was used by another call. Try it again; it will be asked about.';
 const UNWIRED = 'no tool call of this stage run has reached drover\'s check yet, so nothing is taken from it. Run the same command again.';
+/** A Claude Code agent whose permission mode is not the one drover started it with. */
+export const REWRAPPED = 'the agent is not running with the flags drover started it with (its permission mode is not dontAsk): check for an alias, function or wrapper script named claude that changes its arguments';
 const MAX_SHOWN = 4096;
 const MAX_SHOWN_LINES = 60;
 const MAX_TITLE = 200;
@@ -106,16 +108,20 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     return denied(UNREADABLE, `run ${called.id}`, 'request');
   }
   const tool = typeof payload.tool_name === 'string' ? payload.tool_name : '';
-  // The agent keeps its session record in its home. One kept elsewhere means the agent is not in drover's home (a variable or an alias of the
-  // user's shell overrode what was set on the pane), and so not in drover's settings: nothing of it is allowed, and the run fails with the reason.
-  // Claude Code always names its record; Codex may name none. The path is compared as written, never opened.
+  // An agent that is not what drover started: nothing of it is allowed, and the run fails with the reason (its pane is closed: engine.ts).
+  const misfit = (reason: string, source: string): Decision => {
+    void deps.engine.failAgent(called.id, reason).catch(e => console.error(`drover: failing run ${called.id} failed: ${message(e)}`));
+    return denied(`${reason}. The action is denied.`, `run ${called.id}`, source);
+  };
+  // The agent keeps its session record in its home. One kept elsewhere, or none named, means the agent is not in drover's home (a variable or
+  // an alias of the user's shell overrode what was set on the pane), and so not in drover's settings. Codex creates its record before it asks a
+  // hook, so an interactive session in drover's home names one too. The path is compared as written, never opened.
   const records = agent === 'claude' ? join(agentHomes().claude, 'projects') : join(agentHomes().codex, 'sessions');
   const given = payload.transcript_path;
   const inHome = typeof given === 'string' && isAbsolute(given) && [records, realNearest(records)].some(dir => resolve(given).startsWith(`${dir}/`));
-  if (!inHome && !(agent === 'codex' && (given === null || given === undefined))) {
-    void deps.engine.failAgent(called.id, MISPLACED).catch(e => console.error(`drover: failing run ${called.id} failed: ${message(e)}`));
-    return denied(`${MISPLACED}. The action is denied.`, `run ${called.id}`, 'home');
-  }
+  if (!inHome) return misfit(MISPLACED, 'home');
+  // Claude Code says its permission mode in every hook call: drover starts it in `dontAsk`; any other was set by what stands between herdr and it.
+  if (agent === 'claude' && payload.permission_mode !== 'dontAsk') return misfit(REWRAPPED, 'mode');
   // The stored token total (budget.ts), and an over-budget ask still open: only a human's answer lifts it.
   const over = overBudget(repo, at.ticket) || repo.openAsks().some(a => a.ticket === at.ticket.key && a.kind === 'budget');
   const base = policyFor(deps, at.ticket, at.run, over);

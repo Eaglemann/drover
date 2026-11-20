@@ -10,6 +10,18 @@ import { watchedFiles } from './watched';
 import { orderedWorktrees } from './worktrees';
 
 const LOOK_MS = 30_000;
+/**
+ * Claude Code's own protected paths in its working directory that are on the agent and config list. On
+ * Linux its sandbox holds a write denial on a missing file by putting an empty read-only file there
+ * while a command runs, and one stays behind when a session is killed (its sandboxing page, "0-byte
+ * read-only files"). Such a file loads nothing.
+ */
+const PLACEHOLDERS = ['.claude/settings.json', '.claude/settings.local.json', '.claude/scheduled_tasks.json', '.mcp.json'];
+const placeholder = (wt: string, rel: string, platform: string): boolean => {
+  if (platform === 'darwin' || !PLACEHOLDERS.includes(rel)) return false;
+  const st = lstatSync(join(wt, rel), { throwIfNoEntry: false });
+  return st?.isFile() === true && st.size === 0 && (st.mode & 0o222) === 0;
+};
 
 /**
  * Why no real agent may start in the ticket's worktrees as they are: the agent and config files (the
@@ -24,9 +36,9 @@ const LOOK_MS = 30_000;
  * stage's diff check, where only a human's approval lets it into a commit. One that is not committed
  * was written since: by a stage that was rejected or stopped (no diff check), by a shell command the
  * hook did not see through, or by `setup`. Files git ignores count: they are never committed, and are
- * loaded all the same.
+ * loaded all the same. Not counted on Linux: an empty read-only file at one of `PLACEHOLDERS`.
  */
-export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun): Promise<string[]> {
+export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun, platform: string = process.platform): Promise<string[]> {
   const { repo, git } = core.deps;
   const policy = policyFor(core.deps, ticket, run, false);
   const seen = await watchedFiles(policy, [], { until: Date.now() + LOOK_MS });
@@ -54,7 +66,7 @@ export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun):
       unread();
       continue;
     }
-    const names = [...changes.flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])]).filter(agentFile), ...ignored];
+    const names = [...changes.flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])]).filter(agentFile), ...ignored].filter(rel => !placeholder(wt.path, rel, platform));
     if (policy.agent === 'codex') {
       const folders = new Set(kept.flatMap(rel => rel.split('/').flatMap((part, k, all) => (part === '.codex' || part === '.agents' ? [all.slice(0, k + 1).join('/')] : []))));
       for (const top of ['.codex', '.agents']) if (lstatSync(join(wt.path, top), { throwIfNoEntry: false })) folders.add(top);

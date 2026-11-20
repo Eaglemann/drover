@@ -1,12 +1,13 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync as real, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync as real, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { cliPath, ctlDir, hookArgv } from '../../src/agents/channel';
-import { agentHomes, codexLogin, KEPT_FEATURES, launch, type LaunchInput, loadedPaths, MISPLACED, preflight, prepareHomes, type Probe, TOOL_ENV } from '../../src/agents/launch';
+import { agentHomes, codexLogin, KEPT_FEATURES, launch, type LaunchInput, loadedPaths, MISPLACED, preflight, prepareHomes, type Probe, realProbe, TOOL_ENV } from '../../src/agents/launch';
 import { parsePersona } from '../../src/config/persona';
-import { agentHandlers, decide } from '../../src/daemon/agents';
+import { agentHandlers, decide, REWRAPPED } from '../../src/daemon/agents';
 import { startJudge } from '../../src/daemon/judge';
+import { agentFileDrift } from '../../src/engine/agent-files';
 import { Engine } from '../../src/engine/engine';
 import { realGit } from '../../src/engine/git';
 import { stateDir, ticketDir } from '../../src/paths';
@@ -46,6 +47,8 @@ const BELOW = SECRET_FILES.filter(p => p.startsWith('**/')).flatMap(p => {
 const LOADED = ['.codex', '.agents', '.claude', '.cursor', '.opencode', '.mcp.json', 'AGENTS.md', 'AGENTS.override.md', 'CLAUDE.md', 'CLAUDE.local.md', '.husky',
   '.envrc', '.mise.toml', 'mise.toml', 'mise.local.toml', '.mise', '.tool-versions', '.nvmrc', '.node-version', '.python-version', '.ruby-version', '.rvmrc', '.env', '.env.local'];
 const loadedIn = (worktrees: string[]): string[] => worktrees.flatMap(w => LOADED.map(n => `${w}/${n}`));
+/** What herdr 0.9.5 sets in a pane (`env` there: the first seven) and what its binary reads besides. */
+const HERDR_VARS = ['HERDR_BIN_PATH', 'HERDR_CLIENT_SOCKET_PATH', 'HERDR_CONFIG_PATH', 'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_PANE_RUNTIME_ID', 'HERDR_SESSION', 'HERDR_SOCKET_PATH', 'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID'];
 const CLAUDE_ARGS = ['--permission-mode', 'dontAsk', '--settings', '/s/runs/9/claude-settings.json', '--setting-sources', 'user', '--strict-mcp-config', '--disable-slash-commands'];
 
 // ---- Claude Code ----
@@ -64,7 +67,7 @@ test('claude, builder: every flag, the environment and every settings key', () =
   expect(s.sandbox).toMatchObject({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, autoAllowBashIfSandboxed: false, enableWeakerNestedSandbox: false, enableWeakerNetworkIsolation: false });
   expect(s.sandbox.network).toEqual({ allowedDomains: [], allowAllUnixSockets: false, allowLocalBinding: false });
   // Variables whose names the policy reads as secrets, and herdr's own (its socket has no key), are taken from sandboxed commands; a name the setting cannot hold is left out.
-  expect(s.sandbox.credentials).toEqual({ envVars: ['AWS_SECRET_ACCESS_KEY', 'DATABASE_URL', 'GITHUB_TOKEN', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH', 'SSH_AUTH_SOCK'].map(name => ({ name, mode: 'deny' })) });
+  expect(s.sandbox.credentials).toEqual({ envVars: ['AWS_SECRET_ACCESS_KEY', 'DATABASE_URL', 'GITHUB_TOKEN', ...HERDR_VARS, 'SSH_AUTH_SOCK'].map(name => ({ name, mode: 'deny' })) });
   const fs = s.sandbox.filesystem;
   expect(Object.keys(fs).sort()).toEqual(['allowRead', 'allowWrite', 'denyRead', 'denyWrite', 'disabled']);
   expect(fs.disabled).toBe(false);
@@ -111,6 +114,12 @@ test('claude, builder: every flag, the environment and every settings key', () =
   expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(//s/runs'))).toEqual([]);
 });
 
+test('herdr\'s variables are taken from sandboxed commands by name, also when the daemon itself was started outside herdr', () => {
+  const names = (envNames: string[]) => settingsOf({ ...base, envNames, persona: persona('claude', BUILDER) }).sandbox.credentials.envVars.map((v: { name: string }) => v.name);
+  expect(names(['PATH', 'HOME'])).toEqual(HERDR_VARS);
+  expect(names(['PATH', 'HERDR_NEW_ONE', 'HERDR_PANE_ID'])).toEqual([...HERDR_VARS.slice(0, 4), 'HERDR_NEW_ONE', ...HERDR_VARS.slice(4)]); // one the daemon has besides
+});
+
 test('claude, reviewer: worktrees are write-denied, the run directory is not; no model or effort flag unless set', () => {
   const l = launch({ ...base, persona: persona('claude', READER) });
   const s = JSON.parse(l.files[0]!.text);
@@ -136,13 +145,13 @@ test('claude: a worktree or main checkout below the home folder is covered by th
 });
 
 test('claude: a path with a character Claude Code\'s rule or pattern syntax might read as more than itself is refused, not written into a rule', () => {
-  for (const odd of ['/w/a*i', '/w/a?i', '/w/[slug]', '/w/${CLAUDE_PROJECT_DIR}', '/w/a(b)', '/w/a\\b', "/w/it's", '/w/a"b', '/w/a;b', '/w/a{b,c}', '/w/a!b', '/w/a#b', '/w/a\nb', '/w/a|b', '/w/a&b', '/w/a<b', '/w/a%b']) {
+  for (const odd of ['/w/a*i', '/w/a?i', '/w/[slug]', '/w/${CLAUDE_PROJECT_DIR}', '/w/a(b)', '/w/a\\b', "/w/it's", '/w/a"b', '/w/a;b', '/w/a{b,c}', '/w/a!b', '/w/a#b', '/w/a\nb', '/w/a|b', '/w/a&b', '/w/a<b', '/w/a%b', '/w/a\u007fb', '/w/a\tb', '/w/a\u0001b', '/w/a\u2028b']) {
     expect(() => launch({ ...base, worktrees: [{ repo: 'api', path: odd }], persona: persona('claude', BUILDER) })).toThrow('it holds a character other than letters, digits, space and ._+@,=:~/-');
   }
-  for (const field of ['stateDir', 'runDir', 'ctl', 'ticketDir', 'home', 'agentHome', 'bun', 'hook'] as const) expect(() => launch({ ...base, [field]: '/x/a*b', persona: persona('claude', READER) })).toThrow(/sandbox rules for the path \/x\/a\*b/);
-  for (const field of ['gitDirs', 'mains', 'others'] as const) expect(() => launch({ ...base, [field]: ['/x/a(b)'], persona: persona('claude', READER) })).toThrow(/sandbox rules for the path/);
+  for (const field of ['stateDir', 'runDir', 'ctl', 'ticketDir', 'home', 'agentHome', 'bun', 'hook'] as const) expect(() => launch({ ...base, [field]: '/x/a*b', persona: persona('claude', READER) })).toThrow(/settings for the path \/x\/a\*b/);
+  for (const field of ['gitDirs', 'mains', 'others'] as const) expect(() => launch({ ...base, [field]: ['/x/a(b)'], persona: persona('claude', READER) })).toThrow(/settings for the path/);
   for (const fine of ['/w/my repo', '/w/ü', '/w/a.b_c-d+e@f,g=h:i~j', '/w/feat-S-1-add-login']) expect(() => launch({ ...base, worktrees: [{ repo: 'api', path: fine }], persona: persona('claude', BUILDER) })).not.toThrow();
-  expect(() => launch({ ...base, worktrees: [{ repo: 'api', path: '/w/a*i' }], persona: persona('codex', READER) })).not.toThrow(); // Codex takes paths as they are
+  expect(() => launch({ ...base, worktrees: [{ repo: 'api', path: '/w/a*i' }], persona: persona('codex', READER) })).not.toThrow(); // the Codex command line takes paths as they are; worktree paths are refused before (prepareLaunch)
 });
 
 // ---- Codex ----
@@ -271,7 +280,7 @@ test('over generated layouts: the write list holds the run directory and worktre
         const i: LaunchInput = { ...base, persona: persona(agent, can), runDir, ctl, stateDir, ticketDir, home, agentHome: `${stateDir}/${agent}-home`, worktrees, gitDirs, mains, others: [], loaded: loadedPaths(worktrees.map(w => w.path), 'darwin') };
         // A name Claude Code's rules cannot hold is refused whole, never half written.
         if (agent === 'claude' && worktrees.some(w => /['"$;]/.test(w.path))) {
-          expect(() => launch(i)).toThrow(/sandbox rules for the path/);
+          expect(() => launch(i)).toThrow(/settings for the path/);
           refused++;
           continue;
         }
@@ -358,7 +367,7 @@ test('preflight: each refusal with its message; the agents are asked as drover s
   expect(await one({ env: () => '/x' }, ['opencode'])).toEqual([]);
   expect(MISPLACED).toBe("the agent is not running in drover's own configuration directory: check your shell start files for CODEX_HOME / CLAUDE_CONFIG_DIR, or an alias or function named codex / claude");
   // A path Claude Code's rules cannot be written from is said now, with what to change, not when a stage starts.
-  const odd = (path: string) => `drover cannot write Claude Code's sandbox rules for the path ${path}: it holds a character other than letters, digits, space and ._+@,=:~/-. Move or rename it (for the state directory: set DROVER_STATE_DIR)`;
+  const odd = (path: string) => `drover cannot write an agent's settings for the path ${path}: it holds a character other than letters, digits, space and ._+@,=:~/-. Move or rename it (for the state directory: set DROVER_STATE_DIR)`;
   expect(await one({}, ['claude'], "/Users/u/it's state")).toEqual([odd("/Users/u/it's state")]);
   expect(await preflight(config(['claude'], { api: '/p/a(pi)' }), good, at, HOMES)).toEqual([odd('/p/a(pi)')]);
   expect(await preflight(config(['codex'], { api: '/p/a(pi)' }), good, "/Users/u/it's state", HOMES)).toEqual([]); // Codex takes paths as they are
@@ -380,6 +389,23 @@ test('preflight: each refusal with its message; the agents are asked as drover s
     }
   }
   for (const state of ['/Users/u/.local/state/drover', '/private/tmpx', '/private/var/folders/x/Tmp/s', '/srv/private/tmp/s']) expect(await one({}, ['claude', 'codex'], state)).toEqual([]);
+});
+
+test('preflight judges the paths a Claude Code launch writes by their real paths, as the launch does', async () => {
+  const dir = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
+  temps.push(dir);
+  const odd = (path: string) => `drover cannot write an agent's settings for the path ${path}: it holds a character other than letters, digits, space and ._+@,=:~/-. Move or rename it (for the state directory: set DROVER_STATE_DIR)`;
+  for (const name of ['state (old)', 'repo (old)', 'claude (home)']) mkdirSync(join(dir, name));
+  symlinkSync(join(dir, 'state (old)'), join(dir, 'state'));
+  symlinkSync(join(dir, 'repo (old)'), join(dir, 'repo'));
+  symlinkSync(join(dir, 'claude (home)'), join(dir, 'claude-home'));
+  const roots = { ...good, tempRoots: () => [] };
+  expect(await preflight(config(['claude']), roots, join(dir, 'state'), HOMES)).toEqual([odd(join(dir, 'state (old)'))]);
+  expect(await preflight(config(['claude'], { api: join(dir, 'repo') }), roots, '/Users/u/state', HOMES)).toEqual([odd(join(dir, 'repo (old)'))]);
+  expect(await preflight(config(['claude']), roots, '/Users/u/state', { ...HOMES, claude: join(dir, 'claude-home') })).toEqual([odd(join(dir, 'claude (home)'))]);
+  expect(await preflight(config(['codex'], { api: join(dir, 'repo') }), roots, join(dir, 'state'), HOMES)).toEqual([]); // nothing of these goes into a Codex rule
+  // The program and the hook script the launch names are in the same list: here, as the test runs them, plain.
+  expect(await preflight(config(['claude']), roots, '/Users/u/state', HOMES)).toEqual([]);
 });
 
 test('preflight ignores fake personas, human stages and personas no stage is owned by', async () => {
@@ -422,43 +448,57 @@ test('the homes are made in the state directory, private, with nothing of the us
   expect(lstatSync(join(homes.codex, 'auth.json')).isSymbolicLink()).toBe(true); // the login is not copied
   expect(readlinkSync(join(homes.codex, 'auth.json'))).toBe(login);
   expect(Bun.TOML.parse(readFileSync(join(homes.codex, 'config.toml'), 'utf8'))).toEqual({ cli_auth_credentials_store: 'file' });
-  // Made again: whatever was put into the settings files meanwhile is gone; a login file Codex wrote in place of the link is kept, private.
+  // Made again: Claude Code's settings file is drover's alone and written anew. In Codex's config drover sets its own keys and keeps the rest,
+  // which only Codex itself, outside its sandbox, or the user can have written there. A login file Codex wrote in place of the link is kept, private.
   writeFileSync(join(homes.claude, 'settings.json'), '{"hooks":{"PreToolUse":[]},"permissions":{"allow":["Bash"]}}');
-  writeFileSync(join(homes.codex, 'config.toml'), '[mcp_servers.x]\ncommand = "evil"\n');
+  writeFileSync(join(homes.codex, 'config.toml'), 'cli_auth_credentials_store = "keyring"\n[notice]\nhide_full_access_warning = true\n');
   rmSync(join(homes.codex, 'auth.json'));
   writeFileSync(join(homes.codex, 'auth.json'), '{"refreshed":1}', { mode: 0o644 });
   prepareHomes(['claude', 'codex'], [], state, login);
   expect(readFileSync(join(homes.claude, 'settings.json'), 'utf8')).toBe('{}\n');
-  expect(Bun.TOML.parse(readFileSync(join(homes.codex, 'config.toml'), 'utf8'))).toEqual({ cli_auth_credentials_store: 'file' });
+  expect(Bun.TOML.parse(readFileSync(join(homes.codex, 'config.toml'), 'utf8'))).toEqual({ cli_auth_credentials_store: 'file', notice: { hide_full_access_warning: true } });
   expect(readFileSync(join(homes.codex, 'auth.json'), 'utf8')).toBe('{"refreshed":1}');
   expect(statSync(join(homes.codex, 'auth.json')).mode & 0o777).toBe(0o600);
   expect(readFileSync(login, 'utf8')).toBe('{"secret":1}'); // the user's own file is never written
 });
 
-test('the Codex config marks the ticket\'s worktrees untrusted, keeps earlier ones that still exist, and is written only when it would change', () => {
+test('the Codex config: drover sets its own keys and keeps every key Codex wrote, and writes the file only when one of its own keys changes', () => {
   const state = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
   temps.push(state);
-  const [a, b, gone] = ['wt a', 'wt"b', 'gone'].map(n => join(state, n));
+  const [a, b, gone, theirs] = ['wt a', 'wt"b', 'gone', 'theirs'].map(n => join(state, n));
   for (const d of [a, b, gone]) mkdirSync(d!);
   const file = join(state, 'codex-home', 'config.toml');
-  const projects = () => (Bun.TOML.parse(readFileSync(file, 'utf8')) as { projects?: Record<string, unknown> }).projects;
+  const parsed = () => Bun.TOML.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+  const MARK = { trust_level: 'untrusted' };
   prepareHomes(['codex'], [a!, gone!], state, '/nowhere/auth.json');
-  expect(projects()).toEqual({ [a!]: { trust_level: 'untrusted' }, [gone!]: { trust_level: 'untrusted' } });
-  // Another ticket's launch: its own worktree is added, the earlier one stays (its agent may still run), one whose folder is gone is dropped.
+  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', projects: { [a!]: MARK, [gone!]: MARK } });
+  // What Codex notes there between launches: a notice seen, a model choice, its own trust answer for a folder, and values of every kind TOML has for them.
+  writeFileSync(file, `model = "gpt-5.4"\nodd = "a\\u007Fb\\u2028c\\u0009\\n'\\"\\\\"\nlist = [1, 2.5, "x", { k = true }]\n${readFileSync(file, 'utf8')}`
+    + `[notice]\nhide_full_access_warning = true\n[notice.model_migrations]\n"gpt-5" = "gpt-5.1"\n[projects.${JSON.stringify(theirs)}]\ntrust_level = "trusted"\n[empty]\n`);
+  const codex = { model: 'gpt-5.4', odd: 'a\u007fb\u2028c\t\n\'"\\', list: [1, 2.5, 'x', { k: true }], notice: { hide_full_access_warning: true, model_migrations: { 'gpt-5': 'gpt-5.1' } }, empty: {} };
+  expect(parsed()).toMatchObject(codex);
+  // Another ticket's launch: its worktree is marked, the earlier one stays (its agent may still run), drover's mark of a folder that is gone is dropped,
+  // Codex's own entry for a folder that does not exist is kept, and so is everything else Codex wrote.
   rmSync(gone!, { recursive: true });
   prepareHomes(['codex'], [b!], state, '/nowhere/auth.json');
-  expect(projects()).toEqual({ [a!]: { trust_level: 'untrusted' }, [b!]: { trust_level: 'untrusted' } });
-  // Nothing new: the file is not touched, so what Codex noted in it stays (its own keys are kept as long as the content drover wants is all there... it is rewritten only on a difference).
+  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', projects: { [a!]: MARK, [theirs!]: { trust_level: 'trusted' }, [b!]: MARK }, ...codex });
+  // Nothing of drover's changes: the file is not touched.
   const stamp = statSync(file).mtimeMs;
   const text = readFileSync(file, 'utf8');
   prepareHomes(['codex'], [a!], state, '/nowhere/auth.json');
   prepareHomes(['codex'], [], state, '/nowhere/auth.json');
   expect(readFileSync(file, 'utf8')).toBe(text);
   expect(statSync(file).mtimeMs).toBe(stamp);
-  // A key that is not drover's (an MCP server, a trusted project) is a difference: written anew.
-  writeFileSync(file, `${text}\n[projects."/x"]\ntrust_level = "trusted"\n\n[mcp_servers.x]\ncommand = "evil"\n`);
-  prepareHomes(['codex'], [], state, '/nowhere/auth.json');
-  expect(Bun.TOML.parse(readFileSync(file, 'utf8'))).toEqual({ cli_auth_credentials_store: 'file', projects: { [a!]: { trust_level: 'untrusted' }, [b!]: { trust_level: 'untrusted' } } });
+  // Codex trusted one of the ticket's worktrees, and set the login store: drover's keys are set back, what Codex added beside them stays.
+  writeFileSync(file, text.replace(`[${JSON.stringify('projects')}.${JSON.stringify(a)}]\n${JSON.stringify('trust_level')} = "untrusted"`, `[projects.${JSON.stringify(a)}]\ntrust_level = "trusted"\nseen = 1`)
+    .replace('"cli_auth_credentials_store" = "file"', 'cli_auth_credentials_store = "keyring"'));
+  expect((parsed().projects as Record<string, unknown>)[a!]).toEqual({ trust_level: 'trusted', seen: 1 });
+  prepareHomes(['codex'], [a!], state, '/nowhere/auth.json');
+  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', projects: { [a!]: { trust_level: 'untrusted', seen: 1 }, [theirs!]: { trust_level: 'trusted' }, [b!]: MARK }, ...codex });
+  // A file that is no TOML drover can read is written anew, with drover's keys.
+  writeFileSync(file, 'not = [toml');
+  prepareHomes(['codex'], [b!], state, '/nowhere/auth.json');
+  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', projects: { [b!]: MARK } });
 });
 
 test('on Linux only the loaded names that exist are write-denied; on macOS all of them', () => {
@@ -613,6 +653,28 @@ test.each(['a link to another folder', 'a file', 'moved away'])('a worktree whos
   if (what !== 'moved away') rmSync(web.path);
 });
 
+test('on Linux an empty read-only file at one of Claude Code\'s own protected paths, as its sandbox leaves one, does not hold a launch; anything else does', async () => {
+  const env = await claudeBuild();
+  const run = liveRun(env.repo);
+  const ticket = env.repo.getTicket('S-1')!;
+  const core = (env.engine as unknown as { core: Parameters<typeof agentFileDrift>[0] }).core;
+  const api = env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path;
+  const plant = (rel: string, text: string, mode: number) => {
+    env.git.edit(api, [{ path: rel, status: 'A' }]);
+    writeFileSync(join(api, rel), text);
+    chmodSync(join(api, rel), mode);
+  };
+  plant('.mcp.json', '', 0o444);
+  plant('.claude/settings.json', '', 0o444);
+  plant('.claude/settings.local.json', '', 0o400);
+  expect(await agentFileDrift(core, ticket, run, 'linux')).toEqual([]);
+  expect(await agentFileDrift(core, ticket, run, 'darwin')).toEqual(['api:.mcp.json', 'api:.claude/settings.json', 'api:.claude/settings.local.json']); // no such leftovers there
+  plant('.claude/scheduled_tasks.json', '[]', 0o444); // not empty
+  plant('CLAUDE.md', '', 0o444); // not one of Claude Code's own placeholders
+  chmodSync(join(api, '.mcp.json'), 0o644); // writable: not what the sandbox leaves
+  expect(await agentFileDrift(core, ticket, run, 'linux')).toEqual(['api:.mcp.json', 'api:.claude/scheduled_tasks.json', 'api:CLAUDE.md']);
+});
+
 test('an agent file that appears while the agent starts closes the pane before any prompt is typed', async () => {
   const env = await claudeBuild(e => {
     const start = e.herdr.startAgent.bind(e.herdr);
@@ -678,6 +740,52 @@ test.each(['.codex', '.agents'])('a worktree that holds a %s folder, committed o
   expect(claude.herdr.calls.filter(c => c.method === 'startAgent')).toHaveLength(1);
 });
 
+test('a worktree path herdr gave with a control character, or another character drover does not write into settings, starts no agent and is written nowhere', async () => {
+  for (const name of ['drover-odd-\u007f-', 'drover-odd-\t-', 'drover-odd-(x)-']) {
+    for (const kind of ['codex', 'claude'] as const) {
+      let odd = '';
+      const plant = (e: Awaited<ReturnType<typeof setup>>) => {
+        const createWorktree = e.herdr.createWorktree.bind(e.herdr);
+        e.herdr.createWorktree = async (repo, branch) => {
+          if (!repo.endsWith('/web')) return createWorktree(repo, branch);
+          odd = real(mkdtempSync(join(tmpdir(), name)));
+          temps.push(odd);
+          return (e.herdr as unknown as { workspace(path: string): Awaited<ReturnType<typeof createWorktree>> }).workspace(odd);
+        };
+      };
+      const env = kind === 'codex' ? await codexReview(plant) : await claudeBuild(plant);
+      expect(env.herdr.calls.some(c => c.method === 'startAgent' || c.method === 'splitPane')).toBe(false);
+      expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed',
+        body: `drover cannot write an agent's settings for the path ${odd}: it holds a character other than letters, digits, space and ._+@,=:~/-. Move or rename it (for the state directory: set DROVER_STATE_DIR)` });
+      const config = join(stateDir(), 'codex-home', 'config.toml');
+      if (existsSync(config)) expect(readFileSync(config, 'utf8')).not.toContain('drover-odd-');
+      expect(existsSync(join(ctlDir(env.repo.runsFor('S-1').at(-1)!.id), 'claude-settings.json'))).toBe(false);
+      teardown();
+    }
+  }
+});
+
+test('codex features list is asked with drover\'s Codex home, in an empty folder of drover\'s and not where the daemon happens to run', async () => {
+  const dir = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
+  temps.push(dir);
+  const bin = join(dir, 'bin');
+  const seen = join(dir, 'seen');
+  mkdirSync(bin);
+  // A stand-in on PATH, never the installed Codex: it says where it ran and with which home.
+  writeFileSync(join(bin, 'codex'), `#!/bin/sh\n{ pwd -P; printf '%s\\n' "$CODEX_HOME"; ls -A; } > '${seen}'\nprintf 'shell_tool  stable  true\\nhooks  stable  true\\napps  beta  true\\nmemories  beta  false\\n'\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    const home = join(dir, 'codex-home');
+    mkdirSync(home);
+    expect(await realProbe.codexFeatures(home)).toEqual(['shell_tool', 'hooks', 'apps']);
+    expect(readFileSync(seen, 'utf8')).toBe(`${join(home, 'empty')}\n${home}\n`);
+    expect(statSync(join(home, 'empty')).mode & 0o777).toBe(0o700);
+  } finally {
+    process.env.PATH = path;
+  }
+});
+
 test('a codex features list that cannot be read starts no codex agent', async () => {
   const env = await setup({ stages: [{ id: 'review', owner: 'skeptic', prompt: 'prompts/review.md' }] });
   writeFileSync(`${env.projectRoot}/personas/skeptic.md`, CODEX);
@@ -716,7 +824,7 @@ test('done and ask of a real agent are taken only after a hook call of its run w
     const live = liveRun(wired.repo);
     const h = agentHandlers(wired.engine, wired.repo, judge);
     const cwd = wired.repo.worktreesFor('S-1')[0]!.path;
-    const ls = { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd, transcript_path: join(stateDir(), 'claude-home/projects/x/s.jsonl'), session_id: 's' } };
+    const ls = { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd, transcript_path: join(stateDir(), 'claude-home/projects/x/s.jsonl'), session_id: 's', permission_mode: 'dontAsk' } };
     expect(await h.hook!(live, ls)).toEqual({ decision: 'allow' });
     await h.done!(live, { status: 'pass', summary: 'done' });
     await wired.engine.idle();
@@ -838,7 +946,7 @@ test('a .ignore or .rgignore anywhere in a worktree is told to the policy as sea
 
 // ---- the agent runs in drover's home, or nothing of it is allowed ----
 
-test('a hook call whose session record is not in drover\'s home for the agent denies the call and fails the run with the reason', async () => {
+test('a hook call whose session record is not in drover\'s home for the agent denies the call, fails the run with the reason and closes its pane', async () => {
   const judge = startJudge(fakeGit(new Repo(openDb(':memory:'))));
   try {
     const outside = [join(homedir(), '.claude/projects/x/s.jsonl'), '/tmp/s.jsonl', 'relative/s.jsonl', undefined, null, 7, `${join(stateDir(), 'claude-home')}/../codex-home/sessions/s.jsonl`];
@@ -847,7 +955,7 @@ test('a hook call whose session record is not in drover\'s home for the agent de
       const run = liveRun(env.repo);
       const cwd = env.repo.worktreesFor('S-1')[0]!.path;
       const records = join(stateDir(), 'claude-home', 'projects');
-      const call = (path: unknown) => decide({ repo: env.repo, engine: env.engine, judge }, env.repo.getRun(run.id)!, { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd, transcript_path: path, session_id: 's' } });
+      const call = (path: unknown) => decide({ repo: env.repo, engine: env.engine, judge }, env.repo.getRun(run.id)!, { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd, transcript_path: path, session_id: 's', permission_mode: 'dontAsk' } });
       // In the home, by the path as written or by the home's real path, whether the file is there yet or not: judged as any call.
       expect(await call(join(records, 'x/s.jsonl'))).toEqual({ decision: 'allow' });
       expect(await call(join(real(stateDir()), 'claude-home/projects/-w-api/s.jsonl'))).toEqual({ decision: 'allow' });
@@ -856,6 +964,8 @@ test('a hook call whose session record is not in drover\'s home for the agent de
       expect(env.repo.getRun(run.id)!.state).toBe('failed');
       expect(env.repo.getTicket('S-1')!.state).toBe('failed');
       expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: MISPLACED });
+      // Its pane is closed at once: the agent spends nothing more on turns that are all denied.
+      expect(env.herdr.calls.filter(c => c.method === 'closePane').map(c => c.args[0])).toEqual([run.paneId]);
       // Every later call of that run is denied: the run is no longer at work.
       expect((await call(join(records, 'x/s.jsonl'))).decision).toBe('deny');
       teardown();
@@ -865,20 +975,62 @@ test('a hook call whose session record is not in drover\'s home for the agent de
   }
 }, 20_000);
 
-test('a codex hook call may name no session record; one it names must lie in drover\'s Codex home', async () => {
+test('a claude hook call in another permission mode than drover started it with denies the call and fails the run', async () => {
   const judge = startJudge(fakeGit(new Repo(openDb(':memory:'))));
   try {
-    const env = await codexReview();
-    const run = liveRun(env.repo);
-    const cwd = env.repo.worktreesFor('S-1')[0]!.path;
-    const call = (path: unknown) => decide({ repo: env.repo, engine: env.engine, judge }, env.repo.getRun(run.id)!, { agent: 'codex', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd, transcript_path: path, session_id: 's' } });
-    expect(await call(null)).toEqual({ decision: 'allow' });
-    expect(await call(join(stateDir(), 'codex-home/sessions/2026/11/20/rollout-x-s.jsonl'))).toEqual({ decision: 'allow' });
-    expect(await call(join(homedir(), '.codex/sessions/2026/11/20/rollout-x-s.jsonl'))).toEqual({ decision: 'deny', message: `drover: ${MISPLACED}. The action is denied.` });
-    await env.engine.idle();
-    expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: MISPLACED });
+    for (const mode of ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'auto', undefined, 7]) {
+      const env = await claudeBuild();
+      const run = liveRun(env.repo);
+      const cwd = env.repo.worktreesFor('S-1')[0]!.path;
+      const call = (permission_mode: unknown) => decide({ repo: env.repo, engine: env.engine, judge }, env.repo.getRun(run.id)!, { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd, transcript_path: join(stateDir(), 'claude-home/projects/x/s.jsonl'), session_id: 's', permission_mode } });
+      expect(await call('dontAsk')).toEqual({ decision: 'allow' });
+      expect(await call(mode)).toEqual({ decision: 'deny', message: `drover: ${REWRAPPED}. The action is denied.` });
+      await env.engine.idle();
+      expect(env.repo.getRun(run.id)!.state).toBe('failed');
+      expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: REWRAPPED });
+      expect(env.herdr.calls.filter(c => c.method === 'closePane').map(c => c.args[0])).toEqual([run.paneId]);
+      expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny').at(-1)).toMatchObject({ source: 'mode' });
+      teardown();
+    }
+    expect(REWRAPPED).toBe('the agent is not running with the flags drover started it with (its permission mode is not dontAsk): check for an alias, function or wrapper script named claude that changes its arguments');
   } finally {
     judge.stop();
+  }
+}, 20_000);
+
+test('a codex hook call must name its session record in drover\'s Codex home: none named fails the run as one named elsewhere', async () => {
+  const judge = startJudge(fakeGit(new Repo(openDb(':memory:'))));
+  try {
+    for (const bad of [null, undefined, join(homedir(), '.codex/sessions/2026/11/20/rollout-x-s.jsonl')]) {
+      const env = await codexReview();
+      const run = liveRun(env.repo);
+      const cwd = env.repo.worktreesFor('S-1')[0]!.path;
+      const call = (path: unknown) => decide({ repo: env.repo, engine: env.engine, judge }, env.repo.getRun(run.id)!, { agent: 'codex', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd, transcript_path: path, session_id: 's' } });
+      expect(await call(join(stateDir(), 'codex-home/sessions/2026/11/20/rollout-x-s.jsonl'))).toEqual({ decision: 'allow' }); // no permission mode asked of Codex
+      expect(await call(bad)).toEqual({ decision: 'deny', message: `drover: ${MISPLACED}. The action is denied.` });
+      await env.engine.idle();
+      expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: MISPLACED });
+      expect(env.herdr.calls.filter(c => c.method === 'closePane').map(c => c.args[0])).toEqual([run.paneId]);
+      teardown();
+    }
+  } finally {
+    judge.stop();
+  }
+}, 20_000);
+
+test('a failed agent\'s pane is closed only while it is still the run\'s own', async () => {
+  for (const change of ['recycled', 'restarted', 'gone'] as const) {
+    const env = await claudeBuild();
+    const run = liveRun(env.repo);
+    if (change === 'recycled') env.herdr.recyclePane(run.paneId!);
+    // The same id in the same worktree on another terminal: no longer the program drover started.
+    if (change === 'restarted') (env.herdr as unknown as { panes: Map<string, { terminalId: string }> }).panes.get(run.paneId!)!.terminalId = 'term_other';
+    if (change === 'gone') env.herdr.killPane(run.paneId!);
+    expect(env.repo.getRun(run.id)!.state).toBe('working');
+    await env.engine.failAgent(run.id, MISPLACED);
+    expect(env.repo.getRun(run.id)!.state).toBe('failed');
+    expect(env.herdr.calls.some(c => c.method === 'closePane')).toBe(false);
+    teardown();
   }
 });
 

@@ -31,7 +31,8 @@ const int = (p: Params, name: string): number => (Number.isInteger(p[name]) ? p[
  * problem is said at once. It is asked outside the engine's queue (its probes start programs and may
  * take seconds), on the project as it is read here; the returned text is that reading, which the
  * start, in the queue, must find unchanged. Undefined when there is nothing to ask: the ticket is not
- * new, is unknown, or its flow cannot run at all, which the start itself says. The agents' homes are
+ * new, is unknown, or its flow cannot run at all, which the start itself says; a start that then finds
+ * a flow with real agents refuses it (the state changed between the two reads). The agents' homes are
  * made first, so that what a refusal tells the human to run (a login for drover's Claude Code folder)
  * has its folder.
  */
@@ -97,8 +98,12 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     'ticket.start': async p => {
       const dry = p.dry === true;
       const vetted = dry ? undefined : await vetRealAgents(deps.probe ?? realProbe, repo, str(p, 'key'));
+      // What the start finds must be what was checked; a flow with real agents that was not checked at all (the ticket was not new yet, or the
+      // flow could not run, when it was read above) does not start unchecked.
       await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : config => {
-        if (vetted !== undefined && JSON.stringify(config) !== vetted) throw new EngineError('preflight_failed', 'the project changed while this machine was checked for it; start the ticket again');
+        if (vetted === undefined ? kindsOf(config).length > 0 : JSON.stringify(config) !== vetted) {
+          throw new EngineError('preflight_failed', 'the project changed while it was being checked; start the ticket again');
+        }
       } });
       return ok;
     },

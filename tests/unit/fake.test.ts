@@ -242,6 +242,29 @@ test('ticket start without --dry runs the preflight and reports every problem; -
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', dry: true });
 });
 
+test('a start the preflight could not check (the ticket was not new yet when it was read) is refused when its flow has a real agent', async () => {
+  const { repo, projectRoot } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' }, noAuto);
+  // The first read, outside the engine's queue, finds the ticket not yet new (a `ticket.add` from another client still on its way); the start, in the queue, finds it new.
+  const getTicket = repo.getTicket.bind(repo);
+  let early = true;
+  repo.getTicket = key => {
+    const t = getTicket(key);
+    if (!early || !t) return t;
+    early = false;
+    return { ...t, state: 'active' };
+  };
+  writeFileSync(`${projectRoot}/personas/skeptic.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou review.\n');
+  const err = await call('ticket.start', { key: 'SHOP-1' }, noAuto).catch((e: Error) => e) as Error;
+  expect(err).toMatchObject({ code: 'preflight_failed', message: 'the project changed while it was being checked; start the ticket again' });
+  expect(getTicket('SHOP-1')).toMatchObject({ state: 'new', config: null });
+  // A flow of fake agents only needs no check: the same race starts it.
+  writeFileSync(`${projectRoot}/personas/skeptic.md`, '---\nagent: fake\ncan: [read_code, comment, reject_stage]\n---\nYou review.\n');
+  early = true;
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  expect(getTicket('SHOP-1')).toMatchObject({ state: 'active', dry: false });
+});
+
 test('a dry ticket runs a claude persona as the fake agent and prompts it with fake: true', async () => {
   const { engine, herdr, repo, projectRoot } = await setup();
   writeFileSync(`${projectRoot}/personas/planner.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou plan.\n');
