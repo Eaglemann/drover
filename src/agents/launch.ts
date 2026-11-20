@@ -42,13 +42,16 @@
  * sandbox denies no read, and cannot write-protect its working directory. Its hook command is a
  * string Codex hands to the user's shell (the account's shell from the user database, with `-c`;
  * `$SHELL -lc` when it has no local environment: core/src/session/mod.rs `build_hooks_for_config`,
- * hooks/src/engine/command_runner.rs), whose first command is `exec` of drover's; the pane's
- * variables leave that shell no start file to read first (`ZDOTDIR`, `BASH_ENV`, `ENV`). Until a real
- * session shows that shell reaches drover's hook with nothing of the worktree read first, Codex
- * personas hold read-only powers (persona.ts).
+ * hooks/src/engine/command_runner.rs), whose first word is drover's `/usr/bin/env` by its absolute
+ * path (no function can be imported under a name with a `/`); the pane's variables leave that shell
+ * no start file to read first (`ZDOTDIR`, `BASH_ENV`, `ENV`). That holds for zsh only: bash and sh
+ * also obey `SHELLOPTS`/`PS4` and read start files that can set them again, so `preflight` refuses
+ * Codex unless both the account's shell and the pane's are zsh. Until a real session shows that
+ * shell reaches drover's hook with nothing of the worktree read first, Codex personas hold read-only
+ * powers (persona.ts).
  */
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { readRegular, writeAtomic } from '../engine/folder';
 import type { GitReader } from '../engine/git';
@@ -111,6 +114,8 @@ export const TOOL_ENV = ['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USE
  * list, because a daemon started outside herdr has none of them while the agent's pane has them all.
  */
 const HERDR_VARS = ['HERDR_BIN_PATH', 'HERDR_CLIENT_SOCKET_PATH', 'HERDR_CONFIG_PATH', 'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_PANE_RUNTIME_ID', 'HERDR_SESSION', 'HERDR_SOCKET_PATH', 'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID'];
+/** Every `CODEX_EXEC_SERVER_*` variable Codex 0.145.0 reads (exec-server/src/environment.rs). */
+const EXEC_SERVER_VARS = ['CODEX_EXEC_SERVER_URL', 'CODEX_EXEC_SERVER_NOISE_REGISTRY_URL', 'CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID', 'CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN', 'CODEX_EXEC_SERVER_NOISE_CHATGPT_ACCOUNT_ID'];
 /**
  * Paths written into an agent's settings hold only these: letters, digits, space and `._+@,=:~/-`.
  * Anything else Claude Code's rule or pattern syntax might read as more than itself, and a control
@@ -235,13 +240,16 @@ function claude(i: LaunchInput, writable: boolean): Launch {
 
 function codex(i: LaunchInput, writable: boolean): Launch {
   const [first, ...others] = i.worktrees.map(w => w.path);
-  // One string, which Codex hands to the user's shell (`<shell> -c`): `exec` of drover's command first, each word single-quoted,
-  // then the whole as a TOML string (JSON's escapes are TOML's).
-  const command = JSON.stringify(`exec ${hookArgv(i.runDir, i.ctl, 'codex', { bun: i.bun, hook: i.hook }).map(quote).join(' ')}`);
+  // One string, which Codex hands to the user's shell (`<shell> -c`): drover's command, each word single-quoted, then the whole as a
+  // TOML string (JSON's escapes are TOML's). Its first word is an absolute path, not `exec`: bash runs an imported function
+  // `BASH_FUNC_exec%%` in place of the builtin, and imports none whose name holds a `/`.
+  const command = JSON.stringify(hookArgv(i.runDir, i.ctl, 'codex', { bun: i.bun, hook: i.hook }).map(quote).join(' '));
   const hooks = (event: string): string[] => ['-c', `hooks.${event}=[{matcher="*",hooks=[{type="command",command=${command},timeout=15}]}]`];
   return {
-    // What a shell reads before that command: zsh `$ZDOTDIR/.zshenv` (an empty folder of drover's), bash `$BASH_ENV`, sh `$ENV` (none).
-    cwd: first!, env: { CODEX_HOME: i.agentHome, ZDOTDIR: noStartFiles(i.stateDir), BASH_ENV: '', ENV: '' }, files: [],
+    // What a shell reads before that command: zsh `$ZDOTDIR/.zshenv` (an empty folder of drover's), bash `$BASH_ENV`, sh `$ENV` (none),
+    // and bash's `SHELLOPTS`/`PS4` (empty). The exec-server names, empty, which Codex counts as unset: set, they make Codex run commands
+    // through a remote exec server, outside drover's sandbox (exec-server/src/environment.rs, environment_provider.rs).
+    cwd: first!, env: { CODEX_HOME: i.agentHome, ZDOTDIR: noStartFiles(i.stateDir), BASH_ENV: '', ENV: '', SHELLOPTS: '', PS4: '', ...Object.fromEntries(EXEC_SERVER_VARS.map(n => [n, ''])) }, files: [],
     args: [
       ...(i.persona.model === undefined ? [] : ['--model', i.persona.model]),
       ...(i.persona.effort === undefined ? [] : ['-c', `model_reasoning_effort=${JSON.stringify(i.persona.effort)}`]),
@@ -293,13 +301,16 @@ const CODEX_KEPT = new Map<string, (v: unknown) => boolean>([
  * its own environment, which its hooks inherit: arg0/src/lib.rs `load_dotenv`), `environments.toml`
  * (where and through which program commands run: exec-server/src/environment_toml.rs), `agents`
  * (subagent roles: core/src/config/agent_roles.rs), `models_cache.json` (model metadata, tools among
- * it, fetched again when missing), instructions, command rules, hooks, skills, prompts, plugins.
+ * it, fetched again when missing), `cloud-config-bundle-cache.json` (a cached cloud config bundle,
+ * whose signing key is in Codex's source: its config and requirements layers, hooks and MCP servers
+ * among them, would load below `config.toml`: cloud-config/src/cache.rs, config/src/loader/mod.rs),
+ * instructions, command rules, hooks, skills, prompts, plugins.
  * Claude Code 2.1.328 (the `claude-directory` page): instructions, rules, subagents and their
  * memory, commands, skills, workflows, output styles, plugins, hooks, key bindings, themes, and
  * `remote-settings.json`, a cached copy of server-managed settings it fetches again.
  */
 const FOREIGN = {
-  codex: ['.env', 'environments.toml', 'agents', 'models_cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins'],
+  codex: ['.env', 'environments.toml', 'agents', 'models_cache.json', 'cloud-config-bundle-cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins'],
   claude: ['CLAUDE.md', 'rules', 'agents', 'agent-memory', 'commands', 'skills', 'workflows', 'output-styles', 'plugins', 'hooks', 'keybindings.json', 'themes', 'remote-settings.json'],
 };
 const MAX_CONFIG = 1024 * 1024;
@@ -444,6 +455,8 @@ export interface Probe {
   codexFeatures(home: string): Promise<string[] | null>;
   /** The real paths of `$TMPDIR`, `/tmp` and the system's temp directory. */
   tempRoots(): string[];
+  /** The login shell the user database gives the daemon's account (Codex runs its hooks with it); null when it cannot be read. */
+  accountShell(): Promise<string | null>;
 }
 
 const FLOORS = { claude: '2.1.295', codex: '0.145.0' } as const; // `onFailure: "block"`; the version the Codex facts were read from
@@ -455,6 +468,10 @@ const older = (a: string, b: string): boolean => {
 
 /** What a drover agent that is not in drover's home was started with; said at `ticket start` and when a hook call shows it (daemon/agents.ts). */
 export const MISPLACED = 'the agent is not running in drover\'s own configuration directory: check your shell start files for CODEX_HOME / CLAUDE_CONFIG_DIR, or an alias or function named codex / claude';
+
+const NOT_ZSH = (account: string | null, pane: string | undefined): string => `Codex agents run only where both your account's shell (${account ?? 'unreadable'}) and the shell herdr starts their pane with, the daemon's SHELL (${pane ?? 'unset'}), are zsh: `
+  + 'Codex runs drover\'s hook through those shells, and bash and sh obey BASH_ENV, SHELLOPTS and PS4 and read start files that can run code before that hook, which drover cannot stop; '
+  + 'make zsh your login shell (chsh -s /bin/zsh) and start herdr\'s server and the drover daemon with SHELL set to it, or give the stage to a claude persona';
 
 /** The real agent kinds that own a stage of the flow. */
 export const kindsOf = (config: ProjectConfig): AgentKind[] =>
@@ -489,6 +506,12 @@ export async function preflight(config: ProjectConfig, probe: Probe, stateDir: s
         : `codex does not accept the login in ~/.codex/auth.json (codex login status, with drover's Codex home ${homes.codex}): run codex login`);
     }
     if (kind === 'codex' && (await probe.codexFeatures(homes.codex)) === null) problems.push('codex features list could not be read, so drover cannot switch off the Codex tools that run outside the sandbox');
+    if (kind === 'codex') {
+      // Codex runs drover's hook with the account's shell, inside the pane herdr starts with the daemon's `SHELL`.
+      const account = await probe.accountShell();
+      const pane = probe.env('SHELL');
+      if (![account, pane].every(s => s !== null && s !== undefined && basename(s) === 'zsh')) problems.push(NOT_ZSH(account, pane));
+    }
     for (const repo of repos) {
       if (kind === 'claude') {
         const top = probe.topLevel(repo);
@@ -581,4 +604,10 @@ export const realProbe: Probe = {
       return [];
     }
   }))],
+  // From the user database, as Codex reads it (getpwuid), not `$SHELL`: macOS `UserShell: /bin/zsh`, Linux `name:x:uid:gid:gecos:home:shell`.
+  accountShell: async () => {
+    const user = userInfo().username;
+    if (process.platform === 'darwin') return /^UserShell:\s*(\S+)/m.exec((await run(['dscl', '.', '-read', `/Users/${user}`, 'UserShell'])) ?? '')?.[1] ?? null;
+    return (await run(['getent', 'passwd', user]))?.trim().split(':')[6] || null;
+  },
 };

@@ -19,7 +19,8 @@ export async function serve(overrides: Record<string, unknown> = {}, onStop?: ()
   // The preflight asks this stand-in, never the installed programs: both agents present, current and logged in, nothing trusted.
   const probe: Probe = {
     which: bin => `/x/${bin}`, version: async bin => (bin === 'claude' ? '2.1.328' : '0.145.0'), loggedIn: async () => true, topLevel: repo => repo, claudeTrusted: () => false,
-    exists: path => path.endsWith('/.codex/auth.json'), env: () => undefined, codexFeatures: async () => ['hooks', 'shell_tool'], tempRoots: () => [realpathSync('/tmp')],
+    exists: path => path.endsWith('/.codex/auth.json'), env: name => (name === 'SHELL' ? '/bin/zsh' : undefined), codexFeatures: async () => ['hooks', 'shell_tool'], tempRoots: () => [realpathSync('/tmp')],
+    accountShell: async () => '/bin/zsh',
   };
   const server = await startServer({ engine: env.engine, repo: env.repo, key, onStop, probe }, socket);
   servers.push(server);
