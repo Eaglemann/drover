@@ -6,6 +6,7 @@ import { type AgentMethod, agentCall } from '../agents/channel';
 import { call } from '../daemon/client';
 import { lockPath, readLockPid } from '../daemon/lock';
 import { RpcError } from '../daemon/protocol';
+import { readRegular, realInside } from '../engine/folder';
 import { InitRefused, initProject } from '../init/init';
 import { stateDir } from '../paths';
 import type { Ask } from '../types';
@@ -38,6 +39,22 @@ async function readBody(file: string | undefined, io: IO): Promise<string> {
   } catch {
     throw new Usage(`cannot read ${file}`);
   }
+}
+
+const MAX_SUMMARY_FILE = 64 * 1024;
+
+/**
+ * Text an agent wrote to a file instead of quoting it on the command line (`flag` names the
+ * option). This command runs outside the agent's sandbox, so it reads only a regular file inside
+ * the run directory.
+ */
+function readRunFile(flag: string, file: string): string {
+  const dir = process.env.DROVER_RUN_DIR;
+  if (!dir) throw new Usage('run this through the drover command your prompt names');
+  const inside = realInside(file, process.cwd(), [dir]);
+  const text = inside === null ? null : readRegular(inside, MAX_SUMMARY_FILE);
+  if (text === null || text.trim() === '') throw new Usage(`--${flag} must name a file with text in it, of at most 64 KiB, inside ${dir}`);
+  return text;
 }
 
 const AGENT_TIMEOUT_MS = 120_000;
@@ -204,22 +221,26 @@ const commands: Record<string, Cmd> = {
     },
   },
   done: {
-    usage: 'done --status pass|reject --summary <text> [--artifact <path>]', args: 0, agent: true,
-    options: { status: { type: 'string' }, summary: { type: 'string' }, artifact: { type: 'string' } },
+    usage: 'done --status pass|reject (--summary <text> | --summary-file <file in the run directory>) [--artifact <path>]', args: 0, agent: true,
+    options: { status: { type: 'string' }, summary: { type: 'string' }, 'summary-file': { type: 'string' }, artifact: { type: 'string' } },
     run: async (_, v) => {
-      const status = need(v, 'status'), summary = need(v, 'summary');
+      const status = need(v, 'status');
       if (status !== 'pass' && status !== 'reject') throw new Usage('--status must be pass or reject');
+      if ((v.summary === undefined) === (v['summary-file'] === undefined)) throw new Usage('give --summary or --summary-file, one of them');
+      const summary: string = v.summary ?? readRunFile('summary-file', v['summary-file']);
       await fromAgent('done', { status, summary, artifact: v.artifact === undefined ? undefined : resolve(v.artifact) });
       return { data: { ok: true }, text: 'done recorded' };
     },
   },
   ask: {
-    usage: 'ask --type approve|question|task|choice --title <t> [--body-file <f>] [--option <o>]...', args: 0, agent: true,
+    usage: 'ask --type approve|question|task|choice --title <t> [--body-file <file in the run directory, or - for stdin>] [--option <o>]...', args: 0, agent: true,
     options: { type: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' }, option: { type: 'string', multiple: true } },
     run: async (_, v, io) => {
       const type = need(v, 'type'), title = need(v, 'title');
       if (!['approve', 'question', 'task', 'choice'].includes(type)) throw new Usage('--type must be approve, question, task or choice');
-      const a = await fromAgent<Ask>('ask', { type, title, body: await readBody(v['body-file'], io), options: v.option });
+      const file: string | undefined = v['body-file'];
+      const body = file === undefined || file === '-' ? await readBody(file, io) : readRunFile('body-file', file);
+      const a = await fromAgent<Ask>('ask', { type, title, body, options: v.option });
       return { data: a, text: `ask ${a.id} raised. Stop here and wait; the answer will arrive as a prompt.` };
     },
   },

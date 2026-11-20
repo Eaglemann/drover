@@ -5,19 +5,26 @@
  */
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
+import { braces } from './glob';
 
+/**
+ * `search` on a read: the content of every file under `path` that the filter (a glob; `**` is all)
+ * lets through is read, hidden files included. `list` on a read: names are listed, no content is read.
+ */
 export type Action =
-  | { kind: 'read'; path: string }
+  | { kind: 'read'; path: string; search?: string; list?: true }
   | { kind: 'write'; path: string; remove?: boolean }
   | { kind: 'shell'; command: string }
   | { kind: 'tool'; name: string };
 
 /** A shell command longer than this is not judged: it is denied. */
 export const MAX_COMMAND = 65536;
-const MAX_PATH = 4096;
+/** Twice what any kernel takes as one path: a relative path of the full length, from a deep folder, still fits. */
+const MAX_PATH = 8192;
 const MAX_LINKS = 40;
 
-const gone = (e: unknown): boolean => ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '');
+// A name too long to exist does not exist: the walk goes on, so `./././...(2000 times)/../x` is still judged as `../x`.
+const gone = (e: unknown): boolean => ['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].includes((e as NodeJS.ErrnoException).code ?? '');
 
 /**
  * The real path of the absolute path `p`, as the kernel would resolve it: each symlink on the way is
@@ -133,7 +140,12 @@ function known(agent: string, tool: string, toolInput: unknown, cwd: string): Ac
       const within = field(tool === 'Glob' ? 'pattern' : tool === 'Grep' ? 'glob' : 'filePath');
       if (!text(dir) || (tool !== 'LSP' && !text(pattern)) || (within !== undefined && !text(within))) return null;
       const from = isAbsolute(dir) ? dir : `${cwd}/${dir}`;
-      return [...reads(dir), ...(within === undefined ? [] : reads(within, from))];
+      // A brace list is several patterns, each judged: `{src,../state}/**` is not one folder named `{src,..`.
+      const each = within === undefined || tool === 'LSP' ? [] : braces(within);
+      if (!each) return null;
+      const inner = (tool === 'LSP' && within !== undefined ? [within] : each).flatMap(w => reads(w, from));
+      if (tool === 'Glob') return [...reads(dir), ...inner].map(a => ({ ...a, list: true as const }));
+      return [...reads(dir).map(a => (tool === 'Grep' ? { ...a, search: within ?? '**' } : a)), ...inner];
     }
     return null;
   }
@@ -144,12 +156,16 @@ function known(agent: string, tool: string, toolInput: unknown, cwd: string): Ac
       const patch = field('command');
       if (!text(patch)) return null;
       const out: Action[] = [];
+      let moved: Action[] = [];
       for (const raw of patch.split('\n')) {
         // Codex reads these lines with the padding around them ignored.
         const file = PATCH_FILE.exec(raw.trim());
         if (file) {
           const made = writes(file[2]!.trim(), file[1] === 'Delete File');
           if (!made) return null;
+          // A move takes the file away from where the `Update File` line before it named it.
+          if (file[1] === 'Move to') for (const a of moved) if (a.kind === 'write') a.remove = true;
+          moved = file[1] === 'Update File' ? made : [];
           out.push(...made);
         } else if (raw.startsWith('***') && !PATCH_FRAME.test(raw.trim())) {
           return null; // a kind of line this parser does not know: not judged, so denied

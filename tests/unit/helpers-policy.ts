@@ -35,19 +35,23 @@ export function layout() {
   for (const f of ['src/a.ts', 'src/a.test.ts', 'package.json', '.env', '.env.example', 'CLAUDE.md', 'node_modules/x/index.js',
     'config/dev.pem', 'docs/decisions/0001.md', 'tests/b.test.ts', '.git']) file(join(wt, f));
   for (const f of ['human.key', 'drover.db', 'runs/9/drover', 'tickets/OTHER/ticket.md', 'tickets/S-1/ticket.md',
-    'tickets/S-1/scope.json', 'tickets/S-1/notes/feedback.md', 'tickets/S-1/01-build/notes.txt']) file(join(stateDir, f));
+    'tickets/S-1/scope.json', 'tickets/S-1/notes/feedback.md', 'tickets/S-1/01-build/notes.txt', 'tickets/S-1/repos.json', 'tickets/S-1/worktrees.txt',
+    'tickets/S-1/notes/01-01-check.txt', 'tickets/S-1/feedback/01-build.md', 'tickets/S-1/results/00-intake.json', 'tickets/S-1/scopes/01-spec.json', 'tickets/S-1/00-intake/a.md',
+    'tickets/S-1/00-intake/deep/b.md', 'tickets/S-1/02-review/a.md', 'tickets/S-1/fake.json', 'tickets/OTHER/notes/x.txt']) file(join(stateDir, f));
   for (const f of ['drover.yaml', 'personas/minimalist.md', 'prompts/build.md', 'scripts/setup.sh']) file(join(projectRoot, f));
   file(join(outsideDir, 'f.txt'));
 
+  /** What the daemon would have found in the worktree when the run started. */
+  const secretFiles = [join(wt, '.env'), join(wt, 'config/dev.pem')];
   /** The builder persona's policy for this run. */
   const policy = (over: Partial<RunPolicy> = {}): RunPolicy => ({
     agent: 'claude', can: ['read_code', 'edit_code', 'run_tests'], cli, cwd: wt, stateDir, ticketDir, runDir, projectRoot,
     worktrees: [{ repo: 'api', path: wt }], fence: { api: ['src', 'package.json'] }, askFirst: DEFAULT_ASK_FIRST, approved: [],
-    neverAutoExtra: [], grants: [], overBudget: false, ...over,
+    neverAutoExtra: [], grants: [], overBudget: false, secretFiles, ...over,
   });
   return {
-    root, wt, stateDir, ticketDir, runDir, projectRoot, outsideDir, cli, policy, file,
-    ctx: { cwd: wt, worktrees: [wt], runDir, projectRoot, extra: [] as string[] },
+    root, wt, stateDir, ticketDir, runDir, projectRoot, outsideDir, cli, policy, file, secretFiles,
+    ctx: { cwd: wt, worktrees: [wt], runDir, projectRoot, extra: [] as string[], secretFiles: secretFiles as string[] | null },
     /** The same place, spelled through the symlink. */
     unreal: (path: string): string => alias + path.slice(root.length),
     write: (rel: string, remove?: boolean): Action => (remove ? { kind: 'write', path: join(wt, rel), remove } : { kind: 'write', path: join(wt, rel) }),

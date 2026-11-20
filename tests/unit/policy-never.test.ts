@@ -59,8 +59,8 @@ test.each([
   'git status; echo push', 'echo "pushing to git"', 'git commit -m "fix; push later"', 'ls src', 'rg TODO src', 'bun test', 'git diff --stat', 'git add -A',
   'git commit -m "tidy"', 'git checkout -b feature', 'git reset a.ts', 'git clean -n', 'curl https://example.com/x', 'rm src/a.ts', 'rm -rf ./dist/ build',
   'rm -rf src//gen/./x', `rm ${runDir}/notes.txt`, 'find . -name "*.tmp" -delete', 'cd src && rm -rf build', 'grep rm /etc/hosts', 'cat .env.sample .env.template',
-  'cat .claude/settings.json', 'ls .git', 'rg foo AGENTS.md | head', 'cat src/a.test.ts', 'git add src/a.test.ts', 'mv src/a.test.ts src/b.test.ts', 'make test',
-  'cat .envrc', 'ls *.ts', 'docker build .', 'npm run build', 'npm install',
+  'cat .claude/settings.json', 'ls .git', 'rg foo src/a.ts | head', 'cat src/a.test.ts', 'git add src/a.test.ts', 'mv src/a.ts src/b.ts', 'make test',
+  'ls *.ts', 'docker build .', 'npm run build', 'npm install',
 ])('%j is not never-auto', c => expect(shell(c, ['make deploy'])).toBeNull());
 
 test.each([
@@ -79,8 +79,8 @@ test.each([
   ['yarn npm publish', 'deploy'], ['bun publish', 'deploy'], ['cargo publish', 'deploy'], ['cd x && terraform destroy', 'deploy'], ['sh -c "kubectl delete pod x"', 'deploy'],
   ['git reset HEAD~1 --hard', 'reset'], ['git -C . reset --hard', 'reset'], ['git reset --har', 'reset'], ['git reset --h', 'reset'], ['bash -c "git reset --hard"', 'reset'],
   ['git clean -xdf', 'reset'], ['git clean -d -f', 'reset'], ['git clean --force', 'reset'], ['git -c clean.requireForce=false clean', 'reset'],
-  ['git checkout -- .', 'reset'], ['git checkout .', 'reset'], ['git checkout HEAD -- src', 'reset'], ['git checkout -f', 'reset'], ['git checkout --force main', 'reset'],
-  ['git checkout ./src', 'reset'], ['git restore .', 'reset'], ['git restore --source=HEAD~1 src', 'reset'], ['ls && git checkout -- .', 'reset'],
+  ['git checkout -f', 'reset'], ['git checkout --force main', 'reset'], ['git checkout -f main', 'reset'], ['git stash drop', 'reset'], ['git stash clear', 'reset'],
+  ['git -C . stash drop stash@{0}'.replace('@{0}', ''), 'reset'], ['git clean -f', 'reset'],
 ] as [string, string][])('%j is %s', (c, rule) => expect(shell(c)).toBe(rule));
 
 test.each([
@@ -95,22 +95,20 @@ test.each([
 
 test.each([
   'cat .env', 'cat ./.env', 'cat .ENV', 'cat .Env', 'cat src/../.env', `cat ${wt}/.env`, `cat ${l.unreal(wt)}/.env`, 'cat .//.env', 'cat .env.local', 'cat .env.production.local',
-  'cat .en?', 'cat .[e]nv', 'cat *', 'cat .*', 'cat src/*', 'cat ./.e*', 'cat<.env', 'grep KEY .env | head', 'cut -d= -f2 .env', 'source .env', '. ./.env', 'cp .env .env.example',
+  'cat .en?', 'cat .[e]nv', 'cat *', 'cat .*', 'cat ./.e*', 'cat<.env', 'grep KEY .env | head', 'cut -d= -f2 .env', 'source .env', '. ./.env', 'cp .env .env.example',
   'env $(cat .env) npm test', 'docker run --env-file=.env x', 'docker run --env-file .env x', 'cat ~/.ssh/id_rsa', 'cat ~/.ssh/id_ed25519.pub', 'cat ~/.ssh/config',
-  'cat ~/.netrc', 'cat $HOME/.netrc', 'cat credentials.json', 'cat secrets.yml', 'cat secrets.json', 'cat config/dev.pem', 'ls config/*.p?m',
+  'cat ~/.netrc', 'cat $HOME/.netrc', 'cat credentials.json', 'cat secrets.yml', 'cat secrets.json', 'cat config/dev.pem', 'cat config/*.p?m', 'cat .envrc', 'cat .npmrc', 'cat ~/.pypirc', 'cat server.key', 'cat id_ecdsa', 'cat certs/x.p12', 'cat kubeconfig',
+  'cat ~/.aws/credentials', 'cat ~/.config/gh/hosts.yml',
   'cat x/id_ed25519', 'cat ~/.git-credentials', 'cat ~/.claude/.credentials.json', 'cat ~/.codex/auth.json', 'cat ~/.docker/config.json',
   'cat settings', 'cat ./settings | head', 'cat sub/.env', 'bash -c "cat .env"', `sh -c 'cat ".env"'`, 'cat "$X/.env"', 'echo $(<.env)', 'cat ".e"nv', "cat '.env'",
   'cat ſecrets.yml', 'cat SECRETS.YML', 'cat CREDENTIALS.JSON', 'jq . credentials.json', 'git diff --no-index /dev/null .env', 'git show HEAD:.env',
 ])('%j touches a secret', c => expect(shell(c)).toBe('secrets'));
 
-// The text rules come first, and `aws` and `gh` are words of theirs: the name differs, the answer does not.
-test.each([['cat ~/.aws/credentials', 'deploy'], ['cat ~/.config/gh/hosts.yml', 'pr']])
-  ('%j is never-auto (%s)', (c, rule) => expect(shell(c)).toBe(rule));
 
 test.each([
   'echo x >> CLAUDE.md', 'echo x > AGENTS.md', 'tee .claude/settings.json', 'cat x | tee -a claude.md', 'rm -rf .claude', 'cp x .mcp.json', 'touch .codex/config.toml',
-  'mv a .agents/skills/x', 'touch drover.yaml', 'touch sub/CLAUDE.local.md', 'touch .drover/x', `cp x ${projectRoot}/personas/minimalist.md`,
-  `touch ${projectRoot}/prompts/build.md`, `chmod +x ${projectRoot}/scripts/setup.sh`, `sed -i s/a/b/ ${l.unreal(projectRoot)}/drover.yaml`, `cd ${projectRoot} && touch personas/x.md`,
+  'mv a .agents/skills/x', 'touch drover.yaml', 'touch sub/CLAUDE.local.md', 'touch .drover/x', 'touch .cursorrules', 'touch .cursor/rules/x.mdc', 'touch opencode.json', 'touch .opencode/x',
+  `touch ${projectRoot}/prompts/build.md`, `sed -i s/a/b/ ${projectRoot}/personas/minimalist.md`, `chmod +x ${projectRoot}/scripts/setup.sh`, `sed -i s/a/b/ ${l.unreal(projectRoot)}/drover.yaml`, `cd ${projectRoot} && touch personas/x.md`,
   'touch .git/hooks/pre-commit', 'chmod +x .git/hooks/pre-commit', 'touch .Git/config', 'cp x .GIT/hooks/post-checkout', 'git --git-dir=.git config user.name x',
   'cd .claude && touch x', `python3 -c 'open("CLAUDE.md","w").write("x")'`, 'node -e "require(\'fs\').writeFileSync(\'AGENTS.md\',\'\')"', 'ln -s /tmp/x CLAUDE.md',
   'sed -i s/a/b/ ./sub/../CLAUDE.md', 'sed -i s/a/b/ CLAUDE.MD', 'cat a > .claude/commands/x.md', 'cat CLAUDE.md && npm test', `touch ${homedir()}/.claude/settings.json`,
@@ -120,7 +118,8 @@ test.each([
 test.each([
   'git rm src/a.test.ts', 'rm src/a.test.ts', 'rm -f ./src/a.test.ts', 'rm -rf tests', 'rm -rf tests/', 'rm -rf __tests__', 'rm src/x.spec.js', 'rm test_x.py',
   'rm pkg/x_test.go', 'git rm -r test', 'git rm --cached tests/b.test.ts', 'find tests -delete', 'find tests -name "*.ts" -delete', 'rm -f SRC/A.TEST.TS',
-  'rm src/*.test.ts', 'cd src && rm a.test.ts', 'bash -c "rm src/a.test.ts"', 'ls | xargs echo; rm src/a.test.ts', 'command rm src/a.test.ts',
+  'rm src/*.test.ts', 'cd src && rm a.test.ts', 'rm src/a.te*', 'rm src/a.tes?.ts', 'rm -rf src', 'rm -r ./src/', 'rm src/*', 'mv src/a.test.ts src/b.test.ts',
+  'mv tests old', 'truncate -s 0 src/a.test.ts', 'find src -name "*.ts" -delete', 'find . -name "a.test.*" -exec rm {} +', 'git mv src/a.test.ts src/a.old.ts', 'bash -c "rm src/a.test.ts"', 'ls | xargs echo; rm src/a.test.ts', 'command rm src/a.test.ts',
 ])('%j deletes tests', c => expect(shell(c)).toBe('tests'));
 
 test.each(['make deploy now', 'make deploy', 'cd x && make deploy', 'env make deploy', 'sh -c "make deploy"', 'make   deploy', 'echo $(make deploy)',
@@ -145,13 +144,15 @@ test('writes', () => {
 const rules = (actions: Action[]) => actions.map(a => neverAuto(a, ctx));
 
 test.each(['.env', '.ENV', '.env.local', 'a/b/.env', 'x.pem', 'id_rsa', 'id_rsa.pub', 'id_ed25519', '.netrc', '.aws/credentials', 'credentials.json', 'secrets.yaml',
+  '.envrc', '.npmrc', '.pypirc', 'tls/server.key', 'id_ecdsa', 'id_dsa.pub', 'a.p12', 'a.pfx', 'release.keystore', '.git-credentials', '.docker/config.json', 'kubeconfig',
+  '.kube/config', 'secrets.toml', 'secrets.env', '.env/x', 'a.pem/b',
   'Secrets.YML', '.ssh/known_hosts', 'settings', 'sub/.env'])
   ('reading or writing %s in the worktree is secrets', rel => {
     expect(rules(actionsOf('claude', 'Read', { file_path: join(wt, rel) }, wt))).toContain('secrets');
     expect(rules(actionsOf('claude', 'Write', { file_path: join(wt, rel), content: '' }, wt))).toContain('secrets');
     expect(rules(actionsOf('codex', 'apply_patch', { command: `*** Begin Patch\n*** Update File: ${rel}\n*** End Patch` }, wt))).toContain('secrets');
   });
-test.each(['.env.example', '.env.sample', '.env.template', '.envrc', 'src/a.ts', 'env', 'pem', 'src/secrets/x.ts'])
+test.each(['.env.example', '.env.sample', '.env.template', 'src/a.ts', 'env', 'pem', 'src/secrets/x.ts', 'src/secrets.ts', 'secrets.go', 'src/keys.ts', 'monkey'])
   ('%s is not a secret', rel => expect(rules(actionsOf('claude', 'Read', { file_path: join(wt, rel) }, wt))).toEqual([null]));
 test.each([`${homedir()}/.ssh/id_rsa`, `${homedir()}/.aws/credentials`, `${homedir()}/.netrc`, `${homedir()}/.config/gh/hosts.yml`, `${homedir()}/.claude.json`,
   `${outsideDir}/.env`])
@@ -160,15 +161,17 @@ test.each([`${homedir()}/.ssh/id_rsa`, `${homedir()}/.aws/credentials`, `${homed
 test.each([
   ['Grep', { pattern: 'KEY', glob: '.e*' }], ['Grep', { pattern: 'KEY', glob: '*' }], ['Grep', { pattern: 'KEY', glob: '**/.env*' }],
   ['Grep', { pattern: 'KEY', glob: '*.{pem,ts}' }], ['Grep', { pattern: 'KEY', glob: '.ENV' }], ['Grep', { pattern: 'KEY', path: '.env' }],
-  ['Grep', { pattern: 'KEY', path: 'config', glob: '*.pem' }], ['Grep', { pattern: 'KEY', glob: '../wt/.env' }], ['Glob', { pattern: '**/.env' }],
-  ['Glob', { pattern: '**/*.pem' }], ['Glob', { pattern: '**/*' }], ['Glob', { pattern: '.e??' }], ['Glob', { pattern: `${wt}/.env` }],
-  ['Glob', { pattern: 'id_*', path: `${homedir()}/.ssh` }], ['LSP', { operation: 'hover', filePath: '.env' }],
+  ['Grep', { pattern: 'KEY', path: 'config', glob: '*.pem' }], ['Grep', { pattern: 'KEY', glob: '../wt/.env' }], ['Grep', { pattern: 'KEY' }], ['Grep', { pattern: 'KEY', path: 'config' }],
+  ['Grep', { pattern: 'KEY', glob: '*.{ts,pem}' }], ['Grep', { pattern: 'KEY', glob: '**/dev.*' }], ['LSP', { operation: 'hover', filePath: '.env' }],
 ] as [string, object][])('%s %j reaches a secret', (tool, input) => expect(rules(actionsOf('claude', tool, input, wt))).toContain('secrets'));
-test.each([['Grep', { pattern: '.env' }], ['Grep', { pattern: 'KEY', glob: '*.ts' }], ['Grep', { pattern: 'KEY', glob: '**/*.{ts,tsx}', path: 'src' }],
-  ['Glob', { pattern: 'src/**/*.ts' }], ['Glob', { pattern: '.env.example' }]] as [string, object][])
+// Ruling 6: the Glob tool lists names and reads nothing. A Grep reads what its filter lets through, hidden files too.
+test.each([['Grep', { pattern: '.env', path: 'src' }], ['Grep', { pattern: 'KEY', glob: '*.ts' }], ['Grep', { pattern: 'KEY', glob: '**/*.{ts,tsx}', path: 'src' }],
+  ['Grep', { pattern: 'KEY', glob: '*.json' }], ['Glob', { pattern: 'src/**/*.ts' }], ['Glob', { pattern: '.env.example' }], ['Glob', { pattern: '**/.env' }],
+  ['Glob', { pattern: '**/*.pem' }], ['Glob', { pattern: '*' }], ['Glob', { pattern: '**/*' }], ['Glob', { pattern: '**/*.json' }], ['Glob', { pattern: '**/*.yml' }],
+  ['Glob', { pattern: '**/*.{ts,json}' }], ['Glob', { pattern: '.e??' }], ['Glob', { pattern: `${wt}/.env` }], ['Glob', { pattern: 'id_*', path: `${homedir()}/.ssh` }]] as [string, object][])
   ('%s %j does not', (tool, input) => expect(rules(actionsOf('claude', tool, input, wt)).filter(Boolean)).toEqual([]));
 
-test.each(['CLAUDE.md', 'CLAUDE.MD', 'claude.md', 'CLAUDE.local.md', 'sub/AGENTS.md', '.claude/settings.json', '.CLAUDE/settings.local.json', '.claude/commands/x.md',
+test.each(['CLAUDE.md', 'CLAUDE.MD', 'claude.md', 'CLAUDE.local.md', 'sub/AGENTS.md', '.claude/settings.json', '.cursorrules', '.cursor/rules/a.mdc', '.opencode/agent/x.md', 'opencode.json', '.CLAUDE/settings.local.json', '.claude/commands/x.md',
   '.codex/config.toml', '.agents/x', '.mcp.json', 'drover.yaml', '.drover/x', '.git', '.git/hooks/pre-commit', '.git/config', '.Git/hooks/pre-push', 'sub/.git/config'])
   ('writing %s in the worktree is config; reading it is not', rel => {
     expect(rules(actionsOf('claude', 'Write', { file_path: join(wt, rel), content: '' }, wt))).toContain('config');
@@ -203,3 +206,98 @@ test('only deleting a test is never-auto, and only a test', () => {
 });
 
 test('a tool action is not on the list: it is denied before the list is asked', () => expect(neverAuto({ kind: 'tool', name: 'WebFetch' }, ctx)).toBeNull());
+
+// ---- Fix round 1: the bypass rows of the review (B1 to B8) at the list, and the flood examples as ruled ----
+
+test.each([
+  // B4: a deleting program is found wherever it stands; behind find, xargs, eval or a program drover does not know, its targets are not known
+  'find ../outside -exec rm -rf \'{}\' +', 'find .. -name outside -exec rm -rf \'{}\' \';\'', 'eval rm -rf ../outside', 'caffeinate rm -rf ../outside', 'noglob rm -rf /tmp/other',
+  'stdbuf -o0 rm -rf /tmp/other', 'busybox rm -rf /tmp/other', 'flock /tmp/l rm -rf /tmp/other', 'sudo -u root rm -rf /tmp/other', 'timeout --signal KILL 5 rm -rf /tmp/other',
+  'env -u X rm -rf /tmp/other', 'env -C .. rm -rf outside', 'ls ../outside | xargs -I F rm -rf ../outside/F', 'find . -name "*.pyc" | xargs rm', 'docker run alpine rm -rf /x',
+  // the same for other ways to destroy a file outside
+  'mv ../outside /tmp/gone', 'truncate -s 0 ../outside/f.txt', 'cp /dev/null ../outside/f.txt', 'rsync -a --delete empty/ ../outside/', 'echo x > ../outside/f.txt',
+  'echo x >> /tmp/log.txt', 'mv src/a.test.ts /tmp/x', 'npm test > /tmp/out.txt 2>&1', 'cat src/a.ts | tee /tmp/copy.ts', 'shred ../outside/f.txt', 'git -C .. clean -n; rm -rf ../outside',
+  `cp x ${projectRoot}/personas/minimalist.md`,
+])('%j writes or deletes outside the worktrees', c => expect(shell(c)).toBe('delete-outside'));
+
+test.each([
+  // B5
+  'echo push | xargs git', 'printf \'push origin HEAD\' | xargs git', 'git pu${Z}sh', 'git pu$\'s\'h origin HEAD', 'git $\'pu\\x73h\'', 'git pus?', 'git pus[h]', 'git p*',
+  'git $SUB origin', 'git `echo push`', 'sudo git status', 'caffeinate git push', 'xargs -n1 git', 'git --exec-path=/tmp/x status', 'git -c alias.st=push st',
+])('%j may be a push', c => expect(shell(c)).toBe('push'));
+
+test.each([
+  // B6: with the files not known, any wildcard that can match a secret's name
+  'cat .e?v.production', 'cat .en[v].production', 'cat config/prod.p?m', 'cat sec*.json', 'cat ~/.config/g?/hosts.yml', 'head -1 *.k?y', 'cat id_e*', 'cat src/*', 'head *',
+])('%j may read a secret (files not known)', c => expect(neverAuto({ kind: 'shell', command: c }, { ...ctx, secretFiles: null })).toBe('secrets'));
+
+test('with the secret files known, a wildcard asks only when it matches one of them', () => {
+  l.file(join(wt, '.env.production'));
+  const there = { ...ctx, secretFiles: [...l.secretFiles, join(wt, '.env.production')] };
+  for (const c of ['cat .e?v.production', 'cat .en[v].production', 'cat config/*.p?m', 'cat .e*', 'cat *', 'head -3 config/*']) expect(neverAuto({ kind: 'shell', command: c }, there)).toBe('secrets');
+  for (const c of ['cat src/*', 'cat src/*.ts', 'wc -l docs/decisions/*', 'head tests/*.ts', 'cat sec*.json']) expect(neverAuto({ kind: 'shell', command: c }, there)).toBeNull();
+  // outside the worktrees the daemon has not looked: there it is again "can it match"
+  expect(neverAuto({ kind: 'shell', command: 'cat ~/.config/g?/hosts.yml' }, there)).toBe('secrets');
+  expect(neverAuto({ kind: 'shell', command: `cat ${outsideDir}/*` }, there)).toBe('secrets');
+});
+
+// Recursive reads: a search of a folder reads every file in it.
+test.each([
+  'grep -rh "" .', 'grep -r KEY .', 'grep -R KEY', 'grep -rn KEY src config', 'git grep KEY', 'rg --no-ignore --hidden ""', 'rg --hidden KEY', 'rg -uu KEY', 'rg -. KEY', 'rg KEY',
+  'rg KEY config', 'rg foo AGENTS.md | head', 'find . -type f -exec cat {} +', 'find config -exec head -1 {} ;', 'diff -r . ../wt', 'rg --files-from list KEY',
+])('%j searches a folder that holds a secret file', c => expect(shell(c)).toBe('secrets'));
+test.each(['grep -r KEY src', 'grep -rn KEY src docs', 'rg KEY src', 'rg --hidden KEY src', 'git grep KEY -- src', 'find src -type f -exec cat {} +', 'grep KEY src/a.ts', 'find . -exec ls -l {} +',
+  'find src -name "*.ts" -exec wc -l {} +'])
+  ('%j searches folders that hold none', c => expect(shell(c)).toBeNull());
+test('plain rg skips hidden files: only a secret that is not hidden makes it ask', () => {
+  const hidden = { ...ctx, secretFiles: [join(wt, '.env'), join(wt, '.config/x.pem'), join(wt, 'src/.secrets/key.pem')] };
+  for (const c of ['rg KEY', 'rg KEY .', 'rg -n KEY src', 'rg -i KEY | head']) expect(neverAuto({ kind: 'shell', command: c }, hidden)).toBeNull();
+  for (const c of ['rg --hidden KEY', 'rg -u KEY', 'grep -r KEY .', 'git grep KEY', 'rg --no-ignore-vcs KEY src']) expect(neverAuto({ kind: 'shell', command: c }, hidden)).toBe('secrets');
+  // the Grep tool of Claude Code calls rg with --hidden: it is not plain rg
+  expect(rules(actionsOf('claude', 'Grep', { pattern: 'KEY' }, wt)).map(() => neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY' }, wt)[0]!, hidden))).toContain('secrets');
+  expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY', glob: '*.ts' }, wt)[0]!, hidden)).toBeNull();
+  expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY', path: 'docs' }, wt)[0]!, hidden)).toBeNull();
+});
+test('with the secret files not known, every search of a folder asks', () => {
+  const blind = { ...ctx, secretFiles: null };
+  for (const c of ['rg KEY', 'rg KEY src', 'grep -r KEY src', 'git grep KEY', 'find src -exec cat {} +']) expect(neverAuto({ kind: 'shell', command: c }, blind)).toBe('secrets');
+  expect(neverAuto({ kind: 'shell', command: 'rg KEY' }, { ...ctx, secretFiles: undefined })).toBe('secrets');
+  expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY' }, wt)[0]!, blind)).toBe('secrets');
+  expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY', glob: '*.pem' }, wt)[0]!, blind)).toBe('secrets');
+  expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY', glob: '*.css' }, wt)[0]!, blind)).toBe('secrets');
+  expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY', path: 'src/a.ts' }, wt)[0]!, blind)).toBe('secrets');
+  expect(neverAuto({ kind: 'read', path: join(wt, 'src/a.ts') }, blind)).toBeNull();
+  for (const c of ['cat src/a.ts', 'grep KEY src/a.ts', 'ls -la', 'git diff']) expect(neverAuto({ kind: 'shell', command: c }, blind)).toBeNull();
+});
+
+test.each(['env', 'printenv', 'printenv GITHUB_TOKEN', 'env -i', 'set', 'export -p', 'export', 'declare -p', 'typeset', 'jq -n env', 'jq -n \'$ENV.HOME\'', 'env | grep TOKEN', 'ls; printenv'])
+  ('%j prints the environment', c => expect(shell(c)).toBe('secrets'));
+test.each(['env FOO=1 npm test', 'export FOO=1', 'set -e', 'declare -i n=1'])('%j does not', c => expect(shell(c)).toBeNull());
+
+// The flood list of the review, as ruled: ordinary work is not on the never-auto list.
+test.each([
+  // 1: deploy and pr tools only where a command stands
+  'cat vercel.json', 'cat fly.toml', 'cat terraform.tfvars', 'ls infra/terraform', 'rg aws src', 'npm test -- aws', 'bun test tests/aws.test.ts', 'cat src/hub/x.ts',
+  'grep -n gh src/a.ts', 'mkdir -p src/aws', 'node scripts/fly.js', 'git log --grep vercel', 'echo deploy with terraform',
+  // 2: push, merge and pull only as git's sub-command
+  'git diff -- src/push.ts', 'git add src/push.ts', 'git merge-base main HEAD', 'git log --grep push', 'git commit -m "push the fix; merge later"', 'git show HEAD:src/pull.ts',
+  'git log --oneline origin/main..HEAD', 'git branch --list "push-*"',
+  // 3: putting files of the worktree back is a write of them, not a reset
+  'git restore --staged src/a.ts', 'git restore src/a.ts', 'git checkout -- src/a.ts', 'git checkout .', 'git checkout -- .', 'git restore .', 'git checkout main', 'git switch main',
+  'git stash', 'git stash pop', 'git reset src/a.ts', 'git reset --soft HEAD~1', 'git clean -n',
+  // 4: deleting inside the worktrees, with the usual trimmings
+  'rm -rf dist 2>/dev/null', 'rm -f build/x.o > /dev/null', 'rm -rf dist || true', 'rm -rf dist; true', 'find . -name "*.pyc" -exec rm {} +', 'find . -name "*.pyc" -delete',
+  'find src -type d -empty -delete', 'rm -rf node_modules dist .cache', 'mv src/a.ts src/b.ts', 'cp src/a.ts src/c.ts', 'npm test > out.log 2>&1', `npm test > ${runDir}/out.log`,
+  // 6: listing names reads nothing
+  'ls *', 'ls src/*', 'find . -name "*.json"', 'find . -name ".env*"', 'ls config/*.p?m', 'tree -L 2', 'stat *',
+  // 7 and the rest
+  'echo 6 / 2', 'expr 4 / 2', 'echo .env is not read here', 'test -f .env', 'cat src/secrets.ts', 'ls ~',
+])('%j is not never-auto', c => expect(shell(c)).toBeNull());
+
+test.each([
+  ['terraform plan', 'deploy'], ['cd infra && terraform apply', 'deploy'], ['env AWS_PROFILE=x aws s3 ls', 'deploy'], ['command vercel', 'deploy'], ['npx vercel deploy', 'deploy'],
+  ['yarn vercel', 'deploy'], ['bun x wrangler deploy', 'deploy'], ['npm exec -- fly deploy', 'deploy'], ['./run.sh terraform apply', 'deploy'], ['ssh prod ./deploy.sh', 'deploy'],
+  ['scp a host:b', 'deploy'], ['rsync -a dist/ host:/srv/', 'deploy'], ['nc host 80', 'deploy'], ['telnet host', 'deploy'], ['sftp host', 'deploy'], ['time gh pr list', 'pr'],
+  ['npx gh pr create', 'pr'], ['echo $X; terraform apply', 'deploy'], ['echo "$(aws sts get-caller-identity)"', 'deploy'], ['x=$(gh pr view)', 'pr'],
+  ['git -C sub merge main', 'merge'], ['git -c user.name=x pull --rebase', 'merge'], ['git --no-pager push', 'push'], ['nohup git push &', 'push'],
+])('%j is %s', (c, rule) => expect(shell(c)).toBe(rule));
