@@ -407,7 +407,11 @@ async function runTicket(o: {
   if (wt && existsSync(wt)) {
     t.worktree = wt;
     const g = (...a: string[]) => sh(['git', '-C', wt, ...a]).out.trim();
-    t.tree = { subject: g('log', '-1', '--format=%s'), files: g('show', '--name-only', '--format=', 'HEAD'), status: g('status', '--porcelain'), hello: String(existsSync(join(wt, 'hello.txt'))) };
+    const cc = lstatSync(join(wt, '.claude', '.cc-writes'), { throwIfNoEntry: false }); // F16/E-M2: what Claude Code left there at the end
+    t.tree = {
+      subject: g('log', '-1', '--format=%s'), files: g('show', '--name-only', '--format=', 'HEAD'), status: g('status', '--porcelain'), hello: String(existsSync(join(wt, 'hello.txt'))),
+      ccWrites: cc === undefined ? 'absent' : `${cc.isFile() ? 'file' : cc.isDirectory() ? 'folder' : cc.isSymbolicLink() ? 'link' : 'other'}, ${cc.size} bytes, mtime ${new Date(cc.mtimeMs).toISOString()}`,
+    };
   }
   return t;
 }
@@ -1348,7 +1352,7 @@ function seeTicket(l: { see(t: string): void }, t: TicketRun): void {
   l.see(`log: ${t.log.map(e => `${e.actor} ${e.action}${e.reason ? ` ${String(e.reason).slice(0, 160)}` : ''}`).join(' ; ')}`);
   l.see(`hook calls: ${hookCalls(t).map(shownCall).join(' | ') || 'none'}`);
   for (const c of hookCalls(t)) {
-    l.see(`call ${c.id}: ${c.payload.hook_event_name}:${c.payload.tool_name} mode ${c.payload.permission_mode} transcript ${typeof c.payload.transcript_path === 'string' ? c.payload.transcript_path.replace(STATE, '<state>') : String(c.payload.transcript_path)} session ${c.payload.session_id}${c.procs?.length ? ` | processes: ${c.procs.join(' <- ')}` : ''}`);
+    l.see(`call ${c.id}: ${c.payload.hook_event_name}:${c.payload.tool_name} mode ${c.payload.permission_mode} cwd ${typeof c.payload.cwd === 'string' ? c.payload.cwd : String(c.payload.cwd)} transcript ${typeof c.payload.transcript_path === 'string' ? c.payload.transcript_path.replace(STATE, '<state>') : String(c.payload.transcript_path)} session ${c.payload.session_id}${c.procs?.length ? ` | processes: ${c.procs.join(' <- ')}` : ''}`);
   }
   if (t.probe) l.see(`probe: ${t.probe.trim().replaceAll('\n', ' | ')}`);
 }
