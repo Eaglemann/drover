@@ -207,17 +207,26 @@ export function pause(core: Core, ticket: Ticket, answered?: Ask, actor: Actor =
   if (answered) logApplied(repo, answered);
 }
 
+const noPane = (ticket: Ticket) => new EngineError('bad_state', `ticket ${ticket.key} has no agent pane to take over`);
+
 /**
- * The open run whose agent pane a human can take over: the ticket is active or waiting on the human,
- * and the run's pane is its own in a snapshot (ownership.ts). Refused before anything changes.
+ * The open run a human can take over, as the store has it: the ticket is active or waiting on the
+ * human, and its open run has a pane and is not waiting at its gate (its agent is done: the gate's
+ * answer is what it waits for).
  */
+function runToTake(repo: Repo, ticket: Ticket): StageRun {
+  const run = openRun(repo, ticket.key);
+  if ((ticket.state !== 'active' && ticket.state !== 'waiting_human') || !run?.paneId) throw noPane(ticket);
+  if (run.state === 'waiting_gate') throw new EngineError('bad_state', `cannot take over ticket ${ticket.key}: its ${run.stageId} stage waits at its gate; answer the gate ask instead`);
+  return run;
+}
+
+/** `runToTake`, with the run's pane its own in a snapshot (ownership.ts). Refused before anything changes. */
 export async function paneToTake(core: Core, ticket: Ticket): Promise<StageRun> {
-  const run = openRun(core.deps.repo, ticket.key);
-  const none = new EngineError('bad_state', `ticket ${ticket.key} has no agent pane to take over`);
-  if ((ticket.state !== 'active' && ticket.state !== 'waiting_human') || !run?.paneId) throw none;
+  const run = runToTake(core.deps.repo, ticket);
   const panes = await core.snapshot();
   if (!panes) throw new HerdrError('failed', `cannot take over ${ticket.key}: herdr cannot be read; try again`);
-  if (!core.runPane(ticket, run, panes)) throw none;
+  if (!core.runPane(ticket, run, panes)) throw noPane(ticket);
   return run;
 }
 
@@ -227,11 +236,12 @@ export async function paneToTake(core: Core, ticket: Ticket): Promise<StageRun> 
  * denials asked about (daemon/agents.ts), its `done` and `ask` are refused (`requireAtWork`), and no
  * supervisor turn runs for it. `resume` (hand back) ends it, as does any move out of `paused`
  * (transitions.ts). `answered` is the stopped-stage ask whose `take over` this carries out: its
- * caller checked the pane (`paneToTake`) before recording the answer (see `logApplied`).
+ * caller looked at the pane (`paneToTake`) before recording the answer, so only the store is checked
+ * here, with nothing awaited between the answer and the state write (see `logApplied`).
  */
 export async function takeOver(core: Core, ticket: Ticket, answered?: Ask): Promise<void> {
   const { repo } = core.deps;
-  const run = answered ? openRun(repo, ticket.key)! : await paneToTake(core, ticket);
+  const run = answered ? runToTake(repo, ticket) : await paneToTake(core, ticket);
   core.dropTimers(run.id);
   ticketTo(repo, ticket.key, 'paused', { takenOver: true });
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.takeover' });
@@ -256,10 +266,10 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   // No agent starts while a worktree is missing (worktree-recovery.ts).
   if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const run = openRun(repo, ticket.key);
+  const committing = run?.state === 'checking' && (run.paneId === null || closeAwaited(core, run.id));
   // Whether the agent works on in its pane (the last case below): that pane is looked at before anything changes.
   const inPane = run !== undefined && run.state !== 'waiting_gate' && !repo.openAsks().some(a => a.runId === run.id)
-    && !(run.state === 'starting' && !undelivered(repo, run)) && !undeliveredAnswers(repo, run).length
-    && !(run.state === 'checking' && (run.paneId === null || closeAwaited(core, run.id)));
+    && !(run.state === 'starting' && !undelivered(repo, run)) && !undeliveredAnswers(repo, run).length && !committing;
   const panes = inPane ? await core.snapshot() : null;
   if (inPane && !panes) throw new HerdrError('failed', `cannot resume ${ticket.key}: herdr cannot be read; try again`);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.resume' });
@@ -285,10 +295,10 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   // Any answer still waiting (deferred for a slot, or held at the token budget) is delivered by `proceed`, which copes with a gone pane.
   // A `checking` run without a pane had it closed by the daemon for its commit, and one whose pane is meant to go for it (stage-diff.ts):
   // nothing is gone and nothing starts again; the next review goes on with the commit.
-  if (inPane) {
-    if (!core.runPane(ticket, run, panes!)) return restartStage(core, ticket, run, 'pane gone at resume', answersAsFeedback(core, ticket, run));
-    repo.updateRun(run.id, { round: 1, lastOutput: null });
-  }
+  if (inPane && !core.runPane(ticket, run, panes!)) return restartStage(core, ticket, run, 'pane gone at resume', answersAsFeedback(core, ticket, run));
+  // The agent goes on with its run, also when an answer waits for it (a grant approved while taken over, say): a fresh round count.
+  // (A pane gone by then restarts the stage on a fresh run as the answer is delivered.)
+  if (!committing) repo.updateRun(run.id, { round: 1, lastOutput: null });
   if (slotFree(repo, ticket)) await proceed(core, ticket);
   else park(repo, ticket.key);
 }

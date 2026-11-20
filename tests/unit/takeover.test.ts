@@ -114,6 +114,55 @@ test('hand back resumes with a fresh round count and clears the mark', async () 
   expect(repo.getRun(run.id)!.state).not.toBe('working');
 });
 
+test('hand back with an answer waiting is a fresh round count too: the next failing check does not stop the stage', async () => {
+  const env = await atStage('S-1', 'build', checks(['fail:x', 'fail:y', 'fail:z', 'fail:w']));
+  const { engine, repo, herdr } = env;
+  const run = liveRun(repo);
+  for (let i = 0; i < 3; i++) {
+    await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'built' });
+    await engine.idle();
+  }
+  await answer(engine, repo, 'S-1', 'take over');
+  expect(repo.getRun(run.id)).toMatchObject({ round: 3, lastOutput: 'api\nz' });
+  // A denied call of the agent while taken over (daemon/agents.ts records the grant and queues its ask), approved meanwhile.
+  const grant = repo.insertGrant({ ticket: 'S-1', runId: run.id, kind: 'once', key: 'shell:git push', detail: '{}', state: 'pending', askId: null });
+  await engine.raiseGrantAsk(run.id, grant.id, 'push: git push', 'body');
+  const ask = openAsk(repo, 'S-1');
+  await answer(engine, repo, 'S-1', 'approve');
+  expect(repo.getTicket('S-1')).toMatchObject({ state: 'paused', takenOver: true });
+  await engine.resumeTicket('S-1');
+  await engine.idle();
+  expect(repo.getTicket('S-1')).toMatchObject({ state: 'active', takenOver: false });
+  expect(repo.getRun(run.id)).toMatchObject({ state: 'working', round: 1 });
+  expect(herdr.prompts(run.paneId!).at(-1)).toBe(`Approved: your ask ${ask.id}. Retry what was denied.`);
+  await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'built' });
+  await engine.idle();
+  expect(repo.getRun(run.id)).toMatchObject({ state: 'working', round: 2 });
+  expect(repo.openAsks()).toEqual([]);
+  expect(repo.getTicket('S-1')!.state).toBe('active');
+});
+
+test('a run waiting at its gate cannot be taken over', async () => {
+  const { engine, repo } = await atStage('S-1', 'spec');
+  const run = liveRun(repo);
+  writeDefaultScope(run);
+  await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'spec' });
+  await engine.idle();
+  expect(repo.getRun(run.id)).toMatchObject({ state: 'waiting_gate', paneId: run.paneId });
+  await expect(engine.op(core => takeOver(core, core.ticket('S-1')))).rejects.toMatchObject({
+    code: 'bad_state', message: 'cannot take over ticket S-1: its spec stage waits at its gate; answer the gate ask instead',
+  });
+  expect(repo.getTicket('S-1')).toMatchObject({ state: 'waiting_human', takenOver: false });
+});
+
+test('a take over carrying out an answer checks the ticket and its run itself', async () => {
+  const { engine, repo } = await atStage('S-1', 'test'); // a human-owned stage: no pane
+  const ask = openAsk(repo, 'S-1');
+  await expect(engine.op(core => takeOver(core, core.ticket('S-1'), ask))).rejects.toMatchObject({ code: 'bad_state', message: 'ticket S-1 has no agent pane to take over' });
+  expect(repo.getTicket('S-1')).toMatchObject({ state: 'waiting_human', takenOver: false });
+  expect(repo.getAsk(ask.id)!.appliedAt).toBeNull();
+});
+
 test('moving a taken-over ticket ends the take over', async () => {
   const { engine, repo } = await atStage('S-1', 'build');
   await engine.op(core => takeOver(core, core.ticket('S-1')));
