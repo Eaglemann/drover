@@ -101,7 +101,7 @@ export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'star
       repo.log({ ticket: key, actor: 'daemon', action: 'recover.error', reason: message(e) });
     }
   }
-  await reconcileTurns(core, snapshot); // open proposals stay as stored (spec section 14)
+  if (cause === 'start') await reconcileTurns(core, snapshot); // open proposals stay as stored (spec section 14)
 }
 
 async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<void> {

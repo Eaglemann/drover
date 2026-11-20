@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from 'bun:test';
 import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { turnDir } from '../../src/agents/channel';
 import { checkSource, propose } from '../../src/engine/proposals';
 import { ticketDir } from '../../src/paths';
 import type { AskType } from '../../src/types';
-import { atStage, liveRun, teardown, withSupervisor } from './helpers';
+import { atStage, liveRun, runDirOf, teardown, withSupervisor } from './helpers';
 
 afterEach(teardown);
 
@@ -61,7 +61,7 @@ test('a choice answer must be one of the options', async () => {
   expect(await engine.op(core => propose(core, turn.id, { askId, answer: 'in-process', source: 'ticket.md' }))).toMatchObject({ answer: 'in-process' });
 });
 
-test.each([[''], ['a\nb'], ['x'.repeat(1025)]])('source %p is refused', async source => {
+test.each([[''], ['a\nb'], ['x'.repeat(1025)], ['a\u001b[31m.md'], ['ticket\u202e.md'], ['a\tb']])('source %p is refused', async source => {
   const { engine, repo, askId, turn } = await asked();
   await expect(engine.op(core => propose(core, turn.id, { askId, answer: 'yes', source }))).rejects.toMatchObject({ code: 'bad_proposal', message: '--source must name a file' });
   await expect(engine.op(core => propose(core, turn.id, { askId, answer: 'yes' }))).rejects.toMatchObject({ code: 'bad_proposal', message: '--source must name a file' });
@@ -120,31 +120,52 @@ test('a source outside the allowed places is stored with sourceOk false', async 
   expect(repo.getTurn(turn.id)!.outcome).toBe('proposed');
 });
 
-test('checkSource: a regular file in the ticket folder, a worktree or the project, by its real path; nothing else', async () => {
+test('checkSource: a regular file in the ticket folder, a worktree or the project, by its real path, that the supervisor may read and that holds no one\'s own word', async () => {
   const { repo, askId, turn } = await asked();
   const ticket = repo.getTicket('S-1')!;
   const wts = repo.worktreesFor('S-1');
-  const check = (s: string) => checkSource(ticket, wts, turn, s);
+  const asker = runDirOf(liveRun(repo));
+  const check = (s: string) => checkSource(ticket, wts, turn, s, asker);
   const dir = realpathSync(ticketDir('S-1'));
   const wt = wts[0]!.path;
-  writeFileSync(join(wt, 'notes.md'), 'x');
+  const file = (path: string) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, 'x');
+    return path;
+  };
+  file(join(wt, 'notes.md'));
   expect(check('ticket.md')).toBe(join(dir, 'ticket.md'));
   expect(check(join(dir, 'ticket.md'))).toBe(join(dir, 'ticket.md'));
+  expect(check(file(join(dir, 'notes', '03-01-check-output.txt')))).toMatch(/check-output\.txt$/);
   expect(check(join(wt, 'notes.md'))).toMatch(/notes\.md$/);
   expect(check(join(ticket.config!.root, 'drover.yaml'))).toMatch(/drover\.yaml$/);
-  expect(check(`asks/${askId}.md`)).toMatch(new RegExp(`asks/${askId}\\.md$`));
   expect(check('/etc/passwd')).toBeNull();
   expect(check('../../../../../../etc/passwd')).toBeNull();
   expect(check('missing.md')).toBeNull();
   expect(check('.')).toBeNull(); // the ticket folder itself
-  expect(check('asks')).toBeNull(); // a directory
+  expect(check('notes')).toBeNull(); // a directory
   symlinkSync('/etc/passwd', join(wt, 'out'));
   expect(check(join(wt, 'out'))).toBeNull(); // a link in a worktree to a file outside
   expect(Bun.spawnSync(['mkfifo', join(dir, 'pipe')]).exitCode).toBe(0);
   expect(check('pipe')).toBeNull();
+  // What drover keeps from agents, by the policy's read judgement: its own folders, and secrets.
+  expect(check(file(join(dir, 'scopes', 'spec.json')))).toBeNull();
+  expect(check(file(join(dir, 'diffs', 'x.diff')))).toBeNull();
+  expect(check(file(join(wt, '.env')))).toBeNull();
+  expect(check(file(join(ticket.config!.root, '.env')))).toBeNull();
+  // No one's own word: the ask itself, what the asker wrote, what the daemon wrote down of what agents said, the turn's own files.
+  expect(check(`asks/${askId}.md`)).toBeNull();
+  expect(check(file(join(asker, 'answer.md')))).toBeNull();
+  expect(check(file(join(dir, 'results', '03-build.json')))).toBeNull();
+  expect(check(file(join(dir, 'feedback', '03-build.md')))).toBeNull();
   writeFileSync(join(turnDir('S-1', turn.id), 'mine.md'), 'x');
-  expect(check(`sup-${turn.id}/mine.md`)).toBeNull(); // what the turn wrote itself
-  mkdirSync(join(dir, 'sup-999'));
-  writeFileSync(join(dir, 'sup-999', 'x.md'), 'x');
-  expect(check('sup-999/x.md')).toMatch(/x\.md$/); // only its own directory is out
+  expect(check(`sup-${turn.id}/mine.md`)).toBeNull();
+  expect(check(file(join(dir, 'sup-999', 'x.md')))).toBeNull(); // another turn's directory is not the supervisor's to read either
+});
+
+test('a source in the asking run\'s directory is stored with sourceOk false', async () => {
+  const { engine, repo, askId, turn } = await asked();
+  writeFileSync(join(runDirOf(liveRun(repo)), 'answer.md'), 'use the job queue');
+  const p = await engine.op(core => propose(core, turn.id, { askId, answer: 'the job queue', source: join(runDirOf(liveRun(repo)), 'answer.md') }));
+  expect(p).toMatchObject({ sourceOk: false, state: 'open' });
 });

@@ -12,7 +12,7 @@ import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
 import { closeAwaited, forgetCarried } from './stage-diff';
-import { endTurn } from './supervisor';
+import { closeTurnPane, endTurn } from './supervisor'; // a cycle (supervisor.ts imports this file): both use the other's functions only when called, never at load
 import { runTo, ticketTo } from './transitions';
 import { createWorktrees, type Removal, removeWorktree } from './worktrees';
 
@@ -152,7 +152,8 @@ export async function closePane(core: Core, ticketKey: string, paneId: string, p
 
 /**
  * A ticket that ends (cancelled or done) closes every pane still recorded on its runs: a pass closes
- * its own pane, but rejected, failed and interrupted runs may have left theirs open for inspection.
+ * its own pane, but rejected, failed and interrupted runs may have left theirs open for inspection;
+ * so does every pane an ended supervisor turn still names (its close failed, supervisor.ts).
  * Only panes that are still the ticket's own are closed (`closePane`). Returns those.
  */
 export async function closeLeftPanes(core: Core, ticketKey: string, panes?: PaneInfo[] | null): Promise<string[]> {
@@ -163,6 +164,11 @@ export async function closeLeftPanes(core: Core, ticketKey: string, panes?: Pane
     if (!(await closePane(core, ticketKey, run.paneId, seen))) continue;
     closed.push(run.paneId);
     seen = await core.snapshot(); // what is left decides whether the next one is a workspace's last pane
+  }
+  for (const turn of core.deps.repo.turnsWithPane().filter(t => t.ticket === ticketKey)) {
+    if (!(await closeTurnPane(core, turn, seen))) continue;
+    closed.push(turn.paneId!);
+    seen = await core.snapshot();
   }
   return closed;
 }

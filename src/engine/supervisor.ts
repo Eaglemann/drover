@@ -8,8 +8,10 @@
  * Every live turn is looked at after each queued operation (`supervise`), from the store and one
  * snapshot: it ends when its ask is no longer open, its ticket is taken over, cancelled or done, it
  * ran for `TURN_TIMEOUT_MS`, or its pane is gone (closed, no longer the ticket's own, or on another
- * terminal). A daemon restart ends every live turn (`reconcileTurns`). An ask gets a second turn only
- * after an interrupted first, so a turn that declined, timed out or failed costs no second agent.
+ * terminal). A daemon restart ends every live turn (`reconcileTurns`). An ended turn's pane is closed
+ * then, or, when herdr could not be read or refused, by a later `supervise` or the ticket's end. An
+ * ask gets a second turn only after an interrupted first, so a turn that declined, timed out or
+ * failed costs no second agent.
  */
 import { prepareTurn, turnCtl, turnDir } from '../agents/channel';
 import type { PaneInfo } from '../herdr/driver';
@@ -66,7 +68,9 @@ function endsWhy(core: Core, turn: SupervisorRun, panes: PaneInfo[] | null): [Tu
 export async function supervise(core: Core): Promise<void> {
   const { repo } = core.deps;
   const live = repo.liveTurns();
-  const panes = live.length ? await core.snapshot() : null;
+  const left = repo.turnsWithPane();
+  const panes = live.length || left.length ? await core.snapshot() : null;
+  for (const turn of left) await closeTurnPane(core, turn, panes);
   for (const turn of live) {
     const why = endsWhy(core, turn, panes);
     if (why) await endTurn(core, turn, ...why, panes);
@@ -115,20 +119,35 @@ export async function startTurn(core: Core, ticket: Ticket, ask: Ask): Promise<v
 }
 
 /**
- * Ends the turn with `outcome`, logged with `why`, and closes its pane while `panes` (a snapshot the
- * caller has, else one is taken) shows it as the ticket's own on its recorded terminal. Its ask is
- * left as it is.
+ * Ends the turn with `outcome`, logged with `why`, and closes its pane (`closeTurnPane`, with `panes`,
+ * a snapshot the caller has, else one is taken). Its ask is left as it is.
  */
 export async function endTurn(core: Core, turn: SupervisorRun, outcome: TurnOutcome, why: string, panes?: PaneInfo[] | null): Promise<void> {
   const { repo, clock } = core.deps;
   turnTo(repo, turn.id, 'ended', { outcome, endedAt: clock.now() });
   repo.log({ ticket: turn.ticket, actor: 'daemon', action: 'supervisor.end', reason: `${outcome}: ${why}` });
   if (turn.paneId === null) return;
-  const seen = panes === undefined ? await core.snapshot() : panes;
-  if (seen && turnPane(core, turn, seen)) await closePane(core, turn.ticket, turn.paneId, seen);
+  await closeTurnPane(core, turn, panes === undefined ? await core.snapshot() : panes);
 }
 
-/** At reconcile (recovery.ts): no turn survives a daemon restart or a herdr reconnect; each ends `interrupted`. */
+/**
+ * Closes an ended turn's pane while `panes` shows it as the ticket's own on its recorded terminal; then,
+ * or when it is gone, the turn names no pane any more. Without a snapshot, or when herdr refused the
+ * close, the pane stays recorded and the next `supervise` (or the ticket's end, control.ts) tries again.
+ * Returns whether it closed the pane.
+ */
+export async function closeTurnPane(core: Core, turn: SupervisorRun, panes: PaneInfo[] | null): Promise<boolean> {
+  if (turn.paneId === null || !panes) return false;
+  const mine = turnPane(core, turn, panes) !== undefined;
+  if (mine && !(await closePane(core, turn.ticket, turn.paneId, panes))) return false;
+  core.deps.repo.updateTurn(turn.id, { paneId: null });
+  return mine;
+}
+
+/**
+ * At the daemon's start (recovery.ts): no turn survives a daemon restart; each ends `interrupted`. After a
+ * herdr reconnect a turn goes on, unless `supervise` finds its pane gone (herdr restarted: another terminal).
+ */
 export async function reconcileTurns(core: Core, panes: PaneInfo[]): Promise<void> {
-  for (const turn of core.deps.repo.liveTurns()) await endTurn(core, turn, 'interrupted', 'the daemon restarted or herdr reconnected', panes);
+  for (const turn of core.deps.repo.liveTurns()) await endTurn(core, turn, 'interrupted', 'the daemon restarted', panes);
 }

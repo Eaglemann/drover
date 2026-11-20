@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { turnDir } from '../../src/agents/channel';
-import { takeOver } from '../../src/engine/control';
+import { cancel, closeLeftPanes, takeOver } from '../../src/engine/control';
 import { Engine } from '../../src/engine/engine';
 import { askFile } from '../../src/engine/folder';
 import { propose } from '../../src/engine/proposals';
@@ -229,4 +229,93 @@ test('a daemon restart ends live turns and keeps proposals', async () => {
   expect(env.repo.proposalFor(one.id)).toEqual(proposal);
   // Interrupted once: its ask gets its second turn from the new daemon.
   expect(env.repo.liveTurns()).toMatchObject([{ askId: two.id, state: 'working' }]);
+});
+
+// ---- fix round 1: an ended turn's pane is closed later when it could not be then ----
+
+/** The engine's next snapshots fail while `down` is true. */
+function flaky(env: Env) {
+  const snapshot = env.herdr.snapshot.bind(env.herdr);
+  const state = { down: false };
+  env.herdr.snapshot = async () => {
+    if (state.down) throw new Error('herdr is down');
+    return snapshot();
+  };
+  return state;
+}
+
+test('a turn timed out while herdr cannot be read has its pane closed by a later tick', async () => {
+  const env = await asked();
+  const herdr = flaky(env);
+  herdr.down = true;
+  env.clock.t += TURN_TIMEOUT_MS + 1;
+  await env.engine.tick();
+  expect(env.repo.getTurn(env.turn.id)).toMatchObject({ state: 'ended', outcome: 'timed_out', paneId: env.turn.paneId });
+  herdr.down = false;
+  expect(await paneThere(env, env.turn.paneId)).toBe(true);
+  await env.engine.tick();
+  expect(await paneThere(env, env.turn.paneId)).toBe(false);
+  expect(env.repo.getTurn(env.turn.id)!.paneId).toBeNull(); // closed: nothing left to do
+  const closes = env.herdr.calls.filter(c => c.method === 'closePane').length;
+  await env.engine.tick();
+  expect(env.herdr.calls.filter(c => c.method === 'closePane')).toHaveLength(closes); // and not tried again
+});
+
+test('a turn timed out while herdr cannot be read has its pane closed by the ticket\'s cancel, before its worktrees go', async () => {
+  const env = await asked();
+  const herdr = flaky(env);
+  herdr.down = true;
+  env.clock.t += TURN_TIMEOUT_MS + 1;
+  await env.engine.tick();
+  herdr.down = false;
+  await env.engine.op(core => cancel(core, core.ticket('S-1'))); // the cancel itself, not a supervise after it
+  const close = env.herdr.calls.findIndex(c => c.method === 'closePane' && c.args[0] === env.turn.paneId);
+  expect(close).toBeGreaterThan(-1);
+  expect(close).toBeLessThan(env.herdr.calls.findIndex(c => c.method === 'removeWorktree'));
+});
+
+test('closeLeftPanes closes the ticket\'s ended turns\' panes', async () => {
+  const env = await asked();
+  const herdr = flaky(env);
+  herdr.down = true;
+  env.clock.t += TURN_TIMEOUT_MS + 1;
+  await env.engine.tick();
+  herdr.down = false;
+  expect(await env.engine.op(core => closeLeftPanes(core, 'S-1'))).toContain(env.turn.paneId!);
+  expect(await paneThere(env, env.turn.paneId)).toBe(false);
+});
+
+test('a close herdr refused is tried again', async () => {
+  const env = await asked();
+  env.herdr.failNext('closePane');
+  await env.engine.answerAsk(env.ask.id, { answer: 'mine' });
+  expect(env.repo.getTurn(env.turn.id)).toMatchObject({ outcome: 'superseded', paneId: env.turn.paneId });
+  expect(await paneThere(env, env.turn.paneId)).toBe(true);
+  await env.engine.tick();
+  expect(await paneThere(env, env.turn.paneId)).toBe(false);
+  expect(env.repo.getTurn(env.turn.id)!.paneId).toBeNull();
+});
+
+test('an ended turn whose pane is gone, or is someone else\'s now, is not closed and is dropped', async () => {
+  const env = await asked();
+  const herdr = flaky(env);
+  herdr.down = true;
+  env.clock.t += TURN_TIMEOUT_MS + 1;
+  await env.engine.tick();
+  herdr.down = false;
+  env.herdr.recyclePane(env.turn.paneId!); // the id names a stranger's pane now
+  const before = env.herdr.calls.length;
+  await env.engine.tick();
+  expect(env.herdr.calls.slice(before).filter(c => c.method === 'closePane')).toEqual([]);
+  expect(env.repo.getTurn(env.turn.id)!.paneId).toBeNull();
+});
+
+test('a herdr reconnect does not end a live turn whose pane is still there', async () => {
+  const env = await asked();
+  await env.engine.reconcile('reconnect');
+  expect(env.repo.getTurn(env.turn.id)!.state).toBe('working');
+  expect(await paneThere(env, env.turn.paneId)).toBe(true);
+  env.herdr.restart(); // herdr itself restarted: the pane is back on another terminal
+  await env.engine.reconcile('reconnect');
+  expect(env.repo.getTurn(env.turn.id)).toMatchObject({ state: 'ended', outcome: 'interrupted' });
 });

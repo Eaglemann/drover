@@ -252,6 +252,10 @@ export class Repo {
   liveTurns(): SupervisorRun[] {
     return this.all(`SELECT * FROM supervisor_runs WHERE state IN ('starting', 'working') ORDER BY id`).map(toTurn);
   }
+  /** Ended turns that still name a pane: its close is still to be done (supervisor.ts). */
+  turnsWithPane(): SupervisorRun[] {
+    return this.all(`SELECT * FROM supervisor_runs WHERE state = 'ended' AND pane_id IS NOT NULL ORDER BY id`).map(toTurn);
+  }
   turnsForAsk(askId: number): SupervisorRun[] {
     return this.all('SELECT * FROM supervisor_runs WHERE ask_id = ? ORDER BY id', askId).map(toTurn);
   }
