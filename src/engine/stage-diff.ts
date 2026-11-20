@@ -35,7 +35,7 @@ import { cancel, closePane, restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
 import { keepFile, note, ownDir, readKept, runPath } from './folder';
-import type { Change, Checkout, Committed, Facts } from './git';
+import { type Change, type Checkout, type Committed, type Facts, stagedTree } from './git';
 import { feedbackAfter } from './recovery';
 import { stopStage } from './rounds';
 import { runTo, ticketTo } from './transitions';
@@ -45,11 +45,11 @@ import { orderedWorktrees } from './worktrees';
 /**
  * A worktree at one moment: its tree, what git ignores in it, and its watched files with a fingerprint
  * each (null: not known, and `unwatched` says why). `dir` tells a folder made anew. `blocked`: every
- * folder in it that could not be read. `at`: its head and branch, kept with a judged end. `absent`: the skip-worktree entries of a
- * sparse checkout its snapshot kept out of the cone (git.ts `snapshot`); a base's is what every later snapshot of the run is given.
+ * folder in it that could not be read. `at`: its head and branch, kept with a judged end. `presentSkip`: the skip-worktree entries of a
+ * sparse checkout its snapshot took as files (git.ts `snapshot`); a base's is what every later snapshot of the run is given.
  */
 interface State {
-  tree: string | null; ignored: string[]; watched: Record<string, string> | null; unwatched?: string; blocked?: string[]; dir: string; at?: string; absent?: string[];
+  tree: string | null; ignored: string[]; watched: Record<string, string> | null; unwatched?: string; blocked?: string[]; dir: string; at?: string; presentSkip?: string[];
 }
 interface Base extends State { head: string | null; setupDone: boolean }
 /**
@@ -129,7 +129,7 @@ function withRepositories(wt: Worktree, watched: Record<string, string>, known: 
  * Looks at each worktree as it is now. Git is reached through the worktree's git directory as the
  * main repository names it (`GitReader.gitDir`). `snap`: whether a worktree's tree is taken; else only
  * its head and branch are read. A worktree that is no longer a folder of its own (a link, a file,
- * nothing) is not looked at: `gone`. `base`: the run's base, whose `absent` each snapshot is given.
+ * nothing) is not looked at: `gone`. `base`: the run's base, whose `presentSkip` each snapshot is given.
  */
 async function survey(
   core: Core, ticket: Ticket, run: StageRun, worktrees: Worktree[], policy: RunPolicy, ctl: Ctl, snap: (wt: Worktree) => boolean, base?: Record<string, Base>,
@@ -155,10 +155,9 @@ async function survey(
     if (co && snap(wt)) {
       const index = indexFile(ticket, run, wt.repo);
       mkdirSync(dirname(index), { recursive: true });
-      const absentAtBase = base?.[wt.repo]?.absent;
-      const shot = await git.snapshot(co, index, absentAtBase && { absentAtBase });
+      const shot = await git.snapshot(co, index, { presentSkipAtBase: base?.[wt.repo]?.presentSkip });
       rmSync(index, { force: true });
-      if (shot) Object.assign(state, { tree: shot.tree, ignored: shot.ignored, absent: shot.absent });
+      if (shot) Object.assign(state, { tree: shot.tree, ignored: shot.ignored, presentSkip: shot.presentSkip });
       submodules = shot?.submodules ?? [];
     }
     // Repositories inside the worktree: its own `.git`, and what stands where each submodule's checkout goes (the walk skips some folders).
@@ -329,14 +328,14 @@ function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage, quick:
 export function checkedTrees(core: Core, ticket: Ticket, run: StageRun): (ctl: Ctl) => Promise<string | null> {
   const { git } = core.deps;
   const base = readRec(ticket, run)?.base;
-  const worktrees = orderedWorktrees(core.deps.repo, ticket).map(wt => ({ wt, main: ticket.config!.repos[wt.repo]!, index: indexFile(ticket, run, wt.repo), absentAtBase: base?.[wt.repo]?.absent }));
+  const worktrees = orderedWorktrees(core.deps.repo, ticket).map(wt => ({ wt, main: ticket.config!.repos[wt.repo]!, index: indexFile(ticket, run, wt.repo), presentSkipAtBase: base?.[wt.repo]?.presentSkip }));
   return async ctl => {
     const end: Record<string, State> = {};
-    for (const { wt, main, index, absentAtBase } of worktrees) {
+    for (const { wt, main, index, presentSkipAtBase } of worktrees) {
       const gitDir = ownDir(wt.path) ? await git.gitDir(main, wt.path) : null;
       if (gitDir === null) return null;
       mkdirSync(dirname(index), { recursive: true });
-      const shot = await git.snapshot({ path: wt.path, gitDir, ...ctl }, index, absentAtBase && { absentAtBase });
+      const shot = await git.snapshot({ path: wt.path, gitDir, ...ctl }, index, { presentSkipAtBase });
       rmSync(index, { force: true });
       if (!shot) return null;
       end[wt.repo] = { tree: shot.tree, ignored: [], watched: null, dir: '' };
@@ -567,8 +566,8 @@ const same = (a: Record<string, string>, b: Record<string, string>): boolean =>
  *
  * The head seen right before `git commit` runs is kept in the run's record (`committing`) until that
  * commit is applied. A job ended meanwhile (a pause, a daemon that stopped) may have committed all the
- * same: when the next job finds the head moved from that one to a commit whose first parent it is and
- * whose subject is the stage's, that commit is the one the ended job made. It is not made again; it is
+ * same: when the next job finds the head moved, on the ticket's branch, from that one to a commit whose
+ * one parent it is and whose subject is the stage's, that commit is the one the ended job made. It is not made again; it is
  * taken as made here, and what a hook changed in it is judged as for any other.
  */
 function commitJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job<Made | null> {
@@ -600,19 +599,21 @@ function commitJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job
         return same(listed, judged.watched!) ? null : 'a repository, or a secret, agent or hook file that git ignores, changed after it was judged';
       };
       const message = `${ticket.key}: ${stage.id}`;
-      const head = (await git.facts(co))?.head ?? null;
+      const facts = await git.facts(co);
+      const head = facts?.head ?? null;
       const was = rec?.committing?.[wt.repo];
-      const info = was !== undefined && head !== null && head !== was ? await git.commitInfo(co, head) : null;
-      const found = info && info.parent === was && info.subject === message ? info : null;
+      const info = was !== undefined && head !== null && head !== was && facts!.branch === wt.branch ? await git.commitInfo(co, head) : null;
+      const found = info && info.parents.length === 1 && info.parents[0] === was && info.subject === message ? info : null;
       if (!found && head !== null) {
         const now = readRec(ticket, run) ?? rec!;
         writeRec(ticket, run, { ...now, committing: { ...now.committing, [wt.repo]: head } });
       }
       const index = indexFile(ticket, run, wt.repo);
       mkdirSync(dirname(index), { recursive: true });
-      const absentAtBase = rec?.base[wt.repo]?.absent;
-      const r: Committed = found ? { ok: true, sha: head, tree: judged.tree, ...(found.tree === judged.tree ? {} : { committed: found.tree }) }
-        : await git.commit(co, message, judged.tree, wt.branch, index, pgidFile, before, absentAtBase && { absentAtBase });
+      // A found commit is taken from the tree that was handed to `git commit`, its clean filters run, as `git.commit` gives it.
+      const handed = found && (stagedTree(gitDir) ?? judged.tree);
+      const r: Committed = found ? { ok: true, sha: head, tree: handed!, ...(found.tree === handed ? {} : { committed: found.tree }) }
+        : await git.commit(co, message, judged.tree, wt.branch, index, pgidFile, before, { presentSkipAtBase: rec?.base[wt.repo]?.presentSkip });
       if (!r.ok) return { ...done, failed: { repo: wt.repo, changed: r.changed, output: r.output } };
       if (r.sha === null) continue;
       const delta = r.committed === undefined ? undefined : await hookDelta(core, run, policy, wt, co, r.tree, r.committed);

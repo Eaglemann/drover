@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
 import { Engine } from '../../src/engine/engine';
@@ -494,7 +494,7 @@ function hooked(env: Awaited<ReturnType<typeof at>>, delta: Change[]): void {
     if (!r.ok || r.sha === null) return r;
     env.git.commit = async (c, message, tree, ...more) => (c.path === env.api && tree === 'hooktree' ? { ok: true, sha: null, tree } : commit(c, message, tree, ...more));
     // The worktree is as the commit left it.
-    env.git.snapshot = async (c, index) => (c.path === env.api ? { tree: 'hooktree', ignored: [], submodules: [], absent: [] } : snapshot(c, index));
+    env.git.snapshot = async (c, index) => (c.path === env.api ? { tree: 'hooktree', ignored: [], submodules: [], presentSkip: [] } : snapshot(c, index));
     env.git.commitInfo = async (c, sha) => {
       const info = await commitInfo(c, sha);
       return info && sha === r.sha ? { ...info, tree: 'hooktree' } : info;
@@ -1102,15 +1102,23 @@ test.each([
   expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit')).toHaveLength(1);
 });
 
-test.each([['wip', 'h0'], ['S-1: build', 'h7']])('a HEAD moved by something else is not taken for drover\'s commit (subject %p, parent %p)', async (subject, parent) => {
+test.each([
+  ['another subject', 'wip', ['h0'], null],
+  ['another parent', 'S-1: build', ['h7'], null],
+  ['a merge', 'S-1: build', ['h0', 'h8'], null],
+  ['another branch', 'S-1: build', ['h0'], 'wip/other'],
+] as [string, string, string[], string | null][])('a HEAD moved by something else is not taken for drover\'s commit (%s)', async (_, subject, parents, branch) => {
   const env = await at('build');
   env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
   const { commit, facts, commitInfo } = env.git;
   await pausedInCommit(env, async () => REFUSED); // git made no commit
   env.git.commit = commit;
   // Someone else commits in the worktree while the ticket is paused.
-  env.git.facts = async co => (co.path === env.api ? { ...(await facts(co))!, head: 'h9' } : facts(co));
-  env.git.commitInfo = async (co, sha) => (sha === 'h9' ? { parent, subject, tree: 't9' } : commitInfo(co, sha));
+  env.git.facts = async co => {
+    const f = (await facts(co))!;
+    return co.path === env.api ? { ...f, head: 'h9', branch: branch ?? f.branch } : f;
+  };
+  env.git.commitInfo = async (co, sha) => (sha === 'h9' ? { parents, subject, tree: 't9' } : commitInfo(co, sha));
   env.git.refuse(env.api, CHANGED);
   await env.engine.resumeTicket('S-1');
   await tick(env);
@@ -1133,9 +1141,9 @@ test('a killed job that made no commit commits on resume as today', async () => 
   expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
 });
 
-test('what a sparse worktree lacked at the stage\'s base is what its later snapshots and its commit keep out of the cone', async () => {
+test('the skip-worktree files a sparse worktree had on disk at the stage\'s base are what its later snapshots and its commit take as files', async () => {
   const env = await at('spec');
-  env.git.absent(env.api, ['docs/x.md']); // from the spec's base on
+  env.git.presentSkip(env.api, ['docs/x.md']); // from the spec's base on
   const shots: unknown[] = [];
   const kept: unknown[] = [];
   const { snapshot, commit } = env.git;
@@ -1151,12 +1159,33 @@ test('what a sparse worktree lacked at the stage\'s base is what its later snaps
   await answer(env.engine, env.repo, 'S-1', 'approve');
   const build = liveRun(env.repo);
   expect(build.stageId).toBe('build');
-  expect(JSON.parse(readFileSync(join(ticketDir('S-1'), 'diffs', '03-build.json'), 'utf8')).base.api.absent).toEqual(['docs/x.md']);
+  expect(JSON.parse(readFileSync(join(ticketDir('S-1'), 'diffs', '03-build.json'), 'utf8')).base.api.presentSkip).toEqual(['docs/x.md']);
   shots.length = 0;
   env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
   await done(env);
   expect(env.repo.getRun(build.id)!.state).toBe('passed');
   expect(shots.length).toBeGreaterThan(0);
-  expect(shots.every(o => JSON.stringify(o) === JSON.stringify({ absentAtBase: ['docs/x.md'] }))).toBe(true);
-  expect(kept).toEqual([{ absentAtBase: ['docs/x.md'] }]);
+  expect(shots.every(o => JSON.stringify(o) === JSON.stringify({ presentSkipAtBase: ['docs/x.md'] }))).toBe(true);
+  expect(kept).toEqual([{ presentSkipAtBase: ['docs/x.md'] }]);
+});
+
+test('a commit a killed job made is taken from the tree handed to git commit, as the job had it (its filters run)', async () => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  hooked(env, [{ path: 'src/formatted.ts', status: 'M' }]);
+  const { commit, changes } = env.git;
+  await pausedInCommit(env, commit);
+  const filtered = 'f'.repeat(40);
+  mkdirSync(join(env.api, '.git'), { recursive: true }); // the fake's git directory
+  writeFileSync(join(env.api, '.git', 'drover-staged'), `${filtered}\n`);
+  const from: string[] = [];
+  env.git.changes = async (co, a, b) => {
+    if (b === 'hooktree') from.push(a);
+    return changes(co, a, b);
+  };
+  await env.engine.resumeTicket('S-1');
+  await tick(env);
+  expect(from).toEqual([filtered]);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit')).toHaveLength(1);
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
 });

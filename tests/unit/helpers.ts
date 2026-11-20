@@ -43,21 +43,21 @@ export interface FakeGit extends GitReader {
   revert(path: string): void;
   /** The next commits in the worktree end like this, in order; after them a commit succeeds. */
   refuse(path: string, ...results: Committed[]): void;
-  /** What the worktree's snapshots give as `absent` from now on. */
-  absent(path: string, paths: string[]): void;
+  /** What the worktree's snapshots give as `presentSkip` from now on. */
+  presentSkip(path: string, paths: string[]): void;
 }
 
 /**
  * A git that answers, for a path, the branch recorded for the worktree at that path (null for any
  * other), and for the diff check a worktree nothing changed in: one tree, one head, no ignored file.
- * `edit`, `revert`, `refuse` and `absent` script it; `overrides` replace methods. `commitInfo` knows the commits it made.
+ * `edit`, `revert`, `refuse` and `presentSkip` script it; `overrides` replace methods. `commitInfo` knows the commits it made.
  */
 export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit {
   const trees = new Map<string, { id: string; changes: Change[]; added: string[] }[]>(); // per worktree: its trees, oldest first
   const heads = new Map<string, { sha: string; tree: string }>();
   const refusals = new Map<string, Committed[]>();
-  const absent = new Map<string, string[]>();
-  const made = new Map<string, { parent: string; subject: string; tree: string }>();
+  const presentSkip = new Map<string, string[]>();
+  const made = new Map<string, { parents: string[]; subject: string; tree: string }>();
   const calls: string[] = [];
   let n = 0;
   const branchOf = (path: string) => repo.listTickets().flatMap(t => repo.worktreesFor(t.key)).find(w => w.path === path)?.branch ?? null;
@@ -79,14 +79,14 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     },
     revert: path => void of(path).pop(),
     refuse: (path, ...results) => void refusals.set(path, [...(refusals.get(path) ?? []), ...results]),
-    absent: (path, paths) => void absent.set(path, paths),
+    presentSkip: (path, paths) => void presentSkip.set(path, paths),
     branch: async path => branchOf(path),
     ignored: async () => [],
     gitDir: async (_main, path) => join(path, '.git'),
     facts: async co => ({ head: head(co.path).sha, branch: branchOf(co.path), hooksPath: null }),
     snapshot: async co => {
       calls.push(`snapshot ${co.path}`);
-      return { tree: of(co.path).at(-1)!.id, ignored: [], submodules: [], absent: absent.get(co.path) ?? [] };
+      return { tree: of(co.path).at(-1)!.id, ignored: [], submodules: [], presentSkip: presentSkip.get(co.path) ?? [] };
     },
     // `from` may be a head, as at a launch (agent-files.ts): the tree it committed, the first tree for the head a worktree starts with.
     changes: async (co, from, to) => between(co.path, from === 'h0' ? 't0' : from === head(co.path).sha ? head(co.path).tree : from, to).flatMap(t => t.changes),
@@ -103,7 +103,7 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
       if (moved) return { ok: false, changed: true, output: moved };
       if (head(co.path).tree === tree) return { ok: true, sha: null, tree };
       const sha = `c${++n}`;
-      made.set(sha, { parent: head(co.path).sha, subject: message, tree });
+      made.set(sha, { parents: [head(co.path).sha], subject: message, tree });
       heads.set(co.path, { sha, tree });
       return { ok: true, sha, tree };
     },

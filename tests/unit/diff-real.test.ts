@@ -378,6 +378,38 @@ test('a pause while git commits does not kill the commit: no index.lock is left,
   expect(sh(api, 'log', '--format=%s', 'main..HEAD')).toBe('S-1: build\n');
 });
 
+test('a pause while git commits and a hook changes the commit: at resume that commit is found, logged once, and what the hook changed is judged', async () => {
+  const env = await real('build');
+  const { api, main } = env;
+  const started = join(tmp('drover-hook-'), 'started');
+  const hook = join(main.api, '.git/hooks/pre-commit');
+  writeFileSync(hook, `#!/bin/sh\ntouch '${started}'\nsleep 1\nmkdir -p gen && echo made > gen/out.ts && git add gen/out.ts\n`);
+  chmodSync(hook, 0o755);
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  const run = liveRun(env.repo);
+  await env.engine.agentDone({ runId: run.id }, pass);
+  for (let i = 0; i < 1000 && !existsSync(started); i++) await Bun.sleep(5);
+  await env.engine.pauseTicket('S-1'); // while the pre-commit hook runs
+  await env.engine.idle();
+  expect(env.repo.logFor('S-1').at(-1)!.action).toBe('commit.discard');
+  const made = sh(api, 'rev-parse', 'HEAD').trim();
+  expect(sh(api, 'log', '--format=%s', 'main..HEAD')).toBe('S-1: build\n');
+  rmSync(hook);
+  await env.engine.resumeTicket('S-1');
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(sh(api, 'rev-parse', 'HEAD').trim()).toBe(made); // not made again
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit').map(e => e.reason)).toEqual([`api ${made} (made before the daemon stopped or the stage paused)`]);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'commit.differs').map(e => e.reason)).toEqual(['api: a commit hook changed what was committed; 2 of its changes need a human']);
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask).toMatchObject({ kind: 'diff', title: 'build: a commit hook made 2 change(s) that need your approval', runId: run.id });
+  expect(ask.body.split('\n')).toEqual(['fence: api:gen/out.ts: edit outside the fence: api:gen/out.ts', 'fence: api:gen: new top-level folder gen']);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.getRun(run.id)!.state).toBe('passed');
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(sh(api, 'log', '--format=%s', 'main..HEAD')).toBe('S-1: build\n');
+}, 20_000);
+
 test('what a commit hook puts into the commit is judged at once, as the hook\'s doing', async () => {
   const env = await real('build');
   const { api, main } = env;
@@ -922,15 +954,15 @@ async function sparseWorktree() {
 
 test('an agent removing a skip-worktree file that was on disk at the base is a deletion', async () => {
   const { wt, co } = await sparseWorktree();
-  const base = (await realGit.snapshot(co, idx()))!; // docs/x.md present: not in base.absent
-  expect(base.absent).toEqual(['lib/y.md']);
+  const base = (await realGit.snapshot(co, idx()))!;
+  expect(base.presentSkip).toEqual(['docs/x.md']); // on disk, marked: taken as a file
   rmSync(join(wt, 'docs/x.md'));
-  const end = (await realGit.snapshot(co, idx(), { absentAtBase: base.absent }))!;
-  expect(end.absent).toEqual(['lib/y.md']);
+  const end = (await realGit.snapshot(co, idx(), { presentSkipAtBase: base.presentSkip }))!;
+  expect(end.presentSkip).toEqual(['docs/x.md']); // still taken as a file, now a deleted one
   expect((await realGit.changes(co, base.tree, end.tree))!.map(({ sha: _, ...c }) => c)).toEqual([{ path: 'docs/x.md', status: 'D' }]);
   // Without the base's list the commit keeps the mark, meets another tree than the judged one, and refuses.
   expect(await realGit.commit(co, 'S-1: build', end.tree, 'feat/S-1-x', idx())).toEqual({ ok: false, changed: true, output: '' });
-  const done = await realGit.commit(co, 'S-1: build', end.tree, 'feat/S-1-x', idx(), undefined, undefined, { absentAtBase: base.absent });
+  const done = await realGit.commit(co, 'S-1: build', end.tree, 'feat/S-1-x', idx(), undefined, undefined, { presentSkipAtBase: base.presentSkip });
   expect(done).toMatchObject({ ok: true, tree: end.tree });
   expect(sh(wt, 'show', '--name-status', '--format=', 'HEAD')).toBe('D\tdocs/x.md\n'); // the commit records the deletion
   expect(sh(wt, 'ls-tree', '-r', '--name-only', 'HEAD')).toBe('lib/y.md\nsrc/a.ts\n');
@@ -940,10 +972,65 @@ test('a file outside the cone at the base is still not a deletion', async () => 
   const { main, wt, co } = await sparseWorktree();
   const base = (await realGit.snapshot(co, idx()))!;
   write(wt, { 'src/a.ts': 'b\n' });
-  const end = (await realGit.snapshot(co, idx(), { absentAtBase: base.absent }))!;
-  expect(end.absent).toEqual(['lib/y.md']);
+  const end = (await realGit.snapshot(co, idx(), { presentSkipAtBase: base.presentSkip }))!;
   expect((await realGit.changes(co, base.tree, end.tree))!.map(c => c.path)).toEqual(['src/a.ts']);
-  expect((await realGit.snapshot(await checkout(main, main), idx()))!.absent).toEqual([]); // not sparse
+  sh(main, 'update-index', '--skip-worktree', 'lib/y.md');
+  expect((await realGit.snapshot(await checkout(main, main), idx()))!.presentSkip).toEqual([]); // not sparse
+});
+
+/** A worktree of src, docs and lib, and what a snapshot after `change` shows and commits, with the base's list. */
+async function changedAfterBase(prepare: (wt: string) => void, change: (wt: string) => void) {
+  const main = repository({ 'src/a.ts': 'a\n', 'docs/x.md': 'x\n', 'lib/y.md': 'y\n' });
+  const wt = worktree(main);
+  prepare(wt);
+  const co = await checkout(main, wt);
+  const base = (await realGit.snapshot(co, idx()))!;
+  change(wt);
+  const opts = { presentSkipAtBase: base.presentSkip };
+  const end = (await realGit.snapshot(co, idx(), opts))!;
+  return { wt, base, end, changes: (await realGit.changes(co, base.tree, end.tree))!, commit: await realGit.commit(co, 'S-1: build', end.tree, 'feat/S-1-x', idx(), undefined, undefined, opts) };
+}
+
+test('a cone the human narrows after the base is no deletion, and nothing is committed for it', async () => {
+  const r = await changedAfterBase(wt => void sh(wt, 'sparse-checkout', 'set', 'src', 'docs'), wt => void sh(wt, 'sparse-checkout', 'set', 'src'));
+  expect(r.base.presentSkip).toEqual([]);
+  expect(r.changes).toEqual([]);
+  expect(r.commit).toEqual({ ok: true, sha: null, tree: r.base.tree });
+});
+
+test('a checkout the human makes sparse after the base is no deletion, and nothing is committed for it', async () => {
+  const r = await changedAfterBase(() => {}, wt => {
+    sparse(wt);
+    write(wt, { 'src/a.ts': 'b\n' });
+  });
+  expect(r.base.presentSkip).toEqual([]);
+  expect(r.changes.map(c => `${c.status} ${c.path}`)).toEqual(['M src/a.ts']);
+  expect(r.commit).toMatchObject({ ok: true });
+  expect(sh(r.wt, 'show', '--name-status', '--format=', 'HEAD')).toBe('M\tsrc/a.ts\n');
+  expect(sh(r.wt, 'ls-tree', '-r', '--name-only', 'HEAD')).toBe('docs/x.md\nlib/y.md\nsrc/a.ts\n');
+});
+
+test('a cone the human narrows between two stages is no deletion in the next stage, whose base is carried', async () => {
+  const env = await real('build', docs({ 'docs/d.md': 'doc\n' }), {
+    stages: [
+      { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', gate: 'human', max_attempts: 3 },
+      { id: 'review', owner: 'skeptic', prompt: 'prompts/review.md', on_reject: 'build' },
+    ],
+  });
+  const { api } = env;
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  await done(env);
+  expect(openAsk(env.repo, 'S-1').kind).toBe('gate');
+  sparse(api); // the human narrows the cone after the build was judged
+  expect(existsSync(join(api, 'docs/d.md'))).toBe(false);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(sh(api, 'ls-tree', '-r', '--name-only', 'HEAD', 'docs')).toBe('docs/d.md\n');
+  await done(env); // the reviewer changed nothing
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(env.repo.logFor('S-1').map(e => e.action)).not.toContain('diff.hold');
+  expect(env.repo.getTicket('S-1')!.state).toBe('done');
+  expect(sh(api, 'ls-tree', '-r', '--name-only', 'HEAD', 'docs')).toBe('docs/d.md\n');
 });
 
 test('a sparse checkout: a file outside its cone, on disk when the stage started and removed by the agent, is a deletion that is judged and committed', async () => {
@@ -959,5 +1046,5 @@ test('a sparse checkout: a file outside its cone, on disk when the stage started
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(liveRun(env.repo).stageId).toBe('review');
   expect(sh(api, 'show', '--name-status', '--format=', 'HEAD')).toBe('D\tdocs/d.md\nM\tsrc/a.ts\n');
-  expect(sh(api, 'ls-tree', '-r', '--name-only', 'HEAD', 'docs')).toBe('docs/e.md\n'); // absent at the base: kept
+  expect(sh(api, 'ls-tree', '-r', '--name-only', 'HEAD', 'docs')).toBe('docs/e.md\n'); // absent at the base: kept, no deletion
 });

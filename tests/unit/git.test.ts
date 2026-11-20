@@ -309,13 +309,19 @@ test('nothing changed gives sha null and no commit', async () => {
   expect(sh(wt, 'log', '--format=%s')).toBe('init\n');
 });
 
-test('commitInfo reads parent, subject and tree', async () => {
-  const { co, tree, head } = await edited();
+test('commitInfo reads parents, subject and tree', async () => {
+  const { main, co, tree, head } = await edited();
   const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index());
   const sha = (r as { sha: string }).sha;
-  expect(await realGit.commitInfo(co, sha)).toEqual({ parent: head, subject: 'S-1: build', tree });
-  expect(await realGit.commitInfo(co, head)).toEqual({ parent: null, subject: 'init', tree: sh(co.path, 'rev-parse', `${head}^{tree}`).trim() }); // the root commit
+  expect(await realGit.commitInfo(co, sha)).toEqual({ parents: [head], subject: 'S-1: build', tree });
+  expect(await realGit.commitInfo(co, head)).toEqual({ parents: [], subject: 'init', tree: sh(co.path, 'rev-parse', `${head}^{tree}`).trim() }); // the root commit
   expect(await realGit.commitInfo(co, '0'.repeat(40))).toBeNull();
+  write(main, { 'm.txt': 'm\n' });
+  sh(main, 'add', 'm.txt');
+  sh(main, 'commit', '-q', '-m', 'more');
+  sh(co.path, 'merge', '-q', '--no-ff', '-m', 'S-1: build', 'main');
+  const merge = sh(co.path, 'rev-parse', 'HEAD').trim();
+  expect((await realGit.commitInfo(co, merge))!.parents).toEqual([sha, sh(main, 'rev-parse', 'HEAD').trim()]);
 });
 
 test('no configured git user is a failure with git\'s message', async () => {
