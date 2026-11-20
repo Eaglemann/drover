@@ -495,16 +495,17 @@ export class Engine {
   }
 
   /**
-   * The run stays `working` with its pane open; the human chooses what follows (see asks.ts). The stop
-   * is counted, with its cause, in the same transaction as the state change and before the ask is
-   * stored, so recovery can tell a stop whose ask was never stored.
+   * The run stays open with its pane (a `checking` one `working`, a `starting` one `starting`); the
+   * human chooses what follows (see asks.ts). The stop is counted, with its cause, in the same
+   * transaction as the state change and before the ask is stored, so recovery can tell a stop whose
+   * ask was never stored.
    */
   private stopStage(ticket: Ticket, run: StageRun, stage: Stage, cause: string, body: string): void {
     const { repo } = this.deps;
     this.timers.drop(run.id);
     repo.atomically(() => {
       repo.countStop(run.id, cause);
-      runTo(repo, run.id, 'working');
+      if (run.state === 'checking') runTo(repo, run.id, 'working'); // a `starting` run stays so until its launch prompt is sent
       ticketTo(repo, ticket.key, 'waiting_human');
     });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });

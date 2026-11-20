@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { ticketDir } from '../paths';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, StageRun, Ticket } from '../types';
-import { deliver } from './asks';
+import { deliverAll, undeliveredAnswers } from './asks';
 import { restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
@@ -92,7 +92,7 @@ export function undelivered(repo: Repo, run: StageRun): Ask | null {
 /**
  * Continues a ticket that has a slot, from the store: one never started is activated (worktrees,
  * then its stage); one without a live run starts its stage with any pending feedback, dropped only
- * once the new run is recorded (see `startStage`); one with a missing worktree waits on the human; a live run gets its undelivered answer, or else just its round timer
+ * once the new run is recorded (see `startStage`); one with a missing worktree waits on the human; a live run gets its undelivered answers, in order, or else just its round timer
  * back, its stage starting again when its pane is gone.
  */
 export async function proceed(core: Core, ticket: Ticket): Promise<void> {
@@ -107,8 +107,8 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
     await core.startStage(ticket, stage, pendingFeedback(repo, ticket.key, stage.id)); // which drops the file with the run recorded
     return;
   }
-  const ask = undelivered(repo, run);
-  if (ask) return deliver(core, ticket, run, ask);
+  const answers = undeliveredAnswers(repo, run);
+  if (answers.length) return deliverAll(core, ticket, run, answers); // every waiting answer, in order (an older one may be the deferred one)
   const panes = await core.snapshot();
   if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone while waiting for a slot');
   ticketTo(repo, ticket.key, 'active');

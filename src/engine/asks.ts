@@ -1,6 +1,6 @@
 import { cliPath } from '../agents/channel';
 import { isKey, KEY_NAMES } from '../herdr/driver';
-import type { Repo } from '../store/repo';
+import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
 import { cancel, closePane, fakeRun, findRun, move, pause, restartStage } from './control';
 import type { Core } from './core';
@@ -11,7 +11,7 @@ import { applyGrant, requestLine, unasked } from './grants';
 import { sendPrompt } from './pending';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { hasOpenAsk, interrupt, notReconciled } from './recovery';
-import { deferAnswer, keepFeedback, pendingFeedback, slotFree, undelivered } from './schedule';
+import { deferAnswer, keepFeedback, pendingFeedback, slotFree } from './schedule';
 import { runTo, ticketTo } from './transitions';
 
 export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
@@ -33,7 +33,7 @@ export function logApplied(repo: Repo, ask: Ask): void {
 /**
  * Whether one of the daemon's own asks has an answer that was recorded and not carried out: it is
  * answered, not `superseded`, and has no `appliedAt`. (`more rounds` on a stopped stage is for the
- * agent, and its record is `deliveredAt`: see `undeliveredAnswer`.)
+ * agent, and its record is `deliveredAt`: see `undeliveredAnswers`.)
  */
 export function unapplied(ask: Ask): boolean {
   return ask.state === 'answered' && ask.answer !== 'superseded' && ask.appliedAt === null;
@@ -356,16 +356,53 @@ export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask
 }
 
 /**
- * The run's latest answered ask whose answer is for the agent (its own ask, a block's keys, or `more
- * rounds` on a stopped stage) and was never delivered: no `deliveredAt`, not superseded, not dropped
- * (`appliedAt`, see `dropKeys`). An older one than the run's last answer is one that waited because
- * herdr refused it while the agent was blocked (pending.ts) when the daemon stopped. Else null.
+ * The run's answered asks whose answer is for the agent (its own ask, a grant once carried out, a
+ * block's keys, or `more rounds` on a stopped stage) and was never delivered: no `deliveredAt`, not
+ * superseded, not dropped (`appliedAt`, see `dropKeys`). In ask-id order: several wait in a row when
+ * herdr refused them while the agent was blocked (pending.ts) and the daemon stopped.
  */
-export function undeliveredAnswer(repo: Repo, run: StageRun): Ask | null {
+export function undeliveredAnswers(repo: Repo, run: StageRun): Ask[] {
   const forAgent = (a: Ask) => a.kind === 'agent' || a.kind === 'block' || a.kind === 'grant' || (isStopAsk(a) && a.answer === 'more rounds');
   // A grant's answer is carried out first (`appliedAt`, grants.ts) and then told to the agent.
-  return repo.asksFor(run.id).filter(a => a.state === 'answered' && forAgent(a)).findLast(a =>
-    a.deliveredAt === null && (a.kind === 'grant' ? a.appliedAt !== null : a.appliedAt === null) && a.answer !== 'superseded') ?? null;
+  return repo.asksFor(run.id).filter(a => a.state === 'answered' && forAgent(a) && a.deliveredAt === null
+    && (a.kind === 'grant' ? a.appliedAt !== null : a.appliedAt === null) && a.answer !== 'superseded');
+}
+
+/**
+ * The run's undelivered answers (`undeliveredAnswers`) as the feedback of the stage that starts again
+ * in its place, each marked delivered, joined in ask-id order; a block's keys are dropped (`dropKeys`),
+ * since their dialog went with the run. Undefined when there is no text.
+ */
+export function answersAsFeedback(core: Core, ticket: Ticket, run: StageRun): string | undefined {
+  const { repo } = core.deps;
+  const asks = undeliveredAnswers(repo, run);
+  const texts = asks.map(a => (a.kind === 'block' ? '' : deliveryText(core, ticket, run, a, false))); // first: a note may be written, which may throw
+  for (const a of asks) {
+    if (a.kind === 'block') dropKeys(repo, a);
+    else {
+      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.deliver', reason: String(a.id) });
+      repo.markAsk(a.id, 'delivered');
+    }
+  }
+  const given = texts.filter(t => t !== '');
+  return given.length ? given.join('\n\n') : undefined;
+}
+
+/**
+ * Delivers the run's undelivered answers in ask-id order, each once (`deliver`, or `backToWork` when
+ * the ticket is not active), for recovery and the scheduler. It stops once the run has ended (its
+ * stage started again with the rest as feedback) or the ticket is no longer active (deferred: the
+ * scheduler goes on from the store).
+ */
+export async function deliverAll(core: Core, ticket: Ticket, run: StageRun, asks: Ask[]): Promise<void> {
+  const { repo } = core.deps;
+  for (const ask of asks) {
+    const now = repo.getRun(run.id)!;
+    if (!LIVE_RUN_STATES.includes(now.state) || repo.getAsk(ask.id)!.deliveredAt !== null) continue;
+    const t = core.ticket(ticket.key);
+    await (t.state === 'active' ? deliver : backToWork)(core, t, now, ask);
+    if (core.ticket(ticket.key).state !== 'active') return;
+  }
 }
 
 /** A block's keys whose pane is gone: they were for a dialog that no longer exists, so they are dropped, not passed on. */
@@ -401,20 +438,18 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
   const panes = notReconciled(core) ? null : await core.snapshot();
   if (!panes) {
     // Deferred once: the scheduler comes back here on every pass while herdr stays unreadable.
-    const waiting = core.ticket(ticket.key).state === 'queued' && undelivered(repo, run)?.id === ask.id;
+    const waiting = core.ticket(ticket.key).state === 'queued' && repo.getAsk(ask.id)!.deferredAt !== null;
     if (!waiting) deferAnswer(repo, ticket, ask);
     return;
   }
   const pane = core.runPane(ticket, run, panes);
-  if (!pane) {
-    if (ask.kind === 'block') {
-      dropKeys(repo, ask);
-      return restartStage(core, ticket, run, 'pane gone when the answer came');
-    }
-    const text = deliveryText(core, ticket, run, ask, false);
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.deliver', reason: String(ask.id) }); // as the restarted stage's feedback
-    repo.markAsk(ask.id, 'delivered');
-    return restartStage(core, ticket, run, 'pane gone when the answer came', text);
+  // A run still `starting` with no launch prompt waiting in this engine: its prompt waited in a daemon
+  // that is gone, so its agent never had its instructions. Nothing is typed into it.
+  const lost = pane !== undefined && run.state === 'starting' && core.prompts.first(run.id)?.kind !== 'launch';
+  if (!pane || lost) {
+    const feedback = answersAsFeedback(core, ticket, run); // this answer with any other one waiting
+    if (lost) await closePane(core, ticket.key, run.paneId!, panes);
+    return restartStage(core, ticket, run, lost ? 'its launch prompt was never sent' : 'pane gone when the answer came', feedback);
   }
   const text = ask.kind === 'block' ? '' : deliveryText(core, ticket, run, ask);
   if (stopped) repo.updateRun(run.id, { round: 1, lastOutput: null });

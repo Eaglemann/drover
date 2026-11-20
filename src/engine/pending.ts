@@ -77,11 +77,15 @@ async function send(core: Core, ticket: Ticket, run: StageRun, w: Waiting, panes
 
 /**
  * Sends `w` to the run's pane, or makes it wait: behind the run's waiting prompts, so the agent
- * reads them in order, or because herdr refused it (`prompt.blocked`, once per waiting prompt).
+ * reads them in order, or because herdr refused it (`prompt.blocked`, once per refused prompt).
  * Returns whether it was sent now. Errors other than the refusal are thrown, as `promptRun` throws them.
  */
 export async function sendPrompt(core: Core, ticket: Ticket, run: StageRun, w: Waiting, panes?: PaneInfo[]): Promise<boolean> {
-  if (!core.prompts.has(run.id) && await send(core, ticket, run, w, panes)) return true;
+  if (core.prompts.has(run.id)) {
+    core.prompts.add(run.id, w); // behind the others, never refused itself: not logged
+    return false;
+  }
+  if (await send(core, ticket, run, w, panes)) return true;
   wait(core, ticket, run, w);
   return false;
 }

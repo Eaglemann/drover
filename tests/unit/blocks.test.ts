@@ -408,7 +408,7 @@ test('an answer and a check failure both waiting go out in the order they waited
   await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' }); // the check fails: its prompt waits behind
   await env.engine.idle();
   expect(env.repo.getRun(run.id)).toMatchObject({ state: 'working', round: 2 });
-  expect(count(env.repo, 'prompt.blocked')).toBe(2);
+  expect(count(env.repo, 'prompt.blocked')).toBe(1); // the check failure only queued behind: herdr never refused it
   env.herdr.setStatus(env.paneId, 'working');
   await tick(env, 1_000);
   await tick(env, 1_000);
@@ -458,22 +458,76 @@ test('a run left starting with its launch prompt waiting is restarted by the nex
   expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
 });
 
-test('a run left starting behind a block ask is restarted once the block is answered after a daemon restart', async () => {
+test('a run left starting behind a block ask is restarted when the block is answered after a daemon restart; no keys go', async () => {
   const env = await atBuild([], {}, h => h.failNext('prompt', AGENT_BLOCKED()));
   const run = liveRun(env.repo);
   await blocked(env);
+  const ask = openAsk(env.repo, 'S-1');
   const engine = restartedEngine(env);
   await engine.reconcile(); // the open block ask is left as it is
   await engine.idle();
   expect(env.repo.getRun(run.id)!.state).toBe('starting');
-  await answer(engine, env.repo, 'S-1', 'esc');
-  expect(sentKeys(env.herdr)).toEqual([[env.paneId, ['esc']]]);
-  env.herdr.setStatus(env.paneId, 'idle');
-  env.clock.t += 1_000;
-  await engine.tick(); // its launch prompt waited in the old daemon: the run is interrupted, the stage starts again
-  await engine.idle();
+  await answer(engine, env.repo, 'S-1', 'esc'); // its launch prompt waited in the old daemon: the agent never had its instructions
+  expect(sentKeys(env.herdr)).toEqual([]);
+  expect(env.repo.getAsk(ask.id)!.appliedAt).not.toBeNull(); // dropped
   expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(env.herdr.calls).toContainEqual({ method: 'closePane', args: [env.paneId] });
   expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
+});
+
+test('a stop on a run whose launch prompt waits leaves it starting; after a restart, more rounds restarts the stage with it as feedback', async () => {
+  const env = await atBuild([], {}, h => h.failNext('prompt', AGENT_BLOCKED()));
+  const run = liveRun(env.repo);
+  for (const ms of [1_000, 61_000, 301_000]) { // idle: the quiet nudge (dropped behind the launch prompt), then the quiet stop
+    env.herdr.failNext('prompt', AGENT_BLOCKED());
+    await tick(env, ms);
+  }
+  const stop = openAsk(env.repo, 'S-1');
+  expect(stop).toMatchObject({ kind: 'stopped_stage', title: 'build stopped: timed out' });
+  expect(env.repo.getRun(run.id)!.state).toBe('starting');
+  const engine = restartedEngine(env);
+  await engine.reconcile(); // the open stop ask is left as it is
+  await engine.idle();
+  await answer(engine, env.repo, 'S-1', 'more rounds');
+  expect(env.herdr.prompts(env.paneId)).toEqual([]); // nothing typed into the agent that never had its instructions
+  expect(env.herdr.calls).toContainEqual({ method: 'closePane', args: [env.paneId] });
+  expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
+  const again = liveRun(env.repo);
+  expect(again).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
+  expect(readFileSync(feedbackPath(again), 'utf8')).toContain('You have 3 more rounds.');
+  expect(env.repo.getAsk(stop.id)!.deliveredAt).not.toBeNull();
+  await engine.reconcile();
+  await engine.idle();
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'ask.deliver' && e.reason === String(stop.id))).toHaveLength(1);
+  expect(liveRun(env.repo).id).toBe(again.id);
+});
+
+test('after a restart every waiting answer of a run is delivered, in ask-id order, each once', async () => {
+  const env = await atReview({ timeout: 1 });
+  const run = liveRun(env.repo);
+  const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
+  env.herdr.setStatus(env.paneId, 'working');
+  env.herdr.failNext('prompt', AGENT_BLOCKED());
+  await answer(env.engine, env.repo, 'S-1', 'jobs'); // refused: waits
+  for (let i = 0; i < 7; i++) {
+    env.herdr.failNext('prompt', AGENT_BLOCKED());
+    await tick(env, 20_000);
+  }
+  const stop = openAsk(env.repo, 'S-1');
+  expect(stop.title).toBe('review stopped: timed out');
+  await answer(env.engine, env.repo, 'S-1', 'more rounds'); // queued behind the waiting answer, not tried
+  expect(env.repo.getAsk(ask.id)!.deliveredAt).toBeNull();
+  expect(env.repo.getAsk(stop.id)!.deliveredAt).toBeNull();
+  const engine = restartedEngine(env); // the waiting prompts were in the old daemon's memory
+  await engine.reconcile();
+  await engine.idle();
+  await engine.reconcile();
+  await engine.idle();
+  const after = env.herdr.prompts(env.paneId).slice(1); // after the launch prompt
+  expect(after).toEqual([`Your ask ${ask.id} was answered: jobs`, expect.stringMatching(/^You have 3 more rounds\. .*done\.$/)]);
+  expect(env.repo.getAsk(ask.id)!.deliveredAt).not.toBeNull();
+  expect(env.repo.getAsk(stop.id)!.deliveredAt).not.toBeNull();
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
 });
 
 test('block keys are not sent once the pane is no longer blocked: the dialog is gone', async () => {

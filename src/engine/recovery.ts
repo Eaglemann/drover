@@ -4,8 +4,8 @@ import type { PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Ask, Stage, StageRun, Ticket, TicketState, Worktree } from '../types';
 import {
-  applyFailed, applyGateAnswer, applyRejectLimit, backToWork, deliver, deliveryText, dropKeys, holdAtGate, insertAsk, isStopAsk, logApplied,
-  restartLostScope, STOP_OPTIONS, startHumanStage, unapplied, undeliveredAnswer,
+  answersAsFeedback, applyFailed, applyGateAnswer, applyRejectLimit, deliverAll, holdAtGate, insertAsk, isStopAsk, logApplied,
+  restartLostScope, STOP_OPTIONS, startHumanStage, unapplied, undeliveredAnswers,
 } from './asks';
 import { CHECK_PGID, killRecordedCheck } from './check';
 import { cancel, closeLeftPanes, closePane, openRun, pause, restartStage } from './control';
@@ -214,11 +214,12 @@ export async function settle(core: Core, ticket: Ticket, seen: Seen | null, sent
  */
 async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, first, cause }: Seen): Promise<void> {
   const { repo } = core.deps;
-  const answered = undeliveredAnswer(repo, run);
+  const answers = undeliveredAnswers(repo, run); // every one, in order: several can wait (pending.ts)
+  const recoverDeliver = () => log(core, ticket.key, 'recover.deliver', `ask ${answers.map(a => a.id).join(', ')}`);
   if (ticket.state === 'queued') {
-    if (!answered || undelivered(repo, run)) return; // nothing, or a deferred answer the scheduler delivers
-    log(core, ticket.key, 'recover.deliver', `ask ${answered.id}`);
-    return backToWork(core, ticket, run, answered);
+    if (!answers.length || undelivered(repo, run)) return; // nothing, or a deferred answer the scheduler delivers
+    recoverDeliver();
+    return deliverAll(core, ticket, run, answers);
   }
   // `recover.reask`, not `recover.stop`: the stop itself is already counted (see `unaskedStop`). The
   // ask copes with a gone pane: `more rounds` then starts the stage again.
@@ -233,9 +234,9 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
   if (!there || run.state === 'starting') {
     return interrupt(core, ticket, run, there, cause === 'reconnect' ? 'herdr_restarted' : 'daemon_restarted', panes);
   }
-  if (answered) {
-    log(core, ticket.key, 'recover.deliver', `ask ${answered.id}`);
-    return ticket.state === 'active' ? deliver(core, ticket, run, answered) : backToWork(core, ticket, run, answered);
+  if (answers.length) {
+    recoverDeliver();
+    return deliverAll(core, ticket, run, answers);
   }
   if (ticket.state !== 'active') {
     if (!slotFree(repo, ticket)) {
@@ -262,7 +263,7 @@ function raiseStop(core: Core, ticket: Ticket, run: StageRun, cause: string, bod
   const { repo } = core.deps;
   const stage = core.stage(ticket, run.stageId);
   core.dropTimers(run.id);
-  runTo(repo, run.id, 'working');
+  if (run.state === 'checking') runTo(repo, run.id, 'working'); // a `starting` run stays so: its agent may never have had its prompt
   ticketTo(repo, ticket.key, 'waiting_human');
   log(core, ticket.key, action, reason);
   insertAsk(core, {
@@ -337,20 +338,12 @@ async function continueTicket(core: Core, ticket: Ticket, sentence?: string): Pr
 
 /**
  * The feedback a stage restarted after interrupting `run` is given: `sentence`, then the feedback
- * `run` was started with, then an answer it was given but never delivered (now marked delivered). A
- * block's keys are not passed on: they were for a dialog in the pane that is gone (`dropKeys`).
+ * `run` was started with, then the answers it was given but never delivered, in order, now marked
+ * delivered; a block's keys are not passed on (`answersAsFeedback`).
  */
 function feedbackAfter(core: Core, ticket: Ticket, run: StageRun, sentence: string): (string | undefined)[] {
   const given = readKept(feedbackFile(ticket.key, run.n, run.stageId))?.trimEnd(); // the daemon's own copy, not the run directory's
-  const pending = undeliveredAnswer(core.deps.repo, run);
-  if (pending?.kind === 'block') dropKeys(core.deps.repo, pending);
-  const ask = pending?.kind === 'block' ? null : pending;
-  const text = ask ? deliveryText(core, ticket, run, ask, false) : undefined; // first: it may write a note, which may throw
-  if (ask) {
-    log(core, ticket.key, 'ask.deliver', String(ask.id));
-    core.deps.repo.markAsk(ask.id, 'delivered');
-  }
-  return [sentence, given, text];
+  return [sentence, given, answersAsFeedback(core, ticket, run)];
 }
 
 /**
