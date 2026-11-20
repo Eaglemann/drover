@@ -286,11 +286,14 @@ test('two things wrong with one file under one rule are one finding that says bo
 test('folders that cannot be read: one finding naming the first five, with the rest of the diff', () => {
   const blocked = ['a', 'b/c', 'd', 'e', 'f', 'g', 'h'];
   expect(found({ blocked, changes: [{ path: 'lib/x.ts', status: 'A' }] })).toEqual([
-    ['fence', '.', 'a folder in the worktree cannot be read: a, b/c, d, e, f and 2 more. Restore its permissions or remove it', 'fixed'],
+    ['fence', '.', 'a folder in the worktree cannot be read; restore its permissions or remove it: a, b/c, d, e, f and 2 more', 'fixed'],
     ['fence', 'lib/x.ts', 'edit outside the fence: api:lib/x.ts'],
   ]);
   // When git could not take the worktree in either, that is said in the same finding, not as the general one.
   expect(found({ blocked: ['src/locked'], readable: false, unreadable: 'git could not take in the worktree as it is' })).toEqual([
-    ['fence', '.', 'a folder in the worktree cannot be read: src/locked; git could not take in the worktree with it there. Restore its permissions or remove it', 'fixed'],
+    ['fence', '.', 'a folder in the worktree cannot be read (git could not take in the worktree with it there); restore its permissions or remove it: src/locked', 'fixed'],
   ]);
+  // What to do comes before the names: an ask shows the first 300 characters of a finding, and long names must not push it out.
+  const [long] = found({ blocked: Array.from({ length: 5 }, (_, i) => `${'deep/'.repeat(30)}${i}`) });
+  expect(long![2]!.slice(0, 300)).toContain('restore its permissions or remove it');
 });

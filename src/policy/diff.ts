@@ -49,7 +49,7 @@ export interface StageDiff {
   watched: Change[];
   /** Why the watched files could not be looked for (watched.ts: over a cap, out of time, hooks kept in a folder that is not looked into); null when they were. */
   unseen: string | null;
-  /** Folders in the worktree that cannot be read (no permission), from its top: what is in them is not known. */
+  /** Folders in the worktree that cannot be read (no permission), from its top: what is in them is not known. Not among them: one git ignores, and one that holds nothing tracked and could not be read when the stage started either (stage-diff.ts). */
   blocked: string[];
   /** The folder `core.hooksPath` names, from the top of the worktree, when it lies in it (`` is the top itself). */
   hooksPath: string | null;
@@ -107,10 +107,11 @@ export function checkDiff(policy: RunPolicy, wt: { repo: string; path: string; b
     for (const c of diff.watched) if (c.path === '.git' || c.path.endsWith('/.git')) add({ repo: wt.repo, path: c.path, reason: 'never_auto', detail: REPOSITORY, fixed: true });
   };
   // A folder nobody can look into: said by name, whatever else is found, and never as the general "could not be read".
+  // What to do about it comes before the names, so it is still there when a long list of them is cut where the ask shows it.
   const shut = diff.blocked.length > 0;
   if (shut) {
     const more = diff.blocked.length > 5 ? ` and ${diff.blocked.length - 5} more` : '';
-    whole('fence', `a folder in the worktree cannot be read: ${diff.blocked.slice(0, 5).join(', ')}${more}${diff.readable ? '' : '; git could not take in the worktree with it there'}. Restore its permissions or remove it`, true);
+    whole('fence', `a folder in the worktree cannot be read${diff.readable ? '' : ' (git could not take in the worktree with it there)'}; restore its permissions or remove it: ${diff.blocked.slice(0, 5).join(', ')}${more}`, true);
   }
   if (!diff.readable) {
     if (!shut) whole('fence', `the stage's changes could not be read${diff.unreadable ? `: ${diff.unreadable}` : ''}`, true);

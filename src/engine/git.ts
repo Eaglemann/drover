@@ -48,6 +48,8 @@ export interface GitReader {
   merges(co: Checkout, fromHead: string, toHead: string): Promise<number | null>;
   /** The top-level entries of a tree. */
   tops(co: Checkout, tree: string): Promise<string[] | null>;
+  /** Which of `paths` (from the top, no trailing slash) a tree holds, as a file or as a folder with something in it. */
+  holds(co: Checkout, tree: string, paths: string[]): Promise<string[] | null>;
   /**
    * Commits `tree`, which must be what `snapshot` gives now (else `changed`, nothing committed), on
    * `branch`, which must be what is checked out (else a refusal), as the repository's configured user,
@@ -358,6 +360,14 @@ export const realGit: GitReader = {
   async tops(co, tree) {
     const out = await text(co, ['ls-tree', '-z', '--name-only', tree]);
     return out === null ? null : list(out);
+  },
+
+  async holds(co, tree, paths) {
+    if (!paths.length) return [];
+    const out = await text(co, ['ls-tree', '-z', '--name-only', tree, '--', ...paths]);
+    if (out === null) return null;
+    const entries = list(out); // a path itself, or, when another of the paths lies inside it, what it holds
+    return paths.filter(p => entries.some(e => e === p || e.startsWith(`${p}/`)));
   },
 
   /**

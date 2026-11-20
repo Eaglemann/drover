@@ -10,7 +10,7 @@ import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
 import { applyGrant, marked, requestLine, unasked } from './grants';
 import { sendPrompt, sendWaiting } from './pending';
-import { answerDiff, finishStage } from './stage-diff';
+import { answerDiff, finishStage, judged } from './stage-diff';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { hasOpenAsk, interrupt, notReconciled } from './recovery';
 import { deferAnswer, keepFeedback, pendingFeedback, slotFree } from './schedule';
@@ -157,7 +157,9 @@ export async function raiseBlock(core: Core, ticket: Ticket, run: StageRun, stag
 
 /**
  * A stage that passed its check (or its report, without one) and has `gate: human`: the human approves.
- * The spec and PR gates show the scope or the important changes first (`gateBody`).
+ * The spec and PR gates show the scope or the important changes first (`gateBody`). The ask keeps, as
+ * its `subject`, the trees the stage's diff check judged (`judged`): an approval is for those and for
+ * this reported pass, and the run's `gateAt` says it has not worked again since (stage-diff.ts).
  */
 export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string): void {
   const { repo } = core.deps;
@@ -166,7 +168,7 @@ export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Sta
   runTo(repo, run.id, 'waiting_gate', { proof, summary, gateAt: core.deps.clock.now() });
   ticketTo(repo, ticket.key, 'waiting_human');
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'gate.wait', reason: stage.id });
-  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body, options: [], kind: 'gate', subject: null }, 'daemon');
+  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body, options: [], kind: 'gate', subject: judged(ticket, run) }, 'daemon');
 }
 
 /** An `owner: human` stage: no pane, a task ask with the stage's instructions; its gate, if any, is moot. */
@@ -481,6 +483,8 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
   // A budget answer starts no round of its own: a `more rounds` round keeps its stop's output (it has no other: `lastOutput` is cleared).
   const kept = ask.kind === 'budget' && run.lastOutput === null ? repo.asksFor(run.id).filter(a => isStopAsk(a) && a.answer === 'more rounds').at(-1)?.body : undefined;
   if (stopped) repo.updateRun(run.id, { round: 1, lastOutput: null });
+  // An agent past its report that is given an answer goes on working: an approval of its gate was for what it had reported (stage-diff.ts).
+  if (run.state === 'checking' && run.gateAt !== null) repo.updateRun(run.id, { gateAt: null });
   ticketTo(repo, ticket.key, 'active');
   core.startTimer(run.id, stopped ? ask.body : kept ?? null);
   try {

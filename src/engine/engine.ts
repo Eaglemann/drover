@@ -24,7 +24,7 @@ import { nudge, PendingPrompts, sendLaunch, sendWaiting } from './pending';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { failedRound, stopStage } from './rounds';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
-import { diffCheck, recordBase } from './stage-diff';
+import { carried, closeAwaited, closeWaitOver, diffCheck, recordBase, resumeCommit } from './stage-diff';
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { keptRepos, orderedWorktrees, pruneWorktrees, writeWorktreeList } from './worktrees';
@@ -102,6 +102,7 @@ export class Engine {
       dropTimers: runId => {
         this.timers.drop(runId);
         this.checkWaits.delete(runId);
+        closeWaitOver(this.core, runId);
         this.inFlight.kill(runId); // its result would be discarded: it does not go on running in the worktree
       },
       hasCheck: runId => this.inFlight.has(runId),
@@ -333,8 +334,8 @@ export class Engine {
       if (feedback !== undefined) keepFile(feedbackFile(ticket.key, n, stage.id), `${feedback}\n`);
       const human = stage.owner === 'human';
       run = repo.insertRun({
-        ticket: ticket.key, stageId: stage.id, n, round: 1, persona: human ? null : stage.owner!, paneId: null,
-        state: 'starting', proof: null, summary: null, lastOutput: null, startedAt: clock.now(), endedAt: null,
+        ticket: ticket.key, stageId: stage.id, n, ...carried(repo, ticket.key, stage.id), persona: human ? null : stage.owner!, paneId: null,
+        state: 'starting', proof: null, summary: null, startedAt: clock.now(), endedAt: null,
         terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null,
       });
       discardPendingFeedback(ticket.key);
@@ -522,7 +523,8 @@ export class Engine {
    * snapshot (closed, or no longer the ticket's own, or back on a new terminal after herdr
    * restarted) will not finish: it is interrupted at once, as recovery does, and its stage starts
    * again within its rounds. Without a snapshot nothing is concluded about panes: only the forced
-   * start of a waiting check can happen.
+   * start of a waiting check can happen. A run whose pane the daemon closed for its commit has no
+   * pane to look at: its commit is gone on with (`resumeCommit`, stage-diff.ts).
    */
   private async review(): Promise<void> {
     const { repo, clock } = this.deps;
@@ -532,10 +534,13 @@ export class Engine {
     for (const run of live) {
       try {
         const ticket = this.ticket(run.ticket);
-        if (ticket.state !== 'active' || !run.paneId) continue;
+        if (ticket.state !== 'active' || !run.paneId) {
+          if (panes) await resumeCommit(this.core, ticket, run); // a pane closed for the run's commit, and no commit in flight: it goes on
+          continue;
+        }
         const stage = this.stage(ticket, run.stageId);
         const pane = panes ? this.runPane(ticket, run, panes) : undefined;
-        if (panes && !pane) {
+        if (panes && !pane && !(run.state === 'checking' && closeAwaited(this.core, run.id))) { // (a pane being closed for the commit is meant to go)
           await interrupt(this.core, ticket, run, false, 'running');
         } else if (run.state === 'checking') {
           await this.considerCheck(ticket, run, stage, pane ? pane.status : 'working');

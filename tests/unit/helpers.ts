@@ -88,6 +88,7 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     addedLines: async (co, from, to) => between(co.path, from, to).flatMap(t => t.added),
     merges: async () => 0,
     tops: async () => ['src', 'lib', 'docs', 'package.json', 'README.md', 'fixed.txt'],
+    holds: async () => [],
     commit: async (co, message, tree, _branch, _index, _pgid, before) => {
       calls.push(`commit ${co.path} ${message} ${tree}`);
       const scripted = refusals.get(co.path)?.shift();

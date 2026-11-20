@@ -21,7 +21,8 @@ export const RUN_TRANSITIONS: Record<RunState, readonly RunState[]> = {
   starting: ['working', 'waiting_gate', 'failed', 'interrupted'],
   working: ['checking', 'waiting_gate', 'passed', 'rejected', 'failed', 'interrupted'],
   checking: ['working', 'waiting_gate', 'passed', 'failed', 'interrupted'],
-  waiting_gate: ['checking', 'passed', 'rejected', 'failed', 'interrupted'], // `checking`: its gate was approved and its commit could not be made
+  // `checking`: its gate was approved for a persona that commits; its pane is closed and the commit made before it passes (stage-diff.ts)
+  waiting_gate: ['checking', 'passed', 'rejected', 'failed', 'interrupted'],
   passed: [], rejected: [], failed: [], interrupted: [],
 };
 
@@ -35,9 +36,13 @@ export function ticketTo(repo: Repo, key: string, to: TicketState, patch: Omit<P
   repo.setTicketState(key, to, patch);
 }
 
-/** As `ticketTo`, for a stage run. */
+/**
+ * As `ticketTo`, for a stage run. A run that is `working` (again) is not at a gate: `gateAt` is
+ * cleared with the move, so an approval given at its gate, which was for what it had reported then,
+ * does not stand for what it reports next (stage-diff.ts).
+ */
 export function runTo(repo: Repo, id: number, to: RunState, patch: Omit<Partial<StageRun>, 'id' | 'state'> = {}): void {
   const from = repo.getRun(id)!.state;
   if (from !== to && !RUN_TRANSITIONS[from].includes(to)) throw new EngineError('illegal_transition', `run ${id}: ${from} -> ${to}`);
-  repo.setRunState(id, to, patch);
+  repo.setRunState(id, to, to === 'working' ? { ...patch, gateAt: null } : patch);
 }

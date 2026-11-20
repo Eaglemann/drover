@@ -13,7 +13,7 @@
  * sentence says the count and the cap.
  */
 import { createHash } from 'node:crypto';
-import { closeSync, constants, type Dir, fstatSync, lstatSync, opendirSync, openSync, readdirSync, readlinkSync, readSync } from 'node:fs';
+import { closeSync, constants, type Dir, type Dirent, fstatSync, lstatSync, opendirSync, openSync, readdirSync, readlinkSync, readSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { SKIPPED } from '../daemon/secrets';
 import { lookups, real } from '../policy/actions';
@@ -146,8 +146,8 @@ export async function watchedFiles(policy: RunPolicy, hookDirs: string[], limits
       for (const todo = [top]; todo.length;) {
         const dir = todo.pop()!;
         // A folder that cannot be opened or read (mode 000, say) is written down and the walk goes on: what is in it is not known.
+        // Only an error from the folder itself says so: one from judging a name is drover's own and is not taken for it.
         const shut = (e: unknown): void => {
-          if (e instanceof Stopped) throw e;
           if ((e as NodeJS.ErrnoException).code !== 'ENOENT') (blocked[w.path] ??= []).push(dir.slice(top.length + 1) || '.');
         };
         let open: Dir;
@@ -158,7 +158,15 @@ export async function watchedFiles(policy: RunPolicy, hookDirs: string[], limits
           continue;
         }
         try {
-          for (let e = open.readSync(); e; e = open.readSync()) {
+          for (;;) {
+            let e: Dirent | null;
+            try {
+              e = open.readSync();
+            } catch (err) {
+              shut(err);
+              break;
+            }
+            if (!e) break;
             if (++entries > MAX_COUNTED) throw new Stopped();
             const path = join(dir, e.name);
             if (entries > cap) { /* only counted */ } else if (e.name === '.git') files.push(path); // a repository: recorded, never entered
@@ -167,8 +175,6 @@ export async function watchedFiles(policy: RunPolicy, hookDirs: string[], limits
             if (batch.length >= BATCH) judge();
             if (entries % 64 === 0) await breathe();
           }
-        } catch (e) {
-          shut(e);
         } finally {
           open.closeSync();
         }

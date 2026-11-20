@@ -464,7 +464,7 @@ test('a folder that cannot be read is one finding of its own, by name, next to w
     const lines = ask.body.split('\n');
     const shut = lines.filter(l => l.includes('cannot be read'));
     expect(shut).toHaveLength(1);
-    expect(shut[0]).toMatch(/^fence: api:\.: a folder in the worktree cannot be read: (src\/locked, src\/deep\/inner|src\/deep\/inner, src\/locked)(; git could not take in the worktree with it there)?\. Restore its permissions or remove it \(cannot be approved\)$/);
+    expect(shut[0]).toMatch(/^fence: api:\.: a folder in the worktree cannot be read( \(git could not take in the worktree with it there\))?; restore its permissions or remove it: (src\/locked, src\/deep\/inner|src\/deep\/inner, src\/locked) \(cannot be approved\)$/);
     expect(lines.some(l => l.includes('could not be read'))).toBe(false); // never the general sentence
     // The human restored the permissions: look again goes on, and the rest of the diff is judged as ever.
     chmodSync(join(api, 'src/locked'), 0o755);
@@ -486,7 +486,7 @@ test('a folder that could not be read when the stage started does not stop the l
     await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
     await env.engine.idle();
     const first = openAsk(env.repo, 'S-1'); // the spec stage's own diff check
-    expect(first.body).toContain('a folder in the worktree cannot be read: src/locked');
+    expect(first.body).toContain('a folder in the worktree cannot be read; restore its permissions or remove it: src/locked');
     chmodSync(join(api, 'src/locked'), 0o755);
     await answer(env.engine, env.repo, 'S-1', 'look again');
     await answer(env.engine, env.repo, 'S-1', 'approve'); // the spec gate
@@ -494,8 +494,45 @@ test('a folder that could not be read when the stage started does not stop the l
     expect(env.repo.logFor('S-1').some(e => e.action === 'base.error')).toBe(false);
     chmodSync(join(api, 'src/locked'), 0o000); // again, during build
     await done(env);
-    expect(openAsk(env.repo, 'S-1').body).toContain('a folder in the worktree cannot be read: src/locked');
+    expect(openAsk(env.repo, 'S-1').body).toContain('a folder in the worktree cannot be read; restore its permissions or remove it: src/locked');
   } finally {
     chmodSync(join(api, 'src/locked'), 0o755);
+  }
+});
+
+// ---- fix round 4 ----
+
+test('a folder that cannot be read and that git ignores is nobody\'s finding: the stage passes and is committed', async () => {
+  const env = await real('build');
+  const { api } = env;
+  // As a container's data folder: ignored, and not readable by the user (another owner cannot be made here; mode 000 stands in).
+  write(api, { 'src/.gitignore': 'pgdata/\n', 'src/pgdata/base/1': 'x\n', 'src/a.ts': 'export const a = 2;\n' });
+  try {
+    chmodSync(join(api, 'src/pgdata'), 0o000);
+    await done(env);
+    expect(env.repo.openAsks()).toEqual([]);
+    expect(liveRun(env.repo).stageId).toBe('review');
+    expect(sh(api, 'log', '-1', '--format=%s')).toBe('S-1: build\n');
+    // And the stage after it, whose base holds the folder as one that could not be read.
+    await done(env);
+    expect(env.repo.openAsks().map(a => a.kind)).toEqual(['human_stage']);
+  } finally {
+    chmodSync(join(api, 'src/pgdata'), 0o755);
+  }
+});
+
+test('a tracked folder that cannot be read stays a finding, whatever an ignore rule says of it', async () => {
+  const env = await real('build', main => {
+    write(main, { '.gitignore': `${FILES['.gitignore']}src/gen/\n`, 'src/gen/a.ts': 'export const g = 1;\n' });
+    sh(main, 'add', '-f', '.gitignore', 'src/gen/a.ts');
+    sh(main, 'commit', '-q', '-m', 'generated, but tracked');
+  });
+  const { api } = env;
+  try {
+    chmodSync(join(api, 'src/gen'), 0o000);
+    await done(env);
+    expect(openAsk(env.repo, 'S-1').body.split('\n')).toContain('fence: api:.: a folder in the worktree cannot be read; restore its permissions or remove it: src/gen (cannot be approved)');
+  } finally {
+    chmodSync(join(api, 'src/gen'), 0o755);
   }
 });

@@ -24,6 +24,7 @@ import { checkDiff, isTestFile, MAX_SHOWN, type StageDiff, type Violation } from
 import type { RunPolicy } from '../policy/evaluate';
 import { policyFor } from '../policy/run-policy';
 import { widen } from '../policy/scope';
+import type { Repo } from '../store/repo';
 import type { Actor, Ask, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import { backToWork, holdAtGate, insertAsk, logApplied, unapplied } from './asks';
 import { CHECK_PGID, normalise } from './check';
@@ -33,6 +34,7 @@ import type { Core } from './core';
 import { message } from './errors';
 import { keepFile, note, ownDir, readKept, runPath } from './folder';
 import type { Change, Checkout, Facts } from './git';
+import { feedbackAfter } from './recovery';
 import { stopStage } from './rounds';
 import { runTo, ticketTo } from './transitions';
 import { gitEntry, isGitEntry, neverCtx, watchedFiles as look } from './watched';
@@ -40,17 +42,21 @@ import { orderedWorktrees } from './worktrees';
 
 /**
  * A worktree at one moment: its tree, what git ignores in it, and its watched files with a fingerprint
- * each (null: not known, and `unwatched` says why). `dir` tells a folder made anew.
+ * each (null: not known, and `unwatched` says why). `dir` tells a folder made anew. `blocked`: every
+ * folder in it that could not be read. `at`: its head and branch, kept with a judged end.
  */
-interface State { tree: string | null; ignored: string[]; watched: Record<string, string> | null; unwatched?: string; blocked?: string[]; dir: string }
+interface State { tree: string | null; ignored: string[]; watched: Record<string, string> | null; unwatched?: string; blocked?: string[]; dir: string; at?: string }
 interface Base extends State { head: string | null; setupDone: boolean }
 /** `hooked`: per repo, the tree a commit hook made of the judged one, whose difference the open ask is about. */
 interface Rec { base: Record<string, Base>; end?: Record<string, State>; asked?: Violation[]; hooked?: Record<string, string> }
 /** `gone`: the worktree is no longer a folder of its own. `listed`: its watched files, to stand in for a base that has none. */
 type Found = Record<string, { diff: StageDiff; end: State; gone?: true; listed?: Record<string, string> }>;
+/** What a diff job found; `same`: every worktree is as the run's accepted end has it (asked only while the run's pane waits to be closed). */
+type Read = Found | 'same';
 interface Ctl { signal: AbortSignal; until: number }
 
 const MAX_ASKED = 100;
+const MAX_BLOCKED = 200; // unreadable folders git is asked about; any beyond them stay findings
 const BASE_MS = 30_000;
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 const FIXED_ANSWERS = ['look again', 'reject', 'cancel'];
@@ -214,15 +220,24 @@ const NO_DIFF: StageDiff = {
 async function compare(core: Core, run: StageRun, policy: RunPolicy, wt: Worktree, main: string, base: Base | undefined, now: Seen): Promise<StageDiff> {
   const { git } = core.deps;
   const { co, facts, state } = now;
-  const diff: StageDiff = { ...NO_DIFF, runId: run.id, branch: facts?.branch ?? null, blocked: state.blocked ?? [] };
+  const diff: StageDiff = { ...NO_DIFF, runId: run.id, branch: facts?.branch ?? null };
   // What is known of repositories inside the worktree is said also when the rest cannot be read: one of them is the usual cause.
   // (Not as removed, though, when the worktree could not be taken in: the submodule paths are then simply not known.)
   let watched = base?.watched && state.watched ? changed(base.watched, state.watched).filter(c => state.tree !== null || !(c.status === 'D' && isGitEntry(c.path))) : [];
   // A repository in a folder git ignores is a tool's checkout (`.terraform/modules`, `deps`, `node_modules`): git does not go into ignored
   // folders, so it is no finding. Asked of git through the main repository, with the patterns of the worktree.
   const nested = watched.filter(c => isGitEntry(c.path) && c.path !== '.git').map(c => `${dirname(c.path)}/`);
-  const ignored = nested.length && co ? await git.ignored(wt.path, nested, main) ?? [] : [];
+  const shut = (state.blocked ?? []).filter(dir => dir !== '.').slice(0, MAX_BLOCKED);
+  const asked = [...nested, ...shut.map(dir => `${dir}/`)];
+  const ignored = asked.length && co ? await git.ignored(wt.path, asked, main) ?? [] : [];
   watched = watched.filter(c => !(isGitEntry(c.path) && ignored.includes(`${dirname(c.path)}/`)));
+  // A folder nobody can read is no finding when git ignores it (git does not go into it, and holds nothing of it), nor when it could
+  // not be read when the stage started either and the base tree holds nothing of it: nobody on the ticket made it so, and nothing of it
+  // is committed. (A container's data folder, owned by another user, is the usual one.) Whether a tree holds it is asked of git; when
+  // that cannot be known the folder stays a finding.
+  const before = shut.filter(dir => base?.blocked?.includes(dir) && !ignored.includes(`${dir}/`));
+  const held = !before.length ? [] : co && base?.tree ? await git.holds(co, base.tree, before) : null;
+  diff.blocked = (state.blocked ?? []).filter(dir => !shut.includes(dir) || !(ignored.includes(`${dir}/`) || (before.includes(dir) && held !== null && !held.includes(dir))));
   const unread = (unreadable: string): StageDiff => ({ ...diff, unreadable, watched });
   if (!base || base.tree === null) return unread('no base was recorded for this worktree when the stage started');
   if (base.dir !== state.dir) return unread('the worktree\'s folder was replaced since the stage started');
@@ -249,7 +264,23 @@ async function compare(core: Core, run: StageRun, policy: RunPolicy, wt: Worktre
   };
 }
 
-function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job<Found> {
+const where = (facts: Facts | null): string => `${facts?.head} ${facts?.branch}`;
+
+/** Whether the worktree is now exactly as `end`, the state the run's diff check judged and accepted, has it: nothing to judge again. */
+function asJudged(end: State | undefined, now: Seen): boolean {
+  const s = now.state;
+  return !!end && !now.gone && s.tree !== null && s.tree === end.tree && s.dir === end.dir && end.at === where(now.facts)
+    && !!s.watched && !!end.watched && same(s.watched, end.watched)
+    && JSON.stringify([s.ignored, s.blocked ?? []]) === JSON.stringify([end.ignored, end.blocked ?? []]);
+}
+
+/**
+ * Reads the run's diff. `quick`: the diff was judged and accepted already, and this look only comes
+ * because the run's pane could not be confirmed closed for its commit: when every worktree is still
+ * what was judged (its tree, head and branch, ignored entries, watched files, unreadable folders),
+ * nothing is compared or judged again (`same`).
+ */
+function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage, quick: boolean): Job<Read> {
   const worktrees = orderedWorktrees(core.deps.repo, ticket);
   const policy = policyFor(core.deps, ticket, run, false);
   const rec = readRec(ticket, run);
@@ -259,12 +290,13 @@ function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job<F
   }]));
   return job(stage.timeoutMin * 60_000, broken, async ctl => {
     const seen = await survey(core, ticket, run, worktrees, policy, ctl, () => true);
+    if (quick && rec?.end && worktrees.every(wt => asJudged(rec.end![wt.repo], seen[wt.repo]!) && ownDir(wt.path))) return 'same';
     const found: Found = {};
     for (const wt of worktrees) {
       const now = seen[wt.repo]!;
       const base = rec?.base[wt.repo];
       const diff = now.gone ? { ...NO_DIFF, runId: run.id } : await compare(core, run, policy, wt, ticket.config!.repos[wt.repo]!, base, now);
-      found[wt.repo] = { diff, end: now.state };
+      found[wt.repo] = { diff, end: { ...now.state, at: where(now.facts) } };
       // Swapped while it was read: what was read is of no folder in particular.
       if (now.gone || !ownDir(wt.path) || dirId(wt.path) !== now.state.dir) found[wt.repo]!.gone = true;
       if (base && base.watched === null && now.state.watched) found[wt.repo]!.listed = now.state.watched;
@@ -281,7 +313,7 @@ function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job<F
 export function diffCheck(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string): void {
   core.deps.repo.updateRun(run.id, { proof, summary });
   if (core.hasCheck(run.id)) return;
-  core.startJob(run.id, diffJob(core, ticket, run, stage), found => applyDiff(core, run.id, run.round, found));
+  core.startJob(run.id, diffJob(core, ticket, run, stage, closeAwaited(core, run.id)), found => applyDiff(core, run.id, run.round, found));
 }
 
 /** One ask of kind `diff` for `all`: at most 100 at a time, its subject their keys; when one cannot be approved, the answers are look again, reject and cancel. */
@@ -294,6 +326,7 @@ function raise(core: Core, ticket: Ticket, run: StageRun, title: string, all: Vi
   if (all.length > asked.length) lines.push(`and ${all.length - asked.length} more, shown once these are answered`);
   if (fixed) lines.unshift(keep.hooked ? HOOK_FIXED : FIXED);
   writeRec(ticket, run, { ...keep, asked });
+  closeWaitOver(core, run.id); // the time the human takes is not held against the pane
   repo.atomically(() => {
     ticketTo(repo, ticket.key, 'waiting_human');
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'diff.hold', reason: `${run.stageId}: ${all.length}` });
@@ -304,8 +337,26 @@ function raise(core: Core, ticket: Ticket, run: StageRun, title: string, all: Vi
   });
 }
 
-const gateApproved = (core: Core, run: StageRun): boolean =>
-  core.deps.repo.asksFor(run.id).some(a => a.kind === 'gate' && a.answer === 'approve' && a.appliedAt !== null);
+/**
+ * What the run's diff check last judged and accepted, as one text: each worktree's tree. A gate's ask
+ * keeps it as its `subject` (`holdAtGate`): that is what the human is shown and approves.
+ */
+export function judged(ticket: Ticket, run: StageRun): string | null {
+  const end = readRec(ticket, run)?.end;
+  return end ? JSON.stringify(Object.keys(end).sort().map(name => [name, end[name]!.tree])) : null;
+}
+
+/**
+ * The gate's approval that stands for the run now: its latest gate ask, approved and carried out,
+ * while the run has not worked again since it came to that gate. It approves one reported pass. A run
+ * that is `working` again has its `gateAt` cleared (`runTo`), and so has one whose agent was given an
+ * answer since (`deliver`): the approval is void and the next reported pass comes to the gate again.
+ * Read from the store alone: the run's `gateAt`, and the ask with its `subject` (`judged`).
+ */
+function approval(core: Core, run: StageRun): Ask | undefined {
+  const gate = core.deps.repo.asksFor(run.id).filter(a => a.kind === 'gate').at(-1);
+  return run.gateAt !== null && gate?.answer === 'approve' && gate.appliedAt !== null ? gate : undefined;
+}
 
 const granted = (core: Core, ticket: Ticket): string[] =>
   core.deps.repo.grantsForTicket(ticket.key).filter(g => g.state === 'granted' && g.key.startsWith('diff:')).map(g => g.key);
@@ -314,10 +365,11 @@ const granted = (core: Core, ticket: Ticket): string[] =>
  * A read diff, judged inside the queue; discarded when it was killed, or its run is no longer
  * `checking` in that round, or its ticket no longer active (the next review reads it again when it is
  * still wanted). A worktree that is no longer a folder of its own ends the run (`rootGone`). No
- * finding: the end state is kept as accepted and the stage goes on, to its gate or to its commit and
- * pass. Findings: the run stays `checking`, the ticket waits on the human, and one ask lists them (`raise`).
+ * finding (or `same`: nothing changed since none was found): the end state is kept as accepted and the
+ * stage goes on, to its gate or to its commit and pass. Findings: the run stays `checking`, the ticket
+ * waits on the human, and one ask lists them (`raise`).
  */
-async function applyDiff(core: Core, runId: number, round: number, found: Found | null): Promise<void> {
+async function applyDiff(core: Core, runId: number, round: number, found: Read | null): Promise<void> {
   const { repo } = core.deps;
   const run = repo.getRun(runId)!;
   const ticket = core.ticket(run.ticket);
@@ -327,20 +379,25 @@ async function applyDiff(core: Core, runId: number, round: number, found: Found 
   }
   try {
     const stage = core.stage(ticket, run.stageId);
-    const worktrees = orderedWorktrees(repo, ticket);
-    const gone = worktrees.find(wt => found[wt.repo]?.gone);
-    if (gone) return rootGone(core, ticket, run, gone.repo);
-    const policy: RunPolicy = { ...policyFor(core.deps, ticket, run, false), grants: [] };
-    const all = worktrees.flatMap(wt => (found[wt.repo] ? checkDiff(policy, wt, found[wt.repo]!.diff, granted(core, ticket)) : []));
-    const rec = readRec(ticket, run) ?? { base: {} };
-    // A base that had no list of its watched files gets the one made now: the next look compares from here.
-    for (const wt of worktrees) if (found[wt.repo]?.listed && rec.base[wt.repo]) rec.base[wt.repo] = { ...rec.base[wt.repo]!, watched: found[wt.repo]!.listed!, unwatched: undefined };
-    if (all.length) return raise(core, ticket, run, `${stage.id}: ${all.length} change(s) need your approval`, all, { base: rec.base });
-    writeRec(ticket, run, { base: rec.base, end: Object.fromEntries(worktrees.flatMap(wt => (found[wt.repo] ? [[wt.repo, found[wt.repo]!.end]] : []))) });
+    if (found !== 'same') {
+      const worktrees = orderedWorktrees(repo, ticket);
+      const gone = worktrees.find(wt => found[wt.repo]?.gone);
+      if (gone) return rootGone(core, ticket, run, gone.repo);
+      const policy: RunPolicy = { ...policyFor(core.deps, ticket, run, false), grants: [] };
+      const all = worktrees.flatMap(wt => (found[wt.repo] ? checkDiff(policy, wt, found[wt.repo]!.diff, granted(core, ticket)) : []));
+      const rec = readRec(ticket, run) ?? { base: {} };
+      // A base that had no list of its watched files gets the one made now: the next look compares from here.
+      for (const wt of worktrees) if (found[wt.repo]?.listed && rec.base[wt.repo]) rec.base[wt.repo] = { ...rec.base[wt.repo]!, watched: found[wt.repo]!.listed!, unwatched: undefined };
+      if (all.length) return raise(core, ticket, run, `${stage.id}: ${all.length} change(s) need your approval`, all, { base: rec.base });
+      writeRec(ticket, run, { base: rec.base, end: Object.fromEntries(worktrees.flatMap(wt => (found[wt.repo] ? [[wt.repo, found[wt.repo]!.end]] : []))) });
+    }
     const proof = run.proof ?? 'reported';
     const summary = run.summary ?? '';
-    // A gate that was approved on this run stays approved: its commit is being carried on (see `finishStage`).
-    const approved = gateApproved(core, run);
+    // A gate's approval is for the trees that were judged and shown then. It stands while the run has not worked again (`approval`) and
+    // what is judged now is those same trees: its commit is being carried on (see `finishStage`). Otherwise the gate is asked again.
+    const gate = approval(core, run);
+    const approved = gate !== undefined && gate.subject !== null && gate.subject === judged(ticket, run);
+    if (gate && !approved) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'gate.void', reason: `${stage.id}: the worktree is no longer what was approved at the gate` });
     if (stage.gate === 'human' && !approved) return holdAtGate(core, ticket, run, stage, proof, summary);
     return await finishStage(core, ticket, run, stage, proof, summary, approved ? 'human' : `persona:${run.persona}`);
   } catch (e) {
@@ -398,6 +455,8 @@ export async function answerDiff(core: Core, ticket: Ticket, run: StageRun, stag
     if (v.reason === 'fence') widen(core.deps, ticket.key, { repo: v.repo, path: v.path });
     if (v.reason === 'ask_first') widen(core.deps, ticket.key, { repo: v.repo, path: v.path, category: v.detail.split('; ')[0]!, why: `approved at the ${stage.id} diff check` });
   }
+  // A gated stage's commit was approved at its gate by the human, who now approves what the hook made of it too: the pass is theirs.
+  const actor: Actor = approval(core, run) ? 'human' : `persona:${run.persona}`;
   // What the hook committed is now the stage's end: the next stage starts from it.
   if (rec?.hooked && rec.end) {
     for (const [name, tree] of Object.entries(rec.hooked)) if (rec.end[name]) rec.end[name] = { ...rec.end[name]!, tree };
@@ -411,7 +470,7 @@ export async function answerDiff(core: Core, ticket: Ticket, run: StageRun, stag
     ticketTo(repo, ticket.key, 'active');
     logApplied(repo, ask);
   });
-  if (rec?.hooked) return finishStage(core, core.ticket(ticket.key), run, stage, proof, summary, `persona:${run.persona}`);
+  if (rec?.hooked) return finishStage(core, core.ticket(ticket.key), run, stage, proof, summary, actor);
   diffCheck(core, core.ticket(ticket.key), run, stage, proof, summary);
 }
 
@@ -481,8 +540,15 @@ async function hookDelta(core: Core, run: StageRun, policy: RunPolicy, wt: Workt
   return { ...diff, readable: true, changes, added, baseTops: tops };
 }
 
-/** Runs whose pane could not be confirmed closed for their commit, and since when (memory only: a new daemon starts the wait anew). */
+/**
+ * Runs whose pane could not be confirmed closed for their commit, and since when (memory only: a new
+ * daemon starts the wait anew). The wait is over, and starts anew if it comes to that again, whenever
+ * the run's timers are dropped (`closeWaitOver`: its ticket waits on a human, is paused, the run ends).
+ */
 const closing = new WeakMap<Core, Map<number, number>>();
+/** Whether the run waits for its pane to be confirmed closed: the next tick tries again, also when the pane is gone by then (engine.ts `review`). */
+export const closeAwaited = (core: Core, runId: number): boolean => closing.get(core)?.has(runId) ?? false;
+export const closeWaitOver = (core: Core, runId: number): void => void closing.get(core)?.delete(runId);
 const CLOSE_TRIES = 5;
 const CLOSE_WAIT_MS = 200;
 
@@ -496,11 +562,12 @@ const CLOSE_WAIT_MS = 200;
  *
  * `answered`: the gate's ask this carries out. For a committing persona the approval is recorded now
  * and the run is `checking` again, so a daemon that stops meanwhile goes on to the commit, not back to
- * the gate (`gateApproved`).
+ * the gate (`approval`).
  *
  * A pane that cannot be confirmed gone (herdr unreadable, the close failed): nothing is committed,
- * the run stays `checking` with its pane, and the next tick comes back here through the diff check;
- * after the stage's timeout the stage stops for the human.
+ * the run stays `checking` with its pane, and the next tick comes back here through the diff check
+ * (which judges again only what changed: `diffJob`), also when the pane is gone by then; after the
+ * stage's timeout, not counting time the ticket waited on a human, the stage stops for the human.
  */
 export async function finishStage(
   core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask,
@@ -517,7 +584,10 @@ export async function finishStage(
   }
   const waits = closing.get(core) ?? closing.set(core, new Map()).get(core)!;
   if (run.paneId !== null) {
-    await closePane(core, ticket.key, run.paneId);
+    // Closed only while it is the run's own pane on the run's terminal (`runPane`): an id that herdr brought back on another terminal,
+    // or handed to something else, is left alone, and the agent that ran there is gone all the same.
+    const seen = await core.snapshot();
+    if (seen && core.runPane(ticket, run, seen)) await closePane(core, ticket.key, run.paneId, seen);
     let gone = false;
     for (let tries = 0; tries < CLOSE_TRIES && !gone; tries++) {
       if (tries) await Bun.sleep(CLOSE_WAIT_MS);
@@ -539,12 +609,15 @@ export async function finishStage(
 
 /**
  * A `checking` run whose pane the daemon closed for its commit (`paneId` null) and that has no commit
- * in flight: a daemon stopped between the close and the pass. Recovery goes on with the commit, which
- * commits nothing twice (a tree already committed is found committed).
+ * in flight: a daemon stopped between the close and the pass, or the commit's job was ended (a pause)
+ * and the ticket is active again. Recovery and every review go on with the commit, which commits
+ * nothing twice (a tree already committed is found committed). No agent is alive in such a run, so
+ * nothing but this drives it; each try is bounded by the stage's timeout (`commitJob`) and one that
+ * fails is a round (`sendBack`).
  */
 export async function resumeCommit(core: Core, ticket: Ticket, run: StageRun): Promise<boolean> {
   if (run.state !== 'checking' || run.paneId !== null || run.proof === null || run.persona === null || ticket.state !== 'active') return false;
-  await finishStage(core, ticket, run, core.stage(ticket, run.stageId), run.proof, run.summary ?? '', gateApproved(core, run) ? 'human' : `persona:${run.persona}`);
+  await finishStage(core, ticket, run, core.stage(ticket, run.stageId), run.proof, run.summary ?? '', approval(core, run) ? 'human' : `persona:${run.persona}`);
   return true;
 }
 
@@ -565,18 +638,41 @@ async function pass(core: Core, ticket: Ticket, run: StageRun, stage: Stage, pro
 
 /**
  * The agent of `run` is gone (its pane was closed for the commit), so what went wrong at the commit
- * goes to a fresh agent: the stage starts again with `sentence` and the note holding `output` as its
- * feedback, as a round (the new run carries the count on). The same `key` and output as the last
- * time stops for no progress, the last round for rounds used up, the output then in the stop ask.
+ * goes to a fresh agent: the stage starts again, as a round, its feedback `sentence` with the note
+ * holding `output`, then the feedback `run` itself was started with and any answer it was never given
+ * (`feedbackAfter`, as after an interrupted run). The same `key` and output as the last time stops for
+ * no progress, the last round for rounds used up, the output then in the stop ask.
+ *
+ * The round is carried on by the store, not by this call: the output is left on `run` as its last
+ * (`lastOutput`, under `SENT_BACK`), and the stage's next run starts from it (`carried`), also when
+ * it starts later because the ticket had to wait for a slot or for its token budget.
  */
 async function sendBack(core: Core, ticket: Ticket, run: StageRun, stage: Stage, f: { key: string; output: string; why: string; sentence(file: string): string }): Promise<void> {
   const { repo } = core.deps;
   const output = `${f.key}\n${normalise(f.output)}`;
   if (output === run.lastOutput) return stopStage(core, ticket, run, stage, 'no progress', f.output);
   if (run.round >= stage.maxAttempts) return stopStage(core, ticket, run, stage, 'rounds used up', f.output);
-  await restartStage(core, ticket, run, f.why, f.sentence(note(ticket.key, run.n, 'commit-output', f.output)));
-  const next = repo.runsFor(ticket.key).at(-1);
-  if (next && next.id !== run.id && next.stageId === stage.id) repo.updateRun(next.id, { round: run.round + 1, lastOutput: output });
+  const feedback = feedbackAfter(core, ticket, run, f.sentence(note(ticket.key, run.n, 'commit-output', f.output))).filter(Boolean).join('\n\n');
+  repo.updateRun(run.id, { lastOutput: `${SENT_BACK}${output}` });
+  await restartStage(core, ticket, run, f.why, feedback);
+}
+
+/**
+ * The first line of the last output of a run that `sendBack` ended. No other output starts so: a
+ * failed check's starts with a repo's name, which holds no space, and a run that goes on from this
+ * one gets the output without the line.
+ */
+const SENT_BACK = 'sent back from its commit\n';
+
+/**
+ * The round a new run of the stage starts in and the output it goes on from: those of the ticket's
+ * latest run when `sendBack` ended that run, else a first round. Read where the run is recorded
+ * (engine.ts `startStage`).
+ */
+export function carried(repo: Repo, key: string, stageId: string): { round: number; lastOutput: string | null } {
+  const last = repo.runsFor(key).at(-1);
+  if (last?.stageId !== stageId || last.state !== 'interrupted' || !last.lastOutput?.startsWith(SENT_BACK)) return { round: 1, lastOutput: null };
+  return { round: last.round + 1, lastOutput: last.lastOutput.slice(SENT_BACK.length) };
 }
 
 /**

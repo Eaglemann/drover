@@ -354,11 +354,12 @@ async function continueTicket(core: Core, ticket: Ticket, sentence?: string): Pr
 }
 
 /**
- * The feedback a stage restarted after interrupting `run` is given: `sentence`, then the feedback
- * `run` was started with, then the answers it was given but never delivered, in order, now marked
- * delivered; a block's keys are not passed on (`answersAsFeedback`).
+ * The feedback a stage restarted after interrupting `run` is given (or after its commit could not be
+ * made: stage-diff.ts): `sentence`, then the feedback `run` was started with, then the answers it was
+ * given but never delivered, in order, now marked delivered; a block's keys are not passed on
+ * (`answersAsFeedback`).
  */
-function feedbackAfter(core: Core, ticket: Ticket, run: StageRun, sentence: string): (string | undefined)[] {
+export function feedbackAfter(core: Core, ticket: Ticket, run: StageRun, sentence: string): (string | undefined)[] {
   const given = readKept(feedbackFile(ticket.key, run.n, run.stageId))?.trimEnd(); // the daemon's own copy, not the run directory's
   return [sentence, given, answersAsFeedback(core, ticket, run)];
 }

@@ -16,7 +16,7 @@ export interface Core {
   prompts: PendingPrompts; // prompts herdr refused because the agent was blocked, waiting to be sent (pending.ts)
   foreign: Set<string>; // `<ticket> <paneId>` of panes already logged as `pane.foreign` by this engine (ownership.ts)
   startTimer(runId: number, feedback?: string | null): void; // the round timer, from now
-  dropTimers(runId: number): void; // round, quiet and pre-check timers, and the run's check in flight (killed)
+  dropTimers(runId: number): void; // round, quiet, pre-check and pane-close timers, and the run's check in flight (killed)
   hasCheck(runId: number): boolean; // whether this engine has a check of the run in flight, or other work of it outside the queue
   // Work of the run outside the queue, one piece at a time; `apply` gets what it found inside the queue, null when it was killed (commands.ts).
   startJob<T>(runId: number, job: Job<T>, apply: (outcome: T | null) => Promise<void>): void;

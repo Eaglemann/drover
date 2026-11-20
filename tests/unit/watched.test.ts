@@ -112,3 +112,14 @@ test('a folder that cannot be read is written down and the walk goes on', async 
     L.remove();
   }
 });
+
+test('only the folder itself failing to open or read marks it as one that cannot be read: a fault in judging a name is not taken for it', async () => {
+  const L = layout();
+  try {
+    L.file(join(L.wt, 'src/plain.ts'));
+    // A hooks folder that is no path makes judging an ordinary name throw: drover's own fault, which the walk does not swallow.
+    await expect(watchedFiles(L.policy(), [null as unknown as string])).rejects.toThrow();
+  } finally {
+    L.remove();
+  }
+});

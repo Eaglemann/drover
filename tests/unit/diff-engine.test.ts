@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
 import { Engine } from '../../src/engine/engine';
@@ -579,4 +579,45 @@ test('no agent is started in a worktree that is not a folder of its own', async 
   expect(env.herdr.calls.filter(c => c.method === 'runInPane').length).toBe(starts);
   rmSync(env.web);
   renameSync(kept, env.web);
+});
+
+// ---- fix round 4 ----
+
+test('a folder that could not be read when the stage started and holds nothing tracked is no finding; a tracked one is, and so is one that became unreadable', async () => {
+  const env = await atStage('S-1', 'spec', checks()) as Env;
+  const api = path(env.repo, 'api');
+  const shut = (body: string): string[] => body.split('\n').filter(l => l.includes('cannot be read'));
+  mkdirSync(join(api, 'src/pgdata'), { recursive: true });
+  mkdirSync(join(api, 'src/later'), { recursive: true });
+  try {
+    chmodSync(join(api, 'src/pgdata'), 0o000);
+    // During spec git ignores it (the main repository's rules say so): no finding, and the stage's accepted end knows it as unreadable.
+    env.git.ignored = async (_path, files) => files.filter(f => f === 'src/pgdata/');
+    writeFileSync(join(runDirOf(liveRun(env.repo)), 'scope.json'), JSON.stringify({ fence: { api: ['src'], web: ['.'] }, important: [] }));
+    await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
+    expect(openAsk(env.repo, 'S-1').kind).toBe('gate');
+    await answer(env.engine, env.repo, 'S-1', 'approve');
+    // At build's base it could not be read. Git ignores it no longer, and the base tree holds nothing of it: still nobody's doing.
+    const asked: string[][] = [];
+    env.git.ignored = async () => [];
+    env.git.holds = async (_co, _tree, paths) => (asked.push(paths), []);
+    await done(env);
+    expect(env.repo.openAsks()).toEqual([]);
+    expect(liveRun(env.repo).stageId).toBe('review');
+    expect(asked).toEqual([['src/pgdata']]);
+    // One that becomes unreadable during the stage is a finding, and so is the first once the base tree holds something of it.
+    chmodSync(join(api, 'src/later'), 0o000);
+    await done(env);
+    expect(shut(openAsk(env.repo, 'S-1').body)).toEqual(['fence: api:.: a folder in the worktree cannot be read; restore its permissions or remove it: src/later (cannot be approved)']);
+    env.git.holds = async (_co, _tree, paths) => paths;
+    await answer(env.engine, env.repo, 'S-1', 'look again');
+    expect(shut(openAsk(env.repo, 'S-1').body)).toEqual([expect.stringMatching(/remove it: (src\/later, src\/pgdata|src\/pgdata, src\/later) \(cannot be approved\)$/)]);
+    // Whether a tree holds it could not be asked: it stays a finding.
+    env.git.holds = async () => null;
+    await answer(env.engine, env.repo, 'S-1', 'look again');
+    expect(shut(openAsk(env.repo, 'S-1').body)).toHaveLength(1);
+    expect(openAsk(env.repo, 'S-1').body).toContain('src/pgdata');
+  } finally {
+    for (const dir of ['src/pgdata', 'src/later']) chmodSync(join(api, dir), 0o755);
+  }
 });

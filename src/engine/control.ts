@@ -206,8 +206,9 @@ export function pause(core: Core, ticket: Ticket, answered?: Ask): void {
  * answer copes with a pane that is gone. Otherwise the agent works on in its pane with a fresh round
  * count (and any answer it was not given yet) once there is a slot, or, when the pane is gone or the
  * run never got its launch prompt (paused during its setup, or while its prompt waited), the stage
- * starts again, with the answers it was never given as feedback and its pane closed. A ticket paused without
- * an open run was waiting for a slot and waits again.
+ * starts again, with the answers it was never given as feedback and its pane closed. A run whose pane
+ * the daemon closed for its commit goes on with the commit. A ticket paused without an open run was
+ * waiting for a slot and waits again.
  * An answer not delivered yet goes as it is: delivery copes with a gone pane by passing it on.
  */
 export async function resume(core: Core, ticket: Ticket): Promise<void> {
@@ -222,7 +223,8 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
     return;
   }
   if (!run) return park(repo, ticket.key);
-  // Paused while its approved gate's commit was being made (stage-diff.ts): the approval is carried out again.
+  // A gate's answer that was recorded and never carried out (the daemon stopped in between, and the ticket was paused before a
+  // reconcile could carry it out): it is carried out now.
   const gate = run.state === 'waiting_gate' ? repo.asksFor(run.id).at(-1) : undefined;
   if (gate?.kind === 'gate' && unapplied(gate)) return applyGateAnswer(core, ticket, run, core.stage(ticket, run.stageId), gate);
   if (run.state === 'waiting_gate' || repo.openAsks().some(a => a.runId === run.id)) {
@@ -236,7 +238,9 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
     return restartStage(core, ticket, run, 'paused before its agent started', feedback);
   }
   // Any answer still waiting (deferred for a slot, or held at the token budget) is delivered by `proceed`, which copes with a gone pane.
-  if (!undeliveredAnswers(repo, run).length) {
+  // A `checking` run without a pane had it closed by the daemon for its commit (stage-diff.ts): nothing is gone and nothing starts again;
+  // the next review goes on with the commit.
+  if (!undeliveredAnswers(repo, run).length && !(run.state === 'checking' && run.paneId === null)) {
     const panes = await core.snapshot();
     if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone at resume', answersAsFeedback(core, ticket, run));
     repo.updateRun(run.id, { round: 1, lastOutput: null });

@@ -79,3 +79,13 @@ test('state is written nowhere else', () => {
     expect(text).not.toMatch(/update(Ticket|Run)\([^)]*\bstate:/);
   }
 });
+
+test('a run that works again is no longer at its gate: the move clears gateAt, and no other move does', () => {
+  const { r, id } = repoWithRun('working');
+  runTo(r, id, 'checking');
+  runTo(r, id, 'waiting_gate', { gateAt: 7 });
+  runTo(r, id, 'checking'); // its gate was approved; the commit is being made
+  expect(r.getRun(id)!.gateAt).toBe(7);
+  runTo(r, id, 'working', { round: 2 });
+  expect(r.getRun(id)).toMatchObject({ state: 'working', round: 2, gateAt: null });
+});

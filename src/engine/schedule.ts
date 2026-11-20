@@ -110,7 +110,8 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
   const answers = undeliveredAnswers(repo, run);
   if (answers.length) return deliverAll(core, ticket, run, answers); // every waiting answer, in order (an older one may be the deferred one)
   const panes = await core.snapshot();
-  if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone while waiting for a slot');
+  const committing = run.state === 'checking' && run.paneId === null; // its pane was closed for its commit (stage-diff.ts): the next review goes on with it
+  if (panes && !committing && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone while waiting for a slot');
   ticketTo(repo, ticket.key, 'active');
   core.startTimer(run.id);
 }

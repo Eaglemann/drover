@@ -671,3 +671,21 @@ test('git is not run in a worktree that became a link, a file, or nothing', asyn
   writeFileSync(wt, 'a file');
   expect(await realGit.snapshot(co, index())).toBeNull();
 });
+
+// ---- fix round 4 ----
+
+test('holds says which of the paths a tree has, also for a tracked folder that can no longer be read', async () => {
+  const main = repository({ 'a.txt': 'a\n', 'kept/b.txt': 'b\n', 'kept/deep/c.txt': 'c\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  write(wt, { 'new/d.txt': 'd\n' });
+  chmodSync(join(wt, 'kept'), 0o000);
+  try {
+    const shot = (await realGit.snapshot(co, index()))!; // git takes the worktree in all the same, with the folder as its index has it
+    expect(await realGit.holds(co, shot.tree, ['kept', 'kept/deep', 'new', 'nothere', 'a.txt', 'ne'])).toEqual(['kept', 'kept/deep', 'new', 'a.txt']);
+    expect(await realGit.holds(co, shot.tree, [])).toEqual([]);
+    expect(await realGit.holds(co, 'nosuchtree', ['kept'])).toBeNull();
+  } finally {
+    chmodSync(join(wt, 'kept'), 0o755);
+  }
+});
