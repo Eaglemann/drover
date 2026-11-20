@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { createConnection } from 'node:net';
 import { join, resolve } from 'node:path';
 import { call } from '../../src/daemon/client';
+import { stateDir as stateDirOf } from '../../src/paths';
 import { keyPath } from '../../src/daemon/key';
 import { bindSession } from '../../src/daemon/main';
 import { acquireLock, LockHeldError } from '../../src/daemon/lock';
@@ -556,6 +557,24 @@ test('auto-start runs the daemon in the state directory and reads no .env or bun
   expect(cwd.split('\n').find(l => l.startsWith('n'))).toBe(`n${realpathSync(dir)}`);
   expect(existsSync(marker)).toBe(false);
   rmSync(here, { recursive: true, force: true });
+}), 15000);
+
+test('a relative DROVER_STATE_DIR is made absolute: auto-start still runs the daemon in the state directory', () => withFreshDir(async parent => {
+  const dir = join(parent, 'state');
+  stateDirs.add(dir);
+  process.env.DROVER_STATE_DIR = 'state';
+  const was = process.cwd();
+  process.chdir(parent);
+  try {
+    expect(stateDirOf()).toBe(join(realpathSync(parent), 'state'));
+    expect(await call('ping', {})).toEqual({ type: 'pong' });
+  } finally {
+    process.chdir(was);
+  }
+  const pid = Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'));
+  const cwd = Bun.spawnSync(['lsof', '-a', '-p', String(pid), '-d', 'cwd', '-Fn']).stdout.toString();
+  expect(cwd.split('\n').find(l => l.startsWith('n'))).toBe(`n${realpathSync(dir)}`);
+  process.kill(pid, 'SIGKILL');
 }), 15000);
 
 test('two concurrent calls on a fresh state dir end with exactly one daemon and both succeed', () => withFreshDir(async dir => {

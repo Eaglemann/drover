@@ -631,6 +631,12 @@ const mark = (run: StageRun): string => `${run.round} ${run.stops}`;
 /** A new reported pass of the run: a close meant for an earlier pass is not meant for this one (`meantToGo`). */
 export const forgetClose = (core: Core, runId: number): void => void meantToGo.get(core)?.delete(runId);
 
+/** A new reported pass of the run: a stale re-check of an earlier pass does not count towards the stop (`stale`). */
+export function forgetStale(ticket: Ticket, run: StageRun): void {
+  const rec = readRec(ticket, run);
+  if (rec?.stale !== undefined) writeRec(ticket, run, { ...rec, stale: undefined });
+}
+
 /** Whether the run's pane is meant to go for its commit (`meantToGo`): a review, a resume or the scheduler finding it gone does not interrupt the run, and the next look confirms the close. */
 export function closeAwaited(core: Core, runId: number): boolean {
   const run = core.deps.repo.getRun(runId);

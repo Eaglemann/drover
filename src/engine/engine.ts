@@ -20,7 +20,7 @@ import { nudge, PendingPrompts, sendWaiting } from './pending';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { failedRound, stopStage } from './rounds';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
-import { carried, checkedTrees, closeAwaited, closeWaitOver, diffCheck, forgetClose, recordBase, resumeCommit } from './stage-diff';
+import { carried, checkedTrees, closeAwaited, closeWaitOver, diffCheck, forgetClose, forgetStale, recordBase, resumeCommit } from './stage-diff';
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
@@ -435,6 +435,7 @@ export class Engine {
   private async afterReportedPass(ticket: Ticket, run: StageRun, stage: Stage, summary: string): Promise<void> {
     const { repo, clock } = this.deps;
     forgetClose(this.core, run.id); // a pane meant to go for an earlier pass's commit is not meant to go for this one
+    forgetStale(ticket, run); // nor is a stale re-check of an earlier pass counted towards this one's stop
     runTo(repo, run.id, 'checking', { summary, proof: null });
     if (!stage.check) return diffCheck(this.core, ticket, run, stage, 'reported', summary);
     this.checkWaits.set(run.id, clock.now());

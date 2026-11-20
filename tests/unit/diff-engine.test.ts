@@ -158,6 +158,40 @@ test('a check that changes the worktree each time it runs stops the stage at its
   expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
 });
 
+test('a stale mark from before a failed re-check and a resume does not stop the stage at its next, single stale run', async () => {
+  const runner = checks();
+  let edit = (_cwd: string) => {};
+  let failing = false;
+  const writing = Object.assign((command: string, cwd: string, ms: number, pgid?: string) => {
+    edit(cwd);
+    if (failing) return { result: Promise.resolve({ code: 1, output: 'broken', timedOut: false }), kill() {} };
+    return runner(command, cwd, ms, pgid);
+  }, { calls: runner.calls });
+  const env = await atBuild({}, writing);
+  const once = (name: string) => { let n = 0; edit = cwd => { if (cwd === env.api && n++ === 0) env.git.edit(env.api, [{ path: `src/${name}.ts`, status: 'A' }]); }; };
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  once('first');
+  await done(env); // round 1: stale once
+  expect(actions(env.repo).filter(a => a === 'check.stale')).toHaveLength(1);
+  edit = () => {};
+  failing = true;
+  await env.engine.tick(); // its re-check fails: round 2
+  await env.engine.idle();
+  expect(liveRun(env.repo)).toMatchObject({ state: 'working', round: 2 });
+  failing = false;
+  await env.engine.pauseTicket('S-1');
+  await env.engine.resumeTicket('S-1'); // round 1 again
+  expect(liveRun(env.repo)).toMatchObject({ state: 'working', round: 1 });
+  once('second');
+  await done(env); // one legitimate stale
+  expect(actions(env.repo).filter(a => a === 'check.stale')).toHaveLength(2);
+  edit = () => {};
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
+});
+
 test('a diff ask of a run that failed is superseded by the retry: approving it later grants nothing', async () => {
   const env = await atBuild();
   env.git.edit(env.api, OUTSIDE);
