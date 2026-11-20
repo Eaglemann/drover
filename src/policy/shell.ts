@@ -298,6 +298,8 @@ export interface Parsed {
   commands: Command[];
   /** Some of it could not be read. `commands` then holds what could, and the pieces of the rest as words. */
   opaque: boolean;
+  /** The line itself could not be read, not only a script inside it. */
+  unread: boolean;
   /** Why it cannot be judged at all (too many words, a word that cannot be resolved), or null. */
   over: string | null;
   /** Real folders the top-level `cd`s lead to. */
@@ -351,7 +353,7 @@ const exists = (path: string): boolean => {
  */
 export function parse(command: string, cli: string, cwd: string): Parsed {
   const top = read(command);
-  const out: Parsed = { cls: classOf(top, cli), cliFirst: top ? top[0]?.words[0] === cli : [cli, `"${cli}"`, `'${cli}'`].some(c => command.trimStart().startsWith(`${c} `)), commands: [], opaque: top === null, over: null, cds: [], loose: [] };
+  const out: Parsed = { cls: classOf(top, cli), cliFirst: top ? top[0]?.words[0] === cli : [cli, `"${cli}"`, `'${cli}'`].some(c => command.trimStart().startsWith(`${c} `)), commands: [], opaque: top === null, unread: top === null, over: null, cds: [], loose: [] };
   let used = 0;
   let cds = 0;
   const resolve = (form: string, bases: string[]): string[] => {

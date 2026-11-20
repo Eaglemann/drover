@@ -250,8 +250,9 @@ test('a state directory under the home folder is reached by ~ too', () => {
   for (const c of ['ls ~', 'cd ~', 'cd']) expect(evaluate(p, shell(c))).not.toMatchObject({ reason: 'hard' });
   for (const c of ['cat "$HOME/.drover-policy-test-not-there/human.key"', 'cat ${HOME}/.drover-policy-test-not-there/human.key', 'x=$HOME/.drover-policy-test-not-there; cat $x/human.key'])
     expect(evaluate(p, shell(c))).toMatchObject({ reason: 'hard' });
-  // a variable drover cannot know hides the path: such a command cannot be judged, so it is not allowed
-  expect(evaluate(p, shell('cat "$D/x.txt"'))).toMatchObject({ reason: 'hard', message: expect.stringContaining('Write it plainly') });
+  // a variable drover cannot know hides the path: no unreadable command for a persona that only reads; for one that runs programs the sandbox is the stop
+  expect(evaluate(policy({ ...p, can: ['read_code'] }), shell('cat "$D/x.txt"'))).toMatchObject({ reason: 'hard', message: expect.stringContaining('Write it plainly') });
+  expect(evaluate(p, shell('cat "$D/x.txt"'))).toEqual({ decision: 'allow' });
 });
 
 test('unknown tools are hard denied; AskUserQuestion points to drover ask', () => {
@@ -719,22 +720,48 @@ test('a word that cannot be resolved, or too many of them, is a command drover d
   }
   // the two shapes the review measured at about six seconds each
   const cds = 'cd a; cd b; cd c; cd d; cd e; ';
-  for (const c of [cds + 'x '.repeat(32000), cds + '-x~name '.repeat(8000), '-x~name '.repeat(8000), `ls ${'-abcdefghijklmnopqrstuvwxyz/x '.repeat(2000)}`, `echo $X ${'a/b '.repeat(15000)}`]) {
+  for (const c of [cds + 'x '.repeat(32000), cds + '-x~name '.repeat(8000), '-x~name '.repeat(8000), `ls ${'-abcdefghijklmnopqrstuvwxyz/x '.repeat(2000)}`, `echo $X ${Array.from({ length: 9000 }, (_, i) => `a/b${i}`).join(' ')}`]) {
     const started = performance.now();
     expect(evaluate(policy(), shell(c.slice(0, 65536)))).toMatchObject({ reason: 'hard' });
     expect(performance.now() - started).toBeLessThan(250);
   }
 });
 
-test('a command that cannot be read is never allowed: it asks when a rule names it, and is refused otherwise', () => {
+// Fix round 2: an unreadable command is refused only to a persona that cannot run programs anyway.
+test('a command that cannot be read: refused to a persona without run_tests, judged by its text for one with it', () => {
   const all = policy({ can: ['read_code', 'edit_code', 'run_tests', 'commit'], fence: { api: ['.'] } });
-  for (const c of ['echo $HOME', 'ls $(pwd)', 'ls `pwd`', '(cd src && ls)', 'for f in a b; do echo $f; done', 'echo {a,b}', 'cat <<EOF\nx\nEOF', 'npm test "$@"', 'ls "open',
-    'x=$(npm test)', 'bash -c "echo $X"', "sh -c 'ls $1' x", 'eval "ls $X"', 'echo x | sh -c "cat > $OUT"', 'A=$B npm test']) {
-    expect(evaluate(all, shell(c))).toMatchObject({ reason: 'hard', message: expect.stringContaining('drover cannot judge this command: part of it cannot be read. Write it plainly') });
-    expect(evaluate(policy({ can: [] }), shell(c))).toMatchObject({ reason: 'hard' });
+  const builder = policy();
+  const reader = policy({ can: ['read_code'] });
+  const refused = { reason: 'hard', message: expect.stringContaining('drover cannot judge this command: part of it cannot be read. Write it plainly') };
+  for (const c of ['echo $HOME', 'ls $(pwd)', 'ls `pwd`', '(cd src && ls)', 'for f in a b; do echo $f; done', 'echo {a,b}', 'cat <<EOF\nx\nEOF', 'npm test "$@"',
+    'x=$(npm test)', "sh -c 'ls $1' x", 'A=$B npm test', 'for f in src/*.ts; do wc -l "$f"; done', 'x=$(git rev-parse HEAD); echo $x', 'npm test 2>&1 | tee "$TMPDIR/out.txt"',
+    'if [ -n "$CI" ]; then npm run build; fi', 'while read -r l; do echo "$l"; done < src/a.ts', 'cd "$(git rev-parse --show-toplevel)" && npm test']) {
+    expect([c, evaluate(all, shell(c))]).toEqual([c, { decision: 'allow' }]);
+    expect([c, evaluate(builder, shell(c))]).toEqual([c, { decision: 'allow' }]);
+    expect(evaluate(reader, shell(c))).toMatchObject(refused);
+    expect(evaluate(policy({ can: [] }), shell(c))).toMatchObject(refused);
+    expect(evaluate(policy({ can: ['read_code', 'edit_code', 'commit'] }), shell(c))).toMatchObject(refused);
+  }
+  expect(evaluate(builder, shell('FOO=1 npm test'))).toEqual({ decision: 'allow' });   // readable: an assignment is read
+  expect(evaluate(reader, shell('FOO=1 npm test'))).toMatchObject({ reason: 'power' });
+  expect(evaluate(all, shell('ls "open'))).toEqual({ decision: 'allow' });
+  // what a variable or a substitution holds is run: it may be anything, so the human is asked
+  for (const c of ['eval "$CMD"', 'eval $CMD', 'eval "ls $X"', 'source "$F"', '. "$F"', 'exec "$@"', 'sh -c "$VAR"', 'bash -lc "$CMD"', 'bash -c "echo $X"', 'echo x | sh -c "cat > $OUT"',
+    'if true; then eval "$X"; fi', 'x=1; eval "$Y"', 'echo $A && . ./env.sh']) {
+    expect([c, evaluate(builder, shell(c))]).toEqual([c, { decision: 'deny', reason: 'never_auto', key: `shell:${c}`, title: `delete-outside: ${c}` }]);
+    expect(evaluate(reader, shell(c))).toMatchObject(refused);
+  }
+  for (const c of ['source ./env.sh', 'eval ls src', 'cp a . && echo $X']) expect(evaluate(builder, shell(c))).toEqual({ decision: 'allow' });   // literal, or no such program at all
+  // the names of drover's own files are enough where a path may be put together
+  for (const c of ['cat "$D/human.key"', 'cat $D/HUMAN.KEY', 'sqlite3 "$S/drover.db" .dump', 'ls $S/runs/', 'cat "$T/scopes/01-spec.json"', 'x=human.key; cat $D/$x', 'for f in human.key; do cat "$D/$f"; done']) {
+    for (const p of [builder, reader, policy({ grants: [`shell:${c}`] })]) expect(evaluate(p, shell(c))).toMatchObject({ reason: 'hard', message: expect.stringContaining("drover's own files are not yours to touch") });
+  }
+  for (const c of ['for b in main; do git push origin $b; done', 'git push "$REMOTE"']) {
+    expect(evaluate(builder, shell(c))).toMatchObject({ reason: 'never_auto', title: `push: ${c}` });
+    expect(evaluate(reader, shell(c))).toMatchObject(refused);
   }
   for (const [c, rule] of [['git push $REMOTE', 'push'], ['echo $(git merge x)', 'merge'], ['x=$(gh pr view)', 'pr'], ['rm -rf "$DIR"', 'delete-outside'], ['cat "$D/.env"', 'secrets'],
-    ['echo "$(terraform output)"', 'deploy'], ['sed -i s/a/b/ "$F" CLAUDE.md', 'config']]) expect(evaluate(all, shell(c!))).toMatchObject({ reason: 'never_auto', title: `${rule}: ${c}` });
+    ['echo "$(terraform output)"', 'deploy'], ['sed -i s/a/b/ "$F" CLAUDE.md', 'config'], ['echo "$X"; env', 'secrets'], ['cat $D/*.pem', 'secrets']]) expect(evaluate(all, shell(c!))).toMatchObject({ reason: 'never_auto', title: `${rule}: ${c}` });
   // what a human granted is theirs to allow
   expect(evaluate(policy({ grants: ['shell:git push $REMOTE'] }), shell('git push $REMOTE'))).toEqual({ decision: 'allow', uses: 'shell:git push $REMOTE' });
   // quoted text handed to a program is that program's business: the command itself is read

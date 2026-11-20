@@ -192,13 +192,19 @@ export function evaluate(p: RunPolicy, a: Action): Verdict {
     if (named !== undefined) return own(named);
   }
   if (spells(a.command, [state, p.stateDir], [ticket, p.ticketDir])) return own(state);
+  if (parsed.opaque) {
+    // Where a path may be put together from a variable, the names of drover's own files are enough.
+    const named = /human\.key|drover\.db|\/runs\/|\/scopes\//i.exec(a.command);
+    if (named) return own(named[0]);
+    // A persona that may run programs may write one as a shell line too; the rules below then go by its text. Any other gets no unreadable command.
+    if (!p.can.includes('run_tests')) return plainly('part of it cannot be read');
+  }
 
   const key = actionKey(a);
   if (p.grants.includes(key)) return { decision: 'allow', uses: key };
   const subject = a.command.trim().slice(0, 80);
   const rule = neverAuto(a, never, parsed);
   if (rule) return { decision: 'deny', reason: 'never_auto', key, title: `${rule}: ${subject}` };
-  if (parsed.opaque) return plainly('part of it cannot be read');
 
   // A `cd` is reading only when it stays in the worktrees or the ticket folder.
   const stays = parsed.cds.every(dir => inside(ticket, dir) || worktrees.some(w => inside(w.path, dir)));

@@ -42,6 +42,10 @@ const DEPLOY = new RegExp(`\\b(${DEPLOY_TOOLS.join('|')})\\b`);
 const PUBLISH = /\b(npm|pnpm|yarn|bun|cargo)\s+(-\S+(\s+[^-\s]\S*)?\s+)*publish\b/;
 const HARD = /^--ha?r?d?$/; // git takes any shortening of --hard
 const FORCE = /^(-[a-zA-Z]*f[a-zA-Z]*|--force)$/;
+/** In a line that cannot be read: a program that runs what a variable or a substitution holds, which may be anything. */
+const RUNS_UNKNOWN = /(^|[;&|(\n]|\b(then|do|else)\s)\s*(eval|source|exec|\.)\s|\b(sh|bash|zsh|dash|ksh|fish)\s+(-\S+\s+)*-[a-zA-Z]*c\b/;
+/** In text that cannot be read: `env`, `set`, `export -p`, `declare -p` standing alone as a command, or `printenv` anywhere. */
+const DUMPS_ENV = /\bprintenv\b|(^|[;&|(\n]|\b(then|do|else)\s)\s*(env|set|export|declare|typeset|export\s+-p|declare\s+-p)\s*($|[;&|)\n])/;
 const REMOTE = /^[^/.~-][^/]*:/; // `host:path`
 
 /** Whether every pattern is found in `text`, in this order, between two separators. */
@@ -186,9 +190,11 @@ export function neverAuto(a: Action, ctx: NeverContext, parsed?: Parsed): string
   // Writing or deleting outside the worktrees and the run directory; `/dev/null` and its like are not targets at all.
   const targets: Target[] = cmds.flatMap(c => c.writes);
   const kept = (t: Target): boolean => [...worktrees, runDir].some(dir => inside(dir, t.path) && (t.within || t.path !== dir));
-  if (cmds.some(c => c.unknownTargets) || targets.some(t => !kept(t)) || has(/\b(rm|rmdir|unlink|shred|truncate)\b/)) return 'delete-outside';
+  if (cmds.some(c => c.unknownTargets) || targets.some(t => !kept(t)) || has(/\b(rm|rmdir|unlink|shred|truncate)\b/)
+    || (p.unread && RUNS_UNKNOWN.test(a.command))) return 'delete-outside';
 
-  if (cmds.some(c => c.dumpsEnv)) return 'secrets'; // the agent's environment is the user's shell environment
+  // the agent's environment is the user's shell environment
+  if (cmds.some(c => c.dumpsEnv) || (p.opaque && texts.some(t => DUMPS_ENV.test(t)))) return 'secrets';
   for (const c of cmds) {
     if (c.named.some(q => (WILDCARD.test(q) ? !c.namesOnly && secretGlob(q) : secret(q)))) return 'secrets';
     if (c.search?.roots.some(dir => secretUnder(dir, c.search!.hidden))) return 'secrets';
