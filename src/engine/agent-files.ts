@@ -2,8 +2,8 @@ import { lstatSync, mkdirSync, rmdirSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { ticketDir } from '../paths';
 import { agentFile } from '../policy/never';
-import { policyFor } from '../policy/run-policy';
-import type { StageRun, Ticket } from '../types';
+import { policyFor, supervisorPolicy } from '../policy/run-policy';
+import type { StageRun, SupervisorRun, Ticket } from '../types';
 import type { Core } from './core';
 import { ownDir, runPath } from './folder';
 import { CC_WRITES, ccWritesHere, type GitReader } from './git';
@@ -56,7 +56,8 @@ export async function dropCcWrites(git: GitReader, main: string, path: string, t
  * files, the files a new pane's shell reads, and the rest) that differ from the last commit of the
  * worktree's branch, as `<repo>:<path>`, or that a worktree could not be read. For a Codex agent also
  * any `.codex` or `.agents` folder, committed or not: Codex loads from it settings, hooks and command
- * rules that run outside its sandbox. Empty when nothing stands in the way.
+ * rules that run outside its sandbox. Empty when nothing stands in the way. `run` is a stage run, or
+ * a supervisor turn (judged by its own policy, `supervisorPolicy`).
  *
  * An agent's program loads these files when it starts, some as instructions and some as settings or
  * as commands it runs outside its sandbox. A committed one is the repository's own, or went through a
@@ -65,9 +66,10 @@ export async function dropCcWrites(git: GitReader, main: string, path: string, t
  * hook did not see through, or by `setup`. Files git ignores count: they are never committed, and are
  * loaded all the same. Not counted on Linux: an empty read-only file at one of `PLACEHOLDERS`.
  */
-export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun, platform: string = process.platform): Promise<string[]> {
+export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun | SupervisorRun, platform: string = process.platform): Promise<string[]> {
   const { repo, git } = core.deps;
-  const policy = policyFor(core.deps, ticket, run, false);
+  const stage = 'stageId' in run;
+  const policy = stage ? policyFor(core.deps, ticket, run, false) : supervisorPolicy(repo, ticket, run);
   const seen = await watchedFiles(policy, [], { until: Date.now() + LOOK_MS });
   const watched = 'files' in seen ? seen.files : null;
   const found: string[] = [];
@@ -81,7 +83,7 @@ export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun, 
       unread();
       continue;
     }
-    const index = join(ticketDir(ticket.key), 'diffs', `${basename(runPath(ticket.key, run.n, run.stageId))}.${wt.repo}.launch.index`);
+    const index = join(ticketDir(ticket.key), 'diffs', `${stage ? basename(runPath(ticket.key, run.n, run.stageId)) : `sup-${run.id}`}.${wt.repo}.launch.index`);
     mkdirSync(dirname(index), { recursive: true });
     const shot = await git.snapshot(co, index);
     rmSync(index, { force: true });

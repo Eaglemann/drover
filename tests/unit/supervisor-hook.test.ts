@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { turnCli } from '../../src/agents/channel';
+import { turnCli, turnDir } from '../../src/agents/channel';
 import type { Decision } from '../../src/daemon/agents';
 import { type Judge, startJudge } from '../../src/daemon/judge';
 import { decideTurn, turnHandlers } from '../../src/daemon/turns';
@@ -36,13 +36,14 @@ async function turnAt(agent: AgentKind = 'claude') {
   judges.push(judge);
   const deps = { repo: env.repo, engine: env.engine, judge };
   const api = realpathSync(env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path);
+  const own = realpathSync(turnDir('S-1', turn.id)); // where the turn's agent was started
   const record = agent === 'claude'
     ? { transcript_path: join(stateDir(), 'claude-home/projects/none/none.jsonl'), session_id: 'none', permission_mode: 'dontAsk' }
     : { transcript_path: join(stateDir(), 'codex-home/sessions/none.jsonl'), session_id: 'none' };
   const hookCall = (tool: string, input: unknown, over: Record<string, unknown> = {}) =>
-    ({ agent, payload: { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, cwd: api, ...record, ...over } });
+    ({ agent, payload: { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, cwd: own, ...record, ...over } });
   const decideOn = (tool: string, input: unknown, over: Record<string, unknown> = {}, on: SupervisorRun = turn) => decideTurn(deps, on, hookCall(tool, input, over));
-  return { ...env, ask, turn, judge, deps, api, hookCall, decideOn };
+  return { ...env, ask, turn, judge, deps, api, own, hookCall, decideOn };
 }
 
 const message = (d: Decision): string => (d.decision === 'deny' ? d.message : 'allowed');
@@ -52,7 +53,7 @@ test('reads in the ticket and the project are allowed', async () => {
   expect(await env.decideOn('Read', { file_path: `${ticketDir('S-1')}/ticket.md` })).toEqual({ decision: 'allow' });
   expect(await env.decideOn('Read', { file_path: join(env.repo.getTicket('S-1')!.config!.root, 'drover.yaml') })).toEqual({ decision: 'allow' });
   expect(await env.decideOn('Grep', { pattern: 'queue', path: env.api })).toEqual({ decision: 'allow' });
-  expect(await env.decideOn('Bash', { command: 'git log --oneline' })).toEqual({ decision: 'allow' });
+  expect(await env.decideOn('Bash', { command: `git -C ${env.api} log --oneline` })).toEqual({ decision: 'allow' });
   expect(await env.decideOn('Bash', { command: `${turnCli(env.turn.id)} propose ${env.ask.id} --answer "jobs" --source "ticket.md"` })).toEqual({ decision: 'allow' });
   expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny')).toEqual([]);
 });
@@ -95,6 +96,22 @@ test('an agent not started as drover started it ends its turn failed', async () 
   expect(env.repo.getTurn(env.turn.id)).toMatchObject({ state: 'ended', outcome: 'failed' });
   expect(env.repo.getAsk(env.ask.id)!.state).toBe('open');
   expect(message(await env.decideOn('Read', { file_path: 'x' }, { payload: 'bad' }))).toBe('drover: this supervisor run has ended');
+});
+
+test('a call whose working directory is a worktree fails the turn: its agent did not start in its own directory', async () => {
+  const env = await turnAt();
+  expect(message(await env.decideOn('Read', { file_path: `${ticketDir('S-1')}/ticket.md` }, { cwd: env.api })))
+    .toBe('drover: the agent did not start in its supervisor directory: check your shell start files for a cd. The action is denied.');
+  await env.engine.idle();
+  expect(env.repo.getTurn(env.turn.id)).toMatchObject({ state: 'ended', outcome: 'failed' });
+  expect(env.repo.logFor('S-1').find(e => e.action === 'supervisor.end')!.reason).toBe('failed: the agent did not start in its supervisor directory: check your shell start files for a cd');
+  expect(env.repo.getAsk(env.ask.id)!.state).toBe('open');
+});
+
+test('a mis-shaped propose is told to run propose alone', async () => {
+  const env = await turnAt();
+  expect(message(await env.decideOn('Bash', { command: `${turnCli(env.turn.id)} propose ${env.ask.id} --none; ls` })))
+    .toContain(`Run ${turnCli(env.turn.id)} propose alone, with its arguments in plain single or double quotes`);
 });
 
 test('a call that cannot be read is denied', async () => {

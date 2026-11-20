@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { turnDir } from '../agents/channel';
 import { fakeRun } from '../engine/control';
 import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
@@ -17,11 +18,14 @@ import { bad, optStr, type Params } from './server';
 export type TurnHandler = (turn: SupervisorRun, params: Params) => unknown | Promise<unknown>;
 
 const ENDED = 'this supervisor run has ended';
+/** A turn's agent whose working directory is not its own directory, the only one its sandbox may write: it started elsewhere. */
+export const ASTRAY = 'the agent did not start in its supervisor directory: check your shell start files for a cd';
 const UNWIRED = 'no tool call of this supervisor run has reached drover\'s check yet, so nothing is taken from it. Run the same command again.';
 
 /**
  * The decision on one hook call of a supervisor turn: the checks `decide` makes before judging
- * (agents.ts: the request, the agent kind, its home, its permission mode, its working directory), then
+ * (agents.ts: the request, the agent kind, its home, its permission mode, a working directory in the
+ * turn's own directory, where it was started and may alone write), then
  * the call judged under the turn's policy (`supervisorPolicy`: read, and its own command). Only `allow`
  * lets it run; any denial says what a supervisor may do, and nothing a human could lift is recorded:
  * no grant, no ask. A turn not at work is denied. An agent that is not what drover started ends its
@@ -42,7 +46,7 @@ export async function decideTurn(deps: HookDeps, called: SupervisorRun, params: 
   const label = `supervisor run ${called.id}`;
   const at = live();
   if (!at) return denied(ENDED, label, 'state');
-  const s = screen(repo, at.ticket.config!.personas[at.turn.persona]!.agent, at.ticket.key, params);
+  const s = screen(at.ticket.config!.personas[at.turn.persona]!.agent, [turnDir(at.ticket.key, at.turn.id)], params, ASTRAY);
   if ('unreadable' in s) return denied(UNREADABLE, label, 'request');
   if ('misfit' in s) {
     void deps.engine.op(core => {

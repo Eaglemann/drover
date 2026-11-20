@@ -254,8 +254,10 @@ function judge(p: RunPolicy, a: Action): Verdict {
   }
   const parsed = parse(a.command, p.cli, cwd, run);
   if (a.cwd !== undefined) parsed.cds.push(cwd);
-  const alone = `Run ${p.cli} done or ${p.cli} ask alone, with its arguments in plain single or double quotes: no $(...), backticks, redirection or second`
-    + ` command. Long text goes in a file in your run directory: done --summary-file <file>, ask --body-file <file>.`;
+  const alone = turn
+    ? `Run ${p.cli} propose alone, with its arguments in plain single or double quotes: no $(...), backticks, redirection or second command.`
+    : `Run ${p.cli} done or ${p.cli} ask alone, with its arguments in plain single or double quotes: no $(...), backticks, redirection or second`
+      + ` command. Long text goes in a file in your run directory: done --summary-file <file>, ask --body-file <file>.`;
   if (parsed.cls === 'drover') {
     // Its file arguments are read by the command, outside any sandbox: only files of the run directory.
     const args = parsed.commands[0]!.args;

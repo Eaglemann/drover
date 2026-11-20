@@ -68,12 +68,13 @@ export const UNJUDGED: Record<'busy' | 'stuck' | 'jammed' | 'time' | 'error', st
 export interface Screened { agent: 'claude' | 'codex'; payload: Record<string, unknown>; tool: string; records: string }
 
 /**
- * What `decide` and `decideTurn` (turns.ts) check of a hook call of an agent of `kind` on `ticket`
- * before it is judged: the request's shape and agent kind (`unreadable` when wrong), and that the
- * agent is the one drover started (`misfit`, with the reason and what showed it): its session record
- * in drover's home, Claude Code's permission mode, a working directory in the ticket's worktrees.
+ * What `decide` and `decideTurn` (turns.ts) check of a hook call of an agent of `kind` before it is
+ * judged: the request's shape and agent kind (`unreadable` when wrong), and that the agent is the one
+ * drover started (`misfit`, with the reason and what showed it): its session record in drover's home,
+ * Claude Code's permission mode, a working directory in one of `dirs` (a stage run's: the ticket's
+ * worktrees; a turn's: its own directory), else `astray`.
  */
-export function screen(repo: Repo, kind: AgentKind, ticket: string, params: Params): Screened | { unreadable: true } | { misfit: string; source: string } {
+export function screen(kind: AgentKind, dirs: string[], params: Params, astray = ASTRAY): Screened | { unreadable: true } | { misfit: string; source: string } {
   const payload = params.payload as Record<string, unknown> | null;
   if ((kind !== 'claude' && kind !== 'codex') || params.agent !== kind || typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
     return { unreadable: true };
@@ -90,10 +91,10 @@ export function screen(repo: Repo, kind: AgentKind, ticket: string, params: Para
   // Claude Code says its permission mode in every hook call: drover starts it in `dontAsk`; any other was set by what stands between herdr and it.
   if (agent === 'claude' && payload.permission_mode !== 'dontAsk') return { misfit: REWRAPPED, source: 'mode' };
   // Claude Code's sandbox writes its working directory, and Codex's its workspace root: a `cd` in the user's shell start files would have
-  // moved that out of the worktrees (to the home folder, say). Compared as written, against each worktree as stored and by its real path.
+  // moved that out of `dirs` (to the home folder, say). Compared as written, against each as stored and by its real path.
   const cwd = payload.cwd;
-  const trees = repo.worktreesFor(ticket).flatMap(w => [w.path, realNearest(w.path)]);
-  if (typeof cwd !== 'string' || !isAbsolute(cwd) || !trees.some(dir => resolve(cwd) === dir || resolve(cwd).startsWith(`${dir}/`))) return { misfit: ASTRAY, source: 'cwd' };
+  const trees = dirs.flatMap(d => [d, realNearest(d)]);
+  if (typeof cwd !== 'string' || !isAbsolute(cwd) || !trees.some(dir => resolve(cwd) === dir || resolve(cwd).startsWith(`${dir}/`))) return { misfit: astray, source: 'cwd' };
   return { agent, payload, tool, records };
 }
 
@@ -173,7 +174,7 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     void deps.engine.failAgent(called.id, reason).catch(e => console.error(`drover: failing run ${called.id} failed: ${message(e)}`));
     return denied(`${reason}. The action is denied.`, `run ${called.id}`, source);
   };
-  const s = screen(repo, at.persona.agent, at.ticket.key, params);
+  const s = screen(at.persona.agent, repo.worktreesFor(at.ticket.key).map(w => w.path), params);
   if ('unreadable' in s) return denied(UNREADABLE, `run ${called.id}`, 'request');
   if ('misfit' in s) return misfit(s.misfit, s.source);
   const { tool } = s;

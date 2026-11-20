@@ -33,14 +33,15 @@ export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, o
 /**
  * The policy of a supervisor turn: its persona may only read (`read_code`) and run its own command
  * (`turnCli`); it is bound to the ask's ticket (that folder, its worktrees, the project folder), with
- * its own directory as its run directory, and holds no fence, ask-first rule, approval or grant. The
- * secret files of the worktrees are found by the judge, from the ticket folder, as for a stage run.
+ * its own directory as its run directory and where it works, and holds no fence, ask-first rule,
+ * approval or grant. The secret files of the worktrees are found by the judge, from the ticket
+ * folder, as for a stage run.
  */
 export function supervisorPolicy(repo: Repo, ticket: Ticket, turn: SupervisorRun): RunPolicy {
   const config = ticket.config!;
   const worktrees = orderedWorktrees(repo, ticket).map(w => ({ repo: w.repo, path: w.path }));
   return {
-    agent: config.personas[turn.persona]!.agent, can: ['read_code'], cli: turnCli(turn.id), cwd: worktrees[0]!.path,
+    agent: config.personas[turn.persona]!.agent, can: ['read_code'], cli: turnCli(turn.id), cwd: turnDir(ticket.key, turn.id),
     stateDir: stateDir(), ticketDir: ticketDir(ticket.key), runDir: turnDir(ticket.key, turn.id), projectRoot: config.root, worktrees,
     fence: {}, askFirst: {}, approved: [], neverAutoExtra: config.neverAuto, grants: [], overBudget: false,
   };
