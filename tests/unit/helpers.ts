@@ -9,7 +9,7 @@ import { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
-import type { Ask, StageRun } from '../../src/types';
+import type { AgentKind, Ask, StageRun } from '../../src/types';
 import { removeTempProjects, writeTempProject } from './helpers-config';
 
 const dirs: string[] = [];
@@ -217,6 +217,22 @@ export async function atStage(key: string, stageId: string, runCheck?: CheckRunn
 
 /** The drover.yaml override that names the fixture's `dispatcher` (a fake agent) as the supervisor: `atStage(key, stage, undefined, withSupervisor())`. */
 export const withSupervisor = (): Record<string, unknown> => ({ supervisor: 'dispatcher' });
+
+/**
+ * S-1 at its one stage, build (a fake agent), with the fixture's dispatcher, as an `agent` persona that
+ * may only read, as its supervisor. `raise` has the build run ask a question (or a choice of jobs and
+ * mail), which starts the supervisor's turn; `before` counts herdr's calls until then.
+ */
+export async function realSupervisor(agent: AgentKind = 'claude') {
+  const env = await setup({ ...withSupervisor(), stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  writeFileSync(`${env.projectRoot}/personas/dispatcher.md`, `---\nagent: ${agent}\ncan: [read_code]\n---\nYou draft the answer from the ticket's files.\n`);
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  const before = env.herdr.calls.length;
+  const raise = (type: 'question' | 'choice' = 'question') =>
+    env.engine.raiseAsk({ runId: liveRun(env.repo).id }, type === 'choice' ? { type, title: 'Which queue?', options: ['jobs', 'mail'] } : { type, title: 'Which queue?' });
+  return { ...env, before, raise };
+}
 
 export function openAsk(repo: Repo, ticket: string): Ask {
   const ask = repo.openAsks().find(a => a.ticket === ticket);

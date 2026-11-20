@@ -6,7 +6,7 @@
  * its ticket active. The files are looked at twice: before the pane is made (`lookFirst`), and again
  * once the agent's program is up and before it is told anything (`startReal`).
  */
-import { cliPath } from '../agents/channel';
+import { cliPath, ctlDir } from '../agents/channel';
 import { agentHomes, otherWorktrees, prepareHomes, prepareLaunch, realProbe } from '../agents/launch';
 import type { PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
@@ -34,7 +34,7 @@ function current(core: Core, ticket: Ticket, run: StageRun, what: string): { tic
 }
 
 /** What `prepareHomes` took out of an agent's home, said in the log. */
-function cleaned(core: Core, ticket: Ticket, removed: string[]): void {
+export function cleaned(core: Core, ticket: Ticket, removed: string[]): void {
   if (removed.length) core.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'home.clean', reason: removed.join(', ') });
 }
 
@@ -79,7 +79,7 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
   const { repo, herdr, git } = core.deps;
   const config = ticket.config!;
   const persona = config.personas[o.stage.owner!]!;
-  const plan = await prepareLaunch({ persona, runId: run.id, runDir: o.dir, ticketDir: ticketDir(ticket.key), worktrees: o.worktrees, mains: config.repos, others: otherWorktrees(repo, ticket.key), git, features: o.features });
+  const plan = await prepareLaunch({ persona, ctl: ctlDir(run.id), runDir: o.dir, ticketDir: ticketDir(ticket.key), worktrees: o.worktrees, mains: config.repos, others: otherWorktrees(repo, ticket.key), git, features: o.features });
   cleaned(core, ticket, plan.removed);
   const paneId = await herdr.splitPane(o.root, { cwd: plan.cwd, env: plan.env });
   repo.updateRun(run.id, { paneId });

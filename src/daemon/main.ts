@@ -95,7 +95,7 @@ async function main(): Promise<void> {
     await reconciled;
     // Agents' and supervisor turns' requests wait in their directories until now: none is carried out before the first reconcile.
     const judge = startJudge(realGit);
-    if (!stopping) channel = startAgentChannel(repo, agentHandlers(engine, repo, judge), undefined, undefined, turnHandlers(engine, repo));
+    if (!stopping) channel = startAgentChannel(repo, agentHandlers(engine, repo, judge), undefined, undefined, turnHandlers(engine, repo, judge));
     async function shutdown() {
       if (stopping) return;
       stopping = true;

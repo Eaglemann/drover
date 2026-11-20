@@ -130,6 +130,7 @@ export class Engine {
           `a project named ${config.name} is already registered at ${existing.path}; ${config.root} has the same name (change \`name:\` in its drover.yaml)`);
       }
       this.deps.repo.addProject(config.name, config.root);
+      this.deps.repo.setSupervisorTokens(config.name, config.limits.supervisorTokens);
       return config;
     });
   }

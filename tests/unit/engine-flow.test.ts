@@ -387,7 +387,7 @@ test('a project name registered at another path is refused; the same path again 
   });
   expect(repo.getProject('shop')!.path).toBe(projectRoot);
   await expect(engine.addProject(projectRoot)).resolves.toMatchObject({ name: 'shop' });
-  expect(repo.listProjects()).toEqual([{ name: 'shop', path: projectRoot, auto: false, supervisorTokens: null }]);
+  expect(repo.listProjects()).toEqual([{ name: 'shop', path: projectRoot, auto: false, supervisorTokens: 2000000 }]);
 });
 
 test('closing a ticket: only done or cancelled, clean worktrees removed, what is not the ticket\'s left alone, panes closed', async () => {

@@ -204,17 +204,6 @@ test('cancel ends the ticket\'s turn and closes its pane before the worktrees go
   expect(closes).toBeLessThan(herdr.calls.findIndex(c => c.method === 'removeWorktree'));
 });
 
-test('a supervisor of a real kind ends its turn failed until Task 5 and leaves the ask open', async () => {
-  const env = await atStage('S-1', 'build', undefined, withSupervisor());
-  env.repo.updateTicket('S-1', { config: { ...env.repo.getTicket('S-1')!.config!, personas: { ...env.repo.getTicket('S-1')!.config!.personas, dispatcher: { ...env.repo.getTicket('S-1')!.config!.personas.dispatcher!, agent: 'claude' } } } });
-  const before = env.herdr.calls.length;
-  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
-  expect(turnOf(env.repo, ask.id)).toMatchObject([{ state: 'ended', outcome: 'failed' }]);
-  expect(env.repo.logFor('S-1').find(e => e.action === 'supervisor.end')!.reason).toBe('failed: real supervisor agents arrive with Task 5');
-  expect(env.herdr.calls.slice(before).map(c => c.method)).not.toContain('splitPane');
-  expect(env.repo.getAsk(ask.id)!.state).toBe('open');
-});
-
 test('a daemon restart ends live turns and keeps proposals', async () => {
   const env = await twoTickets();
   const one = await env.engine.raiseAsk({ runId: env.one.id }, { type: 'question', title: 'one' });
@@ -318,4 +307,84 @@ test('a herdr reconnect does not end a live turn whose pane is still there', asy
   env.herdr.restart(); // herdr itself restarted: the pane is back on another terminal
   await env.engine.reconcile('reconnect');
   expect(env.repo.getTurn(env.turn.id)).toMatchObject({ state: 'ended', outcome: 'interrupted' });
+});
+
+// ---- Task 4 re-review minors ----
+
+test('an ended turn whose pane came back on another terminal is not closed, and the pane it leaves open is logged', async () => {
+  const env = await asked();
+  const herdr = flaky(env);
+  herdr.down = true;
+  env.clock.t += TURN_TIMEOUT_MS + 1;
+  await env.engine.tick();
+  herdr.down = false;
+  env.herdr.restart(); // the same id, in the same workspace, on another terminal
+  const before = env.herdr.calls.length;
+  await env.engine.tick();
+  expect(env.herdr.calls.slice(before).filter(c => c.method === 'closePane')).toEqual([]);
+  expect(await paneThere(env, env.turn.paneId)).toBe(true);
+  expect(env.repo.getTurn(env.turn.id)!.paneId).toBeNull();
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'supervisor.pane').map(e => e.reason))
+    .toEqual([`supervisor run ${env.turn.id}: pane ${env.turn.paneId} is not the ticket's own any more; left open`]);
+});
+
+test('after closing one ended turn\'s pane, the next is judged on a fresh snapshot', async () => {
+  const env = await twoTickets();
+  const one = await env.engine.raiseAsk({ runId: env.one.id }, { type: 'question', title: 'one' });
+  const two = await env.engine.raiseAsk({ runId: env.two.id }, { type: 'question', title: 'two' });
+  const close = env.herdr.closePane.bind(env.herdr);
+  env.herdr.closePane = async () => {
+    throw new Error('refused');
+  };
+  await env.engine.answerAsk(one.id, { answer: 'jobs' });
+  await env.engine.answerAsk(two.id, { answer: 'redis' });
+  const [first, next] = [turnOf(env.repo, one.id)[0]!, turnOf(env.repo, two.id)[0]!];
+  expect([first.paneId, next.paneId].every(p => p !== null)).toBe(true); // both closes refused: both still to close
+  env.herdr.closePane = close;
+  const before = env.herdr.calls.length;
+  await env.engine.tick();
+  const calls = env.herdr.calls.slice(before).map(c => (c.method === 'closePane' ? `close ${c.args[0]}` : c.method)).filter(m => m === 'snapshot' || m.startsWith('close'));
+  const at = calls.indexOf(`close ${first.paneId}`);
+  expect(at).toBeGreaterThan(-1);
+  expect(calls.slice(at + 1, at + 3)).toEqual(['snapshot', `close ${next.paneId}`]);
+});
+
+test('a turn whose terminal could not be read at its split has it recorded from the next snapshot', async () => {
+  const env = await atStage('S-1', 'build', undefined, withSupervisor());
+  const snapshot = env.herdr.snapshot.bind(env.herdr);
+  let splits = 0;
+  const split = env.herdr.splitPane.bind(env.herdr);
+  env.herdr.splitPane = async (...a: Parameters<typeof split>) => {
+    splits++;
+    return split(...a);
+  };
+  env.herdr.snapshot = async () => {
+    if (splits === 1) {
+      splits++; // the one snapshot right after the turn's split fails
+      throw new Error('herdr is down');
+    }
+    return snapshot();
+  };
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  const turn = turnOf(env.repo, ask.id)[0]!;
+  expect(turn).toMatchObject({ state: 'working', terminalId: null });
+  await env.engine.tick();
+  expect(env.repo.getTurn(turn.id)!.terminalId).toBe((await snapshot()).find(p => p.paneId === turn.paneId)!.terminalId!);
+});
+
+test('a close herdr keeps refusing is logged once for the turn', async () => {
+  const env = await asked();
+  const close = env.herdr.closePane.bind(env.herdr);
+  env.herdr.closePane = async () => {
+    throw new Error('refused');
+  };
+  await env.engine.answerAsk(env.ask.id, { answer: 'mine' });
+  await env.engine.tick();
+  await env.engine.tick();
+  const errors = () => env.repo.logFor('S-1').filter(e => e.action === 'herdr.error' && e.reason!.includes(env.turn.paneId!));
+  expect(errors()).toHaveLength(1);
+  env.herdr.closePane = close;
+  await env.engine.tick();
+  expect(await paneThere(env, env.turn.paneId)).toBe(false);
+  expect(errors()).toHaveLength(1);
 });

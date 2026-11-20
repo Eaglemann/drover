@@ -60,7 +60,7 @@ import { NOT_SECRET, SECRET_FILES } from '../policy/never';
 import { SECRET_NAME } from '../policy/shell';
 import type { Repo } from '../store/repo';
 import type { AgentKind, Persona, Power, ProjectConfig, Worktree } from '../types';
-import { codexHookCommand, codexHookFile, ctlDir, hookArgv, hookScript, quote } from './channel';
+import { codexHookCommand, codexHookFile, hookArgv, hookScript, quote } from './channel';
 
 const HOOK = resolve(import.meta.dir, 'hook.ts');
 
@@ -438,12 +438,13 @@ const NO_CODEX_LOGIN = (home: string): string => `codex is not logged in for dro
   + 'If `codex login status` already says you are logged in, your login is kept in the system keyring: set cli_auth_credentials_store = "file" in ~/.codex/config.toml and run codex login again';
 
 /**
- * `launch` for run `runId` on this machine, every path by its real path, its files written into the
- * run's control directory (daemon-only). `features`: as `codex features list` gave them just before.
+ * `launch` for a stage run or a supervisor turn on this machine, every path by its real path, its files
+ * written into its control directory `ctl` (daemon-only: `ctlDir` of a run, `turnCtl` of a turn).
+ * `features`: as `codex features list` gave them just before.
  * `removed`: what `prepareHomes` took out of the agent's home.
  */
 export async function prepareLaunch(o: {
-  persona: Persona; runId: number; runDir: string; ticketDir: string; worktrees: Worktree[]; mains: Record<string, string>; others: string[]; git: GitReader; features: string[];
+  persona: Persona; ctl: string; runDir: string; ticketDir: string; worktrees: Worktree[]; mains: Record<string, string>; others: string[]; git: GitReader; features: string[];
 }): Promise<Launch & { removed: string[] }> {
   const kind = o.persona.agent;
   const worktrees = o.worktrees.map(w => ({ repo: w.repo, path: realpathSync(w.path) }));
@@ -464,7 +465,7 @@ export async function prepareLaunch(o: {
     for (const dir of [own, ...(common === null ? [] : [common])]) gitDirs.push(existsSync(dir) ? realpathSync(dir) : dir);
   }
   const made = launch({
-    persona: o.persona, runDir: realpathSync(o.runDir), ctl: realpathSync(ctlDir(o.runId)), stateDir: realpathSync(stateDir()), ticketDir: realpathSync(o.ticketDir),
+    persona: o.persona, runDir: realpathSync(o.runDir), ctl: realpathSync(o.ctl), stateDir: realpathSync(stateDir()), ticketDir: realpathSync(o.ticketDir),
     home: realpathSync(homedir()), agentHome: kind === 'codex' ? realpathSync(homes.codex) : kind === 'claude' ? realpathSync(homes.claude) : '',
     worktrees, gitDirs: [...new Set(gitDirs)], loaded: loadedPaths(worktrees.map(w => w.path)),
     mains: Object.values(o.mains).map(m => realpathSync(m)), others: o.others.flatMap(p => (existsSync(p) ? [realpathSync(p)] : [])),
@@ -514,9 +515,11 @@ const NOT_ZSH = (account: string | null, pane: string | undefined): string => `C
   + 'Codex runs drover\'s hook through those shells, and bash and sh obey BASH_ENV, SHELLOPTS and PS4 and read start files that can run code before that hook, which drover cannot stop; '
   + 'make zsh your login shell (chsh -s /bin/zsh) and start herdr\'s server and the drover daemon with SHELL set to it, or give the stage to a claude persona';
 
-/** The real agent kinds that own a stage of the flow. */
-export const kindsOf = (config: ProjectConfig): AgentKind[] =>
-  [...new Set(config.stages.flatMap(s => (s.owner === undefined || s.owner === 'human' ? [] : [config.personas[s.owner]?.agent])).filter((k): k is AgentKind => k !== undefined && k !== 'fake'))];
+/** The real agent kinds that own a stage of the flow, or are its supervisor. */
+export const kindsOf = (config: ProjectConfig): AgentKind[] => [...new Set([
+  ...config.stages.flatMap(s => (s.owner === undefined || s.owner === 'human' ? [] : [config.personas[s.owner]?.agent])),
+  ...(config.supervisor === undefined ? [] : [config.personas[config.supervisor]?.agent]),
+].filter((k): k is AgentKind => k !== undefined && k !== 'fake'))];
 
 /**
  * Every reason a ticket of this project cannot run its real agents here; empty when there is none.

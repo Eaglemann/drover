@@ -14,11 +14,12 @@ import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
 import { orderedWorktrees } from '../engine/worktrees';
 import { ticketDir } from '../paths';
 import { realNearest } from '../policy/actions';
+import type { RunPolicy } from '../policy/evaluate';
 import { policyFor } from '../policy/run-policy';
 import { widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
-import type { StageRun, SupervisorRun } from '../types';
-import { type Judge, JUDGE_DEADLINE_MS } from './judge';
+import type { AgentKind, StageRun, SupervisorRun, Ticket } from '../types';
+import { type Judge, type Judged, JUDGE_DEADLINE_MS } from './judge';
 import { bad, BadParams, optStr, type Params, str } from './server';
 import type { TurnHandler } from './turns';
 
@@ -34,12 +35,12 @@ const optStrings = (p: Params, name: string): string[] | undefined => {
 export type Handler = (run: StageRun, params: Params) => unknown | Promise<unknown>;
 
 export type Decision = { decision: 'allow' } | { decision: 'deny'; message: string };
-export interface HookDeps { repo: Repo; engine: Pick<Engine, 'raiseGrantAsk' | 'failAgent'>; judge: Judge }
+export interface HookDeps { repo: Repo; engine: Pick<Engine, 'raiseGrantAsk' | 'failAgent' | 'op'>; judge: Judge }
 
 const WAIT = 'wait for the answer to the ask already raised for this run. Do nothing else until you are told.';
 const PAUSED = 'this ticket is paused by a human; the action is denied. Do nothing until you are told.';
 const NOT_LIVE = 'this stage run is not at work; the action is denied. Do nothing until you are told.';
-const UNREADABLE = 'the tool call could not be read; the action is denied.';
+export const UNREADABLE = 'the tool call could not be read; the action is denied.';
 const NOT_JUDGED = 'the request could not be judged in time; write the command plainly. The action is denied.';
 const STUCK = 'the daemon could not judge this call: an earlier policy check of this run is still stuck. The action is denied.';
 const JAMMED = 'the daemon cannot judge tool calls right now: too many policy checks are stuck. The action is denied.';
@@ -59,7 +60,65 @@ const MAX_TITLE = 200;
 const MAX_UNASKED = 20;
 const MAX_QUEUED = 16; // hook calls of one run waiting for their turn; one over is denied
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
-const unknownUsage = new WeakMap<Repo, Set<number>>(); // per store: runs whose usage was logged as unknown
+const unknownUsage = new WeakMap<Repo, Set<string>>(); // per store: runs (`r<id>`) and turns (`t<id>`) whose usage was logged as unknown
+/** What the agent is told of a call that was not judged (judge.ts). */
+export const UNJUDGED: Record<'busy' | 'stuck' | 'jammed' | 'time' | 'error', string> = { busy: BUSY, stuck: STUCK, jammed: JAMMED, time: NOT_JUDGED, error: NOT_JUDGED };
+
+/** A hook call that may be judged: its agent's input, the tool it names, and the folder its agent's session records must lie in. */
+export interface Screened { agent: 'claude' | 'codex'; payload: Record<string, unknown>; tool: string; records: string }
+
+/**
+ * What `decide` and `decideTurn` (turns.ts) check of a hook call of an agent of `kind` on `ticket`
+ * before it is judged: the request's shape and agent kind (`unreadable` when wrong), and that the
+ * agent is the one drover started (`misfit`, with the reason and what showed it): its session record
+ * in drover's home, Claude Code's permission mode, a working directory in the ticket's worktrees.
+ */
+export function screen(repo: Repo, kind: AgentKind, ticket: string, params: Params): Screened | { unreadable: true } | { misfit: string; source: string } {
+  const payload = params.payload as Record<string, unknown> | null;
+  if ((kind !== 'claude' && kind !== 'codex') || params.agent !== kind || typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    return { unreadable: true };
+  }
+  const agent = kind;
+  const tool = typeof payload.tool_name === 'string' ? payload.tool_name : '';
+  // The agent keeps its session record in its home. One kept elsewhere, or none named, means the agent is not in drover's home (a variable or
+  // an alias of the user's shell overrode what was set on the pane), and so not in drover's settings. Codex creates its record before it asks a
+  // hook, so an interactive session in drover's home names one too. The path is compared as written, never opened.
+  const records = agent === 'claude' ? join(agentHomes().claude, 'projects') : join(agentHomes().codex, 'sessions');
+  const given = payload.transcript_path;
+  const inHome = typeof given === 'string' && isAbsolute(given) && [records, realNearest(records)].some(dir => resolve(given).startsWith(`${dir}/`));
+  if (!inHome) return { misfit: MISPLACED, source: 'home' };
+  // Claude Code says its permission mode in every hook call: drover starts it in `dontAsk`; any other was set by what stands between herdr and it.
+  if (agent === 'claude' && payload.permission_mode !== 'dontAsk') return { misfit: REWRAPPED, source: 'mode' };
+  // Claude Code's sandbox writes its working directory, and Codex's its workspace root: a `cd` in the user's shell start files would have
+  // moved that out of the worktrees (to the home folder, say). Compared as written, against each worktree as stored and by its real path.
+  const cwd = payload.cwd;
+  const trees = repo.worktreesFor(ticket).flatMap(w => [w.path, realNearest(w.path)]);
+  if (typeof cwd !== 'string' || !isAbsolute(cwd) || !trees.some(dir => resolve(cwd) === dir || resolve(cwd).startsWith(`${dir}/`))) return { misfit: ASTRAY, source: 'cwd' };
+  return { agent, payload, tool, records };
+}
+
+/**
+ * Judges a screened call under `policy`, off this thread (judge.ts), with the ticket's folder for its
+ * secret files and its main checkouts; the session record is looked for only while none is stored.
+ * `id` keeps the judge's workers apart per caller. Nothing here follows a path the agent gave.
+ */
+export function judgeCall(deps: HookDeps, id: number, s: Screened, policy: RunPolicy, ticket: Ticket, stored: string | null): Promise<Judged> {
+  const mains = Object.fromEntries(deps.repo.worktreesFor(ticket.key).map(w => [w.path, ticket.config!.repos[w.repo]!]));
+  const transcript = stored === null ? { path: s.payload.transcript_path, session: s.payload.session_id, under: s.records } : undefined;
+  return deps.judge.judge(id, { agent: s.agent, tool: s.tool, input: s.payload.tool_input, cwd: s.payload.cwd, policy, owner: ticketDir(ticket.key), transcript, mains });
+}
+
+/**
+ * The session record a judged call found, stored once (`store`) while none is; else said once per caller
+ * (`key`) and daemon: its tokens stay unknown, and its budget does not apply, until a call names one.
+ */
+export function keepTranscript(repo: Repo, who: { key: string; label: string; ticket: string }, s: Screened, found: string | null, stored: string | null, store: (path: string) => void): void {
+  if (stored !== null) return;
+  if (found !== null) return store(found);
+  if (unknownUsage.get(repo)?.has(who.key)) return;
+  unknownUsage.set(repo, (unknownUsage.get(repo) ?? new Set()).add(who.key));
+  repo.log({ ticket: who.ticket, actor: 'daemon', action: 'usage.unknown', reason: `${who.label}: the hook named no ${s.agent} session record of its own session under ${s.records}` });
+}
 
 /**
  * What a grant ask shows of the call: the tool and exactly the action an approval covers (the grant's
@@ -109,55 +168,26 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
 
   const at = live();
   if (!at) return notLive();
-  const { persona } = at;
-  const agent = persona.agent;
-  const payload = params.payload as Record<string, unknown> | null;
-  if ((agent !== 'claude' && agent !== 'codex') || params.agent !== agent || typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
-    return denied(UNREADABLE, `run ${called.id}`, 'request');
-  }
-  const tool = typeof payload.tool_name === 'string' ? payload.tool_name : '';
   // An agent that is not what drover started: nothing of it is allowed, and the run fails with the reason (its pane is closed: engine.ts).
   const misfit = (reason: string, source: string): Decision => {
     void deps.engine.failAgent(called.id, reason).catch(e => console.error(`drover: failing run ${called.id} failed: ${message(e)}`));
     return denied(`${reason}. The action is denied.`, `run ${called.id}`, source);
   };
-  // The agent keeps its session record in its home. One kept elsewhere, or none named, means the agent is not in drover's home (a variable or
-  // an alias of the user's shell overrode what was set on the pane), and so not in drover's settings. Codex creates its record before it asks a
-  // hook, so an interactive session in drover's home names one too. The path is compared as written, never opened.
-  const records = agent === 'claude' ? join(agentHomes().claude, 'projects') : join(agentHomes().codex, 'sessions');
-  const given = payload.transcript_path;
-  const inHome = typeof given === 'string' && isAbsolute(given) && [records, realNearest(records)].some(dir => resolve(given).startsWith(`${dir}/`));
-  if (!inHome) return misfit(MISPLACED, 'home');
-  // Claude Code says its permission mode in every hook call: drover starts it in `dontAsk`; any other was set by what stands between herdr and it.
-  if (agent === 'claude' && payload.permission_mode !== 'dontAsk') return misfit(REWRAPPED, 'mode');
-  // Claude Code's sandbox writes its working directory, and Codex's its workspace root: a `cd` in the user's shell start files would have
-  // moved that out of the worktrees (to the home folder, say). Compared as written, against each worktree as stored and by its real path.
-  const cwd = payload.cwd;
-  const trees = repo.worktreesFor(at.ticket.key).flatMap(w => [w.path, realNearest(w.path)]);
-  if (typeof cwd !== 'string' || !isAbsolute(cwd) || !trees.some(dir => resolve(cwd) === dir || resolve(cwd).startsWith(`${dir}/`))) return misfit(ASTRAY, 'cwd');
+  const s = screen(repo, at.persona.agent, at.ticket.key, params);
+  if ('unreadable' in s) return denied(UNREADABLE, `run ${called.id}`, 'request');
+  if ('misfit' in s) return misfit(s.misfit, s.source);
+  const { tool } = s;
   // The stored token total (budget.ts), and an over-budget ask still open: only a human's answer lifts it.
   const over = overBudget(repo, at.ticket) || repo.openAsks().some(a => a.ticket === at.ticket.key && a.kind === 'budget');
   const base = policyFor(deps, at.ticket, at.run, over);
-  // Nothing here follows a path the agent gave: its working directory and its transcript are looked at by the judge, off this thread.
-  const mains = Object.fromEntries(repo.worktreesFor(at.ticket.key).map(w => [w.path, at.ticket.config!.repos[w.repo]!]));
-  const transcript = at.run.transcript === null
-    ? { path: payload.transcript_path, session: payload.session_id, under: records }
-    : undefined;
-  const judged = await deps.judge.judge(at.run.id, { agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: base, owner: ticketDir(at.ticket.key), transcript, mains });
+  const judged = await judgeCall(deps, at.run.id, s, base, at.ticket, at.run.transcript);
 
   // The store may have changed while the call was judged: everything below reads it again and writes in one step.
   const now = live();
   if (!now) return notLive();
   const { run, ticket } = now;
-  if ('failed' in judged) {
-    return denied({ busy: BUSY, stuck: STUCK, jammed: JAMMED, time: NOT_JUDGED, error: NOT_JUDGED }[judged.failed], tool, judged.failed);
-  }
-  if (judged.transcript !== null && run.transcript === null) repo.updateRun(run.id, { transcript: judged.transcript }); // once per run
-  else if (run.transcript === null && !unknownUsage.get(repo)?.has(run.id)) {
-    // Said once per run (and daemon): its tokens stay unknown, and the budget does not apply, until a call names its session record.
-    unknownUsage.set(repo, (unknownUsage.get(repo) ?? new Set()).add(run.id));
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'usage.unknown', reason: `run ${run.id}: the hook named no ${agent} session record of its own session under ${transcript!.under}` });
-  }
+  if ('failed' in judged) return denied(UNJUDGED[judged.failed], tool, judged.failed);
+  keepTranscript(repo, { key: `r${run.id}`, label: `run ${run.id}`, ticket: ticket.key }, s, judged.transcript, run.transcript, path => repo.updateRun(run.id, { transcript: path })); // once per run
   const v = judged.verdict;
   if (v.decision === 'allow') {
     const granted = repo.grantsForRun(run.id).filter(g => g.state === 'granted');

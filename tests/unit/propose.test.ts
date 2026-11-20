@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path';
 import { turnDir } from '../../src/agents/channel';
 import { checkSource, propose } from '../../src/engine/proposals';
 import { ticketDir } from '../../src/paths';
+import { evaluate } from '../../src/policy/evaluate';
+import { supervisorPolicy } from '../../src/policy/run-policy';
 import type { AskType } from '../../src/types';
 import { atStage, liveRun, runDirOf, teardown, withSupervisor } from './helpers';
 
@@ -125,7 +127,7 @@ test('checkSource: a regular file in the ticket folder, a worktree or the projec
   const ticket = repo.getTicket('S-1')!;
   const wts = repo.worktreesFor('S-1');
   const asker = runDirOf(liveRun(repo));
-  const check = (s: string) => checkSource(ticket, wts, turn, s, asker);
+  const check = (s: string) => checkSource(ticket, repo, turn, s, asker);
   const dir = realpathSync(ticketDir('S-1'));
   const wt = wts[0]!.path;
   const file = (path: string) => {
@@ -161,6 +163,21 @@ test('checkSource: a regular file in the ticket folder, a worktree or the projec
   writeFileSync(join(turnDir('S-1', turn.id), 'mine.md'), 'x');
   expect(check(`sup-${turn.id}/mine.md`)).toBeNull();
   expect(check(file(join(dir, 'sup-999', 'x.md')))).toBeNull(); // another turn's directory is not the supervisor's to read either
+});
+
+test('a source in the asking run\'s directory is refused although the turn may read it; an earlier run\'s file is taken', async () => {
+  const { repo, turn } = await asked();
+  const ticket = repo.getTicket('S-1')!;
+  const asker = runDirOf(liveRun(repo));
+  const said = join(asker, 'answer.md');
+  writeFileSync(said, 'use the job queue');
+  const readable = (path: string) => evaluate(supervisorPolicy(repo, ticket, turn), { kind: 'read', path: realpathSync(path) }).decision;
+  expect(readable(said)).toBe('allow');
+  expect(checkSource(ticket, repo, turn, said, asker)).toBeNull();
+  const earlier = join(ticketDir('S-1'), '01-intake', 'notes.md');
+  writeFileSync(earlier, 'the job queue is in api');
+  expect(readable(earlier)).toBe('allow');
+  expect(checkSource(ticket, repo, turn, earlier, asker)).toBe(realpathSync(earlier));
 });
 
 test('a source in the asking run\'s directory is stored with sourceOk false', async () => {

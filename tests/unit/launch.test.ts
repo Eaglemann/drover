@@ -3,7 +3,7 @@ import * as nodeFs from 'node:fs';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync as real, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { cliPath, codexHookCommand, codexHookFile, ctlDir, hookArgv, hookScript } from '../../src/agents/channel';
+import { cliPath, codexHookCommand, codexHookFile, ctlDir, hookArgv, hookScript, turnCtl, turnDir } from '../../src/agents/channel';
 import { agentHomes, codexLogin, KEPT_FEATURES, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, prepareLaunch, type Probe, realProbe, TOOL_ENV } from '../../src/agents/launch';
 import { parsePersona } from '../../src/config/persona';
 import { agentHandlers, ASTRAY, decide, REWRAPPED } from '../../src/daemon/agents';
@@ -126,7 +126,7 @@ test('a launch file that does not read back as written refuses the launch', asyn
   const runDir = join(ticketDir('S-1'), '01-build');
   for (const d of [wt, gitDir, runDir, ctlDir(1)]) mkdirSync(d, { recursive: true });
   const git = { gitDir: async () => gitDir } as unknown as GitReader;
-  const o = { persona: persona('claude', BUILDER), runId: 1, runDir, ticketDir: ticketDir('S-1'), worktrees: [{ repo: 'api', path: wt }] as any, mains: { api: root }, others: [], git, features: [] };
+  const o = { persona: persona('claude', BUILDER), ctl: ctlDir(1), runDir, ticketDir: ticketDir('S-1'), worktrees: [{ repo: 'api', path: wt }] as any, mains: { api: root }, others: [], git, features: [] };
   expect((await prepareLaunch(o)).files.map(f => f.path)).toEqual([join(real(ctlDir(1)), 'claude-settings.json')]);
   const write = nodeFs.writeFileSync;
   const cut = spyOn(nodeFs, 'writeFileSync').mockImplementation(((p: string, t: string, m: any) => write(p, String(p).includes('claude-settings') ? t.slice(0, 10) : t, m)) as any);
@@ -135,6 +135,25 @@ test('a launch file that does not read back as written refuses the launch', asyn
   } finally {
     cut.mockRestore();
   }
+});
+
+test('prepareLaunch writes into the ctl it is given', async () => {
+  const root = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
+  temps.push(root);
+  process.env.DROVER_STATE_DIR = join(root, 'state');
+  const wt = join(root, 'wt');
+  const gitDir = join(root, 'git');
+  const runDir = turnDir('S-1', 7);
+  for (const d of [wt, gitDir, runDir, turnCtl(7)]) mkdirSync(d, { recursive: true });
+  const git = { gitDir: async () => gitDir } as unknown as GitReader;
+  const made = await prepareLaunch({ persona: persona('claude', READER), ctl: turnCtl(7), runDir, ticketDir: ticketDir('S-1'), worktrees: [{ repo: 'api', path: wt }] as any, mains: { api: root }, others: [], git, features: [] });
+  const file = join(real(turnCtl(7)), 'claude-settings.json');
+  expect(made.files.map(f => f.path)).toEqual([file]);
+  expect(existsSync(join(ctlDir(7), 'claude-settings.json'))).toBe(false);
+  const s = JSON.parse(readFileSync(file, 'utf8'));
+  expect(s.sandbox.filesystem.allowWrite).toEqual([real(runDir)]);
+  expect(s.sandbox.filesystem.allowRead[0]).toBe(real(turnCtl(7)));
+  expect(s.hooks.PreToolUse[0].hooks[0].args.join(' ')).toContain(real(turnCtl(7)));
 });
 
 test('herdr\'s variables are taken from sandboxed commands by name, also when the daemon itself was started outside herdr', () => {

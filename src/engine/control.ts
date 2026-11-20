@@ -124,13 +124,14 @@ export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text:
  * Closes a pane recorded for the ticket, if `panes` (a snapshot the caller has, else one is taken)
  * shows it as the ticket's own. A pane that is gone, or whose id now names something else, is left
  * alone, and so is every pane while herdr cannot be read. Returns whether it was closed: false also
- * when herdr failed to split or close (logged), so a later pass tries again.
+ * when herdr failed to split or close (logged, unless `quiet`: the caller said it already), so a later
+ * pass tries again.
  *
  * herdr closes a workspace with its last pane. When the pane is the last one of its worktree's
  * workspace (the root pane was closed by hand), a fresh pane is split off first and recorded as the
  * root, so the worktree stays open for the next stage, or for its removal.
  */
-export async function closePane(core: Core, ticketKey: string, paneId: string, panes?: PaneInfo[] | null): Promise<boolean> {
+export async function closePane(core: Core, ticketKey: string, paneId: string, panes?: PaneInfo[] | null, quiet = false): Promise<boolean> {
   const { repo, herdr } = core.deps;
   const seen = panes === undefined ? await core.snapshot() : panes;
   const pane = seen && ours(repo, core.foreign, ticketKey, paneId, seen);
@@ -144,7 +145,7 @@ export async function closePane(core: Core, ticketKey: string, paneId: string, p
     }
     await herdr.closePane(paneId);
   } catch (e) {
-    repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `close pane ${paneId}: ${message(e)}` });
+    if (!quiet) repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `close pane ${paneId}: ${message(e)}` });
     return false;
   }
   return true;

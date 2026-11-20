@@ -145,8 +145,9 @@ export function simpleClass(s: Simple, harmless: (target: string) => boolean = (
 }
 
 const ORDER: ShellClass[] = ['drover', 'read', 'commit', 'exec'];
+/** A run's or a supervisor turn's own command, alone (the channel refuses a method its caller has none of: `propose` from a run). */
 export const isDrover = (simples: Simple[], cli: string): boolean => simples.length === 1 && simples[0]!.words[0] === cli && !simples[0]!.odd
-  && ['done', 'ask'].includes(simples[0]!.words[1] ?? '') && !simples[0]!.assigns.length && !simples[0]!.redirected && simples[0]!.next === '';
+  && ['done', 'ask', 'propose'].includes(simples[0]!.words[1] ?? '') && !simples[0]!.assigns.length && !simples[0]!.redirected && simples[0]!.next === '';
 /** The most demanding class among simple commands that follow one another. */
 export const hardest = (simples: Simple[], harmless?: (target: string) => boolean): ShellClass =>
   ORDER[Math.max(1, ...simples.map(s => ORDER.indexOf(simpleClass(s, harmless))))]!;
