@@ -136,12 +136,14 @@ function isDir(path: string): boolean {
 
 const approvedFile = (ticketKey: string): string => join(ticketDir(ticketKey), 'scope.json');
 
-/** Important changes as kept by the first version, one entry for several `files`, as one entry per file. */
+/** Important changes as kept by the first version, one entry for several `files`, as one entry per file, each change once. */
 export function oneFileEach(list: (Important | (Omit<Important, 'file'> & { files: string[] }))[]): Important[] {
-  return list.flatMap(i => ('files' in i ? i.files.map(file => {
+  const each: Important[] = list.flatMap(i => ('files' in i ? i.files.map(file => {
     const { files: _, ...rest } = i;
     return { ...rest, file };
   }) : [i]));
+  // An early version could keep one change twice: each is kept once, its approved copy when it has one.
+  return each.filter((i, k) => !each.some((j, m) => sameChange(i, j) && (!!j.approved === !!i.approved ? m < k : !!j.approved)));
 }
 
 /** The ticket's approved scope, as approved at the spec and widened since; null when it has none. */
@@ -162,6 +164,13 @@ const addPaths = (to: Record<string, string[]>, repo: string, paths: string[]): 
   to[repo] = [...there, ...paths.filter((p, i) => !there.includes(p) && paths.indexOf(p) === i)];
 };
 
+/** Why `widen` would refuse `add`, or null: asked before an approve ask is raised for it, so no answer is refused half way. */
+export function widenProblem(add: { path: string; why?: string }): string | null {
+  const problem = pathProblem(add.path);
+  if (problem) return `the path ${problem}`;
+  return add.why !== undefined && !goodWhy(add.why) ? `why must be one line of 1 to ${MAX_WHY} characters` : null;
+}
+
 /**
  * Adds `path` to the fence of `repo` for the rest of the ticket; with a category it is also an
  * important change approved later. A ticket without a scope starts from the whole of each of its
@@ -169,9 +178,8 @@ const addPaths = (to: Record<string, string[]>, repo: string, paths: string[]): 
  * a later spec can tell it from that default (`keptOf`).
  */
 export function widen(deps: { repo: Repo }, ticketKey: string, add: { repo: string; path: string; category?: string; why?: string }): void {
-  const problem = pathProblem(add.path);
-  if (problem) throw new EngineError('bad_widen', `cannot widen the scope: the path ${problem}`);
-  if (add.why !== undefined && !goodWhy(add.why)) throw new EngineError('bad_widen', `cannot widen the scope: why must be one line of 1 to ${MAX_WHY} characters`);
+  const problem = widenProblem(add);
+  if (problem) throw new EngineError('bad_widen', `cannot widen the scope: ${problem}`);
   const scope: Approved = readApproved(ticketKey) ?? {
     fence: Object.fromEntries(deps.repo.worktreesFor(ticketKey).map(w => [w.repo, ['.']])), important: [], widened: {}, declared: false,
   };

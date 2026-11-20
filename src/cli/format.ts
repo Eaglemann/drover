@@ -49,11 +49,14 @@ const BODY_CAP = 40;
  * gate ask, drover's own text above the agent's summary (the scope a human approves) is never cut:
  * the cap counts from SUMMARY_HEADING on. A block ask is shown whole: its screen's last lines and the
  * answer hint are what the human answers from (its screen is capped in bytes when it is raised).
+ * A grant ask's lines that say what an approval grants are never cut either.
  */
 function bodyLines(ask: Ask): string[] {
   const all = ask.body.split(/\r\n|\r|\n/);
   while (all.length && all[all.length - 1] === '') all.pop();
-  const head = ask.kind === 'gate' ? all.indexOf(SUMMARY_HEADING) + 1 : ask.kind === 'block' ? all.length : 0;
+  // A grant ask's own lines (what is approved) end at its first empty line, or with the body.
+  const grant = ask.kind === 'grant' ? (all.includes('') ? all.indexOf('') : all.length) : 0;
+  const head = ask.kind === 'gate' ? all.indexOf(SUMMARY_HEADING) + 1 : ask.kind === 'block' ? all.length : grant;
   const rest = all.length - head;
   const out = all.slice(0, head + BODY_CAP).map(l => plain(`    ${l}`));
   if (rest > BODY_CAP) out.push(`    … (${rest - BODY_CAP} more lines; use --json)`);

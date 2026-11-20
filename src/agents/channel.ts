@@ -12,7 +12,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, opendirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { RpcError } from '../daemon/protocol';
 import { ownDir, readRegular } from '../engine/folder';
 import { stateDir } from '../paths';
@@ -21,6 +21,12 @@ export const runsDir = (): string => resolve(stateDir(), 'runs'); // daemon-only
 export const ctlDir = (runId: number): string => join(runsDir(), String(runId));
 export const requestDir = (runDir: string): string => join(runDir, '.rpc'); // the agent writes here
 export const cliPath = (runId: number): string => join(ctlDir(runId), 'drover');
+/**
+ * The hook command of the run whose directory is `runDir`: in the ticket folder, which no agent can
+ * write, under the run directory's name, and kept with the ticket. An agent that outlives its run in
+ * an open pane still has a hook to call, which denies, when the run's control directory is gone.
+ */
+export const hookPath = (runDir: string): string => join(dirname(runDir), 'hooks', basename(runDir));
 export const responseFile = (ctl: string, id: string): string => join(ctl, 'res', `${id}.json`);
 
 export type AgentMethod = 'done' | 'ask' | 'context' | 'hook';
@@ -42,9 +48,10 @@ export const quote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 /**
  * One request, and its answer. The request is written under a temporary name and renamed, so the
  * daemon never sees half of it, and removed once its answer was read. It stays where it is when no
- * answer comes (`timeout`), and a daemon that starts later still carries it out.
+ * answer comes (`timeout`), and a daemon that starts later still carries it out; with `drop` it is
+ * removed then, for a request that is worth nothing late (a hook's).
  */
-export async function agentCall<T>(runDir: string, ctl: string, method: AgentMethod, params: object, timeoutMs: number): Promise<T> {
+export async function agentCall<T>(runDir: string, ctl: string, method: AgentMethod, params: object, timeoutMs: number, drop = false): Promise<T> {
   const id = randomBytes(8).toString('hex');
   const request = join(requestDir(runDir), id);
   writeFileSync(`${request}.tmp`, JSON.stringify({ method, params }));
@@ -54,13 +61,14 @@ export async function agentCall<T>(runDir: string, ctl: string, method: AgentMet
     try {
       text = readFileSync(responseFile(ctl, id), 'utf8');
     } catch { /* not answered yet */ }
+    const over = text === undefined && Date.now() >= deadline;
+    if (text !== undefined || (over && drop)) rmSync(`${request}.json`, { force: true }); // the daemon removes nothing here
     if (text !== undefined) {
-      rmSync(`${request}.json`, { force: true }); // the daemon removes nothing here
       const res = JSON.parse(text) as AgentResponse;
       if ('error' in res) throw new RpcError(res.error.code, res.error.message);
       return res.result as T;
     }
-    if (Date.now() >= deadline) throw new RpcError('timeout', NO_ANSWER);
+    if (over) throw new RpcError('timeout', NO_ANSWER);
   }
 }
 
@@ -133,15 +141,34 @@ export function respond(ctl: string, id: string, response: AgentResponse): void 
 }
 
 const CLI = resolve(import.meta.dir, '../cli/main.ts');
+const HOOK = resolve(import.meta.dir, 'hook.ts');
+export const HOOK_FAILED = 'drover: the policy check could not be made (the hook failed); the action is denied.';
+
+/**
+ * The hook command an agent's settings name, with the agent kind as its one argument. Claude Code and
+ * Codex run it outside the agent's sandbox, from the agent's working directory and with their own
+ * environment, so it takes nothing from either: it changes to the run's control directory (bun runs
+ * the preload of a `bunfig.toml` it finds in the working directory, and reads `.env` there) and
+ * clears the environment before it starts hook.ts, and the run it speaks for is written here, by the
+ * daemon. Whatever goes wrong ends as a denial both agents take: exit 2 with the reason on stderr.
+ */
+export function hookScript(runDir: string, ctl: string, paths: { bun: string; hook: string }): string {
+  return `#!/bin/sh\ncd ${quote(ctl)} && /usr/bin/env -i ${quote(paths.bun)} ${quote(paths.hook)} "$1" ${quote(runDir)} ${quote(ctl)}\ncode=$?\n`
+    + `[ "$code" -eq 0 ] && exit 0\n[ "$code" -eq 2 ] || echo ${quote(HOOK_FAILED)} >&2\nexit 2\n`;
+}
 
 /**
  * What a run needs before its agent starts: the control directory with `res` (0700), `.rpc` in the
- * run directory, and the `drover` command the agent runs, which names both directories.
+ * run directory, the `drover` command the agent runs, which names both directories, and the hook
+ * command (`hookPath`, `hookScript`).
  */
-export function prepareRun(runId: number, runDir: string, paths = { bun: process.execPath, cli: CLI }): void {
+export function prepareRun(runId: number, runDir: string, paths = { bun: process.execPath, cli: CLI, hook: HOOK }): void {
   const ctl = ctlDir(runId);
   mkdirSync(join(ctl, 'res'), { recursive: true, mode: 0o700 });
   mkdirSync(requestDir(runDir), { recursive: true });
   writeFileSync(cliPath(runId),
     `#!/bin/sh\nDROVER_RUN_DIR=${quote(runDir)} DROVER_CTL_DIR=${quote(ctl)} exec ${quote(paths.bun)} ${quote(paths.cli)} "$@"\n`, { mode: 0o755 });
+  const hook = hookPath(runDir);
+  mkdirSync(dirname(hook), { recursive: true, mode: 0o700 });
+  writeFileSync(hook, hookScript(runDir, ctl, paths), { mode: 0o755 });
 }

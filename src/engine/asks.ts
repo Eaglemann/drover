@@ -7,6 +7,7 @@ import type { Core } from './core';
 import { EngineError } from './errors';
 import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
+import { applyGrant, requestLine, unasked } from './grants';
 import { sendPrompt } from './pending';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { hasOpenAsk, interrupt, notReconciled } from './recovery';
@@ -84,7 +85,12 @@ export function insertAsk(core: Core, a: Omit<Ask, 'id' | 'state' | 'answer' | '
   return ask;
 }
 
-/** An agent's ask: stored at once, the ticket waits on the human and the run's timers stop. */
+/**
+ * An agent's ask: stored at once, the ticket waits on the human and the run's timers stop. An
+ * `approve` ask raised while the run has requests for important changes that no ask carries yet
+ * (`unasked`: recorded by the daemon when its hook denied them) is of kind `grant` and carries them:
+ * its body starts with one line per request, and approving it grants those and nothing else.
+ */
 export function raise(
   core: Core, ref: { runId: number }, a: { type: AskType; title: string; body?: string; options?: string[] },
 ): Ask {
@@ -99,9 +105,19 @@ export function raise(
   }
   const options = a.type === 'choice' ? a.options ?? [] : [];
   if (a.type === 'choice' && (options.length < 2 || options.length > 4)) throw new EngineError('bad_ask', 'a choice needs 2 to 4 options');
+  const requests = a.type === 'approve' ? unasked(repo, run.id) : [];
+  const body = requests.length ? `${requests.map(requestLine).join('\n')}\n\n${a.body ?? ''}` : a.body ?? '';
   core.dropTimers(run.id);
-  ticketTo(repo, ticket.key, 'waiting_human');
-  return insertAsk(core, { ticket: ticket.key, runId: run.id, type: a.type, title: a.title, body: a.body ?? '', options, kind: 'agent', subject: null }, `persona:${run.persona}`);
+  let ask!: Ask;
+  repo.atomically(() => {
+    ticketTo(repo, ticket.key, 'waiting_human');
+    ask = insertAsk(core, {
+      ticket: ticket.key, runId: run.id, type: a.type, title: a.title, body, options,
+      kind: requests.length ? 'grant' : 'agent', subject: requests.length ? requests.map(g => g.id).join(',') : null,
+    }, `persona:${run.persona}`);
+    for (const g of requests) repo.updateGrant(g.id, { askId: ask.id });
+  });
+  return ask;
 }
 
 /**
@@ -236,7 +252,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const { kind } = ask;
   // A missing-worktree ask must never become unanswerable: any state but the ended ones will do.
   const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed']
-    : kind === 'failed' ? ['failed'] : ['waiting_human'];
+    : kind === 'failed' ? ['failed'] : kind === 'grant' ? ['waiting_human', 'paused'] : ['waiting_human'];
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not ${allowed[0]}`);
   const runless = kind === 'missing_worktree' || kind === 'failed';
   if (!runless && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);
@@ -265,6 +281,10 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
       return backToWork(core, ticket, run, answered);
     case 'reject_limit':
       return applyRejectLimit(core, ticket, answered);
+    case 'grant':
+      applyGrant(core, answered);
+      if (ticket.state === 'paused') return; // told when the ticket is resumed (`resume` delivers a deferred answer)
+      return backToWork(core, ticket, run, answered);
   }
 }
 
@@ -327,7 +347,9 @@ export async function backToWork(core: Core, ticket: Ticket, run: StageRun, ask:
  * feedback of another run, which has its own command: the sentence naming the run's is left out.
  */
 export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask, typed = true): string {
-  if (!isStopAsk(ask)) return `Your ask ${ask.id} was answered: ${ask.answer}${ask.note === null ? '' : `\nNote: ${ask.note}`}`;
+  const noted = ask.note === null ? '' : `\nNote: ${ask.note}`;
+  if (ask.kind === 'grant') return `${ask.answer === 'approve' ? `Approved: your ask ${ask.id}. Retry what was denied.` : `Rejected: your ask ${ask.id}.`}${noted}`;
+  if (!isStopAsk(ask)) return `Your ask ${ask.id} was answered: ${ask.answer}${noted}`;
   const last = ask.body === '' ? '' : ` The last output is in ${note(ticket.key, run.n, 'check-output', ask.body)}.`;
   const end = typed ? ` When you are finished, run ${cliPath(run.id)} done.` : '';
   return `You have ${core.stage(ticket, run.stageId).maxAttempts} more rounds.${last}${end}`;
@@ -340,9 +362,10 @@ export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask
  * herdr refused it while the agent was blocked (pending.ts) when the daemon stopped. Else null.
  */
 export function undeliveredAnswer(repo: Repo, run: StageRun): Ask | null {
-  const forAgent = (a: Ask) => a.kind === 'agent' || a.kind === 'block' || (isStopAsk(a) && a.answer === 'more rounds');
+  const forAgent = (a: Ask) => a.kind === 'agent' || a.kind === 'block' || a.kind === 'grant' || (isStopAsk(a) && a.answer === 'more rounds');
+  // A grant's answer is carried out first (`appliedAt`, grants.ts) and then told to the agent.
   return repo.asksFor(run.id).filter(a => a.state === 'answered' && forAgent(a)).findLast(a =>
-    a.deliveredAt === null && a.appliedAt === null && a.answer !== 'superseded') ?? null;
+    a.deliveredAt === null && (a.kind === 'grant' ? a.appliedAt !== null : a.appliedAt === null) && a.answer !== 'superseded') ?? null;
 }
 
 /** A block's keys whose pane is gone: they were for a dialog that no longer exists, so they are dropped, not passed on. */

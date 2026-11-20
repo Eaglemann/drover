@@ -38,6 +38,7 @@ export function checks(script: string[] = []): ScriptedChecks {
 export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): GitReader {
   return {
     branch: async path => repo.listTickets().flatMap(t => repo.worktreesFor(t.key)).find(w => w.path === path)?.branch ?? null,
+    ignored: async () => [],
     ...overrides,
   };
 }

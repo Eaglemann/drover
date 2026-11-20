@@ -17,6 +17,7 @@ import { EngineError, message } from './errors';
 import { createTicketFolder, feedbackFile, keepFile, note, readRepos, runDir, runPath, validKey, writeRepos } from './folder';
 import { approveSpec, holdSpec, readSpecScope } from './gates';
 import type { GitReader } from './git';
+import { raiseGrant } from './grants';
 import { type CheckOutcome, checkSteps, RoundTimers } from './loop';
 import { buildPrompt } from './prompt';
 import { ours, panesOf, present } from './ownership';
@@ -182,6 +183,11 @@ export class Engine {
 
   raiseAsk(ref: { runId: number }, a: { type: AskType; title: string; body?: string; options?: string[] }): Promise<Ask> {
     return this.enqueue(() => raise(this.core, ref, a));
+  }
+
+  /** The approve ask for a tool call the hook denied (grants.ts); the decision itself is made outside this queue. */
+  raiseGrantAsk(runId: number, grantId: number, title: string, body: string): Promise<void> {
+    return this.enqueue(() => raiseGrant(this.core, runId, grantId, title, body));
   }
 
   answerAsk(askId: number, a: { answer: string; note?: string }): Promise<void> {

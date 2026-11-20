@@ -552,3 +552,44 @@ test('an important change naming a folder that does not exist yet approves nothi
     expect(evaluate(policy, { kind: 'write', path: join(api, 'db', 'migrations', 'new', f) })).toMatchObject({ decision: 'deny', reason: 'ask_first' });
   }
 });
+
+// ---- scope files of earlier versions ----
+
+/** As the first version kept an important change: one entry for several `files`; here the same change also twice. */
+const OLD = { category: 'dependencies', repo: 'api', files: ['package.json', 'web/package.json'], why: 'adds a retry library' };
+
+test('an old-shape <ticket>/scope.json reads as one entry per file, each change once', async () => {
+  const { repo } = await atStage('S-1', 'build');
+  writeFileSync(join(ticketDir('S-1'), 'scope.json'), JSON.stringify({
+    fence: { api: ['src'] },
+    important: [{ ...OLD, approved: 'spec' }, { ...OLD, files: ['package.json'] }, { ...OLD, approved: 'spec' }, { ...CHANGE, file: 'go.mod' }, { ...CHANGE, file: 'go.mod', approved: 'later' }],
+  }));
+  expect(readApproved('S-1')).toEqual({
+    fence: { api: ['src'] }, widened: {}, declared: true,
+    important: [
+      { ...CHANGE, approved: 'spec' }, { ...CHANGE, file: 'web/package.json', approved: 'spec' }, // the approved copy is the one kept
+      { ...CHANGE, file: 'go.mod', approved: 'later' },
+    ],
+  });
+  expect(policyFor({ repo }, repo.getTicket('S-1')!, liveRun(repo), false).approved)
+    .toEqual([{ repo: 'api', path: 'package.json' }, { repo: 'api', path: 'web/package.json' }, { repo: 'api', path: 'go.mod' }]);
+  widen({ repo }, 'S-1', { repo: 'api', path: 'lib' }); // written back in the new shape
+  expect(JSON.parse(readFileSync(join(ticketDir('S-1'), 'scope.json'), 'utf8')).important).toHaveLength(3);
+});
+
+test.each(['the scope alone', 'scope and kept'])('an old-shape kept scope copy (%s) is shown and approved as one entry per file, each change once', async shape => {
+  const { engine, repo } = await atStage('S-1', 'spec');
+  const run = liveRun(repo);
+  await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
+  const scope = { fence: { api: ['src'] }, important: [OLD, { ...OLD, files: ['package.json'] }] };
+  const kept = { fence: { api: ['lib'] }, important: [{ ...OLD, files: ['go.mod', 'go.mod'], approved: 'later' }], widened: {}, declared: true };
+  writeFileSync(heldPath(run), JSON.stringify(shape === 'the scope alone' ? scope : { scope, kept }));
+  await answer(engine, repo, 'S-1', 'approve');
+  expect(readApproved('S-1')).toEqual({
+    fence: { api: shape === 'the scope alone' ? ['src'] : ['src', 'lib'] }, widened: {}, declared: true,
+    important: [
+      { ...CHANGE, approved: 'spec' }, { ...CHANGE, file: 'web/package.json', approved: 'spec' },
+      ...(shape === 'the scope alone' ? [] : [{ ...CHANGE, file: 'go.mod', approved: 'later' as const }]),
+    ],
+  });
+});

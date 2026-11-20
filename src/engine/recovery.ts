@@ -13,6 +13,7 @@ import type { Core } from './core';
 import { message } from './errors';
 import { feedbackFile, readKept, readTicketRepos } from './folder';
 import { scopeKept } from './gates';
+import { applyGrant, raiseUnraised } from './grants';
 import { present } from './ownership';
 import { sendPrompt } from './pending';
 import { discardPendingFeedback, park, pendingFeedback, slotFree, undelivered } from './schedule';
@@ -114,8 +115,9 @@ async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<voi
   if (ticket.state === 'done' || ticket.state === 'cancelled') return tidyEnded(core, ticket, seen.panes);
   // A failed ticket is checked for missing worktrees only: it may have failed because one vanished.
   if (!CHECKED.includes(ticket.state) && ticket.state !== 'failed') return;
-  if (missing.length) await handleMissing(core, ticket, missing);
-  else if (ticket.state !== 'paused' && ticket.state !== 'failed' && !hasOpenAsk(repo, key)) await settle(core, ticket, seen);
+  if (missing.length) return handleMissing(core, ticket, missing);
+  raiseUnraised(core, key); // asks a stopped daemon had queued for denied tool calls
+  if (ticket.state !== 'paused' && ticket.state !== 'failed' && !hasOpenAsk(repo, key)) await settle(core, ticket, seen);
 }
 
 /**
@@ -157,6 +159,12 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
       await cancel(core, ticket, ask);
       cancelled = true;
     }
+  }
+  // A grant ask's answer: its store part, once; the agent is told by `settleLive` (or at resume).
+  for (const ask of repo.asksForTicket(key)) {
+    if (ask.kind !== 'grant' || !unapplied(ask)) continue;
+    log(core, key, 'recover.apply', `ask ${ask.id}: ${ask.answer}`);
+    applyGrant(core, ask);
   }
   for (const ask of repo.asksForTicket(key)) {
     if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed') || !unapplied(ask)) continue;

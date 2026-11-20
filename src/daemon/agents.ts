@@ -1,12 +1,19 @@
-import { readdirSync, rmSync } from 'node:fs';
+import { lstatSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, respond, runsDir } from '../agents/channel';
 import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
 import { runPath } from '../engine/folder';
+import { type GrantDetail, unasked, unraised } from '../engine/grants';
 import { orderedWorktrees } from '../engine/worktrees';
 import { ticketDir } from '../paths';
-import type { Repo } from '../store/repo';
+import { inside, real } from '../policy/actions';
+import { policyFor } from '../policy/run-policy';
+import { widenProblem } from '../policy/scope';
+import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { StageRun } from '../types';
+import type { Judge } from './judge';
 import { bad, BadParams, optStr, type Params, str } from './server';
 
 const oneOf = <T extends string>(p: Params, name: string, values: readonly T[]): T =>
@@ -20,9 +27,156 @@ const optStrings = (p: Params, name: string): string[] | undefined => {
 /** Carries out one request of `run`: the run is the one whose directory the request was written in. */
 export type Handler = (run: StageRun, params: Params) => unknown | Promise<unknown>;
 
-/** What the daemon does for `done`, `ask` and `context`. Nothing in `params` names a run, a ticket or a pane. */
-export function agentHandlers(engine: Engine, repo: Repo): Partial<Record<AgentMethod, Handler>> {
+export type Decision = { decision: 'allow' } | { decision: 'deny'; message: string };
+export interface HookDeps { repo: Repo; engine: Pick<Engine, 'raiseGrantAsk'>; judge: Judge }
+
+const WAIT = 'wait for the answer to the ask already raised for this run. Do nothing else until you are told.';
+const PAUSED = 'this ticket is paused by a human; the action is denied. Do nothing until you are told.';
+const NOT_LIVE = 'this stage run is not at work; the action is denied. Do nothing until you are told.';
+const UNREADABLE = 'the tool call could not be read; the action is denied.';
+const NOT_JUDGED = 'the request could not be judged in time; write the command plainly. The action is denied.';
+const BUSY = 'the policy check is busy; the action is denied. Try the same call again.';
+const TOO_LONG = 'this needs a human\'s approval, and it is too long to show a human whole. Do it in shorter commands, each at most 60 lines and 4 KiB.';
+const BAD_NAME = 'this needs a human\'s approval, and drover cannot record an approval for a file name like this one (too long, a control character, or a space at either end). Use another name.';
+const TOO_MANY = 'too many important changes are waiting for an ask. Raise the ask for them first, as you were told, then stop and wait.';
+const SPENT = 'the approval for this action was used by another call. Try it again; it will be asked about.';
+const MAX_SHOWN = 4096;
+const MAX_SHOWN_LINES = 60;
+const MAX_UNASKED = 20;
+const MAX_QUEUED = 16; // hook calls of one run waiting for their turn; one over is denied
+const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+/**
+ * What a grant ask shows of the call: the tool and exactly the action an approval covers (the grant's
+ * key), every line marked `| ` so nothing in it passes for drover's own text; null when that is more
+ * than a human can be shown whole. The text is the agent's: it goes into the ask, never to a pane.
+ */
+function shown(tool: string, key: string): string | null {
+  const lines = `tool: ${tool.slice(0, 80)}\n${key}`.split(/\r\n|\r|\n/).map(l => `| ${l}`);
+  return lines.length > MAX_SHOWN_LINES || Buffer.byteLength(lines.join('\n')) > MAX_SHOWN ? null : lines.join('\n');
+}
+
+/**
+ * Keeps the transcript path the agent's hook input names, once per run: a regular file whose real
+ * path is under the agent's own session folder. A hook request is a file the agent can write by hand:
+ * anything else (another place, a link, a FIFO) is ignored.
+ */
+function keepTranscript(repo: Repo, run: StageRun, agent: 'claude' | 'codex', path: unknown): void {
+  if (run.transcript !== null || typeof path !== 'string' || !isAbsolute(path) || path.length > 4096) return;
+  try {
+    const root = realpathSync(join(process.env.HOME || homedir(), agent === 'claude' ? '.claude/projects' : '.codex/sessions'));
+    if (!lstatSync(path).isFile()) return;
+    const file = realpathSync(path);
+    if (file !== root && inside(root, file)) repo.updateRun(run.id, { transcript: file });
+  } catch { /* not there: nothing is kept */ }
+}
+
+/**
+ * The decision on one hook call of `run`. The policy is built here from the store; the call is
+ * judged off this thread, within a deadline (judge.ts); what the verdict changes (a grant spent, a
+ * request recorded, an ask queued) is written here, after the run and its ticket were read again, in
+ * one synchronous step. One call of a run is decided at a time (`agentHandlers`), so no two calls
+ * spend one grant. Only `allow` lets the action run, and only the policy or a human's grant for
+ * exactly that action gives it. A call that cannot be decided is denied: no such run at work, a
+ * ticket that is neither active nor waiting on its human (paused included), an unreadable request,
+ * a judge that is late, failed or busy.
+ *
+ * A denial a human could lift records a pending grant: for a never-auto action, one outside the
+ * persona's powers or outside the fence, the engine is asked to raise its approve ask (queued, not
+ * awaited) and the agent is told to wait; for an important change (`ask_first`) the agent is told to
+ * raise the ask itself, saying why. While the ticket has an open ask, or one is on its way, nothing
+ * more is recorded and the agent is told to wait. Messages to the agent are fixed sentences with
+ * values the daemon built, and may quote the agent's own command or path back.
+ */
+export async function decide(deps: HookDeps, called: StageRun, params: Params): Promise<Decision> {
+  const { repo } = deps;
+  const live = () => {
+    const run = repo.getRun(called.id);
+    const ticket = run && repo.getTicket(run.ticket);
+    const persona = ticket?.config?.personas[run!.persona ?? ''];
+    return run && ticket && persona && LIVE_RUN_STATES.includes(run.state) && (ticket.state === 'active' || ticket.state === 'waiting_human')
+      ? { run, ticket, persona } : null;
+  };
+  const denied = (text: string, reason: string, source: string): Decision => {
+    repo.log({ ticket: called.ticket, actor: `persona:${called.persona}`, action: 'hook.deny', reason: reason.slice(0, 300), source });
+    return { decision: 'deny', message: `drover: ${text}` };
+  };
+  const notLive = (): Decision => denied(repo.getTicket(called.ticket)?.state === 'paused' ? PAUSED : NOT_LIVE, `run ${called.id}`, 'state');
+
+  const at = live();
+  if (!at) return notLive();
+  const { persona } = at;
+  const agent = persona.agent;
+  const payload = params.payload as Record<string, unknown> | null;
+  if ((agent !== 'claude' && agent !== 'codex') || params.agent !== agent || typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    return denied(UNREADABLE, `run ${called.id}`, 'request');
+  }
+  keepTranscript(repo, at.run, agent, payload.transcript_path);
+  const tool = typeof payload.tool_name === 'string' ? payload.tool_name : '';
+  const overBudget = repo.openAsks().some(a => a.ticket === at.ticket.key && a.kind === 'budget'); // Task 13: the token total
+  const base = policyFor(deps, at.ticket, at.run, overBudget);
+  const cwd = typeof payload.cwd === 'string' && isAbsolute(payload.cwd) ? real(payload.cwd) : base.cwd;
+  const judged = await deps.judge.judge({
+    agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: { ...base, cwd }, owner: ticketDir(at.ticket.key),
+  });
+
+  // The store may have changed while the call was judged: everything below reads it again and writes in one step.
+  const now = live();
+  if (!now) return notLive();
+  const { run, ticket } = now;
+  if ('failed' in judged) return denied(judged.failed === 'busy' ? BUSY : NOT_JUDGED, tool, judged.failed);
+  const v = judged.verdict;
+  if (v.decision === 'allow') {
+    const granted = repo.grantsForRun(run.id).filter(g => g.state === 'granted');
+    const spent = judged.uses.map(key => granted.find(g => g.key === key));
+    if (spent.includes(undefined)) return denied(SPENT, tool, 'grant');
+    repo.atomically(() => spent.forEach(g => repo.updateGrant(g!.id, { state: 'used' })));
+    return { decision: 'allow' };
+  }
+  if (v.reason === 'hard') return denied(v.message, tool, 'hard');
+  if (ticket.state !== 'active' || repo.openAsks().some(a => a.ticket === ticket.key) || unraised(repo, run.id).length) return denied(WAIT, v.key, v.reason);
+  const insert = (kind: 'once' | 'file', detail: GrantDetail) =>
+    repo.insertGrant({ ticket: ticket.key, runId: run.id, kind, key: v.key, detail: JSON.stringify(detail), state: 'pending', askId: null });
+
+  if (v.reason === 'ask_first') {
+    if (widenProblem({ path: v.path })) return denied(BAD_NAME, v.key, v.reason);
+    const waiting = unasked(repo, run.id);
+    if (!waiting.some(g => g.key === v.key)) {
+      if (waiting.length >= MAX_UNASKED) return denied(TOO_MANY, v.key, v.reason);
+      insert('file', { repo: v.repo, path: v.path, category: v.category });
+    }
+    return denied(`${v.repo}:${v.path} is an important change (${v.category}) that the approved spec did not declare. Raise the ask yourself and say why: `
+      + `${base.cli} ask --type approve --title "${v.category}: ${v.path}" --body-file <a file holding your reason>. Then stop and wait.`, v.key, v.reason);
+  }
+  const file = v.reason === 'fence' && v.repo !== null ? { repo: v.repo, path: v.path } : null;
+  if (file && widenProblem(file)) return denied(BAD_NAME, v.key, v.reason);
+  const tried = shown(tool, v.key);
+  if (tried === null) return denied(TOO_LONG, v.key, v.reason);
+  const title = v.title.replace(UNPRINTABLE, ' ');
+  const grants = file ? `Approve adds this to the ticket's scope fence, for the rest of the ticket: ${file.repo}:${file.path}`
+    : 'Approve allows exactly this action once, in this stage run.';
+  const body = `${run.persona} in ${run.stageId} tried this, and was denied. ${grants}\n${tried}`;
+  const grant = insert(file ? 'file' : 'once', { title, body, ...file });
+  void deps.engine.raiseGrantAsk(run.id, grant.id, title, body).catch(e => console.error(`drover: raising the ask of grant ${grant.id} failed: ${message(e)}`));
+  return denied(`this needs a human's approval, and an ask was raised: "${title}". Stop here and wait; you will be told the answer.`, v.key, v.reason);
+}
+
+/** What the daemon does for `done`, `ask`, `context` and `hook`. Nothing in `params` names a run, a ticket or a pane. */
+export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partial<Record<AgentMethod, Handler>> {
+  const turns = new Map<number, { last: Promise<unknown>; queued: number }>(); // per run: its hook calls, decided one at a time
+  const hook: Handler = (run, p) => {
+    const turn = turns.get(run.id) ?? { last: Promise.resolve(), queued: 0 };
+    turns.set(run.id, turn);
+    if (turn.queued >= MAX_QUEUED) return { decision: 'deny', message: `drover: ${BUSY}` };
+    turn.queued++;
+    const decision = turn.last.then(() => decide({ repo, engine, judge: judge! }, run, p));
+    turn.last = decision.catch(() => {}).then(() => {
+      if (--turn.queued === 0) turns.delete(run.id);
+    });
+    return decision;
+  };
   return {
+    ...(judge ? { hook } : {}), // without a judge no hook call is decided: each gets an error, which the hook prints as a denial
     done: async (run, p) => {
       await engine.agentDone({ runId: run.id }, {
         status: oneOf(p, 'status', ['pass', 'reject']), summary: str(p, 'summary'), artifact: optStr(p, 'artifact'),

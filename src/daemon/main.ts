@@ -10,6 +10,7 @@ import { socketPath, stateDir } from '../paths';
 import { openDb } from '../store/db';
 import { Repo } from '../store/repo';
 import { agentHandlers, startAgentChannel } from './agents';
+import { startJudge } from './judge';
 import { ensureKey } from './key';
 import { acquireLock, LockHeldError } from './lock';
 import { startServer } from './server';
@@ -81,7 +82,8 @@ async function main(): Promise<void> {
     const timer = setInterval(() => engine.tick().catch(logError), TICK_MS);
     await reconciled;
     // Agents' requests wait in their run directories until now: none is carried out before the first reconcile.
-    if (!stopping) channel = startAgentChannel(repo, agentHandlers(engine, repo));
+    const judge = startJudge(realGit);
+    if (!stopping) channel = startAgentChannel(repo, agentHandlers(engine, repo, judge));
     async function shutdown() {
       if (stopping) return;
       stopping = true;
@@ -90,6 +92,7 @@ async function main(): Promise<void> {
       await server.close(); // stops accepting, drops connections, removes the socket
       engine.killChecks(); // a check must not outlive the daemon: its run is checked again on the next start
       await Promise.race([Promise.all([engine.idle(), answered]).catch(logError), new Promise(r => setTimeout(r, 5000))]);
+      judge.stop();
       (herdr as { close?: () => void }).close?.(); // the real driver's event connection
       db.close();
       lock.release();

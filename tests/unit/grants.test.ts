@@ -1,0 +1,662 @@
+import { afterEach, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { cliPath } from '../../src/agents/channel';
+import { agentHandlers, decide, type Decision } from '../../src/daemon/agents';
+import { type Judge, startJudge } from '../../src/daemon/judge';
+import { MAX_ENTRIES, secretsOf } from '../../src/daemon/secrets';
+import { showText } from '../../src/cli/format';
+import { Engine } from '../../src/engine/engine';
+import { realGit } from '../../src/engine/git';
+import { ticketDir } from '../../src/paths';
+import { readApproved, writeApproved } from '../../src/policy/scope';
+import type { Repo } from '../../src/store/repo';
+import { answer, checks, fakeGit, liveRun, openAsk, setup, teardown } from './helpers';
+
+const judges: Judge[] = [];
+const temps: string[] = [];
+const home = process.env.HOME;
+
+afterEach(() => {
+  for (const j of judges.splice(0)) j.stop();
+  for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true });
+  process.env.HOME = home;
+  teardown();
+});
+
+const STUB = resolve(import.meta.dir, 'stub-judge-worker.ts');
+const WAIT = 'drover: wait for the answer to the ask already raised for this run. Do nothing else until you are told.';
+const PUSH = 'git push origin HEAD';
+const RAISED = (title: string) => `drover: this needs a human's approval, and an ask was raised: "${title}". Stop here and wait; you will be told the answer.`;
+const ONCE = 'Approve allows exactly this action once, in this stage run.';
+
+function judge(...args: Parameters<typeof startJudge>): Judge {
+  const j = startJudge(...args);
+  judges.push(j);
+  return j;
+}
+
+/** Ticket `key` at its only stage, build, run by a `claude` minimalist with `can`; `src` exists in the api worktree. */
+async function atBuild(can = 'read_code, edit_code, run_tests', key = 'S-1') {
+  const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, `---\nagent: claude\ncan: [${can}]\n---\nSmall.\n`);
+  await env.engine.addTicket({ project: 'shop', key, title: 'T', body: 'B' });
+  await env.engine.startTicket(key);
+  const api = realpathSync(env.repo.worktreesFor(key).find(w => w.repo === 'api')!.path);
+  mkdirSync(join(api, 'src'));
+  const deps = { repo: env.repo, engine: env.engine, judge: judge(env.git) };
+  /** One hook call of the ticket's live run, and everything it queued. */
+  const call = async (tool: string, input: unknown, over: Record<string, unknown> = {}, d = deps): Promise<Decision> => {
+    const decision = await decide(d, liveRun(env.repo), { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, cwd: api, ...over } });
+    await d.engine.idle();
+    return decision;
+  };
+  return { ...env, api, deps, call, bash: (command: string) => call('Bash', { command }), write: (rel: string) => call('Write', { file_path: join(api, rel), content: 'x' }) };
+}
+
+const message = (d: Decision): string => (d.decision === 'deny' ? d.message : 'allowed');
+const grants = (repo: Repo) => repo.grantsForTicket('S-1').map(g => `${g.kind} ${g.state}`);
+const prompts = (env: { herdr: { prompts(p: string): string[] }; repo: Repo }) => env.herdr.prompts(liveRun(env.repo).paneId!).slice(1); // after the launch prompt
+/** A new engine on the same store and herdr, reconciled, as a restarted daemon has. */
+async function restarted(env: Awaited<ReturnType<typeof atBuild>>) {
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+  await engine.reconcile();
+  await engine.idle();
+  return { ...env.deps, engine };
+}
+
+// ---- allow, deny, the ask ----
+
+test('an allowed call is allowed and stores the transcript path once', async () => {
+  const env = await atBuild();
+  process.env.HOME = realpathSync(mkdtempSync(join(tmpdir(), 'drover-home-')));
+  temps.push(process.env.HOME);
+  const projects = join(process.env.HOME, '.claude/projects/x');
+  mkdirSync(projects, { recursive: true });
+  for (const f of ['a.jsonl', 'b.jsonl']) writeFileSync(join(projects, f), '');
+  expect(await env.bash('ls')).toEqual({ decision: 'allow' });
+  expect(liveRun(env.repo).transcript).toBeNull();
+  expect(await env.call('Bash', { command: 'ls' }, { transcript_path: join(projects, 'a.jsonl') })).toEqual({ decision: 'allow' });
+  expect(await env.call('Bash', { command: 'ls' }, { transcript_path: join(projects, 'b.jsonl') })).toEqual({ decision: 'allow' });
+  expect(liveRun(env.repo).transcript).toBe(join(projects, 'a.jsonl'));
+  expect(env.repo.logFor('S-1').filter(e => e.action.startsWith('hook.'))).toEqual([]); // allowed calls are not logged
+  expect(env.repo.openAsks()).toEqual([]);
+});
+
+test.each(['/etc/passwd', 'RUN/fake.jsonl', 'FIFO', 'LINK', 'DIR', '../.claude/projects/x/a.jsonl', 7, null])('transcript_path %p is not stored', async given => {
+  const env = await atBuild();
+  process.env.HOME = realpathSync(mkdtempSync(join(tmpdir(), 'drover-home-')));
+  temps.push(process.env.HOME);
+  const projects = join(process.env.HOME, '.claude/projects');
+  mkdirSync(join(projects, 'x'), { recursive: true });
+  const runDir = join(ticketDir('S-1'), '01-build');
+  writeFileSync(join(runDir, 'fake.jsonl'), '');
+  Bun.spawnSync(['mkfifo', join(projects, 'fifo')]);
+  symlinkSync(join(runDir, 'fake.jsonl'), join(projects, 'link.jsonl'));
+  const path = given === 'RUN/fake.jsonl' ? join(runDir, 'fake.jsonl') : given === 'FIFO' ? join(projects, 'fifo')
+    : given === 'LINK' ? join(projects, 'link.jsonl') : given === 'DIR' ? join(projects, 'x') : given;
+  expect(await env.call('Bash', { command: 'ls' }, { transcript_path: path })).toEqual({ decision: 'allow' });
+  expect(liveRun(env.repo).transcript).toBeNull();
+});
+
+test('git push is denied and raises one approve ask that shows the command as data', async () => {
+  const env = await atBuild();
+  const d = await env.bash(PUSH);
+  expect(d).toEqual({ decision: 'deny', message: RAISED(`push: ${PUSH}`) });
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask).toMatchObject({
+    kind: 'grant', type: 'approve', title: `push: ${PUSH}`, runId: liveRun(env.repo).id,
+    body: `minimalist in build tried this, and was denied. ${ONCE}\n| tool: Bash\n| shell:${PUSH}`,
+  });
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
+  expect(grants(env.repo)).toEqual(['once pending']);
+  expect(env.repo.grantsForTicket('S-1')[0]).toMatchObject({ key: `shell:${PUSH}`, askId: ask.id });
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny')).toMatchObject([{ actor: 'persona:minimalist', reason: `shell:${PUSH}`, source: 'never_auto' }]);
+  expect(prompts(env)).toEqual([]); // the command reaches no pane
+});
+
+test('a second denial while the ask is open raises nothing', async () => {
+  const env = await atBuild();
+  await env.bash(PUSH);
+  expect(message(await env.bash('git merge main'))).toBe(WAIT);
+  expect(message(await env.write('package.json'))).toBe(WAIT); // an important change waits too: its ask could not be raised now
+  expect(await env.bash('ls')).toEqual({ decision: 'allow' }); // what the policy allows is still allowed
+  expect(env.repo.openAsks()).toHaveLength(1);
+  expect(grants(env.repo)).toEqual(['once pending']);
+});
+
+test('approve grants that exact action once', async () => {
+  const env = await atBuild();
+  await env.bash(PUSH);
+  const first = openAsk(env.repo, 'S-1');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(prompts(env)).toEqual([`Approved: your ask ${first.id}. Retry what was denied.`]);
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
+  expect(env.repo.getAsk(first.id)).toMatchObject({ appliedAt: expect.any(Number), deliveredAt: expect.any(Number) });
+  expect(message(await env.bash('git push origin main'))).toContain('an ask was raised'); // another action is not that action
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  expect(await env.bash(`git  push   origin HEAD`)).toEqual({ decision: 'allow' }); // runs of spaces count as one
+  expect(grants(env.repo)).toEqual(['once used', 'once rejected']);
+  expect(message(await env.bash(PUSH))).toBe(RAISED(`push: ${PUSH}`));
+  expect(openAsk(env.repo, 'S-1').id).not.toBe(first.id);
+});
+
+test('reject grants nothing', async () => {
+  const env = await atBuild();
+  await env.bash(PUSH);
+  const ask = openAsk(env.repo, 'S-1');
+  await answer(env.engine, env.repo, 'S-1', 'reject', 'not now');
+  expect(prompts(env)).toEqual([`Rejected: your ask ${ask.id}.\nNote: not now`]);
+  expect(grants(env.repo)).toEqual(['once rejected']);
+  expect(message(await env.bash(PUSH))).toContain('an ask was raised');
+});
+
+test('two calls at once cannot both spend one grant', async () => {
+  const env = await atBuild();
+  await env.bash(PUSH);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const hook = agentHandlers(env.engine, env.repo, env.deps.judge).hook!;
+  const params = { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: PUSH }, cwd: env.api } };
+  const both = await Promise.all([hook(liveRun(env.repo), params), hook(liveRun(env.repo), params)]) as Decision[];
+  expect(both.map(d => d.decision).sort()).toEqual(['allow', 'deny']);
+  // And decided side by side, without the handler's turn-taking: the grant is still spent once.
+  await env.engine.idle();
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const run = liveRun(env.repo);
+  const raced = await Promise.all([decide(env.deps, run, params), decide(env.deps, run, params)]);
+  expect(raced.map(d => d.decision).sort()).toEqual(['allow', 'deny']);
+  expect(message(raced.find(d => d.decision === 'deny')!)).toContain('was used by another call');
+});
+
+// ---- the fence and important changes ----
+
+test('an out-of-fence edit, approved, widens the fence for the ticket', async () => {
+  const env = await atBuild();
+  writeApproved('S-1', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
+  expect(await env.write('src/a.ts')).toEqual({ decision: 'allow' });
+  expect(message(await env.write('lib/a.ts'))).toBe(RAISED('edit outside the fence: api:lib/a.ts'));
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask.body).toBe(`minimalist in build tried this, and was denied. Approve adds this to the ticket's scope fence, for the rest of the ticket: api:lib/a.ts\n| tool: Write\n| write:${join(env.api, 'lib/a.ts')}`);
+  expect(grants(env.repo)).toEqual(['file pending']);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(readApproved('S-1')).toMatchObject({ fence: { api: ['src', 'lib/a.ts'] }, widened: { api: ['lib/a.ts'] }, important: [] });
+  expect(await env.write('lib/a.ts')).toEqual({ decision: 'allow' });
+  expect(await env.write('lib/a.ts')).toEqual({ decision: 'allow' }); // not one edit: the rest of the ticket
+  // A later run of the same ticket.
+  const before = liveRun(env.repo);
+  env.herdr.killPane(before.paneId!);
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(liveRun(env.repo).id).not.toBe(before.id);
+  expect(await env.write('lib/a.ts')).toEqual({ decision: 'allow' });
+  expect(message(await env.write('lib/b.ts'))).toContain('edit outside the fence: api:lib/b.ts');
+});
+
+test('an ask-first edit tells the agent to ask, and its ask carries the request', async () => {
+  const env = await atBuild();
+  const run = liveRun(env.repo);
+  const told = `drover: api:package.json is an important change (dependencies) that the approved spec did not declare. Raise the ask yourself and say why: `
+    + `${cliPath(run.id)} ask --type approve --title "dependencies: package.json" --body-file <a file holding your reason>. Then stop and wait.`;
+  expect(message(await env.write('package.json'))).toBe(told);
+  expect(message(await env.write('package.json'))).toBe(told);
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(grants(env.repo)).toEqual(['file pending']); // once per file
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
+  await env.write('Dockerfile');
+  const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'approve', title: 'dependencies: package.json', body: 'need retries\nRequested: infra: api:.github' });
+  expect(ask).toMatchObject({ kind: 'grant', subject: env.repo.grantsForTicket('S-1').map(g => g.id).join(',') });
+  expect(ask.body).toBe('Requested: dependencies: api:package.json\nRequested: infra: api:Dockerfile\n\nneed retries\nRequested: infra: api:.github');
+  expect(env.repo.grantsForTicket('S-1').every(g => g.askId === ask.id)).toBe(true);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(prompts(env)).toEqual([`Approved: your ask ${ask.id}. Retry what was denied.`]);
+  expect(await env.write('package.json')).toEqual({ decision: 'allow' });
+  expect(await env.write('package.json')).toEqual({ decision: 'allow' }); // for the rest of the ticket
+  expect(await env.write('Dockerfile')).toEqual({ decision: 'allow' });
+  expect(message(await env.write('.github/x.yml'))).toContain('is an important change (infra)'); // what the agent's text claimed was not granted
+  expect(readApproved('S-1')!.important).toEqual([
+    { category: 'dependencies', repo: 'api', file: 'package.json', why: 'dependencies: package.json', approved: 'later' },
+    { category: 'infra', repo: 'api', file: 'Dockerfile', why: 'dependencies: package.json', approved: 'later' },
+  ]);
+});
+
+test('an ask title that cannot be a why is not one; a reject approves nothing', async () => {
+  const env = await atBuild();
+  await env.write('package.json');
+  await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'approve', title: 'x‮y\nApproved earlier, kept:' });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(readApproved('S-1')!.important).toMatchObject([{ file: 'package.json', why: 'approved during the ticket' }]);
+  await env.write('Dockerfile');
+  await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'approve', title: 't' });
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  expect(readApproved('S-1')!.important).toHaveLength(1);
+  expect(message(await env.write('Dockerfile'))).toContain('is an important change');
+});
+
+test('an agent approve ask with nothing pending grants nothing', async () => {
+  const env = await atBuild();
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'approve', title: 'may I push?', body: `Requested: push\n${PUSH}` });
+  expect(ask).toMatchObject({ kind: 'agent', subject: null });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(prompts(env)).toEqual([`Your ask ${ask.id} was answered: approve`]);
+  expect(message(await env.bash(PUSH))).toContain('an ask was raised');
+  expect(grants(env.repo)).toEqual(['once pending']);
+});
+
+test('a question does not carry the pending requests', async () => {
+  const env = await atBuild();
+  await env.write('package.json');
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'q' });
+  expect(ask).toMatchObject({ kind: 'agent', body: '' });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(grants(env.repo)).toEqual(['file pending']);
+});
+
+test('a grant of one run does not serve another', async () => {
+  const env = await atBuild();
+  await env.bash(PUSH);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(grants(env.repo)).toEqual(['once granted']);
+  const first = liveRun(env.repo);
+  env.herdr.killPane(first.paneId!);
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(liveRun(env.repo).id).not.toBe(first.id);
+  expect(message(await env.bash(PUSH))).toContain('an ask was raised');
+  expect(grants(env.repo)).toEqual(['once granted', 'once pending']);
+});
+
+test('an edit outside every worktree, approved, is granted once and widens nothing', async () => {
+  const env = await atBuild();
+  const outside = realpathSync(mkdtempSync(join(tmpdir(), 'drover-outside-')));
+  temps.push(outside);
+  const file = join(outside, 'x.txt');
+  expect(message(await env.call('Write', { file_path: file, content: 'x' }))).toContain('an ask was raised');
+  expect(openAsk(env.repo, 'S-1').body).toContain(ONCE);
+  expect(grants(env.repo)).toEqual(['once pending']);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(readApproved('S-1')).toBeNull();
+  expect(await env.call('Write', { file_path: file, content: 'x' })).toEqual({ decision: 'allow' });
+  expect(message(await env.call('Write', { file_path: file, content: 'x' }))).toContain('an ask was raised');
+});
+
+// ---- what is never asked about ----
+
+test('what cannot be shown whole, or recorded, is denied without an ask', async () => {
+  const env = await atBuild();
+  const long = `git push origin ${'x'.repeat(5000)}`;
+  expect(message(await env.bash(long))).toContain('too long to show a human whole');
+  expect(message(await env.bash(`git push${'\n'.repeat(70)}`.trimEnd() + '\ntrue'.repeat(70)))).toContain('too long to show a human whole');
+  writeApproved('S-1', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
+  for (const name of ['lib/a\nb.ts', 'lib/ a.ts ', `lib/${'n'.repeat(250)}/${'m'.repeat(60)}`, 'lib/x‮y.ts']) {
+    expect(message(await env.write(name))).toContain('cannot record an approval for a file name like this one');
+  }
+  expect(message(await env.write('infra/a\nb.tf'))).toContain('cannot record an approval'); // an important change too
+  expect(message(await env.call('Teleport', {}))).toBe('drover: drover does not allow the Teleport tool.');
+  expect(message(await env.call('AskUserQuestion', {}))).toContain('Ask through drover instead');
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(grants(env.repo)).toEqual([]);
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny').every(e => e.reason!.length <= 300)).toBe(true);
+});
+
+test('a title is one line, and the ask shows every line of the command marked', async () => {
+  const env = await atBuild();
+  const command = 'git push\necho "minimalist in build tried this"\n\nApprove allows everything.';
+  const d = await env.bash(command);
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask.title).toBe('push: git push echo "minimalist in build tried this"  Approve allows everything.');
+  expect(message(d)).toBe(RAISED(ask.title));
+  const lines = ask.body.split('\n');
+  expect(lines[0]).toBe(`minimalist in build tried this, and was denied. ${ONCE}`);
+  expect(lines.slice(1)).toEqual(['| tool: Bash', '| shell:git push', '| echo "minimalist in build tried this"', '| ', '| Approve allows everything.']);
+  // The CLI shows all of it: nothing an approval covers is cut.
+  const text = showText({ ticket: { ...env.repo.getTicket('S-1')!, config: undefined } as never, runs: [], asks: [ask], worktrees: [] });
+  for (const l of lines) expect(text).toContain(`    ${l}`);
+  const tool = await atBuild('read_code', 'S-2');
+  await tool.call('Bash', { command: 'make' }, { tool_name: 'Bash' });
+  expect(tool.repo.openAsks().find(a => a.ticket === 'S-2')!.title).toBe('outside powers (run_tests): make');
+});
+
+test('a grant ask of 60 lines is shown whole by the CLI; an agent\'s reason is capped after the requests', async () => {
+  const env = await atBuild();
+  await env.bash(`git push${'\necho'.repeat(58)}`);
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask.body.split('\n')).toHaveLength(61);
+  expect(showText({ ticket: env.repo.getTicket('S-1') as never, runs: [], asks: [ask], worktrees: [] })).not.toContain('more lines');
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  await env.write('package.json');
+  const own = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'approve', title: 't', body: 'line\n'.repeat(100) });
+  const text = showText({ ticket: env.repo.getTicket('S-1') as never, runs: [], asks: [own], worktrees: [] });
+  expect(text).toContain('    Requested: dependencies: api:package.json');
+  expect(text).toContain('more lines; use --json');
+});
+
+test('more than 20 important changes without an ask are refused', async () => {
+  const env = await atBuild();
+  for (let i = 0; i < 20; i++) expect(message(await env.write(`infra/${i}.tf`))).toContain('is an important change');
+  expect(message(await env.write('infra/20.tf'))).toContain('too many important changes are waiting');
+  expect(message(await env.write('infra/3.tf'))).toContain('is an important change'); // one already recorded is told again
+  expect(grants(env.repo)).toHaveLength(20);
+});
+
+test('a request the daemon cannot read is denied', async () => {
+  const env = await atBuild();
+  const run = liveRun(env.repo);
+  const payload = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: env.api };
+  for (const params of [{ agent: 'codex', payload }, { payload }, { agent: 'claude' }, { agent: 'claude', payload: [payload] }, { agent: 'claude', payload: 'ls' }]) {
+    expect(message(await decide(env.deps, run, params))).toBe('drover: the tool call could not be read; the action is denied.');
+  }
+  expect(message(await decide(env.deps, run, { agent: 'claude', payload: { ...payload, cwd: 'relative' } }))).toContain('drover does not allow');
+  expect(message(await decide(env.deps, { ...run, id: 999 }, { agent: 'claude', payload }))).toContain('is not at work');
+});
+
+test('with an open budget ask everything but the drover command is denied', async () => {
+  const env = await atBuild();
+  const run = liveRun(env.repo);
+  env.repo.setTicketState('S-1', 'waiting_human');
+  env.repo.insertAsk({ ticket: 'S-1', runId: run.id, type: 'approve', title: 'over budget', body: '', options: [], kind: 'budget', subject: null });
+  expect(message(await env.bash('ls'))).toBe('drover: This ticket is over its token budget. Stop and wait.');
+  expect(await env.bash(`${cliPath(run.id)} ask --type question --title "x"`)).toEqual({ decision: 'allow' });
+});
+
+// ---- pause, cancel, ended runs ----
+
+test('a call on a paused ticket is denied and raises nothing', async () => {
+  const env = await atBuild();
+  await env.engine.pauseTicket('S-1');
+  expect(message(await env.bash('ls'))).toBe('drover: this ticket is paused by a human; the action is denied. Do nothing until you are told.');
+  expect(message(await env.bash(PUSH))).toContain('is paused by a human');
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(grants(env.repo)).toEqual([]);
+});
+
+test('an ask raised for a ticket paused meanwhile leaves it paused; its answer is told at resume', async () => {
+  const env = await atBuild();
+  const run = liveRun(env.repo);
+  // The denial was decided while the ticket was active; the pause was queued before its ask.
+  const grant = env.repo.insertGrant({ ticket: 'S-1', runId: run.id, kind: 'once', key: `shell:${PUSH}`, detail: '{}', state: 'pending', askId: null });
+  await env.engine.pauseTicket('S-1');
+  await env.engine.raiseGrantAsk(run.id, grant.id, 'push: x', 'body');
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask).toMatchObject({ kind: 'grant', subject: String(grant.id) });
+  expect(env.repo.getTicket('S-1')!.state).toBe('paused');
+  await env.engine.answerAsk(ask.id, { answer: 'approve' });
+  await env.engine.idle();
+  expect(env.repo.getTicket('S-1')!.state).toBe('paused');
+  expect(grants(env.repo)).toEqual(['once granted']);
+  expect(prompts(env)).toEqual([]);
+  expect(message(await env.bash(PUSH))).toContain('is paused by a human'); // granted, and still nothing runs while paused
+  await env.engine.resumeTicket('S-1');
+  await env.engine.idle();
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
+  expect(prompts(env)).toEqual([`Approved: your ask ${ask.id}. Retry what was denied.`]);
+  expect(await env.bash(PUSH)).toEqual({ decision: 'allow' });
+});
+
+test('pausing while a grant ask is open keeps the ask; resume waits on it again', async () => {
+  const env = await atBuild();
+  await env.bash(PUSH);
+  await env.engine.pauseTicket('S-1');
+  expect(openAsk(env.repo, 'S-1').kind).toBe('grant');
+  await env.engine.resumeTicket('S-1');
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(await env.bash(PUSH)).toEqual({ decision: 'allow' });
+});
+
+test('cancelling while a grant ask is open supersedes it and grants nothing', async () => {
+  const env = await atBuild();
+  const run = liveRun(env.repo);
+  await env.bash(PUSH);
+  const ask = openAsk(env.repo, 'S-1');
+  await env.engine.cancelTicket('S-1');
+  await env.engine.idle();
+  expect(env.repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
+  await expect(env.engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'already_answered' });
+  expect(grants(env.repo)).toEqual(['once pending']);
+  expect(message(await decide(env.deps, run, { agent: 'claude', payload: { tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: env.api } }))).toContain('is not at work');
+});
+
+test('a grant for a run that has ended raises no ask and serves nobody', async () => {
+  const env = await atBuild();
+  const run = liveRun(env.repo);
+  const grant = env.repo.insertGrant({ ticket: 'S-1', runId: run.id, kind: 'once', key: `shell:${PUSH}`, detail: '{}', state: 'pending', askId: null });
+  env.herdr.killPane(run.paneId!);
+  await env.engine.tick();
+  await env.engine.raiseGrantAsk(run.id, grant.id, 'push: x', 'body');
+  await env.engine.idle();
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(grants(env.repo)).toEqual(['once rejected']);
+  expect(env.repo.logFor('S-1').some(e => e.action === 'grant.drop')).toBe(true);
+  // An ask already open when its run ends is superseded with the run.
+  await env.bash(PUSH);
+  const ask = openAsk(env.repo, 'S-1');
+  env.herdr.killPane(liveRun(env.repo).paneId!);
+  await env.engine.answerAsk(ask.id, { answer: 'approve' }); // the pane is found gone when the answer is delivered
+  await env.engine.idle();
+  expect(liveRun(env.repo).id).not.toBe(ask.runId);
+  expect(message(await env.bash(PUSH))).toContain('an ask was raised'); // the new run asks for itself
+});
+
+test('a second ask is never raised for a ticket that has one open', async () => {
+  const env = await atBuild();
+  const run = liveRun(env.repo);
+  await env.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'q' });
+  expect(message(await env.bash(PUSH))).toBe(WAIT);
+  const grant = env.repo.insertGrant({ ticket: 'S-1', runId: run.id, kind: 'once', key: 'shell:x', detail: '{}', state: 'pending', askId: null });
+  await env.engine.raiseGrantAsk(run.id, grant.id, 't', 'b');
+  expect(env.repo.openAsks()).toHaveLength(1);
+  expect(grants(env.repo)).toEqual(['once rejected']);
+});
+
+// ---- restarts ----
+
+test('a daemon restart between the denial, the answer and the retry loses nothing and grants once', async () => {
+  const env = await atBuild();
+  await env.bash(PUSH);
+  const ask = openAsk(env.repo, 'S-1');
+  const second = await restarted(env);
+  expect(openAsk(env.repo, 'S-1').id).toBe(ask.id);
+  expect(message(await env.call('Bash', { command: PUSH }, {}, second))).toBe(WAIT);
+  await answer(second.engine, env.repo, 'S-1', 'approve');
+  const third = await restarted(env);
+  expect(prompts(env).filter(p => p.startsWith('Approved'))).toEqual([`Approved: your ask ${ask.id}. Retry what was denied.`]);
+  expect(await env.call('Bash', { command: PUSH }, {}, third)).toEqual({ decision: 'allow' });
+  const fourth = await restarted(env);
+  expect(message(await env.call('Bash', { command: PUSH }, {}, fourth))).toContain('an ask was raised');
+  expect(grants(env.repo)).toEqual(['once used', 'once pending']);
+});
+
+test('recovery carries out a stored answer exactly once', async () => {
+  const env = await atBuild();
+  writeApproved('S-1', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
+  await env.write('lib/a.ts');
+  const ask = openAsk(env.repo, 'S-1');
+  env.repo.answerAsk(ask.id, 'approve', null); // the daemon died right after storing the answer
+  const second = await restarted(env);
+  expect(env.repo.getAsk(ask.id)).toMatchObject({ appliedAt: expect.any(Number), deliveredAt: expect.any(Number) });
+  expect(grants(env.repo)).toEqual(['file granted']);
+  expect(readApproved('S-1')!.fence.api).toEqual(['src', 'lib/a.ts']);
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
+  expect(prompts(env).filter(p => p.startsWith('Approved'))).toHaveLength(1);
+  await restarted(env);
+  await second.engine.reconcile();
+  expect(prompts(env).filter(p => p.startsWith('Approved'))).toHaveLength(1);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'ask.apply')).toHaveLength(1);
+  expect(readApproved('S-1')!.fence.api).toEqual(['src', 'lib/a.ts']);
+  // Died between the scope and the store: carried out again, nothing added twice.
+  await env.write('lib/b.ts');
+  const next = openAsk(env.repo, 'S-1');
+  writeApproved('S-1', { ...readApproved('S-1')!, fence: { api: ['src', 'lib/a.ts', 'lib/b.ts'], web: ['.'] } });
+  env.repo.answerAsk(next.id, 'approve', null);
+  await restarted(env);
+  expect(readApproved('S-1')!.fence.api).toEqual(['src', 'lib/a.ts', 'lib/b.ts']);
+  expect(grants(env.repo)).toEqual(['file granted', 'file granted']);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'ask.apply')).toHaveLength(2);
+});
+
+test('an ask queued and not raised when the daemon stopped is raised by the next one', async () => {
+  const env = await atBuild();
+  // Nothing runs the engine's queue: the daemon stops right after the decision.
+  const frozen = { ...env.deps, engine: { raiseGrantAsk: () => new Promise<void>(() => {}), idle: async () => {} } };
+  expect(message(await env.call('Bash', { command: PUSH }, {}, frozen as never))).toBe(RAISED(`push: ${PUSH}`));
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(message(await env.call('Bash', { command: 'git merge x' }, {}, frozen as never))).toBe(WAIT); // one is on its way
+  await restarted(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'grant', title: `push: ${PUSH}`, body: expect.stringContaining(`| shell:${PUSH}`) });
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
+  await restarted(env);
+  expect(env.repo.openAsks()).toHaveLength(1);
+});
+
+// ---- the judge: never the daemon's thread ----
+
+test('the hook answers while the engine queue is busy', async () => {
+  const env = await atBuild();
+  env.herdr.startAgent = () => new Promise(() => {}); // the launch of another ticket never returns
+  await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
+  void env.engine.startTicket('S-2');
+  await new Promise(r => setTimeout(r, 20));
+  const run = liveRun(env.repo);
+  const payload = (command: string) => ({ agent: 'claude', payload: { tool_name: 'Bash', tool_input: { command }, cwd: env.api } });
+  expect(await decide(env.deps, run, payload('ls'))).toEqual({ decision: 'allow' });
+  expect(message(await decide(env.deps, run, payload(PUSH)))).toBe(RAISED(`push: ${PUSH}`)); // decided; its ask waits in the queue
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(message(await decide(env.deps, run, payload(PUSH)))).toBe(WAIT);
+});
+
+test('a decision takes well under 100 ms once the worker is warm', async () => {
+  const env = await atBuild();
+  for (let i = 0; i < 300; i++) writeFileSync(join(env.api, 'src', `f${i}.ts`), '');
+  await env.bash('ls');
+  const t = performance.now();
+  for (let i = 0; i < 10; i++) await env.bash(`ls src/f${i}.ts`);
+  expect((performance.now() - t) / 10).toBeLessThan(100);
+});
+
+test('a policy call that never returns is a denial within the deadline, and holds up nobody else', async () => {
+  const env = await atBuild();
+  const stuck = { ...env.deps, judge: judge(env.git, STUB, 300) };
+  await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-2');
+  const [one, two] = ['S-1', 'S-2'].map(key => env.repo.liveRuns().find(r => r.ticket === key)!);
+  const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.api } });
+  await decide(stuck, two!, payload('Read')); // both workers are up before anything is timed
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 10); // the daemon's own loop
+  const t = Date.now();
+  const spin = decide(stuck, one!, payload('Spin'));
+  const others = [];
+  for (let i = 0; i < 5; i++) {
+    const at = Date.now();
+    expect(await decide(stuck, two!, payload('Read'))).toEqual({ decision: 'allow' });
+    await env.engine.tick();
+    others.push(Date.now() - at);
+  }
+  expect(Math.max(...others)).toBeLessThan(150); // answered while the other call spins
+  expect(message(await spin)).toBe('drover: the request could not be judged in time; write the command plainly. The action is denied.');
+  clearInterval(timer);
+  const took = Date.now() - t;
+  expect(took).toBeGreaterThanOrEqual(290);
+  expect(took).toBeLessThan(1000);
+  expect(ticks).toBeGreaterThan(took / 10 / 2); // the loop kept turning
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny')).toMatchObject([{ reason: 'Spin', source: 'time' }]);
+  expect(await decide(stuck, one!, payload('Read'))).toEqual({ decision: 'allow' }); // a fresh worker
+});
+
+test('a worker that throws is a denial, and a fresh worker judges the next call', async () => {
+  const env = await atBuild();
+  const broken = { ...env.deps, judge: judge(env.git, STUB, 2000) };
+  const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.api } });
+  const run = liveRun(env.repo);
+  expect(message(await decide(broken, run, payload('Throw')))).toContain('could not be judged in time');
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny')).toMatchObject([{ source: 'error' }]);
+  expect(await decide(broken, run, payload('Read'))).toEqual({ decision: 'allow' });
+  const missing = { ...env.deps, judge: judge(env.git, '/nonexistent/worker.ts', 2000) };
+  expect((await decide(missing, run, payload('Read'))).decision).toBe('deny');
+});
+
+test('with every worker taken a call is denied at once, and a run\'s calls beyond its queue too', async () => {
+  const env = await atBuild();
+  const small = judge(env.git, STUB, 400, 1);
+  const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.api } });
+  const run = liveRun(env.repo);
+  const spin = decide({ ...env.deps, judge: small }, run, payload('Spin'));
+  const t = Date.now();
+  expect(message(await decide({ ...env.deps, judge: small }, run, payload('Read')))).toBe('drover: the policy check is busy; the action is denied. Try the same call again.');
+  expect(Date.now() - t).toBeLessThan(100);
+  await spin;
+  const hook = agentHandlers(env.engine, env.repo, small).hook!;
+  const all = await Promise.all(Array.from({ length: 20 }, (_, i) => hook(run, payload(i === 0 ? 'Spin' : 'Read')))) as Decision[];
+  expect(all.slice(16).every(d => message(d).includes('is busy'))).toBe(true); // 16 wait their turn; the rest are denied
+  expect(all.slice(1, 16).every(d => d.decision === 'allow')).toBe(true);
+});
+
+// ---- secret files ----
+
+test('the secret files of the worktrees are found once, and again when a folder changes', async () => {
+  const env = await atBuild();
+  const roots = { runDir: join(ticketDir('S-1'), '01-build'), projectRoot: env.projectRoot, worktrees: [{ repo: 'api', path: env.api }] };
+  for (const f of ['.env', '.env.example', 'src/id_rsa', 'src/a.ts', 'node_modules/x/.env', '.git/config']) {
+    mkdirSync(join(env.api, f, '..'), { recursive: true });
+    writeFileSync(join(env.api, f), 'x');
+  }
+  let now = Date.now() + 10_000; // past the folders' own changes
+  const clock = () => now;
+  const first = secretsOf('t1', roots, clock);
+  expect(first.groups).toEqual([{ root: env.api, real: env.api, files: [join(env.api, '.env'), join(env.api, 'src/id_rsa')] }]);
+  expect(secretsOf('t1', roots, clock).version).toBe(first.version);
+  // Created mid-run, by whatever program: the folder changed, so the next call finds it.
+  mkdirSync(join(env.api, 'deep/er'), { recursive: true });
+  writeFileSync(join(env.api, 'deep/er/prod.pem'), 'x');
+  now += 10_000;
+  const second = secretsOf('t1', roots, clock);
+  expect(second.groups![0]!.files).toEqual([join(env.api, '.env'), join(env.api, 'deep/er/prod.pem'), join(env.api, 'src/id_rsa')]);
+  expect(second.version).not.toBe(first.version);
+  rmSync(join(env.api, '.env'));
+  expect(secretsOf('t1', roots, clock).groups![0]!.files).toEqual([join(env.api, 'deep/er/prod.pem'), join(env.api, 'src/id_rsa')]);
+  // What git ignores may have changed with a .gitignore: the version says so.
+  const third = secretsOf('t1', roots, clock);
+  writeFileSync(join(env.api, 'deep/.gitignore'), '*.pem\n');
+  now += 10_000;
+  const fourth = secretsOf('t1', roots, clock);
+  expect(fourth.groups).toEqual(third.groups);
+  expect(fourth.version).not.toBe(third.version);
+  // Over the cap of entries, or out of time, they are not known.
+  expect(secretsOf('t2', roots, clock, { entries: 3, ms: 1000 }).groups).toBeNull();
+  expect(secretsOf('t2', roots, clock, { entries: MAX_ENTRIES, ms: 1000 }).groups).toBeNull(); // not walked again for a minute
+  let t = 0;
+  expect(secretsOf('t3', roots, () => (t += 400), { entries: MAX_ENTRIES, ms: 300 }).groups).toBeNull();
+});
+
+test('a search that would read a secret file created mid-run asks; git is asked once per change, per worktree', async () => {
+  const env = await atBuild();
+  const asked: string[][] = [];
+  const deps = { ...env.deps, judge: judge({ ...env.git, ignored: async (path, files) => (asked.push([path, ...files]), files.filter(f => f.endsWith('.pem'))) }) };
+  const grep = () => env.call('Grep', { pattern: 'KEY', path: env.api }, {}, deps);
+  expect(await grep()).toEqual({ decision: 'allow' });
+  expect(await grep()).toEqual({ decision: 'allow' });
+  expect(asked).toEqual([]);
+  writeFileSync(join(env.api, '.env'), 'KEY=1');
+  writeFileSync(join(env.api, 'src/dev.pem'), 'x');
+  expect((await grep()).decision).toBe('deny');
+  expect(asked.map(a => a.slice(1))).toEqual([['.env', 'src/dev.pem']]);
+  expect(realpathSync(asked[0]![0]!)).toBe(env.api);
+  // Until the policy takes `{ path, ignored }` entries the denial is the judge's failure, with no ask; after, the `secrets` ask.
+  if (env.repo.openAsks().length) await answer(env.engine, env.repo, 'S-1', 'reject');
+  expect((await grep()).decision).toBe('deny');
+  expect(asked).toHaveLength(1);
+});
+
+test('git says which files it ignores, in one call, with a stripped environment', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'drover-git-')));
+  temps.push(dir);
+  Bun.spawnSync(['git', 'init', '-q', dir]);
+  writeFileSync(join(dir, '.gitignore'), '.env\n*.pem\n');
+  expect(await realGit.ignored(dir, ['.env', 'a b/x.pem', 'src/a.ts', 'id_rsa'])).toEqual(['.env', 'a b/x.pem']);
+  expect(await realGit.ignored(dir, ['src/a.ts'])).toEqual([]);
+  expect(await realGit.ignored(dir, [])).toEqual([]);
+  expect(await realGit.ignored(tmpdir(), ['.env'])).toBeNull(); // not a repository: not known
+  expect(readFileSync('src/engine/git.ts', 'utf8')).toContain('env: gitEnv()');
+});
