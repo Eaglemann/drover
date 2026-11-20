@@ -5,17 +5,20 @@
  * the working directory and an empty environment.
  *
  * It runs outside the agent's sandbox with the user's full access, so it does nothing but this: read
- * one JSON object from stdin (bounded in size and time), hand it to the daemon as one request of the
- * run's channel, wait for the answer (bounded), print the decision in the shape the agent expects and
- * exit. The answer counts only when it carries the digest of exactly the request written here
- * (`agentCall`, bound): a request swapped in the agent-writable `.rpc` gets its allow for nothing. It judges nothing itself, reads no key, starts no daemon. Whatever goes wrong is a denial:
+ * one JSON object from stdin (bounded in size and time), hand it to the daemon as one request, wait
+ * for the answer (bounded), print the decision in the shape the agent expects and exit. The request
+ * is written into `req` in the run's control directory, which no agent can write, and nowhere else:
+ * the run directory is the agent's, and this process must not write where an agent could have put a
+ * link. An agent program that ran its hooks inside its sandbox could not write there, and every call
+ * would be denied. The answer counts only when it carries the digest of exactly the request written
+ * here (`agentCall`, bound). It judges nothing itself, reads no key, starts no daemon. Whatever goes wrong is a denial:
  * in the event's own shape with exit 0 when the event is known, else on stderr with exit 2, which
  * both agents take as a denial of either event.
  */
 import { writeSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { RpcError } from '../daemon/protocol';
-import { agentCall, channelOk } from './channel';
+import { agentCall } from './channel';
 
 const MAX_INPUT = 3 * 1024 * 1024; // the request stays under the channel's 4 MiB
 const INPUT_MS = 2000;
@@ -80,9 +83,6 @@ async function main(): Promise<never> {
   if (!event) return end('', 2, failed(why || 'the input names no hook event drover knows'));
   const deny = (reason: string): never => end(output(agent ?? '', event, { decision: 'deny', message: failed(reason) }), 0);
   if ((agent !== 'claude' && agent !== 'codex') || !runDir || !isAbsolute(runDir) || !ctl || !isAbsolute(ctl)) return deny('the hook was started with bad arguments');
-  // The run directory is the agent's to change, and this process is outside its sandbox: a request is
-  // written only into a `.rpc` that is a directory of its own there, never through a link put in its place.
-  if (!channelOk(runDir)) return deny('the request to the drover daemon failed');
 
   let answer: unknown;
   try {

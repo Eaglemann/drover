@@ -67,7 +67,7 @@ async function main(): Promise<void> {
     await herdr.ensureReady();
     await bindSession(repo, herdr); // before anything is reconciled against this session
     const engine = new Engine({
-      repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: (runDir, ctl) => fakeAgentCommand(runDir, ctl), git: realGit, refuseRealAgents: true,
+      repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: (runDir, ctl) => fakeAgentCommand(runDir, ctl), git: realGit,
     });
     let stopping = false;
     let channel: ReturnType<typeof startAgentChannel> | undefined;

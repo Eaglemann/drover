@@ -83,15 +83,18 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
       calls.push(`snapshot ${co.path}`);
       return { tree: of(co.path).at(-1)!.id, ignored: [], submodules: [] };
     },
-    changes: async (co, from, to) => between(co.path, from, to).flatMap(t => t.changes),
+    // `from` may be a head, as at a launch (agent-files.ts): the tree it committed, the first tree for the head a worktree starts with.
+    changes: async (co, from, to) => between(co.path, from === 'h0' ? 't0' : from === head(co.path).sha ? head(co.path).tree : from, to).flatMap(t => t.changes),
     addedLines: async (co, from, to) => between(co.path, from, to).flatMap(t => t.added),
     merges: async () => 0,
     tops: async () => ['src', 'lib', 'docs', 'package.json', 'README.md', 'fixed.txt'],
-    commit: async (co, message, tree) => {
+    commit: async (co, message, tree, _branch, _index, _pgid, before) => {
       calls.push(`commit ${co.path} ${message} ${tree}`);
       const scripted = refusals.get(co.path)?.shift();
       if (scripted) return scripted;
       if (of(co.path).at(-1)!.id !== tree) return { ok: false, changed: true, output: '' };
+      const moved = await before?.();
+      if (moved) return { ok: false, changed: true, output: moved };
       if (head(co.path).tree === tree) return { ok: true, sha: null, tree };
       heads.set(co.path, { sha: `c${++n}`, tree });
       return { ok: true, sha: head(co.path).sha, tree };

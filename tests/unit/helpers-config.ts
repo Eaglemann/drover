@@ -7,6 +7,7 @@ export const FIXTURE = resolve(import.meta.dir, '../fixtures/shop');
 
 // No unit test reads, or can change, the developer's own git config: git started from here or by the code under test gets an empty one.
 process.env.GIT_CONFIG_GLOBAL ??= '/dev/null';
+process.env.GIT_CONFIG_NOSYSTEM ??= '1';
 
 export function ensureFixtureRepos(): void {
   for (const name of ['api', 'web']) {

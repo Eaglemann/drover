@@ -1,12 +1,12 @@
 import { readdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, respond, runsDir } from '../agents/channel';
+import { type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, pendingHooks, respond, runsDir } from '../agents/channel';
 import { HOOK_LIMIT_MS } from '../agents/hook';
 import { overBudget } from '../engine/budget';
 import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
-import { runPath } from '../engine/folder';
+import { ownDir, runPath } from '../engine/folder';
 import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
 import { orderedWorktrees } from '../engine/worktrees';
 import { ticketDir } from '../paths';
@@ -218,7 +218,13 @@ const KEEP_MS = 5000;
  * (kept here, by run and request id, so no run's requests stand in another's way) or already answered
  * is skipped, and nothing in the run directory is changed. A pass never waits for the handlers of an
  * earlier one, so a slow request delays no other. A run whose directory or `.rpc` is not its own real
- * directory is answered nothing, and that is logged once (`channel.refused`).
+ * directory is answered nothing from there, and that is logged once (`channel.refused`).
+ *
+ * Hook calls come another way, from `req` in the run's control directory, which only the hook (outside
+ * the sandbox) can write: `hook` is taken only from there, and nothing else is. A `hook` request found
+ * in `.rpc` was written from inside the sandbox: it is refused, logged once per run (`channel.planted`).
+ * While the run directory is not a directory of its own at its place (a link, moved away, gone), every
+ * hook call is refused, which the hook prints as a denial: the policy would judge paths against it.
  *
  * A pass also removes the control directory of every run that ended, whichever way, `keepMs` after it
  * was first seen ended (its command reads its last answer meanwhile) and never while a request of
@@ -234,11 +240,19 @@ export function startAgentChannel(
   const ended = new Map<number, number>(); // run id -> when its control directory was first seen without a live run
   const unremoved = new Set<number>(); // control directories whose removal failed, logged once
 
-  async function answer(run: StageRun, id: string, request: AgentRequest | null, digest: string | null): Promise<void> {
+  const planted = new Set<number>(); // runs already logged as `channel.planted`
+
+  /** `hooked`: the request lay in the control directory's `req`; `whole`: the run directory is its own real directory. */
+  async function answer(run: StageRun, id: string, request: AgentRequest | null, digest: string | null, hooked: boolean, whole = true): Promise<void> {
     const fail = (code: string, text: string): AgentResponse => ({ error: { code, message: text } });
     const handler = request && Object.hasOwn(handlers, request.method) ? handlers[request.method as AgentMethod] : undefined;
     let response: AgentResponse;
     if (!request) response = fail('bad_request', 'a request must be a JSON object {method, params}');
+    else if ((request.method === 'hook') !== hooked) {
+      response = fail('forbidden', hooked ? 'only hook calls are taken from here' : 'a hook call is not taken from the run directory');
+      if (!hooked && !planted.has(run.id)) repo.log({ ticket: run.ticket, actor: 'daemon', action: 'channel.planted', reason: `run ${run.id}: a hook request lay in its run directory; refused` });
+      if (!hooked) planted.add(run.id);
+    } else if (!whole) response = fail('run_directory', 'the run directory is not a directory of its own');
     else if (!handler) response = fail('unknown_method', 'unknown method');
     else {
       try {
@@ -288,20 +302,23 @@ export function startAgentChannel(
       if (run.persona === null) continue;
       try {
         const dir = runPath(run.ticket, run.n, run.stageId); // never created here: a directory replaced by a file is refused, not an error
+        const ctl = ctlDir(run.id);
+        const take = (id: string, request: AgentRequest | null, digest: string | null, hooked: boolean): void => {
+          const key = `${run.id}/${id}`;
+          // An answer that could not be written leaves its request marked: it was carried out, and is not again.
+          const job = answer(run, id, request, digest, hooked, ownDir(dir))
+            .then(() => void busy.delete(key), e => console.error(`drover: answering a request of run ${run.id} failed: ${message(e)}`));
+          busy.set(key, job);
+          jobs.push(job);
+        };
+        const skip = (id: string): boolean => busy.has(`${run.id}/${id}`) || answered(ctl, id);
+        for (const { id, request, digest } of pendingHooks(ctl, skip)) take(id, request, digest, true);
         if (!channelOk(dir)) {
           if (!refused.has(run.id)) repo.log({ ticket: run.ticket, actor: 'daemon', action: 'channel.refused', reason: `run ${run.id}: ${dir} or its .rpc is not a directory of its own` });
           refused.add(run.id);
           continue;
         }
-        const ctl = ctlDir(run.id);
-        for (const { id, request, digest } of pending(dir, id => busy.has(`${run.id}/${id}`) || answered(ctl, id))) {
-          const key = `${run.id}/${id}`;
-          // An answer that could not be written leaves its request marked: it was carried out, and is not again.
-          const job = answer(run, id, request, digest)
-            .then(() => void busy.delete(key), e => console.error(`drover: answering a request of run ${run.id} failed: ${message(e)}`));
-          busy.set(key, job);
-          jobs.push(job);
-        }
+        for (const { id, request, digest } of pending(dir, skip)) take(id, request, digest, false);
       } catch (e) {
         console.error(`drover: the agent channel of run ${run.id} failed: ${message(e)}`); // one run's trouble stops no other's
       }

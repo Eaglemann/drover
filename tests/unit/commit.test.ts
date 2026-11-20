@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
 import { Engine } from '../../src/engine/engine';
-import type { Committed } from '../../src/engine/git';
+import type { Change, Committed } from '../../src/engine/git';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import { answer, atStage, checks, type FakeGit, liveRun, openAsk, setup, teardown } from './helpers';
@@ -336,17 +336,55 @@ test('committing that throws is said and is a refused commit: the agent is sent 
   expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
 });
 
-test('a commit a hook changed is logged, and the judged tree stays the next stage\'s base', async () => {
-  const env = await at('build');
-  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
-  const commit = env.git.commit;
+/** The next commit in api is one a hook changed: its tree is `hooktree`, which differs from the judged one by `delta`. */
+function hooked(env: Awaited<ReturnType<typeof at>>, delta: Change[]): void {
+  const { commit, changes } = env.git;
   env.git.commit = async (co, ...rest) => {
     const r = await commit(co, ...rest);
-    return r.ok && r.sha !== null ? { ...r, hooked: true } : r;
+    env.git.commit = commit;
+    return r.ok && r.sha !== null ? { ...r, committed: 'hooktree' } : r;
   };
+  env.git.changes = async (co, from, to) => (to === 'hooktree' ? delta : changes(co, from, to));
+}
+const endTree = (): string => JSON.parse(readFileSync(join(ticketDir('S-1'), 'diffs', '03-build.json'), 'utf8')).end.api.tree;
+
+test('what a commit hook changed is judged at once: nothing found, the committed tree is the next base', async () => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  hooked(env, [{ path: 'src/formatted.ts', status: 'M' }]);
   await done(env);
-  expect(env.repo.logFor('S-1').filter(e => e.action === 'commit.differs').map(e => e.reason)).toEqual(['api: a commit hook changed what was committed; the difference is judged at the next stage']);
-  expect(JSON.parse(readFileSync(join(ticketDir('S-1'), 'diffs', '03-build.json'), 'utf8')).end.api.tree).toBe('t1');
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'commit.differs').map(e => e.reason)).toEqual(['api: a commit hook changed what was committed; its changes were judged and need nobody']);
+  expect(endTree()).toBe('hooktree');
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+  expect(env.repo.openAsks()).toEqual([]);
+});
+
+test('what a commit hook changed and needs a human is asked about before the stage goes on; approve takes it', async () => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  hooked(env, [{ path: 'package.json', status: 'M' }]);
+  await done(env);
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask).toMatchObject({ kind: 'diff', type: 'approve', title: 'build: a commit hook made 1 change(s) that need your approval', body: 'ask_first: api:package.json: dependencies', runId: env.run.id });
+  expect(env.repo.getRun(env.run.id)!.state).toBe('checking');
+  expect(endTree()).toBe('t1'); // not adopted yet
+  await answer(env.engine, env.repo, 'S-1', 'approve'); // (on real worktrees the committed tree is then the next base: diff-real.test.ts)
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit')).toHaveLength(1);
+  expect(liveRun(env.repo).stageId).toBe('review');
+});
+
+test('rejecting what a commit hook changed stops the stage for the human: no agent can undo a commit', async () => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  hooked(env, [{ path: '.env', status: 'A' }]);
+  await done(env);
+  expect(openAsk(env.repo, 'S-1').body).toMatch(/^never_auto: api:\.env: secrets: /);
+  const prompts = env.herdr.prompts(env.run.paneId!).length;
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'stopped_stage', title: 'build stopped: a commit hook changed files that were not approved', options: ['more rounds', 'take over', 'cancel'] });
+  expect(env.herdr.prompts(env.run.paneId!).length).toBe(prompts);
+  expect(liveRun(env.repo)).toMatchObject({ id: env.run.id, state: 'working', round: 1 });
 });
 
 test('the commit is made on the ticket\'s branch: the engine names it', async () => {

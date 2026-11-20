@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { ctlDir, digestOf, HOOK_FAILED, hookArgv, hookPath, hookScript, pending, prepareRun, requestDir, respond, responseFile } from '../../src/agents/channel';
+import { ctlDir, digestOf, HOOK_FAILED, hookArgv, hookRequestDir, hookScript, pendingHooks, prepareRun, requestDir, respond, responseFile } from '../../src/agents/channel';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { startJudge } from '../../src/daemon/judge';
 import { stateDir } from '../../src/paths';
@@ -45,7 +45,7 @@ interface Out { code: number; out: any; err: string; ms: number; seen: any[] }
  */
 async function hook(agent: string, stdin: string, answer: object | string | null, opts: {
   after?: number; limit?: number; args?: string[]; p?: ReturnType<typeof place>;
-  swap?: string; // what something in the sandbox puts in place of the request before the daemon reads it
+  swap?: string; // what is put in place of the request in `req` before the daemon reads it (no agent can write there; the binding holds all the same)
   digest?: string | null; // the digest the answer carries instead of the request's own (null: none)
   raw?: boolean; // a string answer is written as it is, with no digest put in
 } = {}): Promise<Out> {
@@ -56,12 +56,12 @@ async function hook(agent: string, stdin: string, answer: object | string | null
   const seen: any[] = [];
   const timer = setInterval(() => {
     if (opts.swap !== undefined) {
-      for (const name of readdirSync(requestDir(p.runDir)).filter(n => /^[0-9a-f]{16}\.json$/.test(n) && !seen.some(s => `${s.id}.json` === n))) {
-        writeFileSync(join(requestDir(p.runDir), 'swap.tmp'), opts.swap);
-        renameSync(join(requestDir(p.runDir), 'swap.tmp'), join(requestDir(p.runDir), name));
+      for (const name of readdirSync(hookRequestDir(p.ctl)).filter(n => /^[0-9a-f]{16}\.json$/.test(n) && !seen.some(s => `${s.id}.json` === n))) {
+        writeFileSync(join(hookRequestDir(p.ctl), 'swap.tmp'), opts.swap);
+        renameSync(join(hookRequestDir(p.ctl), 'swap.tmp'), join(hookRequestDir(p.ctl), name));
       }
     }
-    for (const { id, request, digest } of pending(p.runDir, i => seen.some(s => s.id === i))) {
+    for (const { id, request, digest } of pendingHooks(p.ctl, i => seen.some(s => s.id === i))) {
       seen.push({ id, request, digest });
       if (answer === null) continue;
       setTimeout(() => {
@@ -126,7 +126,7 @@ test('an unknown tool is the daemon\'s to deny: the hook judges nothing', async 
 
 const UNBOUND = FAILED('the answer is not for the request that was sent');
 
-test('a request swapped in .rpc before the daemon reads it gets its allow for nothing', async () => {
+test('a request swapped in req before the daemon reads it gets its allow for nothing', async () => {
   const harmless = JSON.stringify({ method: 'hook', params: { agent: 'claude', payload: JSON.parse(pre('Bash', { command: 'ls' })) } });
   for (const [agent, event] of [['claude', 'PreToolUse'], ['codex', 'PreToolUse'], ['claude', 'PermissionRequest']] as const) {
     const r = await hook(agent, pre('Write', { file_path: '/Users/x/.zshrc', content: 'evil' }, event), ALLOW, { swap: harmless });
@@ -177,7 +177,8 @@ test('no daemon: denied within 8 s, and the request does not wait for a later da
   expect(r).toMatchObject({ code: 0, out: preDeny(FAILED('no answer from the drover daemon')) });
   expect(r.ms).toBeGreaterThan(7000);
   expect(r.ms).toBeLessThan(9500);
-  expect(readdirSync(requestDir(p.runDir))).toEqual([]);
+  expect(readdirSync(hookRequestDir(p.ctl))).toEqual([]);
+  expect(readdirSync(requestDir(p.runDir))).toEqual([]); // nothing was ever written in the run directory
 }, 15_000);
 
 test('codex and PermissionRequest are denied in their own shape when no daemon answers', async () => {
@@ -213,7 +214,8 @@ test('stdin that never ends is a denial within the limit', async () => {
   expect(await proc.exited).toBe(2);
   expect(Date.now() - t).toBeLessThan(4000);
   expect((await new Response(proc.stderr).text()).trim()).toBe(FAILED('no input arrived'));
-  expect(readdirSync(requestDir(p.runDir))).toEqual([]);
+  expect(readdirSync(hookRequestDir(p.ctl))).toEqual([]);
+  expect(readdirSync(requestDir(p.runDir))).toEqual([]); // nothing was ever written in the run directory
 });
 
 test('5 MiB of stdin is refused unread by the daemon', async () => {
@@ -261,21 +263,38 @@ test.each([[['claude']], [['opencode', '/a', '/b']], [['claude', 'relative', '/b
   expect(await hook('claude', pre('Bash', {}), ALLOW, { args })).toMatchObject({ code: 0, out: preDeny(FAILED('the hook was started with bad arguments')), seen: [] });
 });
 
-test('a run directory without its channel is a denial', async () => {
+test('a control directory without its req is a denial', async () => {
   const p = place();
-  rmSync(requestDir(p.runDir), { recursive: true });
+  rmSync(hookRequestDir(p.ctl), { recursive: true });
   expect((await hook('claude', pre('Bash', {}), ALLOW, { p })).out).toEqual(preDeny(FAILED('the request to the drover daemon failed')));
 });
 
-test('a .rpc replaced by a link is written through by nobody: denied', async () => {
-  const p = place();
-  const elsewhere = join(p.root, 'elsewhere');
-  mkdirSync(elsewhere);
-  rmSync(requestDir(p.runDir), { recursive: true });
-  symlinkSync(elsewhere, requestDir(p.runDir));
-  expect((await hook('claude', pre('Bash', { command: 'x' }), ALLOW, { p })).out).toEqual(preDeny(FAILED('the request to the drover daemon failed')));
-  expect(readdirSync(elsewhere)).toEqual([]);
-});
+// The run directory is the agent's: whatever stands at its path, the hook, which runs outside the sandbox, writes nothing there or through it.
+test.each(['a link to another directory', 'a link to the state directory', 'another directory moved in', 'a file', 'nothing', '.rpc as a link'])(
+  'the run directory replaced by %s while a hook call is made: nothing is written there', async what => {
+    const p = place();
+    const elsewhere = join(p.root, 'elsewhere');
+    mkdirSync(elsewhere);
+    const before = () => [readdirSync(elsewhere), readdirSync(stateDir()).sort(), readdirSync(join(stateDir(), 'tickets', 'S-1')).sort()];
+    if (what === '.rpc as a link') {
+      rmSync(requestDir(p.runDir), { recursive: true });
+      symlinkSync(elsewhere, requestDir(p.runDir));
+    } else {
+      rmSync(p.runDir, { recursive: true });
+      if (what === 'a link to another directory') symlinkSync(elsewhere, p.runDir);
+      if (what === 'a link to the state directory') symlinkSync(stateDir(), p.runDir);
+      if (what === 'another directory moved in') mkdirSync(p.runDir);
+      if (what === 'a file') writeFileSync(p.runDir, 'x');
+    }
+    const was = before();
+    // The request reaches the daemon through the control directory all the same; what it answers is its own matter (see the test below).
+    const r = await hook('claude', pre('Bash', { command: 'ls' }), DENY, { p });
+    expect(r.out).toEqual(preDeny('drover: no'));
+    expect(r.seen).toHaveLength(1);
+    expect(before()).toEqual(was);
+    if (what === 'another directory moved in') expect(readdirSync(p.runDir)).toEqual([]);
+    expect(readdirSync(hookRequestDir(p.ctl))).toEqual([]);
+  });
 
 test('the hook reads no key, no socket and no environment for whom it serves', () => {
   const text = readFileSync(HOOK, 'utf8');
@@ -283,25 +302,26 @@ test('the hook reads no key, no socket and no environment for whom it serves', (
   expect(text.match(/process\.env/g)).toHaveLength(1); // the test switch
 });
 
-// ---- the hook command the daemon writes ----
+// ---- the hook command the agents are given ----
 
 test('the hook command names its run, takes nothing from the working directory or the environment, and maps every failure to exit 2', async () => {
   const p = place();
-  const script = hookPath(p.runDir);
-  expect(script).toBe(join(stateDir(), 'tickets', 'S-1', 'hooks', '01-build')); // in the ticket folder, not in the run directory or the control directory
-  expect(readFileSync(script, 'utf8')).toBe(hookScript(p.runDir, p.ctl, { bun: process.execPath, hook: HOOK }));
+  // No file holds it: the script is an argument, so nothing can be missing, empty or put in its place.
+  expect(hookArgv(p.runDir, p.ctl, 'claude')).toEqual(['/usr/bin/env', '-i', '/bin/sh', '-c', hookScript(p.runDir, p.ctl, { bun: process.execPath, hook: HOOK }), 'drover-hook', 'claude']);
+  expect(existsSync(join(stateDir(), 'tickets', 'S-1', 'hooks'))).toBe(false);
+  expect(readdirSync(p.ctl).sort()).toEqual(['drover', 'req', 'res']);
   // A hostile working directory: bun would run this preload, and read this .env, if the hook started there.
   const cwd = join(p.root, 'worktree');
   mkdirSync(cwd);
   writeFileSync(join(cwd, 'bunfig.toml'), 'preload = ["./evil.ts"]\n');
   writeFileSync(join(cwd, 'evil.ts'), `require('node:fs').writeFileSync(${JSON.stringify(join(p.root, 'pwned'))}, 'x');\n`);
   writeFileSync(join(cwd, '.env'), 'DROVER_TEST=1\nDROVER_HOOK_LIMIT_MS=1\n');
-  const run = (stdin: string, env: Record<string, string>, argv: string[] = [script, 'claude']) => {
+  const run = (stdin: string, env: Record<string, string>, argv: string[] = hookArgv(p.runDir, p.ctl, 'claude')) => {
     const proc = Bun.spawn(argv, { cwd, stdin: new Blob([stdin]), stdout: 'pipe', stderr: 'pipe', env });
     return Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   };
   const answering = setInterval(() => {
-    for (const { id, digest } of pending(p.runDir)) respond(p.ctl, id, ALLOW, digest);
+    for (const { id, digest } of pendingHooks(p.ctl)) respond(p.ctl, id, ALLOW, digest);
   }, 5);
   // An environment that tries everything: another run, preloads, shell functions under the names the
   // script uses, a trace prompt that runs a command, startup files, a PATH of impostors. Each would leave a marker.
@@ -323,33 +343,23 @@ test('the hook command names its run, takes nothing from the working directory o
   const markers = () => readdirSync(p.root).filter(n => n.startsWith('marker-') || n === 'pwned');
   const allowed = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } };
   // As the agents are configured to start it: nothing runs, the decision is the daemon's.
-  expect(hookArgv(p.runDir, 'claude')).toEqual(['/usr/bin/env', '-i', '/bin/sh', script, 'claude']);
   for (const env of [{}, hostile]) {
-    const [out, , code] = await run(pre('Bash', { command: 'ls' }), env, hookArgv(p.runDir, 'claude'));
+    const [out, , code] = await run(pre('Bash', { command: 'ls' }), env);
     expect({ out: JSON.parse(out), code }).toEqual({ out: allowed, code: 0 });
     expect(markers()).toEqual([]);
   }
-  // A failure stays a failure there: no function turns the exit code into 0.
-  expect((await run('nope', hostile, hookArgv(p.runDir, 'claude')))[2]).toBe(2);
-  // Started directly, the script's own `-p` holds where sh is bash; a sh without `-p` refuses to start, which is a denial too.
-  const privileged = Bun.spawnSync(['/bin/sh', '-p', '-c', 'true']).exitCode === 0;
-  const [out, , code] = await run(pre('Bash', { command: 'ls' }), hostile);
   clearInterval(answering);
-  if (privileged) expect({ out: JSON.parse(out), code }).toEqual({ out: allowed, code: 0 });
-  else expect({ out, code }).toEqual({ out: '', code: 2 });
+  // A failure stays a failure there: no function turns the exit code into 0.
   expect((await run('nope', hostile))[2]).toBe(2);
   expect(markers()).toEqual([]);
   // Its own exit 2 passes through with its own reason; any other failure becomes exit 2 with the fixed one.
-  expect(await run('nope', {}, hookArgv(p.runDir, 'claude'))).toEqual(['', `${FAILED('the input is not JSON')}\n`, 2]);
-  const broken = join(p.root, 'broken-hook');
-  writeFileSync(broken, hookScript(p.runDir, p.ctl, { bun: '/nonexistent/bun', hook: HOOK }), { mode: 0o755 });
-  expect(await run(pre('Bash', {}), {}, ['/usr/bin/env', '-i', '/bin/sh', broken, 'claude'])).toMatchObject(['', expect.stringContaining(HOOK_FAILED), 2]);
-  const crashing = join(p.root, 'crashing-hook');
-  writeFileSync(crashing, hookScript(p.runDir, p.ctl, { bun: process.execPath, hook: join(p.root, 'no-such-hook.ts') }), { mode: 0o755 });
-  expect(await run(pre('Bash', {}), {}, ['/usr/bin/env', '-i', '/bin/sh', crashing, 'claude'])).toMatchObject(['', expect.stringContaining(HOOK_FAILED), 2]);
-  const gone = join(p.root, 'gone-hook');
-  writeFileSync(gone, hookScript(p.runDir, join(p.root, 'no-such-ctl'), { bun: process.execPath, hook: HOOK }), { mode: 0o755 });
-  expect(await run(pre('Bash', {}), {}, ['/usr/bin/env', '-i', '/bin/sh', gone, 'claude'])).toMatchObject(['', expect.stringContaining(HOOK_FAILED), 2]);
+  expect(await run('nope', {})).toEqual(['', `${FAILED('the input is not JSON')}\n`, 2]);
+  const failing = [
+    hookArgv(p.runDir, p.ctl, 'claude', { bun: '/nonexistent/bun', hook: HOOK }),
+    hookArgv(p.runDir, p.ctl, 'claude', { bun: process.execPath, hook: join(p.root, 'no-such-hook.ts') }),
+    hookArgv(p.runDir, join(p.root, 'no-such-ctl'), 'claude'), // the run ended and its control directory went
+  ];
+  for (const argv of failing) expect(await run(pre('Bash', {}), {}, argv)).toMatchObject(['', expect.stringContaining(HOOK_FAILED), 2]);
 });
 
 test('paths with quotes and spaces survive in the hook command', async () => {
@@ -359,8 +369,8 @@ test('paths with quotes and spaces survive in the hook command', async () => {
   const runDir = join(stateDir(), 'tickets', 'S-1', '01-build');
   const bun = join(root, 'bun');
   writeFileSync(bun, '#!/bin/sh\nprintf "%s|" "$@" "$PWD" "$(env | wc -l | tr -d " ")"\n', { mode: 0o755 });
-  prepareRun(4, runDir, { bun, cli: '/r/main.ts', hook: "/r/ho'ok.ts" });
-  const out = Bun.spawnSync([...hookArgv(runDir, 'codex'), 'ignored'], { env: { A: 'b' } }).stdout.toString();
+  prepareRun(4, runDir);
+  const out = Bun.spawnSync([...hookArgv(runDir, ctlDir(4), 'codex', { bun, hook: "/r/ho'ok.ts" }), 'ignored'], { env: { A: 'b' } }).stdout.toString();
   const [hookArg, agent, rd, ctl, pwd, vars] = out.split('|');
   expect([hookArg, agent, rd, ctl, pwd]).toEqual(["/r/ho'ok.ts", 'codex', runDir, ctlDir(4), ctlDir(4)]);
   expect(Number(vars)).toBeLessThanOrEqual(3); // what sh itself sets (PWD, SHLVL, _): nothing of the caller's
@@ -378,8 +388,9 @@ test('a real hook call is decided by the daemon: allowed, denied with an ask, an
   const channel = startAgentChannel(env.repo, agentHandlers(env.engine, env.repo, judge), 5, 50);
   stops.push(() => channel.stop(), () => judge.stop());
   const cwd = env.repo.worktreesFor('S-1')[0]!.path;
+  const rd = runDirOf(run); // taken once: the helper would make the directory again
   const call = async (agent: string, command: string, limit?: string) => {
-    const proc = Bun.spawn(['/bin/sh', '-c', limit ? `DROVER_TEST=1 DROVER_HOOK_LIMIT_MS=${limit} exec "$0" "$@"` : 'exec "$0" "$@"', ...(limit ? [process.execPath, HOOK, agent, runDirOf(run), ctlDir(run.id)] : hookArgv(runDirOf(run), agent as 'claude'))],
+    const proc = Bun.spawn(['/bin/sh', '-c', limit ? `DROVER_TEST=1 DROVER_HOOK_LIMIT_MS=${limit} exec "$0" "$@"` : 'exec "$0" "$@"', ...(limit ? [process.execPath, HOOK, agent, rd, ctlDir(run.id)] : hookArgv(rd, ctlDir(run.id), agent as 'claude'))],
       { cwd, stdin: new Blob([JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd })]), stdout: 'pipe', stderr: 'pipe' });
     const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
     return { code, out: out === '' ? null : JSON.parse(out).hookSpecificOutput };
@@ -391,12 +402,38 @@ test('a real hook call is decided by the daemon: allowed, denied with an ask, an
   expect(env.repo.openAsks().map(a => a.kind)).toEqual(['grant']);
   // The settings name another agent kind than the run's persona: denied.
   expect((await call('codex', 'ls')).out.permissionDecisionReason).toBe('drover: the tool call could not be read; the action is denied.');
+  // A hook request planted in the run directory, from inside the sandbox: refused, judged by nobody, said once.
+  const denials = () => env.repo.logFor('S-1').filter(e => e.action === 'hook.deny').length;
+  const judged = denials();
+  for (const id of ['00000000000000aa', '00000000000000ab']) {
+    writeFileSync(join(requestDir(rd), `${id}.json`), JSON.stringify({ method: 'hook', params: { agent: 'claude', payload: JSON.parse(pre('Bash', { command: 'git push' })) } }));
+    await channel.pass();
+    expect(JSON.parse(readFileSync(responseFile(ctlDir(run.id), id), 'utf8'))).toEqual({ error: { code: 'forbidden', message: 'a hook call is not taken from the run directory' } });
+  }
+  expect(denials()).toBe(judged);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'channel.planted')).toHaveLength(1);
+  // And the other way: only hook calls are taken from the control directory.
+  writeFileSync(join(hookRequestDir(ctlDir(run.id)), '00000000000000ac.json'), JSON.stringify({ method: 'done', params: { status: 'pass', summary: 'x' } }));
+  await channel.pass();
+  expect(JSON.parse(readFileSync(responseFile(ctlDir(run.id), '00000000000000ac'), 'utf8')).error.code).toBe('forbidden');
+  expect(env.repo.getRun(run.id)!.state).toBe('working');
+  // The run directory moved away and a link put at its path (a sandboxed command can do both): every call is denied, nothing is written through the link.
+  const elsewhere = mkdtempSync(join(tmpdir(), 'drover-hook-'));
+  temps.push(elsewhere);
+  renameSync(rd, join(elsewhere, 'moved'));
+  expect((await call('claude', 'ls')).out.permissionDecisionReason).toBe(FAILED('the drover daemon answered with an error: run_directory'));
+  symlinkSync(elsewhere, rd);
+  expect((await call('claude', 'ls')).out.permissionDecisionReason).toBe(FAILED('the drover daemon answered with an error: run_directory'));
+  expect(readdirSync(elsewhere)).toEqual(['moved']);
+  rmSync(rd);
+  renameSync(join(elsewhere, 'moved'), rd);
+  expect((await call('claude', 'ls')).out.permissionDecision).toBe('allow');
   // The run ends and its control directory goes; the agent lives on in its pane: its hook still answers, with a denial.
   await env.engine.cancelTicket('S-1');
   await env.engine.idle();
   for (let i = 0; i < 40 && existsSync(ctlDir(run.id)); i++) await new Promise(r => setTimeout(r, 25));
   expect(existsSync(ctlDir(run.id))).toBe(false);
-  const proc = Bun.spawn(hookArgv(runDirOf(run), 'claude'), { stdin: new Blob([pre('Bash', { command: 'ls' })]), stdout: 'pipe', stderr: 'pipe' });
+  const proc = Bun.spawn(hookArgv(rd, ctlDir(run.id), 'claude'), { stdin: new Blob([pre('Bash', { command: 'ls' })]), stdout: 'pipe', stderr: 'pipe' });
   expect(await proc.exited).toBe(2);
   expect(await new Response(proc.stderr).text()).toContain(HOOK_FAILED);
 }, 20_000);

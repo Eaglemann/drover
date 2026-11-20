@@ -17,7 +17,8 @@ limits:
   tokens_per_ticket: 2000000
 
 # The flow. A ticket moves through these stages in order.
-#   owner         a persona from personas/, or `human`
+#   owner         a persona from personas/, or `human`. A persona's file names its agent (claude, codex, opencode,
+#                 cursor, fake) and its powers (`can:`); without --dry, claude and codex agents really run (see README, Real agents)
 #   prompt        what the owner is told (instructions: the text shown to a human owner)
 #   check         a command per repo, run in the worktree; it must exit 0 for the stage to pass
 #   gate: human   after the stage passes, you must approve before the ticket moves on

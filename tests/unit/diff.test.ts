@@ -14,7 +14,7 @@ const { policy } = L;
 const wt = { repo: 'api', path: L.wt, branch: 'feat/S-1-x' };
 const d = (over: Partial<StageDiff>): StageDiff => ({
   runId: 1, changes: [], added: [], merges: 0, headMoved: false, branch: 'feat/S-1-x', readable: true, baseTops: ['src', 'lib', 'package.json', 'tests', 'docs', 'config'],
-  ignored: [], watched: [], unseen: false, hooksPath: null, ...over,
+  ignored: [], watched: [], unseen: null, hooksPath: null, ...over,
 });
 // A title shows the last 80 characters of a path: here the worktree's own path is written `<wt>`.
 const short = (detail: string): string => detail.replace(/(…|\/)\S*\/wt\//, '<wt>/');
@@ -68,7 +68,8 @@ test.each([
   [{ branch: null }, 'never_auto', 'left the ticket branch for a detached head: switch back to feat/S-1-x'],
   [{ readable: false }, 'fence', 'the stage\'s changes could not be read'],
   [{ readable: false, unreadable: 'more than 200 changed links' }, 'fence', 'the stage\'s changes could not be read: more than 200 changed links'],
-  [{ unseen: true }, 'fence', 'the worktree could not be looked through for the secret, agent and hook files that git ignores (too many files, or hooks kept in a dependency folder)'],
+  [{ unseen: '250000 files and folders outside dependency and build folders, and at most 200000 are looked through' }, 'fence',
+    'the worktree could not be looked through for the secret, agent and hook files that git ignores: 250000 files and folders outside dependency and build folders, and at most 200000 are looked through'],
 ] as [Partial<StageDiff>, string, string][])('%j cannot be approved', (over, reason, detail) => {
   expect(found(over)).toEqual([[reason, '.', detail, 'fixed']]);
   const [v] = checkDiff(policy(), wt, d(over), []);
@@ -127,12 +128,13 @@ test('a .git entry that is new or changed, anywhere below the top, cannot be app
 test('what cannot be approved is not hidden behind an approvable finding with its key, nor removed by a grant', () => {
   // A link outside the fence that leads out of the worktree: both findings have the key of the path's fence finding.
   const out: Partial<StageDiff> = { changes: [{ path: 'lib/l', status: 'A', link: '/etc/passwd' }] };
-  expect(found(out)).toEqual([['fence', 'lib/l', 'a link that leads outside the worktree', 'fixed']]);
-  expect(found(out, policy(), ['diff:api:lib/l:fence'])).toEqual([['fence', 'lib/l', 'a link that leads outside the worktree', 'fixed']]);
+  const both = 'a link that leads outside the worktree; edit outside the fence: api:lib/l'; // one finding for the file and the rule, saying both
+  expect(found(out)).toEqual([['fence', 'lib/l', both, 'fixed']]);
+  expect(found(out, policy(), ['diff:api:lib/l:fence'])).toEqual([['fence', 'lib/l', both, 'fixed']]);
   // A plain file approved earlier, turned into such a link.
   expect(found({ changes: [{ path: 'lib/x.ts', status: 'A' }] }, policy(), ['diff:api:lib/x.ts:fence'])).toEqual([]);
   expect(found({ changes: [{ path: 'lib/x.ts', status: 'M', link: '/etc/passwd' }] }, policy(), ['diff:api:lib/x.ts:fence']))
-    .toEqual([['fence', 'lib/x.ts', 'a link that leads outside the worktree', 'fixed']]);
+    .toEqual([['fence', 'lib/x.ts', 'a link that leads outside the worktree; edit outside the fence: api:lib/x.ts', 'fixed']]);
   // The same for a link to what may not be written, and for a path that moved under the judgement.
   expect(found({ changes: [{ path: 'lib/x.ts', status: 'M', link: '../.env' }] }, policy(), ['diff:api:lib/x.ts:fence', 'diff:api:lib/x.ts:never_auto']).map(x => x.slice(0, 2).concat(x.slice(3))))
     .toEqual([['never_auto', 'lib/x.ts', 'fixed']]);
@@ -255,4 +257,28 @@ test('the hook asks about a write to a file read at a commit, as the diff check 
     expect([rel, v.decision, v.decision === 'deny' && v.reason, v.decision === 'deny' && 'title' in v && v.title.split(':')[0]]).toEqual([rel, 'deny', 'never_auto', 'config']);
   }
   expect(evaluate(free, { kind: 'write', path: join(L.wt, 'src/a.ts') }).decision).toBe('allow');
+});
+
+test('no file name, link target or text can make two findings share a key', () => {
+  // The reviewer's collision: an ignored hook file that is a link to `zzz:fence`, and a file outside the fence named after the first one's key.
+  const run = 9;
+  const hookFile: Change = { path: 'lefthook.yml', status: 'A', sha: 'link:zzz:fence' };
+  const named: Change = { path: 'lefthook.yml:never_auto:9:link:zzz', status: 'A' };
+  L.file(join(L.wt, named.path));
+  const v = checkDiff(policy(), wt, d({ runId: run, watched: [hookFile], changes: [named] }), []);
+  expect(v.map(x => [x.reason, x.path])).toEqual([['fence', named.path], ['never_auto', 'lefthook.yml']]);
+  expect(new Set(v.map(x => x.key)).size).toBe(2);
+  expect(v.map(x => x.key)).toEqual(['diff:api:lefthook.yml%3Anever_auto%3A9%3Alink%3Azzz:fence', 'diff:api:lefthook.yml:never_auto:9:link%3Azzz%3Afence']);
+  // Approving the one leaves the other.
+  expect(checkDiff(policy(), wt, d({ runId: run, watched: [hookFile], changes: [named] }), [v[0]!.key]).map(x => x.path)).toEqual(['lefthook.yml']);
+  // A whole-worktree finding's text is a part like any other.
+  expect(checkDiff(policy(), wt, d({ runId: 3, added: ['it.skip("a: b", f)'] }), [])[0]!.key).toBe('diff:api:.:never_auto:3:a test was skipped or narrowed%3A it.skip("a%3A b", f)');
+  expect(checkDiff(policy(), wt, d({ changes: [{ path: 'lib/50%:x.ts', status: 'A' }] }), [])[0]!.key).toBe('diff:api:lib/50%25%3Ax.ts:fence');
+});
+
+test('two things wrong with one file under one rule are one finding that says both', () => {
+  // A secret's name inside the folder core.hooksPath names.
+  const v = checkDiff(policy({ fence: { api: ['.'] } }), wt, d({ watched: [{ path: 'tools/hooks/.env', status: 'A', sha: 'aa' }], hooksPath: 'tools/hooks' }), []);
+  expect(v).toHaveLength(1);
+  expect(short(v[0]!.detail)).toBe('config: git runs the hooks in this folder when the stage is committed; secrets: <wt>/tools/hooks/.env');
 });

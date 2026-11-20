@@ -224,14 +224,14 @@ test('the fake agent started as the daemon starts it reaches the daemon through 
   expect(await new Response(agent.stderr).text()).toBe('');
 }, 20_000);
 
-test('the daemon refuses a non-dry start of a flow with a real agent, and accepts it dry', async () => {
+test('ticket start without --dry runs the preflight and reports every problem; --dry needs no agent installed', async () => {
   const { repo, projectRoot } = await serve();
   writeFileSync(`${projectRoot}/personas/skeptic.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou review.\n');
   await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' }, noAuto);
-  await expect(call('ticket.start', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({
-    code: 'unsupported_flow',
-    message: 'real agents need the policy layer, which is not built yet; start this ticket with --dry',
-  });
+  // On any machine at least this holds: the test's state directory is under the temp directory. What else is said depends on the machine.
+  const err = await call('ticket.start', { key: 'SHOP-1' }, noAuto).catch((e: Error) => e) as Error;
+  expect(err).toMatchObject({ code: 'preflight_failed' });
+  expect(err.message).toContain(`the drover state directory ${stateDir()} is inside a temporary directory an agent sandbox can write; set DROVER_STATE_DIR elsewhere`);
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'new', dry: false, config: null });
   await call('ticket.start', { key: 'SHOP-1', dry: true }, noAuto);
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', dry: true });
@@ -251,20 +251,6 @@ test('a dry ticket runs a claude persona as the fake agent and prompts it with f
     { method: 'prompt', args: [run.paneId, `Your ask ${repo.lastAnsweredAsk(run.id)!.id} was answered: jobs`, { fake: true }] },
   ]);
   expect(herdr.calls.some(c => c.method === 'startAgent')).toBe(false);
-});
-
-test('with refuseRealAgents, a stored non-dry ticket with a claude persona fails instead of starting an agent', async () => {
-  const { engine, herdr, repo, projectRoot } = await setup();
-  writeFileSync(`${projectRoot}/personas/planner.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou plan.\n');
-  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
-  // As an older state directory might hold it: started without --dry, before the daemon checked.
-  repo.setTicketState('SHOP-1', 'queued', { config: loadProject(projectRoot), dry: false });
-  const guarded = new Engine({ repo, herdr, clock: clockAt(), runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo), refuseRealAgents: true });
-  await guarded.tick();
-  expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
-  expect(repo.runsFor('SHOP-1')).toEqual([expect.objectContaining({ stageId: 'intake', state: 'failed' })]);
-  expect(repo.logFor('SHOP-1').at(-2)).toMatchObject({ action: 'stage.fail', reason: 'real agents need the policy layer, which is not built yet' });
-  expect(herdr.calls.some(c => c.method === 'startAgent' || c.method === 'splitPane')).toBe(false);
 });
 
 test('before a pass of stage spec it writes the scope of every worktree, unless a write step already made one', async () => {

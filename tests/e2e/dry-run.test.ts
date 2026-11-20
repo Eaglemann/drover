@@ -396,6 +396,18 @@ describe.skipIf(Boolean(skip))('dry run', () => {
   }), 300_000);
 
   // Budget: the ticket to build 60 s, kill 10 s, restart 15 s, finishing 120 s.
+  test('without --dry a flow of fake personas starts (the preflight asks nothing of them) and runs through the same launch path', () => explained(async () => {
+    keys.push('ND-1');
+    await rpc('ticket.add', { project: 'shop', key: 'ND-1', title: 'Not dry ND-1' });
+    writeFileSync(join(state, 'tickets', 'ND-1', 'fake.json'), JSON.stringify({ build: [{ write: { file: 'WORKTREE:api/fixed.txt', text: 'x' } }, 'pass'] }));
+    await rpc('ticket.start', { key: 'ND-1' }); // no real agent owns a stage: nothing needs to be installed, and the state directory may lie under the temp directory
+    await finishAll(['ND-1'], 120_000);
+    const { ticket, runs } = await show('ND-1');
+    expect(ticket.dry).toBe(false);
+    expect(runs.every(r => r.state === 'passed')).toBe(true);
+    await expectPanesClosed(['ND-1']);
+  }), 180_000);
+
   test('a daemon killed mid-stage restarts and the ticket finishes without repeating a stage', () => explained(async () => {
     // The first build check fails (no fixed.txt yet), so the build agent is sent back once: a window
     // in which an agent waits on the daemon.

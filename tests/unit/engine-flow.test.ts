@@ -73,7 +73,7 @@ test('a claude persona is started and prompted', async () => {
   await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
   await engine.startTicket('SHOP-1');
   const run = liveRun(repo);
-  expect(herdr.calls).toContainEqual({ method: 'startAgent', args: [run.paneId, 'claude', []] });
+  expect(herdr.calls.find(c => c.method === 'startAgent')!.args.slice(0, 2)).toEqual([run.paneId, 'claude']); // its arguments: launch.test.ts
   const [text] = herdr.prompts(run.paneId!);
   expect(text).toContain('You plan carefully.');
   expect(text).toContain('Stage prompt for intake.');

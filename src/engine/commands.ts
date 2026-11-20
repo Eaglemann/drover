@@ -3,6 +3,7 @@ import { ctlDir } from '../agents/channel';
 import type { Repo } from '../store/repo';
 import type { Persona, Stage, StageRun, Ticket } from '../types';
 import { CHECK_PGID, type CheckRunner } from './check';
+import { endRun } from './control';
 import type { Core } from './core';
 import { note } from './folder';
 import { type CheckOutcome, type CheckStep, runCheckSteps, setupSteps } from './loop';
@@ -62,6 +63,19 @@ export class InFlight {
   }
 }
 
+/**
+ * A worktree of the ticket is no longer a real folder at its recorded path (a link, a file, or
+ * nothing: under some sandboxes an agent can replace a root it may write). The daemon runs nothing
+ * there, no check, setup, git or commit; the run ends as one whose pane vanished, and the ticket
+ * fails with the reason, which its ask shows the human.
+ */
+export function rootGone(core: Core, ticket: Ticket, run: StageRun, name: string): void {
+  const wt = core.deps.repo.worktreesFor(ticket.key).find(w => w.repo === name);
+  const why = `the worktree for ${name}${wt ? ` at ${wt.path}` : ''} is no longer a folder of its own (it is a link, a file, or gone): nothing was run there`;
+  endRun(core, run, why);
+  core.failTicket(core.ticket(ticket.key), why);
+}
+
 /** The setup steps due before the stage's agent starts: when its persona edits code or the stage has a check. */
 export function setupBefore(repo: Repo, ticket: Ticket, stage: Stage, persona: Persona): CheckStep[] {
   return stage.check || persona.can.includes('edit_code') ? setupSteps(repo, ticket) : [];
@@ -84,6 +98,7 @@ export async function applySetup(
     const reason = `setup of run ${run.id}${outcome ? '' : ' (killed)'}: run is ${run.state}, ticket is ${ticket.state}`;
     return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'setup.discard', reason });
   }
+  if (outcome.gone !== undefined) return rootGone(core, ticket, run, outcome.gone);
   try {
     for (const wt of repo.worktreesFor(ticket.key)) if (outcome.passed.includes(wt.repo)) repo.upsertWorktree({ ...wt, setupDone: true });
     const { failure } = outcome;

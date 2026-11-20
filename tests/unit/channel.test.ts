@@ -180,7 +180,9 @@ test('an unknown method is answered unknown_method, inherited names included', a
   const methods = ['hook', 'ticket.cancel', 'daemon.stop', 'constructor', '__proto__', 'toString', ''];
   methods.forEach((method, i) => write(run, { method, params: {} }, `000000000000000${i}`));
   await c.pass();
-  for (const i of methods.keys()) expect(answerTo(run, `000000000000000${i}`)).toEqual({ error: { code: 'unknown_method', message: 'unknown method' } });
+  // `hook` (the handlers here have none) is refused before it is looked up: a hook call never comes through the run directory.
+  expect(answerTo(run, '0000000000000000')).toEqual({ error: { code: 'forbidden', message: 'a hook call is not taken from the run directory' } });
+  for (const i of [...methods.keys()].slice(1)) expect(answerTo(run, `000000000000000${i}`)).toEqual({ error: { code: 'unknown_method', message: 'unknown method' } });
   expect(env.repo.getRun(run.id)!.state).toBe('working');
 });
 
@@ -416,7 +418,7 @@ test('respond writes one answer in the control directory and takes no path for a
   writeFileSync(join(ctlDir(run.id), 'keep.json'), 'keep');
   for (const id of ['../keep', '../../x', `${ID}/../../keep`, '', 'a'.repeat(15)]) respond(ctlDir(run.id), id, { result: 2 });
   expect(readFileSync(join(ctlDir(run.id), 'keep.json'), 'utf8')).toBe('keep');
-  expect(readdirSync(ctlDir(run.id)).sort()).toEqual(['drover', 'keep.json', 'res']);
+  expect(readdirSync(ctlDir(run.id)).sort()).toEqual(['drover', 'keep.json', 'req', 'res']);
   expect(answers(run)).toEqual([`${ID}.json`]);
   expect(readdirSync(runDirOf(run)).sort()).toEqual(inRunDir);
   expect(readdirSync(rpc(run))).toEqual([`${ID}.json`]);
@@ -991,16 +993,13 @@ test('no daemon code creates or writes in a run directory once its agent may exi
     sites.push(...runDirWrites(text, helpers).map(line => `${f}: ${line}`));
   }
   expect(sites.sort()).toEqual([
-    // The agent's side: its request files, and the fake agent's scope.
+    // The agent's side: its request files (`agentCall`; a hook's, `bound`, go to the control directory's `req` instead: hook.test.ts), and the fake agent's scope.
     'agents/channel.ts: renameSync(`${request}.tmp`, `${request}.json`);',
     'agents/channel.ts: if (text !== undefined || (over && bound)) rmSync(`${request}.json`, { force: true }); // the daemon removes nothing here',
     'agents/channel.ts: writeFileSync(`${request}.tmp`, sent);',
     "agents/fake.ts: writeFileSync(file, JSON.stringify({ fence: Object.fromEntries(ctx.worktrees.map(w => [w.repo, ['.']])), important: [] }));",
     // The daemon's, both before the run's agent exists: `.rpc` in `prepareRun`, the directory in `runDir`.
     'agents/channel.ts: mkdirSync(requestDir(runDir), { recursive: true });',
-    // The run's hook command, also in `prepareRun`: not in the run directory but beside it, in the ticket folder (`hookPath`).
-    'agents/channel.ts: mkdirSync(dirname(hook), { recursive: true, mode: 0o700 });',
-    'agents/channel.ts: writeFileSync(hook, hookScript(runDir, ctl, paths), { mode: 0o755 });',
     'engine/folder.ts: mkdirSync(dir, { recursive: true });',
   ].sort());
   // `runDir` (which creates) is called once, by `startStage`, before the run's agent exists; everything else takes `runPath`.
@@ -1091,10 +1090,11 @@ test('an artifact in the run directory or a worktree is stored in result.json by
 test('prepareRun writes an executable that names both directories', () => {
   process.env.DROVER_STATE_DIR = temp();
   const rd = join(stateDir(), 'tickets', 'S-1', '01-intake'); // under the test's temp state directory
-  prepareRun(7, rd, { bun: '/b/bun', cli: "/r/it's/main.ts", hook: '/r/hook.ts' });
+  prepareRun(7, rd, { bun: '/b/bun', cli: "/r/it's/main.ts" });
   expect(readFileSync(cliPath(7), 'utf8')).toBe("#!/bin/sh\nDROVER_RUN_DIR='" + rd + "' DROVER_CTL_DIR='" + ctlDir(7) + "' exec '/b/bun' '/r/it'\\''s/main.ts' \"$@\"\n");
   expect(statSync(cliPath(7)).mode & 0o111).not.toBe(0);
   expect(statSync(join(ctlDir(7), 'res')).mode & 0o777).toBe(0o700);
+  expect(statSync(join(ctlDir(7), 'req')).mode & 0o777).toBe(0o700); // where the hook, outside the sandbox, writes its requests
   expect(statSync(ctlDir(7)).mode & 0o777).toBe(0o700);
   expect(statSync(requestDir(rd)).isDirectory()).toBe(true);
   expect(channelOk(rd)).toBe(true);
@@ -1105,7 +1105,7 @@ test('the command prepareRun writes passes its arguments and both directories on
   const rd = join(stateDir(), 'tickets', 'S-1', '01-intake');
   const bun = join(temp(), 'bun');
   writeFileSync(bun, '#!/bin/sh\nprintf "%s|" "$DROVER_RUN_DIR" "$DROVER_CTL_DIR" "$@"\n', { mode: 0o755 });
-  prepareRun(3, rd, { bun, cli: '/r/main.ts', hook: '/r/hook.ts' });
+  prepareRun(3, rd, { bun, cli: '/r/main.ts' });
   const out = Bun.spawnSync([cliPath(3), 'done', '--summary', "it's $(done) `x`"], { env: {} }).stdout.toString();
   expect(out).toBe(`${rd}|${ctlDir(3)}|/r/main.ts|done|--summary|it's $(done) \`x\`|`);
 });

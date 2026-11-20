@@ -5,6 +5,7 @@ import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Stage, Ticket } from '../types';
 import type { CheckRunner, RunningCheck } from './check';
+import { ownDir } from './folder';
 import { orderedWorktrees } from './worktrees';
 
 const QUIET_NUDGE_MS = 60_000;
@@ -14,7 +15,8 @@ const BLOCKED_MS = 10_000;
 const shellQuote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
 
 export interface CheckStep { repo: string; cwd: string; command: string; setup: string | null }
-export interface CheckOutcome { setUp: string[]; passed: string[]; failure: { repo: string; output: string } | null }
+/** `gone`: the repo whose worktree was no longer a folder of its own when its command was due (nothing was run there, nor after). */
+export interface CheckOutcome { setUp: string[]; passed: string[]; failure: { repo: string; output: string } | null; gone?: string }
 
 /**
  * The command that runs the project's `setup`: the copy of the script taken when the ticket started,
@@ -78,6 +80,8 @@ export function runCheckSteps(
   const all = async (): Promise<CheckOutcome> => {
     const outcome: CheckOutcome = { setUp: [], passed: [], failure: null };
     for (const step of steps) {
+      // A worktree an agent turned into a link, a file or nothing: no command of the project runs there, outside every sandbox.
+      if (!ownDir(step.cwd)) return { ...outcome, gone: step.repo };
       if (step.setup) {
         const out = await run(step.setup, step.cwd);
         if (out !== null) return { ...outcome, failure: { repo: step.repo, output: `[setup failed]\n${out}` } };

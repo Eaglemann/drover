@@ -3,6 +3,12 @@
  * its own stage-run directory and reads the answer from the run's control directory, which only the
  * daemon writes. Who is calling is the directory the request lies in, never anything the request says.
  *
+ * A hook's request does not go that way. The hook runs outside the agent's sandbox with the user's
+ * access, and the run directory is the agent's: a sandboxed command can put a link where it or its
+ * `.rpc` was. So the hook writes into `req` in the run's control directory (`hookRequestDir`), where no
+ * agent can write, and never into the run directory. The daemon takes `hook` requests only from there
+ * and every other request only from `.rpc`.
+ *
  * The run directory is the agent's to write, so the daemon side trusts nothing about its shape and
  * changes nothing in it: the run directory and `.rpc` must be real directories at their real places
  * (`channelOk`), a request is read only from a regular file with a request id for a name, and the
@@ -12,7 +18,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, opendirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { RpcError } from '../daemon/protocol';
 import { ownDir, readRegular } from '../engine/folder';
 import { stateDir } from '../paths';
@@ -20,13 +26,8 @@ import { stateDir } from '../paths';
 export const runsDir = (): string => resolve(stateDir(), 'runs'); // daemon-only: one control directory per run
 export const ctlDir = (runId: number): string => join(runsDir(), String(runId));
 export const requestDir = (runDir: string): string => join(runDir, '.rpc'); // the agent writes here
+export const hookRequestDir = (ctl: string): string => join(ctl, 'req'); // the hook writes here; daemon-only, in no sandbox write list
 export const cliPath = (runId: number): string => join(ctlDir(runId), 'drover');
-/**
- * The hook command of the run whose directory is `runDir`: in the ticket folder, which no agent can
- * write, under the run directory's name, and kept with the ticket. An agent that outlives its run in
- * an open pane still has a hook to call, which denies, when the run's control directory is gone.
- */
-export const hookPath = (runDir: string): string => join(dirname(runDir), 'hooks', basename(runDir));
 export const responseFile = (ctl: string, id: string): string => join(ctl, 'res', `${id}.json`);
 
 export type AgentMethod = 'done' | 'ask' | 'context' | 'hook';
@@ -53,15 +54,14 @@ export const quote = (s: string): string => `'${s.replaceAll("'", `'\\''`)}'`;
  * answer comes (`timeout`), and a daemon that starts later still carries it out.
  *
  * `bound` is for a request whose answer lets something happen outside the agent's sandbox (a hook's).
- * The request lies in `.rpc`, which the agent can write, until the daemon reads it: anything running
- * in the sandbox can put another text in its place. So the answer is taken only when it carries the
- * digest of exactly the text written here (the daemon puts the digest of the text it read and judged
- * into its answer, in a directory no agent can write); any other answer is refused (`unbound`). Such
- * a request is also worth nothing late: it is removed when no answer comes.
+ * It is written into the control directory's `req`, never into the run directory, and its answer is
+ * taken only when it carries the digest of exactly the text written here (the daemon puts the digest
+ * of the text it read and judged into its answer); any other answer is refused (`unbound`). Such a
+ * request is also worth nothing late: it is removed when no answer comes.
  */
 export async function agentCall<T>(runDir: string, ctl: string, method: AgentMethod, params: object, timeoutMs: number, bound = false): Promise<T> {
   const id = randomBytes(8).toString('hex');
-  const request = join(requestDir(runDir), id);
+  const request = join(bound ? hookRequestDir(ctl) : requestDir(runDir), id);
   const sent = JSON.stringify({ method, params });
   writeFileSync(`${request}.tmp`, sent);
   renameSync(`${request}.tmp`, `${request}.json`);
@@ -115,29 +115,43 @@ function parse(text: string | null): AgentRequest | null {
  * of the text read, the very text `request` was parsed from (null when none could be read).
  */
 export function pending(runDir: string, skip: (id: string) => boolean = () => false): Waiting[] {
-  const out: Waiting[] = [];
-  if (!channelOk(runDir)) return out;
+  if (!channelOk(runDir)) return [];
   try {
-    const rpc = join(realpathSync(runDir), '.rpc');
-    const dir = opendirSync(rpc);
-    try {
-      for (let seen = 0; seen < MAX_SCAN && out.length < MAX_BATCH; seen++) {
-        const entry = dir.readSync();
-        if (!entry) break;
-        const [id, ext, ...more] = entry.name.split('.');
-        if (ext !== 'json' || more.length || !ID.test(id!)) continue;
-        if (skip(id!)) continue;
-        const text = readRegular(join(rpc, entry.name), MAX_REQUEST);
-        out.push({ id: id!, request: parse(text), digest: text === null ? null : digestOf(text) });
-      }
-    } finally {
-      dir.closeSync();
-    }
+    const out = scan(join(realpathSync(runDir), '.rpc'), skip);
+    // Read while `.rpc` was being swapped for something else: none of it is taken.
+    return channelOk(runDir) ? out : [];
   } catch {
     return [];
   }
-  // Read while `.rpc` was being swapped for something else: none of it is taken.
-  return channelOk(runDir) ? out : [];
+}
+
+/** `pending` for the hook requests of the run whose control directory is `ctl` (`hookRequestDir`); none when there is no such directory. */
+export function pendingHooks(ctl: string, skip: (id: string) => boolean = () => false): Waiting[] {
+  try {
+    return ownDir(hookRequestDir(ctl)) ? scan(hookRequestDir(ctl), skip) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The request files of one directory, at most MAX_BATCH of the first MAX_SCAN entries. Throws when it cannot be opened. */
+function scan(rpc: string, skip: (id: string) => boolean): Waiting[] {
+  const out: Waiting[] = [];
+  const dir = opendirSync(rpc);
+  try {
+    for (let seen = 0; seen < MAX_SCAN && out.length < MAX_BATCH; seen++) {
+      const entry = dir.readSync();
+      if (!entry) break;
+      const [id, ext, ...more] = entry.name.split('.');
+      if (ext !== 'json' || more.length || !ID.test(id!)) continue;
+      if (skip(id!)) continue;
+      const text = readRegular(join(rpc, entry.name), MAX_REQUEST);
+      out.push({ id: id!, request: parse(text), digest: text === null ? null : digestOf(text) });
+    }
+  } finally {
+    dir.closeSync();
+  }
+  return out;
 }
 
 /** Whether request `id` of the run whose control directory is `ctl` has its answer: it was handled. */
@@ -161,47 +175,45 @@ const HOOK = resolve(import.meta.dir, 'hook.ts');
 export const HOOK_FAILED = 'drover: the policy check could not be made (the hook failed); the action is denied.';
 
 /**
- * The hook command of a run, a shell script the daemon writes (`hookPath`). Claude Code and Codex run
- * hooks outside the agent's sandbox, from the agent's working directory and with their own
- * environment, and this must take nothing from either: bun runs the preload of a `bunfig.toml` it
- * finds in the working directory and reads `.env` there, and a shell obeys its environment before
- * its first line (imported functions named like `cd` or `[`, `SHELLOPTS=xtrace` with a `PS4` that
- * runs a command). So the agents are configured with `hookArgv`, which starts the script's shell
- * from an empty environment; the script changes to the run's control directory, starts hook.ts with
- * an empty environment again, and names the run it speaks for itself. Whatever goes wrong ends as a
- * denial both agents take: exit 2 with the reason on stderr.
- *
- * Started directly instead, the script's `-p` makes bash (as `sh`) ignore functions, `SHELLOPTS`,
- * `ENV` and `BASH_ENV` from the environment; a `sh` that has no `-p` refuses to start, which is exit 2.
+ * The hook command of a run, as shell text. Claude Code and Codex run hooks outside the agent's
+ * sandbox, from the agent's working directory and with their own environment, and this must take
+ * nothing from either: bun runs the preload of a `bunfig.toml` it finds in the working directory and
+ * reads `.env` there, and a shell obeys its environment before its first line (imported functions
+ * named like `cd` or `[`, `SHELLOPTS=xtrace` with a `PS4` that runs a command). So the agents are
+ * configured with `hookArgv`, which starts this text's shell from an empty environment; the text
+ * changes to the run's control directory, starts hook.ts with an empty environment again, and names
+ * the run it speaks for itself. Whatever goes wrong ends as a denial both agents take: exit 2 with the
+ * reason on stderr. It holds only fixed words and paths the daemon built.
  */
-export function hookScript(runDir: string, ctl: string, paths: { bun: string; hook: string }): string {
-  return `#!/bin/sh -p\ncd ${quote(ctl)} && /usr/bin/env -i ${quote(paths.bun)} ${quote(paths.hook)} "$1" ${quote(runDir)} ${quote(ctl)}\ncode=$?\n`
+export function hookScript(runDir: string, ctl: string, paths: { bun: string; hook: string } = { bun: process.execPath, hook: HOOK }): string {
+  return `cd ${quote(ctl)} && /usr/bin/env -i ${quote(paths.bun)} ${quote(paths.hook)} "$1" ${quote(runDir)} ${quote(ctl)}\ncode=$?\n`
     + `[ "$code" -eq 0 ] && exit 0\n[ "$code" -eq 2 ] || echo ${quote(HOOK_FAILED)} >&2\nexit 2\n`;
 }
 
 /**
- * The exact command an agent's hook settings must name for the run whose directory is `runDir`: no
- * shell in between, each element one argument. `/usr/bin/env -i` is the only program that runs in the
+ * The exact command an agent's hook settings must name for the run whose directory is `runDir` and
+ * control directory `ctl`: no shell in between, each element one argument. The script is an argument
+ * itself (`hookScript`), so there is no file that could be missing, empty or replaced: the command
+ * either runs this text or does not start. `/usr/bin/env -i` is the only program that runs in the
  * caller's environment, and it does nothing with it but drop it: the shell that reads the script
  * starts with no variable at all, so no function, option, `IFS`, `PATH` or startup file of the
  * caller's exists for it, and every program the script names is an absolute path or a builtin. What
  * stays outside this command's reach is what the system does before `env` itself runs (a library
- * the dynamic loader is told to insert, where the system honours that for `/usr/bin/env`).
+ * the dynamic loader is told to insert, where the system honours that for `/usr/bin/env`). When the
+ * control directory is gone (the run ended, the agent lives on in an open pane) the `cd` fails: a denial.
  */
-export const hookArgv = (runDir: string, agent: 'claude' | 'codex'): string[] => ['/usr/bin/env', '-i', '/bin/sh', hookPath(runDir), agent];
+export const hookArgv = (runDir: string, ctl: string, agent: 'claude' | 'codex', paths?: { bun: string; hook: string }): string[] =>
+  ['/usr/bin/env', '-i', '/bin/sh', '-c', hookScript(runDir, ctl, paths), 'drover-hook', agent];
 
 /**
- * What a run needs before its agent starts: the control directory with `res` (0700), `.rpc` in the
- * run directory, the `drover` command the agent runs, which names both directories, and the hook
- * command (`hookPath`, `hookScript`).
+ * What a run needs before its agent starts: the control directory with `res` and `req` (0700), `.rpc`
+ * in the run directory, and the `drover` command the agent runs, which names both directories.
  */
-export function prepareRun(runId: number, runDir: string, paths = { bun: process.execPath, cli: CLI, hook: HOOK }): void {
+export function prepareRun(runId: number, runDir: string, paths = { bun: process.execPath, cli: CLI }): void {
   const ctl = ctlDir(runId);
   mkdirSync(join(ctl, 'res'), { recursive: true, mode: 0o700 });
+  mkdirSync(hookRequestDir(ctl), { recursive: true, mode: 0o700 });
   mkdirSync(requestDir(runDir), { recursive: true });
   writeFileSync(cliPath(runId),
     `#!/bin/sh\nDROVER_RUN_DIR=${quote(runDir)} DROVER_CTL_DIR=${quote(ctl)} exec ${quote(paths.bun)} ${quote(paths.cli)} "$@"\n`, { mode: 0o755 });
-  const hook = hookPath(runDir);
-  mkdirSync(dirname(hook), { recursive: true, mode: 0o700 });
-  writeFileSync(hook, hookScript(runDir, ctl, paths), { mode: 0o755 });
 }

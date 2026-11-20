@@ -2,12 +2,13 @@ import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname } from 'node:path';
+import { preflight, realProbe } from '../agents/launch';
 import { ConfigError } from '../config/project';
 import { budgetView } from '../engine/budget';
-import { fakePersona } from '../engine/control';
 import { EngineError } from '../engine/errors';
 import type { Engine } from '../engine/engine';
 import { HerdrError } from '../herdr/driver';
+import { stateDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { ProjectConfig, Ticket } from '../types';
 import { MAX_LINE, type Request, type Response } from './protocol';
@@ -24,10 +25,10 @@ export const str = (p: Params, name: string): string => (typeof p[name] === 'str
 export const optStr = (p: Params, name: string): string | undefined => (p[name] === undefined ? undefined : str(p, name));
 const int = (p: Params, name: string): number => (Number.isInteger(p[name]) ? p[name] as number : bad(name, 'an integer'));
 
-/** Real agents need the policy layer, not built yet: a flow with a stage owned by a persona that is not fake runs only dry. */
-function refuseRealAgents(config: ProjectConfig): void {
-  const real = config.stages.some(s => s.owner !== undefined && s.owner !== 'human' && !fakePersona(config, s.owner));
-  if (real) throw new EngineError('unsupported_flow', 'real agents need the policy layer, which is not built yet; start this ticket with --dry');
+/** A ticket that will run real agents starts only where they can be contained (`preflight`); every problem is said at once. */
+function vetRealAgents(config: ProjectConfig): void {
+  const problems = preflight(config, realProbe, stateDir());
+  if (problems.length) throw new EngineError('preflight_failed', problems.join('; '));
 }
 
 /**
@@ -87,7 +88,7 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     }), p),
     'ticket.start': async p => {
       const dry = p.dry === true;
-      await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : refuseRealAgents });
+      await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : vetRealAgents });
       return ok;
     },
     'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length, ...budgetView(repo, t) })),

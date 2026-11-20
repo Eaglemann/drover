@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { constants, copyFileSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { constants, copyFileSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { KEEP_ENV, runGroup } from './check';
+import { ownDir } from './folder';
 
 /**
  * A ticket's worktree as the daemon runs git on it after an agent may have edited it. `gitDir` is the
@@ -16,8 +17,8 @@ export interface Change { path: string; status: 'A' | 'M' | 'D' | 'R'; from?: st
 export interface Facts { head: string | null; branch: string | null; hooksPath: string | null }
 /** `ignored`: what git ignores in the worktree, a wholly ignored folder as one entry ending in `/`. `submodules`: the paths the index holds as submodule entries. */
 export interface Snapshot { tree: string; ignored: string[]; submodules: string[] }
-/** `tree`: what was handed to `git commit`. `hooked`: a hook changed what was committed, so the commit's tree is another. */
-export type Committed = { ok: true; sha: string | null; tree: string; hooked?: true } | { ok: false; changed: boolean; output: string };
+/** `tree`: what was handed to `git commit`. `committed`: the commit's tree, when a hook made it another. */
+export type Committed = { ok: true; sha: string | null; tree: string; committed?: string } | { ok: false; changed: boolean; output: string };
 
 /**
  * What the engine reads from git, and the one thing it writes: the stage's commit. Every method
@@ -53,8 +54,9 @@ export interface GitReader {
    * its hooks running. Nothing to commit is
    * `sha: null`. A refusal (a hook, no git user, signing, the time limit) is `ok: false` with what git
    * printed; nothing is reset, stashed, cleaned or checked out. `pgidFile`: as for a check (check.ts).
+   * `before`: asked right before git commits; a sentence refuses the commit as `changed`.
    */
-  commit(co: Checkout, message: string, tree: string, branch: string, indexFile: string, pgidFile?: string): Promise<Committed>;
+  commit(co: Checkout, message: string, tree: string, branch: string, indexFile: string, pgidFile?: string, before?: () => Promise<string | null>): Promise<Committed>;
 }
 
 const TIMEOUT_MS = 30_000;
@@ -66,6 +68,17 @@ const MAX_FILES = 200; // paths per `addedLines` call
 /** In a worktree's git directory: the tree drover last put in its index, and the mark of an `index.lock` that is drover's own. */
 const OURS = 'drover-staged';
 const LOCK_MARK = 'drover-index-lock';
+const lockId = (st: { ino: number; size: number; mtimeMs: number }): string => `${st.ino}:${st.size}:${st.mtimeMs}`;
+/**
+ * What `git commit`, and every git a commit hook starts (it inherits this), is told on top of the
+ * human's config: no file-system monitor, no automatic maintenance, and no step into a submodule or
+ * another repository inside the worktree (`git status` in a hook would run `git status` in each
+ * submodule folder, under that folder's own config).
+ */
+const AT_COMMIT: [string, string][] = [
+  ['core.fsmonitor', 'false'], ['gc.auto', '0'], ['maintenance.auto', 'false'], ['submodule.recurse', 'false'], ['diff.ignoreSubmodules', 'all'],
+  ['status.submoduleSummary', 'false'], ['fetch.recurseSubmodules', 'false'],
+];
 const readText = (file: string): string | null => {
   try {
     return readFileSync(file, 'utf8');
@@ -130,6 +143,7 @@ async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: 
   const failed = { code: -1, out: Buffer.alloc(0) };
   const timeout = co.until === undefined ? TIMEOUT_MS : co.until - Date.now();
   if (timeout <= 0 || co.signal?.aborted) return failed;
+  if (co.gitDir && !ownDir(co.path)) return failed; // a worktree that became a link, a file or nothing: git is not run there
   const env = gitEnv();
   env.GIT_NO_LAZY_FETCH = '1';
   if (o.index) env.GIT_INDEX_FILE = o.index;
@@ -182,8 +196,10 @@ async function stage(co: Checkout, index: string): Promise<Staged | null> {
   // An `index.lock` a killed daemon left behind is drover's own when its mark names it: removed, at the first look after. Any other
   // lock is someone's git at work, or theirs to remove: it is left, and a commit that meets it is refused.
   const lock = join(co.gitDir, 'index.lock');
+  const mark = join(co.gitDir, LOCK_MARK);
   const stale = lstatSync(lock, { throwIfNoEntry: false });
-  if (stale && readText(join(co.gitDir, LOCK_MARK)) === String(stale.ino)) rmSync(lock, { force: true });
+  if (stale && readText(mark) === lockId(stale)) rmSync(lock, { force: true });
+  rmSync(mark, { force: true }); // with its lock, or without one: a mark never outlives the lock it names
   const keys = await driverKeys(co);
   if (!keys) return null;
   try {
@@ -276,11 +292,13 @@ export const realGit: GitReader = {
 
   async facts(co) {
     const head = await run(co, ['rev-parse', '-q', '--verify', 'HEAD^{commit}']);
-    const branch = await run(co, ['symbolic-ref', '-q', '--short', 'HEAD']);
+    // The full name: `--short` would spell `heads/x` for a branch `x` beside a tag `x`, which nobody left.
+    const ref = await run(co, ['symbolic-ref', '-q', 'HEAD']);
     const hooks = await run(co, ['config', '--get', 'core.hooksPath'], { plain: true });
-    if (head.code === -1 || branch.code === -1 || hooks.code === -1) return null;
+    if (head.code === -1 || ref.code === -1 || hooks.code === -1) return null;
     const value = (r: { code: number; out: Buffer }): string | null => (r.code === 0 ? r.out.toString('utf8').trim() : null);
-    return { head: value(head), branch: value(branch), hooksPath: value(hooks) };
+    const full = value(ref);
+    return { head: value(head), branch: full?.startsWith('refs/heads/') ? full.slice('refs/heads/'.length) : full, hooksPath: value(hooks) };
   },
 
   async snapshot(co, indexFile) {
@@ -351,16 +369,20 @@ export const realGit: GitReader = {
    * automatic maintenance: its hooks run (outside every sandbox, on code an agent edited: the same
    * exposure as a check), and so does a signing program when one is configured.
    */
-  async commit(co, message, tree, branch, indexFile, pgidFile) {
+  async commit(co, message, tree, branch, indexFile, pgidFile, before) {
     const refused = (output: string, changed = false): Committed => ({ ok: false, changed, output });
     const staged = await stage(co, indexFile);
     try {
       if (!staged) return refused('the worktree could not be read');
       if (staged.tree !== tree) return refused('', true);
-      const on = await run(co, ['symbolic-ref', '-q', '--short', 'HEAD']);
-      if (on.code !== 0 || on.out.toString('utf8').trim() !== branch) {
-        return refused(`the worktree is not on the ticket's branch ${branch} (it is on ${on.code === 0 ? on.out.toString('utf8').trim() : 'a detached head'}): nothing was committed. Switch back to ${branch}.`);
+      const on = await run(co, ['symbolic-ref', '-q', 'HEAD']);
+      if (on.code !== 0 || on.out.toString('utf8').trim() !== `refs/heads/${branch}`) {
+        const where = on.code === 0 ? on.out.toString('utf8').trim().replace(/^refs\/heads\//, '') : 'a detached head';
+        return refused(`the worktree is not on the ticket's branch ${branch} (it is on ${where}): nothing was committed. Switch back to ${branch}.`);
       }
+      // A merge, cherry-pick, revert or rebase somebody left half done would be finished by this commit, under the stage's name.
+      const midway = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'].find(name => existsSync(join(co.gitDir, name)));
+      if (midway) return refused(`a merge, cherry-pick, revert or rebase is in progress in this worktree (${midway}); nothing was committed. Finish or abort it by hand.`);
       const o: Opts = { index: indexFile, filters: filterNames(staged.keys) };
       const head = (await text(co, ['rev-parse', '-q', '--verify', 'HEAD^{tree}']))?.trim();
       if (!head) return refused('the checkout has no commit to build on');
@@ -404,33 +426,42 @@ export const realGit: GitReader = {
       const mark = join(co.gitDir, LOCK_MARK);
       try {
         copyIndex(indexFile, lock, constants.COPYFILE_EXCL); // refused while another git holds the index
-        writeFileSync(mark, String(lstatSync(lock).ino));
+        writeFileSync(mark, lockId(lstatSync(lock)));
       } catch (e) {
         return refused(`the worktree's index is locked or cannot be written (${join(co.gitDir, 'index.lock')}): ${e instanceof Error ? e.message : String(e)}`);
       }
       try {
         if (indexStamp(join(co.gitDir, 'index')) !== staged.stamp) throw new Error('it changed while the commit was being prepared');
+        rmSync(mark, { force: true }); // before the lock becomes the index: a mark never names the index itself
         renameSync(lock, join(co.gitDir, 'index'));
         writeFileSync(join(co.gitDir, OURS), commits);
       } catch (e) {
         rmSync(lock, { force: true });
-        return refused(`the worktree's index cannot be written: ${e instanceof Error ? e.message : String(e)}`);
-      } finally {
         rmSync(mark, { force: true });
+        return refused(`the worktree's index cannot be written: ${e instanceof Error ? e.message : String(e)}`);
       }
+      // The last look before git runs: what the tree does not hold (repositories inside the worktree, watched files git ignores) is as it was judged.
+      const moved = await before?.();
+      if (moved) return refused(moved, true);
       const left = co.until === undefined ? COMMIT_TIMEOUT_MS : Math.min(COMMIT_TIMEOUT_MS, co.until - Date.now());
       if (left <= 0 || co.signal?.aborted) return refused('there was no time left to commit');
       // `XDG_CONFIG_HOME`: where git looks for the committer's own config when there is no `~/.gitconfig`; given to the commit alone.
       const xdg: Record<string, string> = process.env.XDG_CONFIG_HOME === undefined ? {} : { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
-      const env = withConfig({ ...gitEnv(), ...xdg, GIT_EDITOR: ':' }, [['core.fsmonitor', 'false'], ['gc.auto', '0'], ['maintenance.auto', 'false']]);
+      const env = withConfig({ ...gitEnv(), ...xdg, GIT_EDITOR: ':' }, AT_COMMIT);
+      if (!ownDir(co.path)) return refused('the worktree is no longer a folder of its own');
       const running = runGroup([...base(co), 'commit', '-q', '-m', message], co.path, env, left, pgidFile);
       co.signal?.addEventListener('abort', running.kill, { once: true });
       const r = await running.result;
-      if (r.code !== 0 || r.timedOut) return refused(r.output);
+      if (r.code !== 0 || r.timedOut) {
+        // What a hook left staged before it refused (a formatter's `git add`) is drover's own doing, not something staged by hand.
+        const left = (await text(co, ['write-tree']))?.trim();
+        if (left) writeFileSync(join(co.gitDir, OURS), left);
+        return refused(r.output);
+      }
       const sha = (await text(co, ['rev-parse', '-q', '--verify', 'HEAD^{commit}']))?.trim();
       const made = (await text(co, ['rev-parse', '-q', '--verify', 'HEAD^{tree}']))?.trim();
       if (!sha || !made) return refused('the commit was made, but could not be read back');
-      return made === commits ? { ok: true, sha, tree: commits } : { ok: true, sha, tree: commits, hooked: true }; // a hook changed what was committed
+      return made === commits ? { ok: true, sha, tree: commits } : { ok: true, sha, tree: commits, committed: made }; // a hook changed what was committed
     } finally {
       rmSync(indexFile, { force: true });
     }

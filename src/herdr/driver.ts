@@ -33,7 +33,7 @@ export interface HerdrDriver {
   createWorktree(repoPath: string, branch: string): Promise<WorktreeInfo>;
   openWorktree(path: string): Promise<WorktreeInfo>; // a workspace for a checkout that exists; the one already open for it, if any
   removeWorktree(workspaceId: string): Promise<void>; // throws HerdrError('dirty') when git refuses
-  splitPane(paneId: string): Promise<string>; // returns the new pane id
+  splitPane(paneId: string, opts?: { cwd?: string }): Promise<string>; // returns the new pane id; `cwd`: where its shell starts
   closePane(paneId: string): Promise<void>; // no error if already gone
   startAgent(paneId: string, kind: Exclude<AgentKind, 'fake'>, args: string[]): Promise<void>;
   runInPane(paneId: string, command: string): Promise<void>;

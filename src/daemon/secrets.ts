@@ -49,11 +49,9 @@ export interface Found { groups: { root: string; real: string; files: string[] }
  * `groups: null` when they are not known: more than MAX_ENTRIES entries, or the walk took over
  * MAX_MS (what it read is kept, so a later call gets further). `version` changes whenever the list
  * does, or a `.gitignore` in the worktrees does: whoever keeps what git ignores asks git again then.
- * `also`: more files to find with the secrets (the diff check's: agent and hook files); what is kept
- * is kept per `owner`, so one owner always asks with the same `also`.
  */
 export function secretsOf(
-  owner: string, roots: Roots, now = Date.now, limits = { entries: MAX_ENTRIES, ms: MAX_MS }, also?: (path: string) => boolean,
+  owner: string, roots: Roots, now = Date.now, limits = { entries: MAX_ENTRIES, ms: MAX_MS },
 ): Found {
   const state: Kept = kept.get(owner) ?? { folders: new Map<string, Folder>(), waitUntil: 0, partial: null };
   kept.delete(owner);
@@ -67,7 +65,7 @@ export function secretsOf(
   if (started < state.waitUntil) return { groups: null, version: '' };
   const worktrees = roots.worktrees.map(w => ({ root: w.path, real: real(w.path) }));
   const ctx = { cwd: worktrees[0]?.real ?? '/', worktrees: worktrees.map(w => w.real), runDir: roots.runDir, projectRoot: roots.projectRoot, extra: [], secretFiles: null };
-  const isSecret = (path: string): boolean => neverAuto({ kind: 'read', path }, ctx) === 'secrets' || also?.(path) === true;
+  const isSecret = (path: string): boolean => neverAuto({ kind: 'read', path }, ctx) === 'secrets';
 
   const next = new Map<string, Folder>();
   const groups: Found['groups'] = [];
@@ -106,7 +104,6 @@ export function secretsOf(
             }
             const path = join(dir, e.name);
             if (e.isDirectory()) {
-              if (also && e.name === '.git') f.secrets.push(path); // a repository inside the worktree: found for the diff check, never entered
               if (!SKIPPED.includes(e.name)) f.folders.push(path);
             } else {
               if (e.name === '.gitignore') f.ignores.push(path);

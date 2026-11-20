@@ -31,8 +31,11 @@ import { widenProblem } from './scope';
  * `key`: `diff:<repo>:<path>:<reason>` for a file, approved for the whole ticket; for path `.`,
  * `diff:<repo>:.:<reason>:<run id>:<detail>`, approved for that run and that finding only; for a
  * file read when the stage is committed, `diff:<repo>:<path>:never_auto:<run id>:<what it holds>`,
- * approved for that run and that content only.
- * `fixed`: no approval can cover it (the answers are reject and cancel), and no grant removes it.
+ * approved for that run and that content only. Each part is escaped (`%` and `:`), and what a file
+ * holds is a hash, so no file name, link target or line of text can make two findings share a key.
+ * One finding per file and rule: when two things are wrong with a file under one rule, `detail`
+ * says both.
+ * `fixed`: no approval can cover it (the answers are look again, reject and cancel), and no grant removes it.
  */
 export interface Violation { repo: string; path: string; reason: 'never_auto' | 'power' | 'ask_first' | 'fence'; detail: string; key: string; fixed?: true }
 
@@ -44,8 +47,8 @@ export interface StageDiff {
   ignored: string[];
   /** Watched files (`watches`) and `.git` entries added, changed or removed since the base, wherever they lie; `sha` stands for what one holds now. */
   watched: Change[];
-  /** The watched files could not be looked for: the worktrees are too large (secrets.ts), or hooks are kept in a folder that is not looked into. */
-  unseen: boolean;
+  /** Why the watched files could not be looked for (watched.ts: over a cap, out of time, hooks kept in a folder that is not looked into); null when they were. */
+  unseen: string | null;
   /** The folder `core.hooksPath` names, from the top of the worktree, when it lies in it (`` is the top itself). */
   hooksPath: string | null;
 }
@@ -81,15 +84,18 @@ export function checkDiff(policy: RunPolicy, wt: { repo: string; path: string; b
   const found: Violation[] = [];
   /** `content`: the finding is about what the file holds now, and its approval is for that and this run. */
   const add = (v: Omit<Violation, 'key'>, content?: string): void => {
-    const key = v.path === '.' ? `diff:${wt.repo}:.:${v.reason}:${diff.runId}:${v.detail}`
-      : `diff:${wt.repo}:${v.path}:${v.reason}${content === undefined ? '' : `:${diff.runId}:${content}`}`;
+    const parts = v.path === '.' ? [wt.repo, '.', v.reason, String(diff.runId), v.detail]
+      : [wt.repo, v.path, v.reason, ...(content === undefined ? [] : [String(diff.runId), content])];
+    const key = `diff:${parts.map(part => part.replace(/[%:]/g, c => (c === '%' ? '%25' : '%3A'))).join(':')}`;
     // No approval is recorded for a name `widen` would refuse, for one that reads as a path-`.` key, or for one too long to show whole.
     const cannot = v.fixed || (v.path !== '.' && (v.path.startsWith('.:') || v.path.length > MAX_SHOWN
       || ((v.reason === 'fence' || v.reason === 'ask_first') && widenProblem({ path: v.path }) !== null)));
     const made: Violation = { repo: v.repo, path: v.path, reason: v.reason, detail: v.detail, key, ...(cannot ? { fixed: true as const } : {}) };
-    const at = found.findIndex(f => f.key === key);
-    if (at < 0) found.push(made);
-    else if (made.fixed && !found[at]!.fixed) found[at] = made; // what cannot be approved is never hidden behind what can
+    const had = found.find(f => f.key === key);
+    if (!had) return void found.push(made);
+    // The same file under the same rule: one finding that says both, and cannot be approved when either cannot.
+    if (!had.detail.split('; ').includes(made.detail)) had.detail = made.fixed && !had.fixed ? `${made.detail}; ${had.detail}` : `${had.detail}; ${made.detail}`;
+    if (made.fixed) had.fixed = true;
   };
   const whole = (reason: Violation['reason'], detail: string, fixed?: true): void => add({ repo: wt.repo, path: '.', reason, detail, ...(fixed ? { fixed } : {}) });
   const done = (): Violation[] => found.filter(v => v.fixed || !granted.includes(v.key));
@@ -192,7 +198,7 @@ export function checkDiff(policy: RunPolicy, wt: { repo: string; path: string; b
     hook(c.path);
     denied(c.path, evaluate(policy, c.status === 'D' ? { kind: 'write', path: join(root, c.path), remove: true } : { kind: 'write', path: join(root, c.path) }));
   }
-  if (diff.unseen) whole('fence', 'the worktree could not be looked through for the secret, agent and hook files that git ignores (too many files, or hooks kept in a dependency folder)', true);
+  if (diff.unseen !== null) whole('fence', `the worktree could not be looked through for the secret, agent and hook files that git ignores: ${diff.unseen}`, true);
 
   for (const line of diff.added.filter(l => SKIPPED_TEST.test(l)).slice(0, 20)) whole('never_auto', `a test was skipped or narrowed: ${line.trim().slice(0, 80)}`);
   const renames = diff.changes.filter(c => c.status === 'R').length;

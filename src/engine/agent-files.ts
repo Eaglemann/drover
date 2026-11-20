@@ -1,0 +1,62 @@
+import { mkdirSync, rmSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { ticketDir } from '../paths';
+import { real } from '../policy/actions';
+import { neverAuto } from '../policy/never';
+import { policyFor } from '../policy/run-policy';
+import type { StageRun, Ticket } from '../types';
+import type { Core } from './core';
+import { runPath } from './folder';
+import { neverCtx, watchedFiles } from './watched';
+import { orderedWorktrees } from './worktrees';
+
+const LOOK_MS = 30_000;
+
+/**
+ * Why no real agent may start in the ticket's worktrees as they are: the agent and config files (the
+ * policy's list: `CLAUDE.md`, `AGENTS.md`, `.claude/**`, `.codex/**`, `.mcp.json`, hook managers'
+ * files and the rest) that differ from the last commit of the worktree's branch, as `<repo>:<path>`,
+ * or that a worktree could not be read. Empty when every such file is as committed.
+ *
+ * An agent's program loads these files when it starts, some as instructions and some as settings or
+ * as commands it runs outside its sandbox. A committed one is the repository's own, or went through a
+ * stage's diff check, where only a human's approval lets it into a commit. One that is not committed
+ * was written since: by a stage that was rejected or stopped (no diff check), by a shell command the
+ * hook did not see through, or by `setup`. Files git ignores count: they are never committed, and are
+ * loaded all the same.
+ */
+export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun): Promise<string[]> {
+  const { repo, git } = core.deps;
+  const policy = policyFor(core.deps, ticket, run, false);
+  const ctx = neverCtx(policy);
+  const config = (wt: string, rel: string): boolean => neverAuto({ kind: 'write', path: join(real(wt), rel) }, ctx) === 'config';
+  const seen = await watchedFiles(policy, [], { until: Date.now() + LOOK_MS });
+  const watched = 'files' in seen ? seen.files : null;
+  const found: string[] = [];
+  for (const wt of orderedWorktrees(repo, ticket)) {
+    const unread = (): number => found.push(`${wt.repo}: the worktree could not be looked through`);
+    const main = ticket.config!.repos[wt.repo]!;
+    const gitDir = await git.gitDir(main, wt.path);
+    const co = gitDir === null ? null : { path: wt.path, gitDir, until: Date.now() + LOOK_MS };
+    const head = co && (await git.facts(co))?.head;
+    if (!co || !head || !watched) {
+      unread();
+      continue;
+    }
+    const index = join(ticketDir(ticket.key), 'diffs', `${basename(runPath(ticket.key, run.n, run.stageId))}.${wt.repo}.launch.index`);
+    mkdirSync(dirname(index), { recursive: true });
+    const shot = await git.snapshot(co, index);
+    rmSync(index, { force: true });
+    const changes = shot && await git.changes(co, head, shot.tree);
+    // What git ignores is in no tree: of the agent and config files found on disk, those it ignores.
+    const kept = Object.keys(watched[wt.path] ?? {}).filter(rel => config(wt.path, rel));
+    const ignored = kept.length ? await git.ignored(wt.path, kept, main) : [];
+    if (!changes || !ignored) {
+      unread();
+      continue;
+    }
+    const names = [...changes.flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])]).filter(rel => config(wt.path, rel)), ...ignored];
+    found.push(...[...new Set(names)].map(rel => `${wt.repo}:${rel}`));
+  }
+  return found;
+}

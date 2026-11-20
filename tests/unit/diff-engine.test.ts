@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
 import { Engine } from '../../src/engine/engine';
 import type { Change } from '../../src/engine/git';
 import { ticketDir } from '../../src/paths';
+import { recordBase } from '../../src/engine/stage-diff';
 import { readApproved } from '../../src/policy/scope';
 import type { Repo } from '../../src/store/repo';
 import { answer, atStage, checks, type FakeGit, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
@@ -18,6 +19,7 @@ type Env = Awaited<ReturnType<typeof setup>> & { git: FakeGit };
 const path = (repo: Repo, name: string): string => repo.worktreesFor('S-1').find(w => w.repo === name)!.path;
 const actions = (repo: Repo): string[] => repo.logFor('S-1').map(e => e.action);
 const OUTSIDE: Change[] = [{ path: 'lib/x.ts', status: 'A' }];
+const FIXED = 'Some of these cannot be approved. When their cause is gone, answer "look again" (the changes are read again; the agent is not told). Reject has the agent revert them all. Or cancel the ticket.';
 
 async function done(env: { engine: Engine; repo: Repo }): Promise<void> {
   await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
@@ -153,7 +155,7 @@ test('approving a skipped test does not pass a later branch switch', async () =>
   await done(env);
   const first = openAsk(env.repo, 'S-1');
   expect(first).toMatchObject({ kind: 'diff', body: 'never_auto: api:.: a test was skipped or narrowed: it.skip("works", () => {' });
-  expect(first.subject).toBe(JSON.stringify([`diff:api:.:never_auto:${env.run.id}:a test was skipped or narrowed: it.skip("works", () => {`]));
+  expect(first.subject).toBe(JSON.stringify([`diff:api:.:never_auto:${env.run.id}:a test was skipped or narrowed%3A it.skip("works", () => {`]));
   await answer(env.engine, env.repo, 'S-1', 'approve');
   const review = liveRun(env.repo);
   expect(review.stageId).toBe('review');
@@ -162,7 +164,7 @@ test('approving a skipped test does not pass a later branch switch', async () =>
   await done(env);
   // The approval of the skipped test, in the build run, covers nothing here; and no approval moves a commit off the ticket branch.
   const ask = openAsk(env.repo, 'S-1');
-  expect(ask).toMatchObject({ kind: 'diff', runId: review.id, type: 'choice', options: ['reject', 'cancel'] });
+  expect(ask).toMatchObject({ kind: 'diff', runId: review.id, type: 'choice', options: ['look again', 'reject', 'cancel'] });
   expect(ask.body.split('\n')[1]).toBe('never_auto: api:.: left the ticket branch for main: switch back to feat/S-1-ticket-s-1 (cannot be approved)');
 });
 
@@ -228,14 +230,14 @@ test('a run that was never judged leaves its changes to the next run\'s diff', a
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', body: 'fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts' });
 });
 
-test('a change that cannot be approved offers reject and cancel only', async () => {
+test('a change that cannot be approved offers look again, reject and cancel', async () => {
   const env = await atBuild();
   env.git.edit(env.api, [{ path: 'src/l', status: 'A', link: '/etc/passwd' }, ...OUTSIDE]);
   await done(env);
   const ask = openAsk(env.repo, 'S-1');
-  expect(ask).toMatchObject({ kind: 'diff', type: 'choice', options: ['reject', 'cancel'], title: 'build: 2 change(s) need your approval' });
+  expect(ask).toMatchObject({ kind: 'diff', type: 'choice', options: ['look again', 'reject', 'cancel'], title: 'build: 2 change(s) need your approval' });
   expect(ask.body).toBe([
-    'Some of these cannot be approved. Reject to have the agent revert them all, or cancel the ticket.',
+    FIXED,
     'fence: api:src/l: a link that leads outside the worktree (cannot be approved)', 'fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts',
   ].join('\n'));
   await expect(env.engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'bad_answer' });
@@ -252,7 +254,7 @@ test('a file name cannot forge a line of the ask', async () => {
   const lines = openAsk(env.repo, 'S-1').body.split(/\r\n|[\r\n\v\f\u0085\u2028\u2029]/);
   expect(lines).toHaveLength(2);
   expect(lines[1]).toBe('fence: api:lib/a?fence: api:ok: fine?b.ts: edit outside the fence: api:lib/a?fence: api:ok: fine?b.ts (cannot be approved)');
-  expect(openAsk(env.repo, 'S-1')).toMatchObject({ type: 'choice', options: ['reject', 'cancel'] }); // no approval can be recorded for such a name
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ type: 'choice', options: ['look again', 'reject', 'cancel'] }); // no approval can be recorded for such a name
 });
 
 test('a diff that cannot be read cannot be approved: the agent is told why, and nothing unjudged is committed', async () => {
@@ -263,7 +265,7 @@ test('a diff that cannot be read cannot be approved: the agent is told why, and 
   await done(env);
   const ask = openAsk(env.repo, 'S-1');
   const why = 'the stage\'s changes could not be read: git could not take in the worktree as it is (a folder holding a .git without a commit does this, and so does a file name that is not UTF-8)';
-  expect(ask).toMatchObject({ kind: 'diff', type: 'choice', options: ['reject', 'cancel'] });
+  expect(ask).toMatchObject({ kind: 'diff', type: 'choice', options: ['look again', 'reject', 'cancel'] });
   expect(ask.body.split('\n').slice(1)).toEqual([`fence: api:.: ${why} (cannot be approved)`, `fence: web:.: ${why} (cannot be approved)`]);
   await expect(env.engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'bad_answer' });
   await answer(env.engine, env.repo, 'S-1', 'reject');
@@ -413,4 +415,168 @@ test('an approval is for the findings the ask listed, and nothing an agent wrote
   // The record of what was asked is the daemon's, outside every run directory.
   expect(existsSync(join(ticketDir('S-1'), 'diffs', '03-build.json'))).toBe(true);
   expect(readdirSync(runDirOf(env.run)).filter(f => f !== '.rpc')).toEqual([]);
+});
+
+// ---- fix round 2 ----
+
+test('look again reads the diff again without a round and without a word to the agent', async () => {
+  const env = await atBuild();
+  const facts = env.git.facts;
+  env.git.facts = async co => ({ ...(await facts(co))!, ...(co.path === env.api ? { branch: 'main' } : {}) });
+  await done(env);
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask).toMatchObject({ kind: 'diff', type: 'choice', options: ['look again', 'reject', 'cancel'] });
+  const prompts = env.herdr.prompts(env.run.paneId!).length;
+  // Not fixed yet: asked again, nothing else changes.
+  await answer(env.engine, env.repo, 'S-1', 'look again');
+  expect(openAsk(env.repo, 'S-1').id).not.toBe(ask.id);
+  expect(liveRun(env.repo)).toMatchObject({ state: 'checking', round: 1 });
+  // The human switched the branch back.
+  env.git.facts = facts;
+  await answer(env.engine, env.repo, 'S-1', 'look again');
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', round: 1 });
+  expect(env.herdr.prompts(env.run.paneId!).length).toBe(prompts);
+  expect(env.repo.grantsForTicket('S-1')).toEqual([]);
+  expect(env.repo.getAsk(ask.id)).toMatchObject({ answer: 'look again', appliedAt: expect.any(Number), deliveredAt: null });
+  // An ask every finding of which can be approved has no such answer.
+  env.git.edit(env.api, OUTSIDE);
+  await done(env); // review
+  await expect(env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'look again' })).rejects.toMatchObject({ code: 'bad_answer' });
+});
+
+test('restart with look again stored and not carried out: it is carried out once', async () => {
+  const env = await atBuild();
+  const facts = env.git.facts;
+  env.git.facts = async co => ({ ...(await facts(co))!, ...(co.path === env.api ? { branch: 'main' } : {}) });
+  await done(env);
+  const ask = openAsk(env.repo, 'S-1');
+  env.git.facts = facts;
+  env.repo.answerAsk(ask.id, 'look again', null);
+  const engine = await restarted(env);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'ask.apply' && e.reason === String(ask.id))).toHaveLength(1);
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+  await restarted({ ...env, engine });
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'ask.apply' && e.reason === String(ask.id))).toHaveLength(1);
+});
+
+test.each([5000, 20_000])('a worktree of %d ordinary files passes a stage, and the daemon\'s tick is not held up', async n => {
+  const env = await atBuild();
+  for (let i = 0; i < n; i++) {
+    if (i % 100 === 0) mkdirSync(join(env.api, 'src', `pkg${i / 100}`), { recursive: true });
+    writeFileSync(join(env.api, 'src', `pkg${Math.floor(i / 100)}`, `f${i}.ts`), '');
+  }
+  let last = performance.now();
+  let longest = 0;
+  const beat = setInterval(() => {
+    longest = Math.max(longest, performance.now() - last);
+    last = performance.now();
+  }, 1);
+  await done(env);
+  clearInterval(beat);
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+  expect(longest).toBeLessThan(100);
+}, 60_000);
+
+test('a base without its list of watched files is not carried on: the files are listed at the next look', async () => {
+  const env = await atBuild();
+  // As a base recorded while the files could not be listed.
+  const file = join(ticketDir('S-1'), 'diffs', '03-build.json');
+  const rec = JSON.parse(readFileSync(file, 'utf8'));
+  for (const name of ['api', 'web']) Object.assign(rec.base[name], { watched: null, unwatched: 'the look did not finish in its time' });
+  writeFileSync(file, JSON.stringify(rec));
+  await done(env);
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask.options).toEqual(['look again', 'reject', 'cancel']);
+  expect(ask.body.split('\n')[1]).toBe('fence: api:.: the worktree could not be looked through for the secret, agent and hook files that git ignores: they were not listed when the stage started (the look did not finish in its time); they are listed now, and compared from here on: look again (cannot be approved)');
+  expect(JSON.parse(readFileSync(file, 'utf8')).base.api.watched).not.toBeNull();
+  await answer(env.engine, env.repo, 'S-1', 'look again');
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+  // And the next run does not start from a list that is missing.
+  const next = JSON.parse(readFileSync(join(ticketDir('S-1'), 'diffs', '04-review.json'), 'utf8'));
+  expect(next.base.api.watched).not.toBeNull();
+});
+
+// A worktree that is no longer a real folder at its recorded path: nothing is run there.
+const GONE = /^the worktree for api at .* is no longer a folder of its own \(it is a link, a file, or gone\): nothing was run there$/;
+function expectGone(env: Env & { run: { id: number } }, runner: { calls: unknown[] }, ran: number): void {
+  expect(env.repo.getRun(env.run.id)!.state).toBe('interrupted');
+  expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: expect.stringMatching(GONE) });
+  expect(runner.calls.length).toBe(ran);
+  expect(env.git.calls.filter(c => c.startsWith('commit'))).toEqual([]);
+}
+
+test.each(['linked', 'moved away', 'a file'])('a worktree root that is %s: no check, no git, no commit; the run ends and the human is told', async how => {
+  const runner = checks();
+  const env = await atBuild({}, runner);
+  const ran = runner.calls.length;
+  const kept = `${env.api}.kept`;
+  renameSync(env.api, kept);
+  if (how === 'linked') symlinkSync(kept, env.api);
+  if (how === 'a file') writeFileSync(env.api, '');
+  const calls = env.git.calls.length;
+  await done(env);
+  expectGone(env, runner, ran);
+  expect(env.git.calls.length).toBe(calls);
+  rmSync(env.api, { force: true });
+  renameSync(kept, env.api); // for the teardown
+});
+
+test('a worktree root swapped while its diff is read ends the run the same way', async () => {
+  const runner = checks();
+  const env = await atBuild({}, runner);
+  const kept = `${env.api}.kept`;
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  const changes = env.git.changes;
+  env.git.changes = async (co, from, to) => {
+    if (co.path === env.api && !existsSync(kept)) {
+      renameSync(env.api, kept);
+      symlinkSync(kept, env.api);
+    }
+    return changes(co, from, to);
+  };
+  await done(env);
+  expectGone(env, runner, runner.calls.length);
+  rmSync(env.api, { force: true });
+  renameSync(kept, env.api);
+});
+
+test('a worktree root swapped while another worktree is committed: nothing is committed there, and the run ends', async () => {
+  const env = await atBuild();
+  const kept = `${env.web}.kept`;
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  env.git.edit(env.web, [{ path: 'src/w.ts', status: 'M' }]);
+  const commit = env.git.commit;
+  env.git.commit = async (co, ...rest) => {
+    if (co.path === env.api) {
+      renameSync(env.web, kept);
+      symlinkSync(kept, env.web);
+    }
+    return commit(co, ...rest);
+  };
+  await done(env);
+  expect(env.git.calls.filter(c => c.startsWith('commit')).map(c => c.split(' ')[1])).toEqual([env.api]);
+  expect(env.repo.getRun(env.run.id)!.state).toBe('interrupted');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: expect.stringMatching(/^the worktree for web at .* is no longer a folder of its own/) });
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit').map(e => e.reason!.split(' ')[0])).toEqual(['api']); // the commit made before is recorded
+  rmSync(env.web, { force: true });
+  renameSync(kept, env.web);
+});
+
+test('no agent is started in a worktree that is not a folder of its own', async () => {
+  const env = await atBuild();
+  const kept = `${env.web}.kept`;
+  renameSync(env.web, kept);
+  symlinkSync(kept, env.web);
+  const starts = env.herdr.calls.filter(c => c.method === 'runInPane').length;
+  await env.engine.moveTicket('S-1', 'review');
+  await env.engine.idle();
+  // herdr no longer shows the worktree at its path, so the launch asks about it before anything else; the base of a launch refuses it too.
+  expect(openAsk(env.repo, 'S-1').kind).toBe('missing_worktree');
+  const core = (env.engine as unknown as { core: Parameters<typeof recordBase>[0] }).core;
+  await expect(recordBase(core, env.repo.getTicket('S-1')!, env.run)).rejects.toThrow(/the worktree for web at .* is not a folder of its own \(it is a link, a file, or gone\)/);
+  expect(env.herdr.calls.filter(c => c.method === 'runInPane').length).toBe(starts);
+  rmSync(env.web);
+  renameSync(kept, env.web);
 });

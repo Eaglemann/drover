@@ -1,17 +1,19 @@
 import { cliPath, ctlDir, prepareRun } from '../agents/channel';
+import { prepareLaunch } from '../agents/launch';
 import { loadProject, unsupportedFields } from '../config/project';
 import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
+import { agentFileDrift } from './agent-files';
 import { answer, FAILED_OPTIONS, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHumanStage, stopRejects } from './asks';
 import { holdForBudget, raiseBudget } from './budget';
 import type { CheckRunner } from './check';
-import { applySetup, InFlight, setupBefore } from './commands';
+import { applySetup, InFlight, rootGone, setupBefore } from './commands';
 import { cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, pause, recordResult, resume, vetReport } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
-import { createTicketFolder, feedbackFile, keepFile, readRepos, runDir, runPath, validKey, writeRepos } from './folder';
+import { createTicketFolder, feedbackFile, keepFile, ownDir, readRepos, runDir, runPath, validKey, writeRepos } from './folder';
 import { approveSpec, holdSpec, readSpecScope } from './gates';
 import type { GitReader } from './git';
 import { raiseGrant } from './grants';
@@ -30,7 +32,6 @@ import { keptRepos, orderedWorktrees, pruneWorktrees, writeWorktreeList } from '
 export interface Clock { now(): number }
 export interface EngineDeps {
   repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runDir: string, ctl: string) => string; git: GitReader;
-  refuseRealAgents?: boolean; // the daemon's guard behind its start check: a run that is not fake fails instead of starting an agent
 }
 
 export { EngineError };
@@ -360,19 +361,20 @@ export class Engine {
    * its id now names something else, another pane of that workspace is split and recorded as root.
    * Before an agent that edits code, or in a stage with a check, `setup` runs first (commands.ts),
    * and this is called again once it is applied. The worktree list is written for the agent to read.
+   * A real agent starts with the arguments and settings of launch.ts, in its first worktree, and only
+   * while every agent and config file in the worktrees is as committed (agent-files.ts).
    */
   private async launchAgent(ticket: Ticket, run: StageRun, stage: Stage, dir: string, feedback?: string): Promise<void> {
     const { repo, herdr } = this.deps;
     const config = ticket.config!;
     const persona = config.personas[stage.owner!]!;
     const fake = fakeRun(ticket, stage.owner!);
-    if (!fake && this.deps.refuseRealAgents) throw new Error('real agents need the policy layer, which is not built yet');
     const panes = await this.snapshot();
     if (!panes) throw new HerdrError('failed', 'herdr cannot be read');
     const worktrees = orderedWorktrees(repo, ticket);
     const first = worktrees[0];
     if (!first) throw new Error(`ticket ${ticket.key} has no worktree`);
-    const missing = worktrees.filter(w => !present(w, panes));
+    const missing = worktrees.filter(w => !present(w, panes) || !ownDir(w.path)); // also one that is no longer a folder of its own: nothing starts there
     if (missing.length) throw new WorktreesMissing(missing);
     const own = panesOf(first, panes);
     const root = (own.find(p => p.paneId === first.rootPaneId) ?? own[0]!).paneId;
@@ -390,7 +392,13 @@ export class Engine {
     }
     await recordBase(this.core, ticket, run); // the base of the stage's diff: after any setup, right before the agent starts
     const worktreesFile = writeWorktreeList(repo, ticket);
-    const paneId = await herdr.splitPane(root);
+    const drift = fake ? [] : await agentFileDrift(this.core, ticket, run);
+    if (drift.length) {
+      throw new Error(`agent or config files differ from the last commit of the ticket's branch, and an agent started now would load them: ${drift.slice(0, 20).join(', ')}`
+        + `${drift.length > 20 ? `, and ${drift.length - 20} more` : ''}. Revert them, or commit them on that branch yourself, then retry`);
+    }
+    const plan = fake ? null : prepareLaunch(persona, run.id, dir, ticketDir(ticket.key), worktrees);
+    const paneId = plan ? await herdr.splitPane(root, { cwd: plan.cwd }) : await herdr.splitPane(root);
     repo.updateRun(run.id, { paneId });
     // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
     const split = await this.snapshot();
@@ -398,7 +406,9 @@ export class Engine {
     if (fake) {
       await herdr.runInPane(paneId, this.deps.fakeAgentCommand(dir, ctlDir(run.id)));
     } else {
-      await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, []);
+      await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, plan!.args).catch(e => {
+        throw persona.agent === 'claude' ? new Error(`${message(e)}; if Claude Code is waiting on a dialog in the pane, answer it there and retry the ticket`) : e;
+      });
       const stagePrompt = stage.prompt === undefined ? '' : config.prompts[stage.prompt]!;
       const fed = feedback === undefined ? undefined : feedbackFile(ticket.key, run.n, stage.id); // written by `startStage`
       const text = buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: dir, worktreesFile, cli: cliPath(run.id), feedbackFile: fed });
@@ -479,6 +489,7 @@ export class Engine {
   private async checkOutcome(ticket: Ticket, run: StageRun, outcome: CheckOutcome): Promise<void> {
     const { repo } = this.deps;
     const stage = this.stage(ticket, run.stageId);
+    if (outcome.gone !== undefined) return rootGone(this.core, ticket, run, outcome.gone);
     for (const wt of repo.worktreesFor(ticket.key)) if (outcome.setUp.includes(wt.repo)) repo.upsertWorktree({ ...wt, setupDone: true });
     for (const name of outcome.passed) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.pass', reason: name });
     const { failure } = outcome;

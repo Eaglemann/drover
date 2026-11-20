@@ -12,6 +12,7 @@ const AGENTS: AgentKind[] = ['claude', 'codex', 'opencode', 'cursor', 'fake'];
 const POWERS: Power[] = ['read_code', 'edit_code', 'edit_docs', 'write_vault', 'run_tests',
   'commit', 'comment', 'reject_stage', 'nudge_agent', 'restart_agent', 'pause_ticket'];
 const READ_ONLY: Power[] = ['read_code', 'comment', 'reject_stage'];
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']; // `claude --effort`
 
 export function parsePersona(name: string, text: string): Persona {
   const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n([\s\S]*))?$/.exec(text);
@@ -28,6 +29,9 @@ export function parsePersona(name: string, text: string): Persona {
   if (unknown.length) throw new ConfigError(`persona ${name}: unknown power ${unknown.join(', ')}`);
   if ((agent === 'opencode' || agent === 'cursor') && can.some(p => !READ_ONLY.includes(p))) {
     throw new ConfigError(`persona ${name}: ${agent} may only hold read_code, comment, reject_stage`);
+  }
+  if (agent === 'claude' && fm.effort !== undefined && !EFFORTS.includes(String(fm.effort))) {
+    throw new ConfigError(`persona ${name}: effort for claude must be one of ${EFFORTS.join(', ')}`);
   }
   return {
     name, agent,

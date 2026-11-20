@@ -13,47 +13,47 @@
  * worktree's diff is taken from, the end state once it was judged and accepted, and the findings of
  * its open diff ask.
  */
-import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readlinkSync, readSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { cliPath, ctlDir } from '../agents/channel';
-import { secretsOf, SKIPPED } from '../daemon/secrets';
+import { SKIPPED } from '../daemon/secrets';
 import { ticketDir } from '../paths';
 import { inside, real } from '../policy/actions';
 import { fold } from '../policy/glob';
-import { checkDiff, isTestFile, MAX_SHOWN, type StageDiff, type Violation, watches } from '../policy/diff';
+import { checkDiff, isTestFile, MAX_SHOWN, type StageDiff, type Violation } from '../policy/diff';
 import type { RunPolicy } from '../policy/evaluate';
-import type { NeverContext } from '../policy/never';
 import { policyFor } from '../policy/run-policy';
 import { widen } from '../policy/scope';
 import type { Actor, Ask, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import { backToWork, holdAtGate, insertAsk, logApplied, unapplied } from './asks';
 import { CHECK_PGID } from './check';
-import type { Job } from './commands';
+import { type Job, rootGone } from './commands';
 import { cancel } from './control';
 import type { Core } from './core';
 import { message } from './errors';
-import { keepFile, readKept, runPath } from './folder';
+import { keepFile, ownDir, readKept, runPath } from './folder';
 import type { Change, Checkout, Facts } from './git';
 import { failedRound, stopStage } from './rounds';
 import { runTo, ticketTo } from './transitions';
+import { gitEntry, isGitEntry, neverCtx, watchedFiles as look } from './watched';
 import { orderedWorktrees } from './worktrees';
 
-/** A worktree at one moment: its tree, what git ignores in it, and its watched files with a fingerprint each (null: not known). `dir` tells a folder made anew. */
-interface State { tree: string | null; ignored: string[]; watched: Record<string, string> | null; dir: string }
+/**
+ * A worktree at one moment: its tree, what git ignores in it, and its watched files with a fingerprint
+ * each (null: not known, and `unwatched` says why). `dir` tells a folder made anew.
+ */
+interface State { tree: string | null; ignored: string[]; watched: Record<string, string> | null; unwatched?: string; dir: string }
 interface Base extends State { head: string | null; setupDone: boolean }
-interface Rec { base: Record<string, Base>; end?: Record<string, State>; asked?: Violation[] }
-type Found = Record<string, { diff: StageDiff; end: State }>;
+/** `hooked`: per repo, the tree a commit hook made of the judged one, whose difference the open ask is about. */
+interface Rec { base: Record<string, Base>; end?: Record<string, State>; asked?: Violation[]; hooked?: Record<string, string> }
+/** `gone`: the worktree is no longer a folder of its own. `listed`: its watched files, to stand in for a base that has none. */
+type Found = Record<string, { diff: StageDiff; end: State; gone?: true; listed?: Record<string, string> }>;
 interface Ctl { signal: AbortSignal; until: number }
 
 const MAX_ASKED = 100;
 const BASE_MS = 30_000;
-const MAX_HASHED = 1024 * 1024;
-/** Watched files fingerprinted for one look at a ticket's worktrees, and the bytes read for it; over either, the files count as not known. */
-export const MAX_WATCHED = 5000;
-export const MAX_WATCHED_BYTES = 64 * 1024 * 1024;
-const SLICE_MS = 40; // the daemon's thread is given back at least this often while files are read
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const FIXED_ANSWERS = ['look again', 'reject', 'cancel'];
 
 const named = (ticket: Ticket, run: StageRun): string => join(ticketDir(ticket.key), 'diffs', basename(runPath(ticket.key, run.n, run.stageId)));
 const indexFile = (ticket: Ticket, run: StageRun, repo: string): string => `${named(ticket, run)}.${repo}.index`;
@@ -79,95 +79,10 @@ function job<T>(ms: number, failed: (e: unknown) => T, work: (ctl: Ctl) => Promi
   return { outcome, kill: () => abort.abort() };
 }
 
-const neverCtx = (p: RunPolicy): NeverContext => ({ cwd: p.cwd, worktrees: p.worktrees.map(w => w.path), runDir: p.runDir, projectRoot: p.projectRoot, extra: [] });
-
-/** The first `max` bytes of a regular file (a link is not followed, a FIFO not waited on); null when it is none or cannot be read. */
-function bytes(file: string, max: number): Buffer | null {
-  try {
-    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      if (!fstatSync(fd).isFile()) return null;
-      const buf = Buffer.alloc(max);
-      return buf.subarray(0, readSync(fd, buf, 0, max, 0));
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return null;
-  }
-}
-
-const hash = (data: Buffer | string): string => createHash('sha256').update(data).digest('hex');
-
-/**
- * What a `.git` entry is: nothing, a file (with what it says), or a folder, and, unless it is the
- * worktree's own (`own`: its head moves with every commit), the commit its repository has checked
- * out. Read from the files alone: git is never run on a repository found inside a worktree.
- */
-function gitEntry(path: string, own: boolean): string {
-  const st = lstatSync(path, { throwIfNoEntry: false });
-  if (!st) return 'none';
-  if (st.isSymbolicLink()) return `link:${readlinkSync(path)}`;
-  const said = st.isDirectory() ? null : bytes(path, 4096)?.toString('utf8') ?? '';
-  const dir = said === null ? path : /^gitdir: (.+)$/m.test(said) ? resolve(dirname(path), /^gitdir: (.+)$/m.exec(said)![1]!.trim()) : null;
-  let head = '';
-  if (!own && dir !== null) {
-    head = bytes(join(dir, 'HEAD'), 4096)?.toString('utf8').trim() ?? 'none';
-    const ref = /^ref: (refs\/[^\0\n]+)$/.exec(head);
-    if (ref && !ref[1]!.split('/').includes('..')) head += `=${bytes(join(dir, ref[1]!), 256)?.toString('utf8').trim() ?? 'unborn or packed'}`;
-  }
-  return said === null ? `dir:${head}` : `file:${hash(said)}:${head}`;
-}
-
-/** What a watched file holds, so that a change shows: its target for a link, a hash of at most 1 MiB, else its size and times. `read` is told the bytes read. */
-function fingerprint(file: string, read: (bytes: number) => void): string {
-  try {
-    if (basename(file) === '.git') return gitEntry(file, false);
-    const st = lstatSync(file);
-    if (st.isSymbolicLink()) return `link:${readlinkSync(file)}`;
-    if (!st.isFile() || st.size > MAX_HASHED) return `stat:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
-    const data = bytes(file, MAX_HASHED);
-    read(data?.length ?? 0);
-    return data ? hash(data) : 'unreadable';
-  } catch {
-    return 'unreadable';
-  }
-}
-
-/**
- * The watched files (`watches` in policy/diff.ts) of each worktree, by the worktree's path, each with
- * its fingerprint: found by the bounded walk the hook's secret search uses (secrets.ts), so files git
- * ignores are seen too, and so is every `.git` entry below the top (a repository inside the
- * worktree). Null when they cannot be known: the walk cannot finish (more than its cap of entries),
- * or there are more than MAX_WATCHED of them or MAX_WATCHED_BYTES to read. The walk keeps what it
- * read, so it is tried again while it gets further; between its passes, and at least every SLICE_MS
- * while files are read, the daemon's thread is given back.
- */
+/** The watched files of the run's worktrees, by worktree path, each with its fingerprint (watched.ts); null when they are not known. */
 export async function watchedFiles(policy: RunPolicy, hookDirs: string[]): Promise<Record<string, Record<string, string>> | null> {
-  const ctx = neverCtx(policy);
-  for (let tries = 0; tries < 20; tries++) {
-    const found = secretsOf(`${policy.ticketDir}:diff:${hookDirs.join(':')}`, policy, Date.now, undefined, path => watches(ctx, hookDirs, path));
-    if (!found.groups) {
-      await Bun.sleep(1);
-      continue;
-    }
-    if (found.groups.reduce((n, g) => n + g.files.length, 0) > MAX_WATCHED) return null;
-    const out: Record<string, Record<string, string>> = {};
-    let total = 0;
-    let since = Date.now();
-    for (const g of found.groups) {
-      const prints: Record<string, string> = out[g.root] = {};
-      for (const f of g.files) {
-        prints[f.slice(g.real.length + 1)] = fingerprint(f, n => (total += n));
-        if (total > MAX_WATCHED_BYTES) return null;
-        if (Date.now() - since < SLICE_MS) continue;
-        await Bun.sleep(0);
-        since = Date.now();
-      }
-    }
-    return out;
-  }
-  return null;
+  const found = await look(policy, hookDirs);
+  return 'files' in found ? found.files : null;
 }
 
 /** The folder `core.hooksPath` names, as a real path, when it lies in the worktree. */
@@ -182,37 +97,50 @@ const dirId = (path: string): string => {
   return st ? `${st.ino}:${st.birthtimeMs}` : '';
 };
 
-interface Seen { co: Checkout | null; facts: Facts | null; state: State }
+interface Seen { co: Checkout | null; facts: Facts | null; state: State; gone: boolean }
+
+/** The worktree's own `.git`, and every `.git` entry `known` names (what stands where a submodule's checkout goes), added to its watched files. */
+function withRepositories(wt: Worktree, watched: Record<string, string>, known: string[]): Record<string, string> {
+  const out: Record<string, string> = { ...watched, '.git': gitEntry(join(wt.path, '.git'), true) };
+  for (const rel of known) if (rel !== '.git' && !Object.hasOwn(watched, rel)) out[rel] = gitEntry(join(wt.path, rel));
+  return out;
+}
 
 /**
  * Looks at each worktree as it is now. Git is reached through the worktree's git directory as the
  * main repository names it (`GitReader.gitDir`). `snap`: whether a worktree's tree is taken; else only
- * its head and branch are read.
+ * its head and branch are read. A worktree that is no longer a folder of its own (a link, a file,
+ * nothing) is not looked at: `gone`.
  */
 async function survey(core: Core, ticket: Ticket, run: StageRun, worktrees: Worktree[], policy: RunPolicy, ctl: Ctl, snap: (wt: Worktree) => boolean): Promise<Record<string, Seen>> {
   const { git } = core.deps;
   const seen: Record<string, Seen> = {};
   for (const wt of worktrees) {
-    const gitDir = await git.gitDir(ticket.config!.repos[wt.repo]!, wt.path);
+    const gone = !ownDir(wt.path);
+    const gitDir = gone ? null : await git.gitDir(ticket.config!.repos[wt.repo]!, wt.path);
     const co = gitDir === null ? null : { path: wt.path, gitDir, ...ctl };
-    seen[wt.repo] = { co, facts: co && await git.facts(co), state: { tree: null, ignored: [], watched: null, dir: dirId(wt.path) } };
+    seen[wt.repo] = { co, facts: co && await git.facts(co), state: { tree: null, ignored: [], watched: null, dir: dirId(wt.path) }, gone };
   }
+  if (worktrees.some(wt => seen[wt.repo]!.gone)) return seen;
   const hooks = worktrees.flatMap(wt => hooksDir(wt, seen[wt.repo]!.facts) ?? []);
   // Hooks kept in a folder the walk does not enter (a dependency folder) cannot be watched: the files then count as not known.
-  const watched = hooks.some(dir => dir.split('/').some(part => SKIPPED.includes(part))) ? null : await watchedFiles(policy, hooks);
+  const skipped = hooks.find(dir => dir.split('/').some(part => SKIPPED.includes(part)));
+  const watched = skipped !== undefined ? { unseen: `the hooks are kept in a dependency or build folder, which is not looked through (${skipped.slice(-80)})` }
+    : await look(policy, hooks, ctl);
   for (const wt of worktrees) {
     const { co, state } = seen[wt.repo]!;
-    state.watched = watched?.[wt.path] ?? null;
-    if (!co || !snap(wt)) continue;
-    const index = indexFile(ticket, run, wt.repo);
-    mkdirSync(dirname(index), { recursive: true });
-    const shot = await git.snapshot(co, index);
-    rmSync(index, { force: true });
-    if (shot) Object.assign(state, { tree: shot.tree, ignored: shot.ignored });
-    if (!state.watched) continue;
+    if ('unseen' in watched) state.unwatched = watched.unseen;
+    let submodules: string[] = [];
+    if (co && snap(wt)) {
+      const index = indexFile(ticket, run, wt.repo);
+      mkdirSync(dirname(index), { recursive: true });
+      const shot = await git.snapshot(co, index);
+      rmSync(index, { force: true });
+      if (shot) Object.assign(state, { tree: shot.tree, ignored: shot.ignored });
+      submodules = shot?.submodules ?? [];
+    }
     // Repositories inside the worktree: its own `.git`, and what stands where each submodule's checkout goes (the walk skips some folders).
-    state.watched['.git'] = gitEntry(join(wt.path, '.git'), true);
-    for (const sub of shot?.submodules ?? []) state.watched[`${sub}/.git`] = gitEntry(join(wt.path, sub, '.git'), false);
+    if ('files' in watched) state.watched = withRepositories(wt, watched.files[wt.path] ?? {}, submodules.map(sub => `${sub}/.git`));
   }
   return seen;
 }
@@ -242,8 +170,11 @@ function previous(core: Core, ticket: Ticket, run: StageRun): Rec | null {
  */
 export async function recordBase(core: Core, ticket: Ticket, run: StageRun): Promise<void> {
   const { repo } = core.deps;
+  const worktrees = orderedWorktrees(repo, ticket);
+  // No agent is started in a worktree that is not a folder of its own: the launch fails, with this as its reason.
+  const bad = worktrees.find(wt => !ownDir(wt.path));
+  if (bad) throw new Error(`the worktree for ${bad.repo} at ${bad.path} is not a folder of its own (it is a link, a file, or gone)`);
   try {
-    const worktrees = orderedWorktrees(repo, ticket);
     const prev = previous(core, ticket, run);
     const carried = (wt: Worktree): State | undefined => {
       const before = prev?.base[wt.repo];
@@ -252,10 +183,13 @@ export async function recordBase(core: Core, ticket: Ticket, run: StageRun): Pro
       return state && state.tree !== null && state.dir === dirId(wt.path) ? state : undefined;
     };
     const ctl = { signal: new AbortController().signal, until: Date.now() + BASE_MS };
-    const seen = await survey(core, ticket, run, worktrees, policyFor(core.deps, ticket, run, false), ctl, wt => !carried(wt));
+    // A carried state without its watched files (they could not be listed then) is not carried on as it is: they are listed now.
+    const seen = await survey(core, ticket, run, worktrees, policyFor(core.deps, ticket, run, false), ctl, wt => !carried(wt)?.watched);
     writeRec(ticket, run, { base: Object.fromEntries(worktrees.map(wt => {
       const now = seen[wt.repo]!;
-      return [wt.repo, { ...(carried(wt) ?? now.state), head: now.facts?.head ?? null, setupDone: wt.setupDone }];
+      const kept = carried(wt);
+      const state: State = !kept ? now.state : kept.watched ? kept : { ...kept, watched: now.state.watched, unwatched: now.state.unwatched };
+      return [wt.repo, { ...state, head: now.facts?.head ?? null, setupDone: wt.setupDone }];
     })) });
   } catch (e) {
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'base.error', reason: `run ${run.id}: ${message(e)}` });
@@ -272,16 +206,22 @@ function changed(base: Record<string, string>, end: Record<string, string>): Cha
 }
 
 const NO_DIFF: StageDiff = {
-  runId: 0, changes: [], added: [], merges: 0, headMoved: false, branch: null, readable: false, baseTops: [], ignored: [], watched: [], unseen: false, hooksPath: null,
+  runId: 0, changes: [], added: [], merges: 0, headMoved: false, branch: null, readable: false, baseTops: [], ignored: [], watched: [], unseen: null, hooksPath: null,
 };
 
 /** One worktree's diff from its base to what `now` shows; not `readable` when any part of it could not be read. */
-async function compare(core: Core, run: StageRun, policy: RunPolicy, wt: Worktree, base: Base | undefined, now: Seen): Promise<StageDiff> {
+async function compare(core: Core, run: StageRun, policy: RunPolicy, wt: Worktree, main: string, base: Base | undefined, now: Seen): Promise<StageDiff> {
   const { git } = core.deps;
   const { co, facts, state } = now;
   const diff: StageDiff = { ...NO_DIFF, runId: run.id, branch: facts?.branch ?? null };
   // What is known of repositories inside the worktree is said also when the rest cannot be read: one of them is the usual cause.
-  const watched = base?.watched && state.watched ? changed(base.watched, state.watched) : [];
+  // (Not as removed, though, when the worktree could not be taken in: the submodule paths are then simply not known.)
+  let watched = base?.watched && state.watched ? changed(base.watched, state.watched).filter(c => state.tree !== null || !(c.status === 'D' && isGitEntry(c.path))) : [];
+  // A repository in a folder git ignores is a tool's checkout (`.terraform/modules`, `deps`, `node_modules`): git does not go into ignored
+  // folders, so it is no finding. Asked of git through the main repository, with the patterns of the worktree.
+  const nested = watched.filter(c => isGitEntry(c.path) && c.path !== '.git').map(c => `${dirname(c.path)}/`);
+  const ignored = nested.length && co ? await git.ignored(wt.path, nested, main) ?? [] : [];
+  watched = watched.filter(c => !(isGitEntry(c.path) && ignored.includes(`${dirname(c.path)}/`)));
   const unread = (unreadable: string): StageDiff => ({ ...diff, unreadable, watched });
   if (!base || base.tree === null) return unread('no base was recorded for this worktree when the stage started');
   if (base.dir !== state.dir) return unread('the worktree\'s folder was replaced since the stage started');
@@ -302,7 +242,8 @@ async function compare(core: Core, run: StageRun, policy: RunPolicy, wt: Worktre
     baseTops: [...tops, ...base.ignored.map(p => p.split('/')[0]!)],
     ignored: state.ignored.filter(p => !base.ignored.includes(p)),
     watched,
-    unseen: base.watched === null || state.watched === null,
+    unseen: state.watched === null ? state.unwatched ?? 'not known'
+      : base.watched === null ? `they were not listed when the stage started (${base.unwatched ?? 'not known'}); they are listed now, and compared from here on: look again` : null,
     hooksPath: hooks === null ? null : hooks.slice(real(wt.path).length + 1),
   };
 }
@@ -318,7 +259,15 @@ function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job<F
   return job(stage.timeoutMin * 60_000, broken, async ctl => {
     const seen = await survey(core, ticket, run, worktrees, policy, ctl, () => true);
     const found: Found = {};
-    for (const wt of worktrees) found[wt.repo] = { diff: await compare(core, run, policy, wt, rec?.base[wt.repo], seen[wt.repo]!), end: seen[wt.repo]!.state };
+    for (const wt of worktrees) {
+      const now = seen[wt.repo]!;
+      const base = rec?.base[wt.repo];
+      const diff = now.gone ? { ...NO_DIFF, runId: run.id } : await compare(core, run, policy, wt, ticket.config!.repos[wt.repo]!, base, now);
+      found[wt.repo] = { diff, end: now.state };
+      // Swapped while it was read: what was read is of no folder in particular.
+      if (now.gone || !ownDir(wt.path) || dirId(wt.path) !== now.state.dir) found[wt.repo]!.gone = true;
+      if (base && base.watched === null && now.state.watched) found[wt.repo]!.listed = now.state.watched;
+    }
     return found;
   });
 }
@@ -335,13 +284,35 @@ export function diffCheck(core: Core, ticket: Ticket, run: StageRun, stage: Stag
   core.startJob(run.id, diffJob(core, ticket, run, stage), found => applyDiff(core, run.id, run.round, found, again));
 }
 
+/** One ask of kind `diff` for `all`: at most 100 at a time, its subject their keys; when one cannot be approved, the answers are look again, reject and cancel. */
+function raise(core: Core, ticket: Ticket, run: StageRun, title: string, all: Violation[], keep: Omit<Rec, 'asked'>): void {
+  const { repo } = core.deps;
+  const asked = all.slice(0, MAX_ASKED);
+  const fixed = asked.some(v => v.fixed);
+  const shown = (s: string): string => s.replace(UNPRINTABLE, '?').slice(0, MAX_SHOWN);
+  const lines = asked.map(v => `${v.reason}: ${shown(v.repo)}:${shown(v.path)}: ${shown(v.detail)}${v.fixed ? ' (cannot be approved)' : ''}`);
+  if (all.length > asked.length) lines.push(`and ${all.length - asked.length} more, shown once these are answered`);
+  if (fixed) lines.unshift(keep.hooked ? HOOK_FIXED : FIXED);
+  writeRec(ticket, run, { ...keep, asked });
+  repo.atomically(() => {
+    ticketTo(repo, ticket.key, 'waiting_human');
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'diff.hold', reason: `${run.stageId}: ${all.length}` });
+    insertAsk(core, {
+      ticket: ticket.key, runId: run.id, type: fixed ? 'choice' : 'approve', title, body: lines.join('\n'),
+      options: !fixed ? [] : keep.hooked ? ['reject', 'cancel'] : FIXED_ANSWERS, kind: 'diff', subject: JSON.stringify(asked.map(v => v.key)),
+    }, 'daemon');
+  });
+}
+
+const granted = (core: Core, ticket: Ticket): string[] =>
+  core.deps.repo.grantsForTicket(ticket.key).filter(g => g.state === 'granted' && g.key.startsWith('diff:')).map(g => g.key);
+
 /**
  * A read diff, judged inside the queue; discarded when it was killed, or its run is no longer
  * `checking` in that round, or its ticket no longer active (the next review reads it again when it is
- * still wanted). No finding: the end state is kept as accepted and the stage goes on, to its gate or
- * to its commit and pass. Findings: the run stays `checking`, the ticket waits on the human, and one
- * ask of kind `diff` lists them (at most 100 at a time); its subject is their keys. When a finding
- * cannot be approved (`fixed`), the ask offers reject and cancel only.
+ * still wanted). A worktree that is no longer a folder of its own ends the run (`rootGone`). No
+ * finding: the end state is kept as accepted and the stage goes on, to its gate or to its commit and
+ * pass. Findings: the run stays `checking`, the ticket waits on the human, and one ask lists them (`raise`).
  */
 async function applyDiff(core: Core, runId: number, round: number, found: Found | null, again: boolean): Promise<void> {
   const { repo } = core.deps;
@@ -353,54 +324,61 @@ async function applyDiff(core: Core, runId: number, round: number, found: Found 
   }
   try {
     const stage = core.stage(ticket, run.stageId);
-    const policy: RunPolicy = { ...policyFor(core.deps, ticket, run, false), grants: [] };
-    const granted = repo.grantsForTicket(ticket.key).filter(g => g.state === 'granted' && g.key.startsWith('diff:')).map(g => g.key);
     const worktrees = orderedWorktrees(repo, ticket);
-    const all = worktrees.flatMap(wt => (found[wt.repo] ? checkDiff(policy, wt, found[wt.repo]!.diff, granted) : []));
+    const gone = worktrees.find(wt => found[wt.repo]?.gone);
+    if (gone) return rootGone(core, ticket, run, gone.repo);
+    const policy: RunPolicy = { ...policyFor(core.deps, ticket, run, false), grants: [] };
+    const all = worktrees.flatMap(wt => (found[wt.repo] ? checkDiff(policy, wt, found[wt.repo]!.diff, granted(core, ticket)) : []));
     const rec = readRec(ticket, run) ?? { base: {} };
-    if (!all.length) {
-      writeRec(ticket, run, { base: rec.base, end: Object.fromEntries(worktrees.flatMap(wt => (found[wt.repo] ? [[wt.repo, found[wt.repo]!.end]] : []))) });
-      const proof = run.proof ?? 'reported';
-      const summary = run.summary ?? '';
-      if (stage.gate === 'human') return holdAtGate(core, ticket, run, stage, proof, summary);
-      return await finishStage(core, ticket, run, stage, proof, summary, `persona:${run.persona}`, undefined, again);
-    }
-    const asked = all.slice(0, MAX_ASKED);
-    const fixed = asked.some(v => v.fixed);
-    const shown = (s: string): string => s.replace(UNPRINTABLE, '?').slice(0, MAX_SHOWN);
-    const lines = asked.map(v => `${v.reason}: ${shown(v.repo)}:${shown(v.path)}: ${shown(v.detail)}${v.fixed ? ' (cannot be approved)' : ''}`);
-    if (all.length > asked.length) lines.push(`and ${all.length - asked.length} more, shown once these are answered`);
-    if (fixed) lines.unshift('Some of these cannot be approved. Reject to have the agent revert them all, or cancel the ticket.');
-    writeRec(ticket, run, { base: rec.base, asked });
-    repo.atomically(() => {
-      ticketTo(repo, ticket.key, 'waiting_human');
-      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'diff.hold', reason: `${stage.id}: ${all.length}` });
-      insertAsk(core, {
-        ticket: ticket.key, runId: run.id, type: fixed ? 'choice' : 'approve', title: `${stage.id}: ${all.length} change(s) need your approval`,
-        body: lines.join('\n'), options: fixed ? ['reject', 'cancel'] : [], kind: 'diff', subject: JSON.stringify(asked.map(v => v.key)),
-      }, 'daemon');
-    });
+    // A base that had no list of its watched files gets the one made now: the next look compares from here.
+    for (const wt of worktrees) if (found[wt.repo]?.listed && rec.base[wt.repo]) rec.base[wt.repo] = { ...rec.base[wt.repo]!, watched: found[wt.repo]!.listed!, unwatched: undefined };
+    if (all.length) return raise(core, ticket, run, `${stage.id}: ${all.length} change(s) need your approval`, all, { base: rec.base });
+    writeRec(ticket, run, { base: rec.base, end: Object.fromEntries(worktrees.flatMap(wt => (found[wt.repo] ? [[wt.repo, found[wt.repo]!.end]] : []))) });
+    const proof = run.proof ?? 'reported';
+    const summary = run.summary ?? '';
+    if (stage.gate === 'human') return holdAtGate(core, ticket, run, stage, proof, summary);
+    return await finishStage(core, ticket, run, stage, proof, summary, `persona:${run.persona}`, undefined, again);
   } catch (e) {
     core.failRun(ticket, run, e);
   }
 }
+
+const FIXED = 'Some of these cannot be approved. When their cause is gone, answer "look again" (the changes are read again; the agent is not told). Reject has the agent revert them all. Or cancel the ticket.';
+const HOOK_FIXED = 'A commit hook made these changes, they are committed, and some cannot be approved. Reject stops the stage for you to take over, or cancel the ticket.';
+const HOOK_STOP = 'a commit hook changed files that were not approved';
 
 /**
  * Carries out the answer to a diff ask, from `answer` or from recovery; each part can be repeated.
  * `approve`: every finding the ask listed is granted under its key (a file's for the rest of the
  * ticket, a path-`.` one for this run and that finding), a fence finding widens the fence and an
  * ask-first one becomes an important change approved later (`widen`); then the diff is checked again.
+ * `look again` (offered when a finding cannot be approved): nothing is granted and the agent is told
+ * nothing; the diff is read again, for when the human removed the cause.
  * `reject`: the run is `working` again with its round counted, and its agent is told to revert (the
  * list goes in a note: `deliveryText`) once the ticket has a slot; with no round left the stage stops
  * for the human instead. `cancel` cancels the ticket.
+ *
+ * An ask about what a commit hook put into a commit (`Rec.hooked`): `approve` takes the committed tree
+ * as the stage's end and the stage goes on; `reject` stops the stage for the human (more rounds, take
+ * over, cancel), since no agent can undo a commit.
  */
 export async function answerDiff(core: Core, ticket: Ticket, run: StageRun, stage: Stage, ask: Ask): Promise<void> {
   const { repo } = core.deps;
+  const rec = readRec(ticket, run);
+  const proof = run.proof ?? 'reported';
+  const summary = run.summary ?? '';
   if (ask.answer === 'cancel') return cancel(core, ticket, ask);
-  if (ask.answer !== 'approve') {
-    if (run.round >= stage.maxAttempts) {
+  if (ask.answer === 'look again') {
+    repo.atomically(() => {
+      ticketTo(repo, ticket.key, 'active');
       logApplied(repo, ask);
-      return stopStage(core, ticket, run, stage, 'rounds used up', ask.body);
+    });
+    return diffCheck(core, core.ticket(ticket.key), run, stage, proof, summary);
+  }
+  if (ask.answer !== 'approve') {
+    if (rec?.hooked || run.round >= stage.maxAttempts) {
+      logApplied(repo, ask);
+      return stopStage(core, ticket, run, stage, rec?.hooked ? HOOK_STOP : 'rounds used up', ask.body);
     }
     repo.atomically(() => {
       runTo(repo, run.id, 'working', { round: run.round + 1, proof: null });
@@ -409,11 +387,16 @@ export async function answerDiff(core: Core, ticket: Ticket, run: StageRun, stag
     return backToWork(core, ticket, repo.getRun(run.id)!, repo.getAsk(ask.id)!);
   }
   const keys: unknown = JSON.parse(ask.subject ?? '[]');
-  const asked = (readRec(ticket, run)?.asked ?? []).filter(v => Array.isArray(keys) && keys.includes(v.key) && !v.fixed);
+  const asked = (rec?.asked ?? []).filter(v => Array.isArray(keys) && keys.includes(v.key) && !v.fixed);
   for (const v of asked) {
     if (v.path === '.') continue;
     if (v.reason === 'fence') widen(core.deps, ticket.key, { repo: v.repo, path: v.path });
-    if (v.reason === 'ask_first') widen(core.deps, ticket.key, { repo: v.repo, path: v.path, category: v.detail, why: `approved at the ${stage.id} diff check` });
+    if (v.reason === 'ask_first') widen(core.deps, ticket.key, { repo: v.repo, path: v.path, category: v.detail.split('; ')[0]!, why: `approved at the ${stage.id} diff check` });
+  }
+  // What the hook committed is now the stage's end: the next stage starts from it.
+  if (rec?.hooked && rec.end) {
+    for (const [name, tree] of Object.entries(rec.hooked)) if (rec.end[name]) rec.end[name] = { ...rec.end[name]!, tree };
+    writeRec(ticket, run, { base: rec.base, end: rec.end });
   }
   const have = repo.grantsForRun(run.id).filter(g => g.askId === ask.id).map(g => g.key);
   repo.atomically(() => {
@@ -423,34 +406,74 @@ export async function answerDiff(core: Core, ticket: Ticket, run: StageRun, stag
     ticketTo(repo, ticket.key, 'active');
     logApplied(repo, ask);
   });
-  diffCheck(core, core.ticket(ticket.key), run, stage, run.proof ?? 'reported', run.summary ?? '');
+  if (rec?.hooked) return finishStage(core, core.ticket(ticket.key), run, stage, proof, summary, `persona:${run.persona}`);
+  diffCheck(core, core.ticket(ticket.key), run, stage, proof, summary);
 }
 
 // ---- the commit, and the pass ----
 
-interface Made { made: { repo: string; sha: string; tree: string; hooked: boolean }[]; failed: { repo: string; changed: boolean; output: string } | null }
+/** `delta`: what a commit hook made of the judged tree, as a diff from it to the committed one (`committed`). `gone`: as in `Found`. */
+interface Made {
+  made: { repo: string; sha: string; tree: string; committed?: string; delta?: StageDiff }[];
+  failed: { repo: string; changed: boolean; output: string } | null; gone?: string;
+}
 
-/** Commits each worktree's accepted end tree, in config order, as `<ticket key>: <stage id>`; stops at the first that cannot be. */
+const same = (a: Record<string, string>, b: Record<string, string>): boolean =>
+  Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(k => a[k] === b[k]);
+
+/**
+ * Commits each worktree's accepted end tree, in config order, as `<ticket key>: <stage id>`; stops
+ * at the first that cannot be. Right before git commits, what no tree holds is looked at once more:
+ * the `.git` entries and the watched files as they were judged (`before`), so a repository or a hook
+ * file planted since the judgement refuses the commit and the diff is judged again. What a commit
+ * hook made of the tree is read as a diff from the judged tree to the committed one.
+ */
 function commitJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job<Made | null> {
   const { repo, git } = core.deps;
   const worktrees = orderedWorktrees(repo, ticket);
   const end = readRec(ticket, run)?.end ?? {};
+  const policy = policyFor(core.deps, ticket, run, false);
   const pgidFile = join(ctlDir(run.id), CHECK_PGID);
   const done: Made = { made: [], failed: null };
   const broken = (e: unknown): Made => ({ ...done, failed: { repo: worktrees[0]?.repo ?? '', changed: false, output: `drover failed while committing: ${message(e)} (see daemon.log)` } });
   return job(stage.timeoutMin * 60_000, broken, async ctl => {
     for (const wt of worktrees) {
-      const tree = end[wt.repo]?.tree;
-      const gitDir = tree ? await git.gitDir(ticket.config!.repos[wt.repo]!, wt.path) : null;
+      if (!ownDir(wt.path)) return { ...done, gone: wt.repo };
+      const judged = end[wt.repo];
+      const gitDir = judged?.tree ? await git.gitDir(ticket.config!.repos[wt.repo]!, wt.path) : null;
+      if (!judged?.tree || !judged.watched || !gitDir) return { ...done, failed: { repo: wt.repo, changed: false, output: 'the worktree could not be read' } };
+      const co = { path: wt.path, gitDir, ...ctl };
+      const before = async (): Promise<string | null> => {
+        const hooks = hooksDir(wt, await git.facts(co));
+        const now = await look(policy, hooks ? [hooks] : [], ctl);
+        if (!('files' in now)) return 'the files git does not track could not be looked at again';
+        const listed = withRepositories(wt, now.files[wt.path] ?? {}, Object.keys(judged.watched!).filter(isGitEntry));
+        return same(listed, judged.watched!) ? null : 'a repository, or a secret, agent or hook file that git ignores, changed after it was judged';
+      };
       const index = indexFile(ticket, run, wt.repo);
       mkdirSync(dirname(index), { recursive: true });
-      const r = tree && gitDir ? await git.commit({ path: wt.path, gitDir, ...ctl }, `${ticket.key}: ${stage.id}`, tree, wt.branch, index, pgidFile)
-        : { ok: false as const, changed: false, output: 'the worktree could not be read' };
+      const r = await git.commit(co, `${ticket.key}: ${stage.id}`, judged.tree, wt.branch, index, pgidFile, before);
       if (!r.ok) return { ...done, failed: { repo: wt.repo, changed: r.changed, output: r.output } };
-      if (r.sha !== null) done.made.push({ repo: wt.repo, sha: r.sha, tree: r.tree, hooked: r.hooked === true });
+      if (r.sha === null) continue;
+      const delta = r.committed === undefined ? undefined : await hookDelta(core, run, policy, wt, co, r.tree, r.committed);
+      done.made.push({ repo: wt.repo, sha: r.sha, tree: r.tree, ...(r.committed === undefined ? {} : { committed: r.committed, delta }) });
     }
     return done;
   });
+}
+
+/** What a commit hook changed: the diff from the tree drover handed to `git commit` to the tree of the commit. */
+async function hookDelta(core: Core, run: StageRun, policy: RunPolicy, wt: Worktree, co: Checkout, from: string, to: string): Promise<StageDiff> {
+  const { git } = core.deps;
+  const diff: StageDiff = { ...NO_DIFF, runId: run.id, branch: wt.branch };
+  const changes = await git.changes(co, from, to);
+  const tops = await git.tops(co, from);
+  if (!changes || !tops) return { ...diff, unreadable: 'what the commit hook changed could not be listed' };
+  const ctx = neverCtx(policy);
+  const tests = changes.filter(c => c.status !== 'D').flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])]).filter(rel => isTestFile(ctx, real(wt.path), rel));
+  const added = tests.length ? await git.addedLines(co, from, to, tests) : [];
+  if (!added) return { ...diff, unreadable: 'what the commit hook added to test files could not be read' };
+  return { ...diff, readable: true, changes, added, baseTops: tops };
 }
 
 /**
@@ -485,12 +508,17 @@ async function pass(core: Core, ticket: Ticket, run: StageRun, stage: Stage, pro
 /**
  * The commits, applied inside the queue. Each one made is logged (`stage.commit`) and becomes its
  * worktree's accepted end, whatever follows. All made, or nothing to commit: the run passes. A
- * worktree that no longer was what the diff check judged: nothing was committed there and the diff
- * is judged again, once; a second time is a failure like any other. A failure never passes and
- * loses nothing: nothing is reset or stashed, git's output goes to a note, and the agent is sent back
- * as for a failed check round (`failedRound`: the same output twice stops for no progress, the last
- * round for rounds used up, the output then in the stop ask for the human). A gate that was approved
- * is over with the failure and is asked again after the next reported pass.
+ * worktree that no longer was what the diff check judged (its tree, or what no tree holds: `before`
+ * in `commitJob`): nothing was committed there and the diff is judged again, once; a second time is a
+ * failure like any other. A failure never passes and loses nothing: nothing is reset or stashed,
+ * git's output goes to a note, and the agent is sent back as for a failed check round (`failedRound`:
+ * the same output twice stops for no progress, the last round for rounds used up, the output then in
+ * the stop ask for the human). A gate that was approved is over with the failure and is asked again
+ * after the next reported pass.
+ *
+ * A commit a hook changed (`commit.differs`): what the hook changed is judged here, at once, by the
+ * same `checkDiff`, as the hook's doing (no persona's powers are held against it). No finding: the
+ * committed tree is the stage's end. Findings: one ask lists them, before anything else goes on.
  */
 async function applyCommit(
   core: Core, runId: number, done: Made | null, c: { proof: Proof; summary: string; actor: Actor; answered?: Ask; again: boolean },
@@ -499,11 +527,22 @@ async function applyCommit(
   const run = repo.getRun(runId)!;
   const ticket = core.ticket(run.ticket);
   const rec = readRec(ticket, run);
+  const worktrees = orderedWorktrees(repo, ticket);
+  const hooked: Record<string, string> = {};
+  const findings: Violation[] = [];
   for (const m of done?.made ?? []) {
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.commit', reason: `${m.repo} ${m.sha}` });
-    // A hook changed what was committed: the next stage's base stays the judged tree, so what the hook put in is judged then, not adopted unseen.
-    if (m.hooked) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.differs', reason: `${m.repo}: a commit hook changed what was committed; the difference is judged at the next stage` });
     if (rec?.end?.[m.repo]) rec.end[m.repo]!.tree = m.tree;
+    const wt = worktrees.find(w => w.repo === m.repo);
+    if (m.committed === undefined || !m.delta || !wt) continue;
+    const base = policyFor(core.deps, ticket, run, false);
+    const loose: RunPolicy = { ...base, grants: [], can: [...base.can, 'edit_code', 'commit'] };
+    const found = checkDiff(loose, wt, m.delta, granted(core, ticket));
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.differs', reason: `${m.repo}: a commit hook changed what was committed; ${found.length ? `${found.length} of its changes need a human` : 'its changes were judged and need nobody'}` });
+    if (found.length) {
+      hooked[m.repo] = m.committed;
+      findings.push(...found);
+    } else if (rec?.end?.[m.repo]) rec.end[m.repo]!.tree = m.committed;
   }
   if (rec && done?.made.length) writeRec(ticket, run, rec);
   if (!done || (run.state !== 'checking' && run.state !== 'waiting_gate') || ticket.state !== 'active') {
@@ -511,14 +550,17 @@ async function applyCommit(
   }
   try {
     const stage = core.stage(ticket, run.stageId);
+    if (done.gone !== undefined) return rootGone(core, ticket, run, done.gone);
     const { failed } = done;
-    if (!failed) return await pass(core, ticket, run, stage, c.proof, c.summary, c.actor, c.answered);
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.fail', reason: `${failed.repo}: ${failed.changed ? 'the worktree changed after it was judged' : 'refused'}` });
+    if (!failed && !findings.length) return await pass(core, ticket, run, stage, c.proof, c.summary, c.actor, c.answered);
     repo.atomically(() => {
       if (run.state === 'waiting_gate') runTo(repo, run.id, 'checking');
       if (c.answered && unapplied(repo.getAsk(c.answered.id)!)) logApplied(repo, c.answered);
     });
     const now = repo.getRun(run.id)!;
+    if (findings.length && rec) return raise(core, ticket, now, `${stage.id}: a commit hook made ${findings.length} change(s) that need your approval`, findings, { base: rec.base, end: rec.end, hooked });
+    if (!failed) return await pass(core, ticket, now, stage, c.proof, c.summary, c.actor);
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.fail', reason: `${failed.repo}: ${failed.changed ? 'the worktree changed after it was judged' : 'refused'}` });
     if (failed.changed && !c.again) return diffCheck(core, ticket, now, stage, c.proof, c.summary, true);
     const output = failed.changed ? 'the worktree kept changing while it was being committed' : failed.output;
     await failedRound(core, ticket, now, stage, {
