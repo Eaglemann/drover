@@ -74,13 +74,18 @@ test('an allowed call is allowed and stores the transcript path once', async () 
   temps.push(process.env.HOME);
   const projects = join(process.env.HOME, '.claude/projects/x');
   mkdirSync(projects, { recursive: true });
-  for (const f of ['a.jsonl', 'b.jsonl']) writeFileSync(join(projects, f), '');
+  for (const f of ['a1.jsonl', 'b2.jsonl']) writeFileSync(join(projects, f), '');
   expect(await env.bash('ls')).toEqual({ decision: 'allow' });
   expect(liveRun(env.repo).transcript).toBeNull();
-  expect(await env.call('Bash', { command: 'ls' }, { transcript_path: join(projects, 'a.jsonl') })).toEqual({ decision: 'allow' });
-  expect(await env.call('Bash', { command: 'ls' }, { transcript_path: join(projects, 'b.jsonl') })).toEqual({ decision: 'allow' });
-  expect(liveRun(env.repo).transcript).toBe(join(projects, 'a.jsonl'));
+  // Only the record of the session the call is from: Claude Code names it after its session id.
+  expect(await env.call('Bash', { command: 'ls' }, { transcript_path: join(projects, 'a1.jsonl'), session_id: 'b2' })).toEqual({ decision: 'allow' });
+  expect(liveRun(env.repo).transcript).toBeNull();
+  expect(await env.call('Bash', { command: 'ls' }, { transcript_path: join(projects, 'a1.jsonl'), session_id: 'a1' })).toEqual({ decision: 'allow' });
+  expect(await env.call('Bash', { command: 'ls' }, { transcript_path: join(projects, 'b2.jsonl'), session_id: 'b2' })).toEqual({ decision: 'allow' });
+  expect(liveRun(env.repo).transcript).toBe(join(projects, 'a1.jsonl'));
   expect(env.repo.logFor('S-1').filter(e => e.action.startsWith('hook.'))).toEqual([]); // allowed calls are not logged
+  // Until then its usage was unknown, said once.
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'usage.unknown')).toMatchObject([{ reason: expect.stringContaining('.claude/projects') }]);
   expect(env.repo.openAsks()).toEqual([]);
 });
 
@@ -96,8 +101,31 @@ test.each(['/etc/passwd', 'RUN/fake.jsonl', 'FIFO', 'LINK', 'DIR', '../.claude/p
   symlinkSync(join(runDir, 'fake.jsonl'), join(projects, 'link.jsonl'));
   const path = given === 'RUN/fake.jsonl' ? join(runDir, 'fake.jsonl') : given === 'FIFO' ? join(projects, 'fifo')
     : given === 'LINK' ? join(projects, 'link.jsonl') : given === 'DIR' ? join(projects, 'x') : given;
-  expect(await env.call('Bash', { command: 'ls' }, { transcript_path: path })).toEqual({ decision: 'allow' });
+  expect(await env.call('Bash', { command: 'ls' }, { transcript_path: path, session_id: 'fake' })).toEqual({ decision: 'allow' });
   expect(liveRun(env.repo).transcript).toBeNull();
+});
+
+test('a codex transcript is the rollout file of its session', async () => {
+  const env = await atBuild();
+  const persona = `${env.projectRoot}/personas/minimalist.md`;
+  writeFileSync(persona, '---\nagent: codex\ncan: [read_code, edit_code, run_tests]\n---\nSmall.\n');
+  await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-2');
+  const run = env.repo.liveRuns().find(r => r.ticket === 'S-2')!;
+  process.env.HOME = realpathSync(mkdtempSync(join(tmpdir(), 'drover-home-')));
+  temps.push(process.env.HOME);
+  const day = join(process.env.HOME, '.codex/sessions/2026/11/20');
+  mkdirSync(day, { recursive: true });
+  const id = '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
+  for (const f of [`rollout-2026-11-20T10-00-00-${id}.jsonl`, 'rollout-2026-11-20T10-00-00-other.jsonl']) writeFileSync(join(day, f), '');
+  const api = realpathSync(env.repo.worktreesFor('S-2').find(w => w.repo === 'api')!.path);
+  const call = (path: string, session: string) => decide(env.deps, env.repo.getRun(run.id)!, { agent: 'codex', payload: { tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: api, transcript_path: path, session_id: session } });
+  await call(join(day, 'rollout-2026-11-20T10-00-00-other.jsonl'), id);
+  await call(join(day, `rollout-2026-11-20T10-00-00-${id}.jsonl`), '../x');
+  expect(env.repo.getRun(run.id)!.transcript).toBeNull();
+  await call(join(day, `rollout-2026-11-20T10-00-00-${id}.jsonl`), id);
+  expect(env.repo.getRun(run.id)!.transcript).toBe(join(day, `rollout-2026-11-20T10-00-00-${id}.jsonl`));
+  expect(env.repo.logFor('S-2').filter(e => e.action === 'usage.unknown')).toHaveLength(1);
 });
 
 test('git push is denied and raises one approve ask that shows the command as data', async () => {
@@ -659,7 +687,8 @@ test('a worker blocked in a system call is a denial at the deadline; its run is 
     // Past the global cap nothing is judged, for any run, and that is said once.
     expect(message(await hook(two!, payload('Block')) as Decision)).toContain('could not be judged in time');
     expect(errors).toEqual([]);
-    for (let i = 0; i < 3; i++) expect(message(await hook(three!, payload('Read')) as Decision)).toBe(STUCK);
+    const JAMMED = 'drover: the daemon cannot judge tool calls right now: too many policy checks are stuck. The action is denied.';
+    for (let i = 0; i < 3; i++) expect(message(await hook(three!, payload('Read')) as Decision)).toBe(JAMMED);
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain('policy workers are stuck');
     // Once the threads end, judging resumes, and that is said too.
@@ -889,7 +918,7 @@ test('a queued hook call whose hook gave up is dropped, not decided', async () =
     const late = hook(run, payload('Bash', { command: PUSH })); // waits its turn behind the spinning call
     await new Promise(r => setTimeout(r, 50)); // the spinning call is being judged
     const real = now();
-    spyOn(Date, 'now').mockImplementation(() => real + 9000); // the hook gave up meanwhile
+    spyOn(Date, 'now').mockImplementation(() => real + 6500); // its answer would come after the hook gave up: 6.5 s waited, up to 2 s to judge
     await spin;
     expect(message(await late as Decision)).toContain('is busy');
   } finally {

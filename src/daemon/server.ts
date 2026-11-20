@@ -30,10 +30,22 @@ function refuseRealAgents(config: ProjectConfig): void {
   if (real) throw new EngineError('unsupported_flow', 'real agents need the policy layer, which is not built yet; start this ticket with --dry');
 }
 
-/** Personas whose agent keeps no session record drover can read: their stages run without a token cap (spec section 12). */
-const usageWarnings = (config: ProjectConfig): string[] => Object.values(config.personas)
-  .filter(p => p.agent === 'opencode' || p.agent === 'cursor')
-  .map(p => `persona ${p.name} (${p.agent}): token usage is unknown, so the token budget does not apply to its stages; its model and effort settings are not passed on`);
+/**
+ * Personas whose token usage drover cannot read, so their stages run without a token cap (spec
+ * section 12): `opencode` and `cursor` keep no session record drover reads, and Claude Code or Codex
+ * told to keep theirs elsewhere than `~/.claude/projects` or `~/.codex/sessions` (as this daemon's
+ * environment says) are not found there. A run whose record is never found is logged as `usage.unknown`.
+ */
+function usageWarnings(config: ProjectConfig): string[] {
+  const moved = { claude: process.env.CLAUDE_CONFIG_DIR ? 'CLAUDE_CONFIG_DIR' : null, codex: process.env.CODEX_HOME ? 'CODEX_HOME' : null };
+  return Object.values(config.personas).flatMap(p => {
+    if (p.agent === 'opencode' || p.agent === 'cursor') {
+      return [`persona ${p.name} (${p.agent}): token usage is unknown, so the token budget does not apply to its stages; its model and effort settings are not passed on`];
+    }
+    const by = p.agent === 'claude' || p.agent === 'codex' ? moved[p.agent] : null;
+    return by ? [`persona ${p.name} (${p.agent}): ${by} is set, so its session records are not where drover reads token usage; it is unknown, and the token budget does not apply to its stages`] : [];
+  });
+}
 
 /** The ticket without its config snapshot (large) unless the caller asked for it. */
 const view = (t: Ticket, p: Params): Partial<Ticket> => {

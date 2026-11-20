@@ -14,7 +14,7 @@ import { policyFor } from '../policy/run-policy';
 import { widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { StageRun } from '../types';
-import type { Judge } from './judge';
+import { type Judge, JUDGE_DEADLINE_MS } from './judge';
 import { bad, BadParams, optStr, type Params, str } from './server';
 
 const oneOf = <T extends string>(p: Params, name: string, values: readonly T[]): T =>
@@ -37,6 +37,7 @@ const NOT_LIVE = 'this stage run is not at work; the action is denied. Do nothin
 const UNREADABLE = 'the tool call could not be read; the action is denied.';
 const NOT_JUDGED = 'the request could not be judged in time; write the command plainly. The action is denied.';
 const STUCK = 'the daemon could not judge this call: an earlier policy check of this run is still stuck. The action is denied.';
+const JAMMED = 'the daemon cannot judge tool calls right now: too many policy checks are stuck. The action is denied.';
 const BUSY = 'the policy check is busy; the action is denied. Try the same call again.';
 const TOO_LONG = 'this needs a human\'s approval, and it is too long to show a human whole. Do it in shorter commands, each at most 60 lines and 4 KiB.';
 const BAD_NAME = 'this needs a human\'s approval, and drover cannot record an approval for a file name like this one (too long, a control character, or a space at either end). Use another name.';
@@ -48,6 +49,7 @@ const MAX_TITLE = 200;
 const MAX_UNASKED = 20;
 const MAX_QUEUED = 16; // hook calls of one run waiting for their turn; one over is denied
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const unknownUsage = new WeakMap<Repo, Set<number>>(); // per store: runs whose usage was logged as unknown
 
 /**
  * What a grant ask shows of the call: the tool and exactly the action an approval covers (the grant's
@@ -106,15 +108,23 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   const base = policyFor(deps, at.ticket, at.run, over);
   // Nothing here follows a path the agent gave: its working directory and its transcript are looked at by the judge, off this thread.
   const transcript = at.run.transcript === null
-    ? { path: payload.transcript_path, under: join(process.env.HOME || homedir(), agent === 'claude' ? '.claude/projects' : '.codex/sessions') } : undefined;
+    ? { path: payload.transcript_path, session: payload.session_id, under: join(process.env.HOME || homedir(), agent === 'claude' ? '.claude/projects' : '.codex/sessions') }
+    : undefined;
   const judged = await deps.judge.judge(at.run.id, { agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: base, owner: ticketDir(at.ticket.key), transcript });
 
   // The store may have changed while the call was judged: everything below reads it again and writes in one step.
   const now = live();
   if (!now) return notLive();
   const { run, ticket } = now;
-  if ('failed' in judged) return denied(judged.failed === 'busy' ? BUSY : judged.failed === 'stuck' ? STUCK : NOT_JUDGED, tool, judged.failed);
+  if ('failed' in judged) {
+    return denied({ busy: BUSY, stuck: STUCK, jammed: JAMMED, time: NOT_JUDGED, error: NOT_JUDGED }[judged.failed], tool, judged.failed);
+  }
   if (judged.transcript !== null && run.transcript === null) repo.updateRun(run.id, { transcript: judged.transcript }); // once per run
+  else if (run.transcript === null && !unknownUsage.get(repo)?.has(run.id)) {
+    // Said once per run (and daemon): its tokens stay unknown, and the budget does not apply, until a call names its session record.
+    unknownUsage.set(repo, (unknownUsage.get(repo) ?? new Set()).add(run.id));
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'usage.unknown', reason: `run ${run.id}: the hook named no ${agent} session record of its own session under ${transcript!.under}` });
+  }
   const v = judged.verdict;
   if (v.decision === 'allow') {
     const granted = repo.grantsForRun(run.id).filter(g => g.state === 'granted');
@@ -170,7 +180,8 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
     const taken = Date.now();
     // A call whose hook has given up waiting is not decided: nobody reads its answer, and it must spend no grant and raise no ask.
     const decision = turn.last.then((): Decision | Promise<Decision> => {
-      if (Date.now() - taken < HOOK_LIMIT_MS) return decide({ repo, engine, judge: judge! }, run, p);
+      // Decided only when its answer can still be read: judging may take its whole deadline.
+      if (Date.now() - taken + JUDGE_DEADLINE_MS < HOOK_LIMIT_MS) return decide({ repo, engine, judge: judge! }, run, p);
       repo.log({ ticket: run.ticket, actor: 'daemon', action: 'hook.drop', reason: `run ${run.id}: its hook gave up while the call waited its turn` });
       return { decision: 'deny', message: `drover: ${BUSY}` };
     });

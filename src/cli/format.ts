@@ -63,11 +63,12 @@ function bodyLines(ask: Ask): string[] {
   return out;
 }
 
-const n = (x: number): string => x.toLocaleString('en-US');
+/** Token counts as the CLI and the budget asks show them: `1,204,331`. */
+export const tokenCount = (x: number): string => x.toLocaleString('en-US');
 
 /** The ticket's tokens against its budget (cache reads shown, not counted), or that they are not known. */
 export const tokensLine = (b: { tokens: number | null; cacheTokens: number | null; budget: number | null }): string =>
-  (b.tokens === null ? 'tokens unknown' : `tokens ${n(b.tokens)} of ${n(b.budget ?? 0)} (cache ${n(b.cacheTokens ?? 0)})`);
+  (b.tokens === null ? 'tokens unknown' : `tokens ${tokenCount(b.tokens)} of ${tokenCount(b.budget ?? 0)} (cache ${tokenCount(b.cacheTokens ?? 0)})`);
 
 export function showText(s: { ticket: TicketRow; runs: StageRun[]; asks: Ask[]; worktrees: Worktree[]; tokens: number | null; cacheTokens: number | null; budget: number | null }): string {
   const lines = [ticketLine({ ...s.ticket, runCount: s.runs.length }), tokensLine(s)];

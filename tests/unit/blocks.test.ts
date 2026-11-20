@@ -524,6 +524,37 @@ test('resuming a starting run restarts its stage with its waiting answers as fee
   expect(env.herdr.prompts(env.paneId)).toEqual([]); // nothing was typed into the old pane
 });
 
+test('resuming a starting run whose answer was deferred, after a restart, restarts its stage with it as feedback', async () => {
+  const env = await atBuild([], {}, h => h.failNext('prompt', AGENT_BLOCKED()));
+  const run = liveRun(env.repo);
+  for (const ms of [1_000, 61_000, 301_000]) {
+    env.herdr.failNext('prompt', AGENT_BLOCKED());
+    await tick(env, ms);
+  }
+  const stop = openAsk(env.repo, 'S-1');
+  // No slot when it is answered: S-2 holds the only one S-1 may have.
+  const config = env.repo.getTicket('S-1')!.config!;
+  env.repo.updateTicket('S-1', { config: { ...config, limits: { ...config.limits, maxActiveTickets: 1 } } });
+  await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-2');
+  await answer(env.engine, env.repo, 'S-1', 'more rounds');
+  expect(env.repo.getAsk(stop.id)!.deferredAt).not.toBeNull();
+  await env.engine.pauseTicket('S-1');
+  await env.engine.cancelTicket('S-2');
+  const engine = restartedEngine(env); // the launch prompt waited in the old daemon's memory
+  await engine.reconcile();
+  await engine.idle();
+  await engine.resumeTicket('S-1');
+  await engine.idle();
+  expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(env.herdr.calls).toContainEqual({ method: 'closePane', args: [env.paneId] });
+  const again = liveRun(env.repo);
+  expect(again).toMatchObject({ ticket: 'S-1', stageId: 'build', n: run.n + 1 });
+  expect(readFileSync(feedbackPath(again), 'utf8')).toContain('You have 3 more rounds.');
+  expect(env.repo.getAsk(stop.id)!.deliveredAt).not.toBeNull();
+  expect(env.herdr.prompts(env.paneId)).toEqual([]);
+});
+
 test('a queued ticket with an older answer deferred is not parked again at each restart', async () => {
   const env = await atReview({}, {});
   await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });

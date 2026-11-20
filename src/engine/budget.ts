@@ -6,18 +6,28 @@
  * and a ticket whose runs all do has no cap. The budget counts input and output tokens; cache reads
  * are shown, not counted.
  *
- * At its cap a ticket is stopped once (`raiseBudget`, in the queue): it waits on the human (a paused
- * one stays paused), its run's timers stop, `esc` goes once to the run's pane and an approve ask of
- * kind `budget` is raised. Meanwhile the hook denies every call but the run's own drover command
- * (`overBudget`). Approving grants one more `tokens_per_ticket` (`budgetGrants`), never an unlimited
- * budget; rejecting pauses the ticket. The answer is carried out once (`applyBudget`, with its
- * `appliedAt`), from `answer` or from recovery, and the agent is told by delivery (asks.ts).
+ * A run's stored total never goes down: a reader that starts again from the beginning of a file (a
+ * restarted daemon, a file it forgot) counts only a first part of it until it is no longer `behind`,
+ * and a smaller number then is never stored. The reader's position is not kept across restarts: it
+ * catches up, at most CHUNK per run and tick, while the stored total stands.
+ *
+ * At its cap a working ticket is stopped once (`raiseBudget`, in the queue): it waits on the human (a
+ * paused one stays paused), its run's timers stop, `esc` goes once to the run's pane and an approve
+ * ask of kind `budget` is raised. A run that reported its stage done (`checking`, its check and diff
+ * check under way) is left to finish; no real agent's stage starts while the ticket is at its cap
+ * (`holdForBudget`, from `startStage`): the ticket waits on the same ask, raised without a run, and
+ * the stage starts once it is approved. Meanwhile the hook denies every call but the run's own
+ * drover command (`overBudget`). Approving grants one more `tokens_per_ticket` (`budgetGrants`), never
+ * an unlimited budget; rejecting pauses the ticket. The answer is carried out once (`applyBudget`,
+ * with its `appliedAt`), from `answer` or from recovery; a run's agent is told by delivery (asks.ts).
  */
 import { type Usage, UsageReader } from '../agents/usage';
+import { tokenCount } from '../cli/format';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
-import type { Ask, Ticket } from '../types';
+import type { Ask, Stage, Ticket } from '../types';
 import { insertAsk, logApplied } from './asks';
 import { fakeRun, pause } from './control';
+import { keepFeedback, pendingFeedback } from './schedule';
 import type { Core } from './core';
 import type { Engine } from './engine';
 import { message } from './errors';
@@ -47,64 +57,84 @@ export function budgetView(repo: Repo, ticket: Ticket): { tokens: number | null;
     : { tokens: usage.tokens, cacheTokens: usage.cache, budget: cap(ticket) };
 }
 
-const n = (x: number): string => x.toLocaleString('en-US');
-
 /**
  * Reads the session records of live runs, and once more those of runs that ended since the last pass, and
- * stores what they say; then has the engine look at every such ticket that is over its cap with no
- * open ask (`checkBudget`). Called on every daemon tick. Never throws: a run that cannot be read keeps
- * what it had.
+ * stores what they say (never less than what is stored: see above); then has the engine look at every
+ * such ticket that is over its cap with no open ask (`checkBudget`). Called on every daemon tick. It
+ * does not throw: a failure is logged once while it lasts, and the next tick tries again.
  */
 export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget'>, reader = new UsageReader()): { refresh(): Promise<void> } {
   let last: number[] = [];
+  let failing = false;
+  const unread = new Set<number>(); // runs whose read failed, said once
+  const fail = (what: string, e: unknown) => console.error(`drover: ${what} failed: ${message(e)}`);
   return {
-    refresh() {
-      const live = repo.liveRuns().map(r => r.id);
-      const tickets = new Set<string>();
-      for (const id of new Set([...live, ...last])) {
-        try {
-          const run = repo.getRun(id);
-          if (!run?.persona) continue;
-          tickets.add(run.ticket); // a new run's ticket may be over its cap from earlier runs
-          const agent = repo.getTicket(run.ticket)?.config?.personas[run.persona]?.agent;
-          if (!run.transcript || (agent !== 'claude' && agent !== 'codex')) continue;
-          const usage = reader.read(agent, run.transcript);
-          if (usage && (usage.tokens !== run.tokens || usage.cache !== run.cacheTokens)) repo.updateRun(run.id, { tokens: usage.tokens, cacheTokens: usage.cache });
-        } catch (e) {
-          console.error(`drover: reading the token usage of run ${id} failed: ${message(e)}`);
+    async refresh() {
+      try {
+        const live = repo.liveRuns().map(r => r.id);
+        const tickets = new Set<string>();
+        for (const id of new Set([...live, ...last])) {
+          try {
+            const run = repo.getRun(id);
+            if (!run?.persona) continue;
+            tickets.add(run.ticket); // a new run's ticket may be over its cap from earlier runs
+            const agent = repo.getTicket(run.ticket)?.config?.personas[run.persona]?.agent;
+            if (!run.transcript || (agent !== 'claude' && agent !== 'codex')) continue;
+            const usage = reader.read(agent, run.transcript);
+            unread.delete(id);
+            if (!usage) continue;
+            // Behind, the number counts a first part of the file only; caught up, a smaller one (a file shrunk or replaced) is not stored either.
+            const tokens = Math.max(usage.tokens, run.tokens ?? 0);
+            const cacheTokens = Math.max(usage.cache, run.cacheTokens ?? 0);
+            if (tokens !== run.tokens || cacheTokens !== run.cacheTokens) repo.updateRun(run.id, { tokens, cacheTokens });
+          } catch (e) {
+            if (!unread.has(id)) fail(`reading the token usage of run ${id}`, e);
+            unread.add(id);
+          }
         }
-      }
-      last = live;
-      const checks: Promise<void>[] = [];
-      for (const key of tickets) {
-        const ticket = repo.getTicket(key);
-        if (ticket && (ticket.state === 'active' || ticket.state === 'paused') && !hasOpenAsk(repo, key) && overBudget(repo, ticket)) {
-          checks.push(engine.checkBudget(key).catch(e => console.error(`drover: the budget check of ${key} failed: ${message(e)}`)));
+        last = live;
+        const checks: Promise<void>[] = [];
+        for (const key of tickets) {
+          const ticket = repo.getTicket(key);
+          if (ticket && (ticket.state === 'active' || ticket.state === 'paused') && !hasOpenAsk(repo, key) && overBudget(repo, ticket)) {
+            checks.push(engine.checkBudget(key).catch(e => fail(`the budget check of ${key}`, e)));
+          }
         }
+        await Promise.all(checks);
+        failing = false;
+      } catch (e) {
+        if (!failing) fail('reading token usage', e);
+        failing = true;
       }
-      return Promise.all(checks).then(() => {});
     },
   };
 }
 
+/** The approve ask of a ticket at its cap: on its live run, or with no run when a stage is held before it starts. */
+function insertBudgetAsk(core: Core, ticket: Ticket, runId: number | null): void {
+  const usage = ticketUsage(core.deps.repo, ticket.key)!;
+  insertAsk(core, {
+    ticket: ticket.key, runId, type: 'approve', title: `${ticket.key} is over its token budget`,
+    body: `${tokenCount(usage.tokens)} of ${tokenCount(cap(ticket))} tokens (input and output; ${tokenCount(usage.cache)} cache-read tokens are not counted).`,
+    options: [], kind: 'budget', subject: null,
+  }, 'daemon');
+}
+
 /**
- * In the queue: a ticket at its cap, with a live run and no open ask, is stopped (see above). A
- * ticket with an open ask is looked at again on a later pass. `esc` goes only to a run past its
- * launch, of a real agent, whose pane the snapshot shows as its own; a failed send is logged.
+ * In the queue: a ticket at its cap, with a working run and no open ask, is stopped (see above). A
+ * ticket with an open ask, or whose run is `checking` (it reported done: its check and diff check
+ * finish first, and the next stage is held by `holdForBudget`), is looked at again on a later pass.
+ * `esc` goes only to a run past its launch, of a real agent, whose pane the snapshot shows as its
+ * own; a failed send is logged.
  */
 export async function raiseBudget(core: Core, key: string): Promise<void> {
   const { repo, herdr } = core.deps;
   const ticket = core.ticket(key);
   const run = repo.runsFor(key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
-  const usage = ticketUsage(repo, key);
-  if (!run || !usage || !overBudget(repo, ticket) || hasOpenAsk(repo, key) || (ticket.state !== 'active' && ticket.state !== 'paused')) return;
+  if (!run || run.state === 'checking' || !overBudget(repo, ticket) || hasOpenAsk(repo, key) || (ticket.state !== 'active' && ticket.state !== 'paused')) return;
   repo.atomically(() => {
     if (ticket.state === 'active') ticketTo(repo, key, 'waiting_human');
-    insertAsk(core, {
-      ticket: key, runId: run.id, type: 'approve', title: `${key} is over its token budget`,
-      body: `${n(usage.tokens)} of ${n(cap(ticket))} tokens (input and output; ${n(usage.cache)} cache-read tokens are not counted).`,
-      options: [], kind: 'budget', subject: null,
-    }, 'daemon');
+    insertBudgetAsk(core, ticket, run.id);
   });
   core.dropTimers(run.id);
   if (run.state === 'starting' || fakeRun(ticket, run.persona!)) return;
@@ -119,10 +149,27 @@ export async function raiseBudget(core: Core, key: string): Promise<void> {
 }
 
 /**
+ * Whether a real agent's `stage` must not start because the ticket is at its cap; if so the ticket
+ * waits on the human at `stage`, its feedback kept (`keepFeedback`), with the budget ask raised
+ * without a run (unless one is open). Its approval starts the stage (`applyBudget`'s caller).
+ */
+export function holdForBudget(core: Core, ticket: Ticket, stage: Stage, feedback?: string): boolean {
+  const { repo } = core.deps;
+  if (stage.owner === undefined || stage.owner === 'human' || fakeRun(ticket, stage.owner) || !overBudget(repo, ticket)) return false;
+  if (feedback !== undefined) keepFeedback(ticket.key, stage.id, feedback);
+  repo.atomically(() => {
+    ticketTo(repo, ticket.key, 'waiting_human', { stageId: stage.id });
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'budget.hold', reason: stage.id });
+    if (!repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'budget')) insertBudgetAsk(core, ticket, null);
+  });
+  return true;
+}
+
+/**
  * Carries out the answer to a budget ask, from `answer` or from recovery, once. `approve`: one more
  * `tokens_per_ticket`, with the ask's `appliedAt`, in one transaction; on a paused ticket the answer is
  * marked deferred (told at resume). `reject`: the ticket is paused (already paused or ended: only
- * marked applied). Telling the agent is the caller's.
+ * marked applied). Telling the agent, or starting a held stage, is the caller's.
  */
 export function applyBudget(core: Core, ask: Ask): void {
   const { repo } = core.deps;
@@ -136,4 +183,19 @@ export function applyBudget(core: Core, ask: Ask): void {
     if (ticket.state === 'paused') repo.markAsk(ask.id, 'deferred');
     logApplied(repo, ask);
   });
+}
+
+/**
+ * The answer to the budget ask of a stage held before it started (`holdForBudget`), from `answer`:
+ * carried out (`applyBudget`); an approval on a ticket that is not paused starts the stage with its
+ * kept feedback. (After a restart, recovery carries the answer out and `settle` starts the stage.)
+ */
+export async function startHeld(core: Core, ask: Ask): Promise<void> {
+  applyBudget(core, ask);
+  const ticket = core.ticket(ask.ticket);
+  if (ask.answer !== 'approve' || ticket.state === 'paused') return; // resumed, it is parked and started by the scheduler
+  const stage = core.stage(ticket, ticket.stageId!);
+  const feedback = pendingFeedback(core.deps.repo, ticket.key, stage.id);
+  ticketTo(core.deps.repo, ticket.key, 'active');
+  await core.startStage(ticket, stage, feedback);
 }

@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
 import { decide, type Decision } from '../../src/daemon/agents';
 import { type Judge, startJudge } from '../../src/daemon/judge';
-import { budgetReader, ticketUsage } from '../../src/engine/budget';
+import { budgetReader, overBudget, ticketUsage } from '../../src/engine/budget';
+import { UsageReader } from '../../src/agents/usage';
+import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
@@ -132,7 +134,7 @@ test('the transcript the hook stored is what is read', async () => {
   const file = join(process.env.HOME, '.claude/projects/x/s.jsonl');
   mkdirSync(join(file, '..'), { recursive: true });
   writeFileSync(file, asst('m1', 1200));
-  expect(await bash(env, 'ls', { transcript_path: file })).toEqual({ decision: 'allow' });
+  expect(await bash(env, 'ls', { transcript_path: file, session_id: 's' })).toEqual({ decision: 'allow' });
   await env.tick();
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'budget', body: BODY('1,200', '1,000') });
 });
@@ -297,4 +299,143 @@ test('a claude persona run counts against max_agents', async () => {
   expect(env.herdr.calls.filter(c => c.method === 'startAgent')).toHaveLength(1);
   expect(env.repo.getTicket('A')!.state).toBe('active');
   expect(env.repo.getTicket('B')!.state).toBe('queued');
+});
+
+test('a restarted daemon, or a reader that forgot the file, never lowers a stored total', async () => {
+  const env = await atBuild('S-1', { limits: { tokens_per_ticket: 1_500_000 } });
+  const lines = Array.from({ length: 30_000 }, (_, i) => asst(`m${i}`, 50)).join(''); // over 4 MiB: more than one read
+  expect(lines.length).toBeGreaterThan(4 * 1024 * 1024);
+  env.say(lines);
+  const reader = new UsageReader();
+  const first = budgetReader(env.repo, env.engine, reader);
+  await first.refresh();
+  await first.refresh();
+  await env.engine.idle();
+  expect(env.repo.getRun(env.run.id)!.tokens).toBe(1_500_000);
+  const ask = openAsk(env.repo, 'S-1');
+  env.repo.answerAsk(ask.id, 'superseded', null); // so that only the stored total keeps it over its budget
+  // Restarted: a fresh reader reads the first 4 MiB only, and is behind.
+  const fresh = budgetReader(env.repo, env.engine);
+  await fresh.refresh();
+  expect(env.repo.getRun(env.run.id)!.tokens).toBe(1_500_000);
+  expect(overBudget(env.repo, env.repo.getTicket('S-1')!)).toBe(true);
+  // The file forgotten: 64 other files read since.
+  for (let i = 0; i < 64; i++) {
+    const other = join(temps[0]!, `other${i}.jsonl`);
+    writeFileSync(other, asst('x', 1));
+    reader.read('claude', other);
+  }
+  await first.refresh();
+  expect(env.repo.getRun(env.run.id)!.tokens).toBe(1_500_000);
+  await first.refresh();
+  await fresh.refresh();
+  expect(env.repo.getRun(env.run.id)!.tokens).toBe(1_500_000);
+});
+
+test('a store that fails makes refresh log once and try again next tick, never throw', async () => {
+  const env = await atBuild();
+  env.say(asst('m1', 10));
+  const errors: string[] = [];
+  const stderr = console.error;
+  console.error = (...a: unknown[]) => void errors.push(a.join(' '));
+  const liveRuns = env.repo.liveRuns.bind(env.repo);
+  try {
+    env.repo.liveRuns = () => { throw new Error('the store is gone'); };
+    await env.budget.refresh();
+    await env.budget.refresh();
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain('the store is gone');
+  } finally {
+    console.error = stderr;
+    env.repo.liveRuns = liveRuns;
+  }
+  await env.tick();
+  expect(env.repo.getRun(env.run.id)!.tokens).toBe(10);
+});
+
+/** A check that runs until the test lets it end. */
+function heldCheck(): CheckRunner & { finish(): void } {
+  let finish = () => {};
+  const runner: CheckRunner = () => ({ result: new Promise(r => (finish = () => r({ code: 0, output: '', timedOut: false }))), kill() {} });
+  return Object.assign(runner, { finish: () => finish() });
+}
+
+const TWO_STAGES = (check?: Record<string, string>) => ({
+  stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', ...(check ? { check } : {}) }, { id: 'review', owner: 'minimalist', prompt: 'prompts/review.md' }],
+});
+
+test('a run that reported done is not stopped: its check finishes, and the next stage waits for the human', async () => {
+  const check = heldCheck();
+  const env = await setup({ ...TWO_STAGES({ api: 'true' }), limits: { tokens_per_ticket: 1000 } }, check);
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE());
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  const run = liveRun(env.repo);
+  const say = transcript(env.repo, run);
+  const budget = budgetReader(env.repo, env.engine);
+  await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
+  await new Promise(r => setTimeout(r, 10));
+  expect(env.repo.getRun(run.id)!.state).toBe('checking');
+  say(asst('m1', 1000));
+  await budget.refresh();
+  expect(env.repo.openAsks()).toEqual([]); // its check goes on
+  check.finish();
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)!.state).toBe('passed');
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask).toMatchObject({ kind: 'budget', runId: null, body: BODY('1,000', '1,000') });
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'waiting_human', stageId: 'review' });
+  expect(env.repo.liveRuns()).toEqual([]);
+  expect(env.herdr.prompts(run.paneId!).filter(p => p.includes('Carry on'))).toEqual([]);
+});
+
+test('over budget, a done in the window before the ask starts no next stage until a human approves', async () => {
+  const env = await atBuild('S-1', TWO_STAGES());
+  env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 }); // stored by the reader; its ask not raised yet
+  await env.engine.agentDone({ runId: env.run.id }, { status: 'pass', summary: 'ok' });
+  await env.engine.idle();
+  expect(env.repo.runsFor('S-1')).toHaveLength(1);
+  expect(env.herdr.calls.filter(c => c.method === 'startAgent')).toHaveLength(1);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'budget', runId: null });
+  await env.tick();
+  expect(env.repo.openAsks()).toHaveLength(1);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', budgetGrants: 1 });
+  expect(liveRun(env.repo)).toMatchObject({ stageId: 'review' });
+  expect(env.herdr.calls.filter(c => c.method === 'startAgent')).toHaveLength(2);
+});
+
+test('a held stage: reject pauses; a restart after a stored approval starts the stage once', async () => {
+  const env = await atBuild('S-1', TWO_STAGES());
+  env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 });
+  await env.engine.agentDone({ runId: env.run.id }, { status: 'pass', summary: 'ok' });
+  await env.engine.idle();
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  expect(env.repo.getTicket('S-1')!.state).toBe('paused');
+  await env.engine.resumeTicket('S-1');
+  await env.engine.idle();
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human'); // still at its cap: held again
+  const ask = openAsk(env.repo, 'S-1');
+  env.repo.answerAsk(ask.id, 'approve', null); // the daemon died right after storing it
+  for (let i = 0; i < 2; i++) {
+    const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+    await engine.reconcile();
+    await engine.idle();
+  }
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', budgetGrants: 1 });
+  expect(env.repo.runsFor('S-1').filter(r => r.stageId === 'review')).toHaveLength(1);
+});
+
+test('project add warns when Claude Code or Codex keep their session records elsewhere', async () => {
+  const env = await serve();
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE());
+  const saved = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = '/elsewhere';
+  try {
+    const added = await call<{ warnings: string[] }>('project.add', { path: env.projectRoot });
+    expect(added.warnings).toContain('persona minimalist (claude): CLAUDE_CONFIG_DIR is set, so its session records are not where drover reads token usage; it is unknown, and the token budget does not apply to its stages');
+  } finally {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+  }
 });

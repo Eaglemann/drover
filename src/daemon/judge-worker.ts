@@ -7,7 +7,7 @@
  * which this thread keeps between calls.
  */
 import { lstatSync, realpathSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { basename, isAbsolute } from 'node:path';
 import { parentPort } from 'node:worker_threads';
 import { type Action, actionsOf, inside, real } from '../policy/actions';
 import { evaluate, evaluateAll, type RunPolicy, type Verdict } from '../policy/evaluate';
@@ -20,23 +20,32 @@ export interface Job {
   policy: RunPolicy; // without `secretFiles`, and `cwd` the default: both filled here
   owner: string; // the ticket's folder: whose secret files are kept
   known: { version: string; files: SecretFile[] } | null; // what the daemon knows of them, from an earlier `need`
-  transcript?: { path: unknown; under: string }; // the transcript the hook input names, and the agent's session folder it must lie in
+  // The transcript the hook input names, its session id, and the agent's session folder it must lie in.
+  transcript?: { path: unknown; session: unknown; under: string };
 }
 /**
  * `need`: the secret files changed (or are not known to the daemon yet); it asks git which are
  * ignored and sends the job again. `transcript`: the real path of the named transcript when it is a
- * regular file under the session folder, else null.
+ * regular file under the session folder named for the hook input's session, else null.
  */
 export type Reply = { verdict: Verdict; uses: string[]; transcript: string | null } | { need: Found };
 
-/** A hook request is a file the agent can write by hand: only a regular file (no link, no FIFO) under `under` counts. */
-function transcriptOf(t: Job['transcript']): string | null {
+/**
+ * A hook request is a file the agent can write by hand: only a regular file (no link, no FIFO) under
+ * `under` counts, and only the record of the session the call says it is from: Claude Code names it
+ * `<session_id>.jsonl`, Codex `rollout-<time>-<session_id>.jsonl`. (That the session id the hook is
+ * given is the one in the rollout's name is read from local files; the smoke task checks it.)
+ */
+function transcriptOf(agent: Job['agent'], t: Job['transcript']): string | null {
   if (!t || typeof t.path !== 'string' || !isAbsolute(t.path) || t.path.length > 4096) return null;
+  if (typeof t.session !== 'string' || !/^[A-Za-z0-9-]{1,128}$/.test(t.session)) return null;
   try {
     const root = realpathSync(t.under);
     if (!lstatSync(t.path).isFile()) return null;
     const file = realpathSync(t.path);
-    return file !== root && inside(root, file) ? file : null;
+    const name = basename(file);
+    const own = agent === 'claude' ? name === `${t.session}.jsonl` : name.startsWith('rollout-') && name.endsWith(`-${t.session}.jsonl`);
+    return own && file !== root && inside(root, file) ? file : null;
   } catch {
     return null; // not there
   }
@@ -52,7 +61,7 @@ export function judge(job: Job): Reply {
   // Every grant the call used, not only the first: each is spent.
   const uses = verdict.decision === 'allow' && verdict.uses !== undefined
     ? [...new Set(actions.map(a => evaluate(policy, a)).flatMap(v => (v.decision === 'allow' && v.uses !== undefined ? [v.uses] : [])))] : [];
-  return { verdict, uses, transcript: transcriptOf(job.transcript) };
+  return { verdict, uses, transcript: transcriptOf(job.agent, job.transcript) };
 }
 
 parentPort?.on('message', (job: Job) => parentPort!.postMessage(judge(job)));

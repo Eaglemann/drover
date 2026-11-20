@@ -7,7 +7,7 @@
  * blocked in a system call may never end: such workers are kept, with the run whose call they were
  * judging, until they end. A run's call waits up to GRACE_MS for that run's terminated workers to
  * end; while one is still there, the run's calls are not judged (`stuck`: denied), and other runs
- * are served. Past MAX_LEAKED of them in all, as a last resort, no call is judged until some end;
+ * are served. Past MAX_LEAKED of them in all, as a last resort, no call is judged until some end (`jammed`);
  * the daemon's log says so when that starts and when it ends. A `git check-ignore` that answers
  * after the deadline is kept for the next call. The daemon's loop, the engine queue and other runs'
  * calls go on meanwhile.
@@ -27,10 +27,10 @@ export const MAX_LEAKED = 16;
 const GRACE_MS = 200;
 const SCRIPT = resolve(import.meta.dir, 'judge-worker.ts');
 
-type Failed = { failed: 'busy' | 'time' | 'error' | 'stuck' };
+type Failed = { failed: 'busy' | 'time' | 'error' | 'stuck' | 'jammed' };
 /**
  * Not judged: every worker is taken (`busy`), the deadline passed (`time`), the worker failed
- * (`error`), or a worker of the run's (or too many of all) are stuck (`stuck`). Each is a denial.
+ * (`error`), a worker of the run's is stuck (`stuck`), or too many of all are (`jammed`). Each is a denial.
  */
 export type Judged = { verdict: Verdict; uses: string[]; transcript: string | null } | Failed;
 export interface Judge {
@@ -68,7 +68,8 @@ export function startJudge(git: GitReader, script = SCRIPT, deadlineMs = JUDGE_D
       clearTimeout(timer);
     }
     sayLeaked();
-    if (saidLeaked || own(runId).length) return { failed: 'stuck' };
+    if (saidLeaked) return { failed: 'jammed' };
+    if (own(runId).length) return { failed: 'stuck' };
     const ms = until - Date.now();
     if (ms <= 0) return { failed: 'time' };
     if (!idle.length && working.size >= size) return { failed: 'busy' };

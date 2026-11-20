@@ -6,6 +6,10 @@
  * the last read, at most CHUNK of them per call. A line is counted once it is complete: a cut last
  * line waits for the next call. A file that became shorter, or is another file now, is read again
  * from the start. Nothing here throws: what cannot be read gives null.
+ *
+ * What is read is kept in memory only: a new reader (a restarted daemon) or one that forgot the file
+ * reads it again from the start, CHUNK at a time, and says it is `behind` until it has reached the
+ * end, so the caller knows its number is the count of only a first part of the file.
  */
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 
@@ -56,8 +60,11 @@ function count(agent: 'claude' | 'codex', k: Kept, line: string): void {
 export class UsageReader {
   private files = new Map<string, Kept>();
 
-  /** What `file` says so far, as far as read; null when it is missing or not a regular file. */
-  read(agent: 'claude' | 'codex', file: string): Usage | null {
+  /**
+   * What `file` says so far, as far as read; null when it is missing or not a regular file. `behind`:
+   * this call stopped before the end of the file (the bytes left are more than a line cut short).
+   */
+  read(agent: 'claude' | 'codex', file: string): (Usage & { behind: boolean }) | null {
     let fd: number;
     try {
       fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -75,6 +82,7 @@ export class UsageReader {
       this.files.set(file, k); // the latest read is last
       if (this.files.size > MAX_FILES) this.files.delete(this.files.keys().next().value!);
       const want = Math.min(CHUNK, st.size - k.offset);
+      const behind = st.size - k.offset > CHUNK;
       if (want > 0) {
         const bytes = Buffer.allocUnsafe(want);
         const got = readSync(fd, bytes, 0, want, k.offset);
@@ -98,7 +106,7 @@ export class UsageReader {
           } else k.offset += start; // the line skipped ends here; the next one is read whole next time
         }
       }
-      return { ...k.total };
+      return { ...k.total, behind };
     } catch {
       return null;
     } finally {

@@ -5,7 +5,7 @@ import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import { answer, FAILED_OPTIONS, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHumanStage, stopRejects } from './asks';
-import { raiseBudget } from './budget';
+import { holdForBudget, raiseBudget } from './budget';
 import type { CheckRunner } from './check';
 import { applySetup, InFlight, setupBefore } from './commands';
 import { cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, pause, recordResult, resume, vetReport } from './control';
@@ -304,7 +304,8 @@ export class Engine {
    * that needs an agent while the project has no slot, or while a reconcile is still due, parks the
    * ticket at it instead, its feedback kept: the scheduler starts it once there is a slot and herdr
    * was read. While a worktree of the ticket is missing it starts nothing and the ticket waits on the
-   * human (worktree-recovery.ts), who goes on from the store once it is recreated. Any pending feedback
+   * human (worktree-recovery.ts), who goes on from the store once it is recreated; and no real agent
+   * starts while the ticket is at its token budget (`holdForBudget`: it waits on the budget ask). Any pending feedback
    * was either passed in or is stale: it is dropped with the run recorded, before the launch is awaited.
    *
    * A failure to start it (run directory, feedback file, store, setup, launch) is not thrown: it fails
@@ -316,6 +317,7 @@ export class Engine {
     let run: StageRun | undefined;
     try {
       if (stage.owner !== 'human' && missingWorktreeOpen(repo, ticket.key)) return holdForWorktree(repo, ticket.key);
+      if (holdForBudget(this.core, ticket, stage, feedback)) return; // a real agent's stage does not start at the cap
       if (stage.owner !== 'human' && (reconcilePending(this.core) || !slotFree(repo, ticket))) return parkAtStage(repo, ticket, stage.id, feedback);
       const n = repo.runsFor(ticket.key).length + 1;
       const dir = runDir(ticket.key, n, stage.id);

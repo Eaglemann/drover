@@ -2,7 +2,7 @@ import { cliPath } from '../agents/channel';
 import { isKey, KEY_NAMES } from '../herdr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
-import { applyBudget } from './budget';
+import { applyBudget, startHeld } from './budget';
 import { cancel, closePane, fakeRun, findRun, move, pause, restartStage } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
@@ -257,7 +257,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed']
     : kind === 'failed' ? ['failed'] : kind === 'grant' || kind === 'budget' ? ['waiting_human', 'paused'] : ['waiting_human'];
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not ${allowed[0]}`);
-  const runless = kind === 'missing_worktree' || kind === 'failed';
+  const runless = kind === 'missing_worktree' || kind === 'failed' || (kind === 'budget' && ask.runId === null); // a stage held before it started
   if (!runless && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);
   if (kind !== 'missing_worktree' && missingWorktreeOpen(repo, ticket.key)) {
     throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
@@ -269,6 +269,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const answered = repo.getAsk(ask.id)!;
   if (kind === 'missing_worktree') return answerMissingWorktree(core, ticket, answered);
   if (kind === 'failed') return applyFailed(core, ticket, answered);
+  if (kind === 'budget' && !run) return startHeld(core, answered);
   if (!run || !stage) return;
 
   switch (kind) {
