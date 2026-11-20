@@ -4,7 +4,7 @@ import { BUN_OPTIONS, quote } from '../agents/channel';
 import { budgetReader } from '../engine/budget';
 import { runCheck } from '../engine/check';
 import { Engine } from '../engine/engine';
-import { realGit } from '../engine/git';
+import { gitTooOld, realGit } from '../engine/git';
 import { type HerdrDriver, HerdrError } from '../herdr/driver';
 import { createHerdr } from '../herdr/index';
 import { socketPath, stateDir } from '../paths';
@@ -51,6 +51,12 @@ async function main(): Promise<void> {
   const dir = stateDir();
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
+  // Here and not in a ticket's preflight: every stage's diff check snapshots with this git, fake and `--dry` tickets too, and so do the tickets the start reconciles.
+  const oldGit = await gitTooOld();
+  if (oldGit !== null) {
+    console.error(`error: ${oldGit}`);
+    process.exit(1);
+  }
   let lock: ReturnType<typeof acquireLock>;
   try {
     lock = acquireLock(dir);

@@ -192,6 +192,22 @@ async function driverKeys(co: Checkout): Promise<string[] | null> {
 const filterNames = (keys: string[], vars = OFF): string[] =>
   [...new Set(keys.filter(k => k.startsWith('filter.') && vars.includes(k.slice(k.lastIndexOf('.') + 1))).map(k => k.slice('filter.'.length, k.lastIndexOf('.'))))];
 
+/** The oldest git drover runs with: `add --sparse` (`stage`) came in 2.34.0, and older git refuses the option, so every snapshot would fail. */
+const GIT_FLOOR = [2, 34] as const;
+
+/**
+ * Why the daemon cannot run with the git it starts, in one sentence; null when that git is new enough.
+ * `version`: what `git --version` prints (`git version 2.39.5 (Apple Git-154)`, `git version 2.45.1.windows.1`), null when git cannot be run.
+ */
+export async function gitTooOld(version = (): Promise<string | null> => text({ path: process.cwd(), gitDir: '' }, ['--version'], { plain: true })): Promise<string | null> {
+  const need = `git ${GIT_FLOOR.join('.')} or later`;
+  const printed = await version();
+  const m = /^git version ((\d+)\.(\d+)\S*)/.exec(printed?.trim() ?? '');
+  if (!m) return `drover needs ${need}, and the version of git could not be read (git --version)`;
+  const [major, minor] = [Number(m[2]), Number(m[3])];
+  return major > GIT_FLOOR[0] || (major === GIT_FLOOR[0] && minor >= GIT_FLOOR[1]) ? null : `drover needs ${need} and found git ${m[1]}`;
+}
+
 /** `was`: the tree of the checkout's index as it was copied (null: it cannot be a tree), `stamp` what that index file held. */
 interface Staged extends Snapshot { keys: string[]; was: string | null; stamp: string }
 

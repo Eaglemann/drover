@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { type Change, realGit } from '../../src/engine/git';
+import { type Change, gitTooOld, realGit } from '../../src/engine/git';
 import { checkout, isolate, ran, repository, restore, sh, tmp, trap, worktree, write } from './helpers-git';
 
 let home = '';
@@ -699,4 +699,19 @@ test('a .claude folder renamed .CLAUDE: what is under its .cc-writes stays in th
   const shot = (await realGit.snapshot(co, index()))!;
   // On a file system that folds case, git enters it under the index's spelling, `.claude/.cc-writes/evil.json`.
   expect(sh(wt, 'ls-tree', '-r', '--name-only', shot.tree).split('\n').filter(p => /^\.claude\/\.cc-writes\//i.test(p))).toHaveLength(1);
+});
+
+test('the daemon refuses a git older than 2.34, whatever the vendor adds to its version', async () => {
+  const said = (printed: string | null) => gitTooOld(async () => printed);
+  for (const ok of ['git version 2.34.0\n', 'git version 2.54.0 (Apple Git-157)\n', 'git version 2.45.1.windows.1', 'git version 2.39.GIT', 'git version 2.34.0.rc2', 'git version 3.0.0']) {
+    expect(await said(ok)).toBeNull();
+  }
+  expect(await said('git version 2.33.8\n')).toBe('drover needs git 2.34 or later and found git 2.33.8');
+  expect(await said('git version 2.24.3 (Apple Git-128)\n')).toBe('drover needs git 2.34 or later and found git 2.24.3');
+  expect(await said('git version 2.31.1.windows.1')).toBe('drover needs git 2.34 or later and found git 2.31.1.windows.1');
+  expect(await said('git version 1.8.3.1')).toBe('drover needs git 2.34 or later and found git 1.8.3.1');
+  for (const unreadable of [null, '', 'xcode-select: note: no developer tools were found']) {
+    expect(await said(unreadable)).toBe('drover needs git 2.34 or later, and the version of git could not be read (git --version)');
+  }
+  expect(await gitTooOld()).toBeNull(); // the git these tests run
 });

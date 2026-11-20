@@ -11,7 +11,7 @@ Running several coding agents today makes you the message bus. You spot the stuc
 - Bun 1.3 or later
 - herdr 0.9 or later
 - macOS or Linux
-- git
+- git 2.34 or later
 - For real agents: Claude Code 2.1.295 or later, Codex CLI 0.145.0 or later, logged in. See [Real agents](#real-agents).
 - A POSIX shell (`sh`, `bash`, `zsh`) as the shell of your herdr panes, and zsh for a flow with a Codex stage (see [Real agents](#real-agents)). drover starts the fake agent by typing a command line of single-quoted paths. fish and other shells that read this differently do not work.
 
