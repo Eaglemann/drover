@@ -217,13 +217,44 @@ async function stage(co: Checkout, index: string): Promise<Staged | null> {
   if (entries === null) return null;
   const submodules = list(entries).filter(e => /^\S 160000 /.test(e)).map(e => e.slice(e.indexOf('\t') + 1));
   const hidden = list(entries).filter(e => e.startsWith('H 160000 ')).map(e => e.slice(e.indexOf('\t') + 1));
+  const held = list(entries).some(e => e.slice(e.indexOf('\t') + 1) === CC_WRITES);
   if (hidden.length && await text(co, ['update-index', '-z', '--skip-worktree', '--stdin'], { ...o, stdin: nul(hidden) }) === null) return null;
   if (await text(co, ['add', '-A'], o) === null) return null;
+  if (!held && !await dropFromIndex(co, o)) return null;
   const tree = await text(co, ['write-tree'], o);
-  const ignored = await text(co, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'], o);
+  const listed = await text(co, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'], o);
+  const ignored = listed === null ? null : await notIgnored(co, o, list(listed));
   if (hidden.length && await text(co, ['update-index', '-z', '--no-skip-worktree', '--stdin'], { ...o, stdin: nul(hidden) }) === null) return null;
-  if (tree === null || ignored === null || ignored.includes('\uFFFD')) return null;
-  return { tree: tree.trim(), ignored: list(ignored), submodules, keys, was, stamp };
+  if (tree === null || ignored === null || listed!.includes('\uFFFD')) return null;
+  return { tree: tree.trim(), ignored, submodules, keys, was, stamp };
+}
+
+/**
+ * Claude Code's own record of what it wrote, which its process (not sandboxed) may write again at any
+ * moment while its pane is open, also after its agent reported its pass. Unless the checkout's index
+ * held it, a regular file at exactly that path is left out of every snapshot: out of the tree, and out
+ * of what git ignores. So it is never judged, never committed, and never makes a tree differ from the
+ * one a check ran on. A link, a folder or anything else at that name stays in and is judged like any
+ * other file under `.claude`; so does a file the index held (one a human committed or staged).
+ */
+export const CC_WRITES = '.claude/.cc-writes';
+
+/** Takes `CC_WRITES` out of the private index when `add` put a regular file there; false when git fails. The entry's mode decides: it is what the tree is written from. */
+async function dropFromIndex(co: Checkout, o: Opts): Promise<boolean> {
+  const at = await text(co, ['ls-files', '-z', '-s', '--', CC_WRITES], o);
+  if (at === null) return false;
+  if (!list(at).some(e => /^100\d{3} /.test(e) && e.endsWith(`\t${CC_WRITES}`))) return true;
+  return await text(co, ['update-index', '--force-remove', '--', CC_WRITES], o) !== null;
+}
+
+/** What git ignores, less a regular `CC_WRITES`: by its own name, or as the `.claude/` folder when that is all git finds in it. Null when git fails. */
+async function notIgnored(co: Checkout, o: Opts, ignored: string[]): Promise<string[] | null> {
+  const regular = (): boolean => ownDir(join(co.path, '.claude')) && lstatSync(join(co.path, CC_WRITES), { throwIfNoEntry: false })?.isFile() === true;
+  if (ignored.includes(CC_WRITES) && regular()) return ignored.filter(e => e !== CC_WRITES);
+  if (!ignored.includes('.claude/')) return ignored;
+  const inside = await text(co, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--', '.claude'], o);
+  if (inside === null) return null;
+  return list(inside).join('\0') === CC_WRITES && regular() ? ignored.filter(e => e !== '.claude/') : ignored;
 }
 
 /**

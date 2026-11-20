@@ -573,37 +573,108 @@ test('a tracked folder that cannot be read stays a finding, whatever an ignore r
 
 const findings = (env: { repo: Repo }): string[] => openAsk(env.repo, 'S-1').body.split('\n').map(l => l.replace(/: (secrets|config|tests): \S+$/, ': $1'));
 
-test.each([
+const IGNORES = [
   ['git ignores .claude', () => {}],
   ['git does not ignore .claude', (main: string) => {
     write(main, { '.gitignore': '.env\n*.log\n' });
     sh(main, 'commit', '-q', '-am', 'no .claude rule');
   }],
-])('Claude Code\'s .claude/.cc-writes, a regular file, is removed before the diff check (%s): the stage passes with no ask and commits without it', async (_, prepare) => {
+] as const;
+
+/** Has `env.git.snapshot` write `CC_WRITES` in `wt` while `armed` says so, before or after the snapshot is taken: Claude Code's process, still open in its pane. */
+function rewrites(env: { git: GitReader }, wt: string, when: 'before' | 'after', armed: () => boolean): void {
+  const snapshot = env.git.snapshot.bind(env.git);
+  let n = 0;
+  env.git.snapshot = async (co, index) => {
+    const write1 = (): void => {
+      if (co.path === wt && armed()) write(wt, { [CC_WRITES]: `{"n":${++n}}\n` });
+    };
+    if (when === 'before') write1();
+    const shot = await snapshot(co, index);
+    if (when === 'after') write1();
+    return shot;
+  };
+}
+
+test.each(IGNORES)('Claude Code\'s .claude/.cc-writes, a regular file, is left out of the diff check (%s): the stage passes with no ask and commits without it', async (_, prepare) => {
   const env = await real('build', prepare);
   const { api } = env;
   write(api, { 'src/a.ts': 'export const a = 2;\n', [CC_WRITES]: '{"files":["src/a.ts"]}\n' });
   await done(env);
   expect(env.repo.openAsks()).toEqual([]);
   expect(liveRun(env.repo).stageId).toBe('review');
-  expect(existsSync(join(api, '.claude'))).toBe(false); // the folder it alone was in goes with it
+  expect(existsSync(join(api, '.claude'))).toBe(false); // removed once the pane is gone, with the folder it alone was in
   expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('src/a.ts\n');
   expect(sh(api, 'status', '--porcelain')).toBe('');
 });
 
-test('a link or a folder at .claude/.cc-writes, and any other file under .claude, stay findings and are not removed', async () => {
-  const env = await real('build');
+test.each(IGNORES)('.claude/.cc-writes written again by Claude Code right before every snapshot of the diff check (%s): no finding, the stage passes, the commit lacks it', async (_, prepare) => {
+  const env = await real('build', prepare);
+  const { api } = env;
+  let armed = true;
+  rewrites(env, api, 'before', () => armed);
+  const commit = env.git.commit.bind(env.git);
+  env.git.commit = async (...a) => {
+    armed = false; // the pane is gone by now (`finishStage`): nothing writes it any more
+    return commit(...a);
+  };
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  await done(env);
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(env.repo.logFor('S-1').filter(e => ['diff.hold', 'check.stale', 'commit.fail'].includes(e.action))).toEqual([]);
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('src/a.ts\n');
+  expect(sh(api, 'ls-tree', '-r', '--name-only', 'HEAD')).not.toContain(CC_WRITES);
+  expect(existsSync(join(api, CC_WRITES))).toBe(false);
+  expect(sh(api, 'status', '--porcelain')).toBe('');
+});
+
+test.each(IGNORES)('.claude/.cc-writes that appears only after the check\'s snapshot (%s): the proof stays verified, not stale', async (_, prepare) => {
+  const env = await real('build', prepare);
+  const { api } = env;
+  const run = liveRun(env.repo);
+  let armed = true;
+  rewrites(env, api, 'after', () => {
+    const now = armed;
+    armed = false; // once: after the check job's snapshot, before the diff job's
+    return now;
+  });
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  await done(env);
+  expect(armed).toBe(false);
+  expect(env.repo.logFor('S-1').filter(e => ['diff.hold', 'check.stale'].includes(e.action))).toEqual([]);
+  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('src/a.ts\n');
+});
+
+test.each(IGNORES)('a link or a folder at .claude/.cc-writes, and any other file under .claude, stay findings and are not removed (%s)', async (_, prepare) => {
+  const env = await real('build', prepare);
   const { api, web } = env;
   mkdirSync(join(api, '.claude'));
   symlinkSync('settings.json', join(api, CC_WRITES));
-  write(web, { '.claude/.cc-writes/x': '{}\n', '.claude/settings.json': '{}\n', '.claude/sub/.cc-writes': '{}\n', '.claude/.cc-writes.json': '{}\n' });
+  write(web, {
+    '.claude/.cc-writes/x': '{}\n', '.claude/settings.json': '{}\n', '.claude/sub/.cc-writes': '{}\n', '.claude/.cc-writes.json': '{}\n', '.claude/other': '{}\n',
+  });
   await done(env);
-  expect(findings(env)).toEqual(expect.arrayContaining([
-    'never_auto: api:.claude/.cc-writes: config', 'never_auto: web:.claude/.cc-writes/x: config', 'never_auto: web:.claude/settings.json: config',
-    'never_auto: web:.claude/sub/.cc-writes: config', 'never_auto: web:.claude/.cc-writes.json: config',
+  const lines = findings(env);
+  expect(lines.some(l => l.startsWith('never_auto: api:.claude/.cc-writes: '))).toBe(true);
+  expect(lines).toEqual(expect.arrayContaining([
+    'never_auto: web:.claude/.cc-writes/x: config', 'never_auto: web:.claude/settings.json: config',
+    'never_auto: web:.claude/sub/.cc-writes: config', 'never_auto: web:.claude/.cc-writes.json: config', 'never_auto: web:.claude/other: config',
   ]));
   expect(lstatSync(join(api, CC_WRITES)).isSymbolicLink()).toBe(true);
-  for (const rel of ['.claude/.cc-writes/x', '.claude/settings.json', '.claude/sub/.cc-writes', '.claude/.cc-writes.json']) expect(existsSync(join(web, rel))).toBe(true);
+  for (const rel of ['.claude/.cc-writes/x', '.claude/settings.json', '.claude/sub/.cc-writes', '.claude/.cc-writes.json', '.claude/other']) expect(existsSync(join(web, rel))).toBe(true);
+});
+
+test.each(IGNORES)('a file at .claude/other next to a regular .claude/.cc-writes stays a finding (%s)', async (_, prepare) => {
+  const env = await real('build', prepare);
+  const { api } = env;
+  write(api, { 'src/a.ts': 'export const a = 2;\n', [CC_WRITES]: '{}\n', '.claude/other': '{}\n' });
+  await done(env);
+  const lines = findings(env);
+  expect(lines).toContain('never_auto: api:.claude/other: config');
+  expect(lines.filter(l => l.includes('.cc-writes'))).toEqual([]);
 });
 
 test('a .claude folder or worktree swapped for a link while git is asked: nothing is removed through the link', async () => {
@@ -641,7 +712,7 @@ test('a .claude/.cc-writes a human committed is not removed: a change to it stay
   expect(readFileSync(join(api, CC_WRITES), 'utf8')).toBe('changed\n');
 });
 
-test('a .claude/.cc-writes written again after the diff check, while the gate waits, is removed once the pane is gone: the judged tree is committed', async () => {
+test('a .claude/.cc-writes left out of the diff check and written again while the gate waits is removed once the pane is gone: the judged tree is committed', async () => {
   const env = await real('build', () => {}, {
     stages: [
       { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', gate: 'human' },
@@ -652,7 +723,7 @@ test('a .claude/.cc-writes written again after the diff check, while the gate wa
   write(api, { 'src/a.ts': 'export const a = 2;\n', [CC_WRITES]: 'one\n' });
   await done(env);
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate' });
-  expect(existsSync(join(api, CC_WRITES))).toBe(false);
+  expect(readFileSync(join(api, CC_WRITES), 'utf8')).toBe('one\n'); // nothing is removed while the pane may be open
   write(api, { [CC_WRITES]: 'two\n' }); // Claude Code, idle in its pane, writes it again
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(env.repo.logFor('S-1').filter(e => e.action === 'commit.fail')).toEqual([]);

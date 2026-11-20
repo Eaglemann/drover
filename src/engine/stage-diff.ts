@@ -295,8 +295,6 @@ function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage, quick:
     end: { tree: null, ignored: [], watched: null, dir: '' },
   }]));
   return job(stage.timeoutMin * 60_000, broken, async ctl => {
-    // Claude Code's own record of what it wrote goes before the worktree is looked at, unless the stage's base holds it.
-    for (const wt of worktrees) await dropCcWrites(core.deps.git, ticket.config!.repos[wt.repo]!, wt.path, [rec?.base[wt.repo]?.tree], ctl);
     const seen = await survey(core, ticket, run, worktrees, policy, ctl, () => true);
     if (quick && rec?.end && worktrees.every(wt => asJudged(rec.end![wt.repo], seen[wt.repo]!) && ownDir(wt.path))) return 'same';
     const found: Found = {};
@@ -315,18 +313,15 @@ function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage, quick:
 
 /**
  * What `look` of a check job (loop.ts `runCheckSteps`) gives: the trees of the ticket's worktrees as
- * the check is about to run on them, after Claude Code's own record of its writes is dropped (as the
- * diff job drops it), in the form `trees` gives a judged end. Null when one cannot be taken. Built
- * inside the queue; the function it returns runs in the check job, and does git work only.
+ * the check is about to run on them, in the form `trees` gives a judged end. Null when one cannot be
+ * taken. Built inside the queue; the function it returns runs in the check job, and does git work only.
  */
 export function checkedTrees(core: Core, ticket: Ticket, run: StageRun): (ctl: Ctl) => Promise<string | null> {
   const { git } = core.deps;
   const worktrees = orderedWorktrees(core.deps.repo, ticket).map(wt => ({ wt, main: ticket.config!.repos[wt.repo]!, index: indexFile(ticket, run, wt.repo) }));
-  const rec = readRec(ticket, run);
   return async ctl => {
     const end: Record<string, State> = {};
     for (const { wt, main, index } of worktrees) {
-      await dropCcWrites(git, main, wt.path, [rec?.base[wt.repo]?.tree], ctl);
       const gitDir = ownDir(wt.path) ? await git.gitDir(main, wt.path) : null;
       if (gitDir === null) return null;
       mkdirSync(dirname(index), { recursive: true });
@@ -571,7 +566,7 @@ function commitJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job
       const judged = end[wt.repo];
       const gitDir = judged?.tree ? await git.gitDir(ticket.config!.repos[wt.repo]!, wt.path) : null;
       if (!judged?.tree || !judged.watched || !gitDir) return { ...done, failed: { repo: wt.repo, changed: false, output: 'the worktree could not be read' } };
-      // The run's pane is gone (`finishStage`): what Claude Code wrote there since the diff check is not held against the commit.
+      // The run's pane is gone (`finishStage`): Claude Code's own record, which no snapshot took in (git.ts `CC_WRITES`), goes before the commit.
       await dropCcWrites(git, ticket.config!.repos[wt.repo]!, wt.path, [rec?.base[wt.repo]?.tree, judged.tree], ctl);
       // From here the work is not ended by a kill (a pause, a cancel): git killed in the middle of a commit leaves its own `index.lock`,
       // which no later commit gets past. It keeps its time limit. A killed job's outcome is discarded, and the next look finds the tree

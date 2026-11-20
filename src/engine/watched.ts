@@ -3,7 +3,8 @@
  * never-auto list keeps from being written (secrets, agent and config files, the files read at a
  * commit), every file in a folder `core.hooksPath` names, and every `.git` entry (a repository inside
  * the worktree), each with a fingerprint of what it holds. Git ignores many of them, so they are
- * found by walking the folders, not by asking git.
+ * found by walking the folders, not by asking git. Left out, as from every snapshot: a regular file at
+ * `.claude/.cc-writes` (git.ts `CC_WRITES`).
  *
  * The walk is the diff check's own, not the hook judge's (daemon/secrets.ts, which has 300 ms and
  * backs off): it runs to its end within its job's time, on the daemon's thread in slices of at most
@@ -20,6 +21,7 @@ import { lookups, real } from '../policy/actions';
 import { watches } from '../policy/diff';
 import type { RunPolicy } from '../policy/evaluate';
 import type { NeverContext } from '../policy/never';
+import { CC_WRITES } from './git';
 
 export const MAX_ENTRIES = 200_000;
 export const MAX_WATCHED = 5000;
@@ -136,6 +138,7 @@ export async function watchedFiles(policy: RunPolicy, hookDirs: string[], limits
   try {
     for (const w of policy.worktrees) {
       const top = real(w.path);
+      const ccWrites = join(top, CC_WRITES);
       const files: string[] = [];
       let batch: string[] = [];
       // The policy's folders are resolved once for a batch of names, not once per name.
@@ -170,7 +173,7 @@ export async function watchedFiles(policy: RunPolicy, hookDirs: string[], limits
             if (++entries > MAX_COUNTED) throw new Stopped();
             const path = join(dir, e.name);
             if (entries > cap) { /* only counted */ } else if (e.name === '.git') files.push(path); // a repository: recorded, never entered
-            else if (!e.isDirectory()) batch.push(path);
+            else if (e.isFile() && path === ccWrites) { /* left out, as from every snapshot (git.ts `CC_WRITES`) */ } else if (!e.isDirectory()) batch.push(path);
             if (e.isDirectory() && !SKIPPED.includes(e.name)) todo.push(path);
             if (batch.length >= BATCH) judge();
             if (entries % 64 === 0) await breathe();
