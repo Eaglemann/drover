@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync as real, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir, userInfo } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { cliPath, ctlDir, hookArgv } from '../../src/agents/channel';
 import { agentHomes, codexLogin, KEPT_FEATURES, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, type Probe, realProbe, TOOL_ENV } from '../../src/agents/launch';
@@ -335,7 +335,7 @@ const config = (agents: AgentKind[], repos: Record<string, string> = { api: '/p/
 });
 const HOMES = { claude: '/st/claude-home', codex: '/st/codex-home' };
 const good: Probe = {
-  which: b => `/x/${b}`, version: async b => (b === 'claude' ? '2.1.328' : '0.145.0'), loggedIn: async () => true, topLevel: r => r, claudeTrusted: () => true, exists: p => p === codexLogin(),
+  which: b => `/x/${b}`, version: async b => (b === 'claude' ? '2.1.328' : '0.145.0'), loggedIn: async () => true, topLevel: r => r, claudeTrusted: () => true, exists: p => p === codexLogin() || p === '/bin/zsh',
   env: name => (name === 'SHELL' ? '/bin/zsh' : undefined), codexFeatures: async () => ['hooks', 'shell_tool'], tempRoots: () => ['/private/tmp', '/private/var/folders/x/T'], accountShell: async () => '/bin/zsh',
 };
 const TRUST = (top: string) => `Claude Code has not been trusted in ${top} for drover: run CLAUDE_CONFIG_DIR='/st/claude-home' claude there once and accept the dialog`;
@@ -366,7 +366,7 @@ test('preflight: each refusal with its message; the agents are asked as drover s
     "codex does not accept the login in ~/.codex/auth.json (codex login status, with drover's Codex home /st/codex-home): run codex login",
   ]);
   // No login file at all: logged out, or the login is kept in the keyring, where drover's Codex home cannot reach it.
-  expect(await one({ exists: () => false }, ['codex'])).toEqual(['codex is not logged in for drover, which reads your Codex login from the file ~/.codex/auth.json through a link in /st/codex-home: run codex login. '
+  expect(await one({ exists: p => p === '/bin/zsh' }, ['codex'])).toEqual(['codex is not logged in for drover, which reads your Codex login from the file ~/.codex/auth.json through a link in /st/codex-home: run codex login. '
     + 'If `codex login status` already says you are logged in, your login is kept in the system keyring: set cli_auth_credentials_store = "file" in ~/.codex/config.toml and run codex login again']);
   // A variable of the daemon's own environment would most likely be in the panes too, and win over what drover sets there: also drover's own home.
   for (const value of ['/elsewhere', '/st/codex-home', '']) {
@@ -389,7 +389,7 @@ test('preflight: each refusal with its message; the agents are asked as drover s
   expect(trusted).toEqual(['/st/claude-home', '/st/claude-home']); // in drover's folder, not the user's `~/.claude.json`
   expect(await one({ claudeTrusted: () => false }, ['codex'])).toEqual([]); // asked of Claude Code only
   const loads = (f: string) => `${f}: a Codex agent would load this project folder, and drover cannot keep it from that; remove it, or give the stage to a claude persona`;
-  expect(await one({ exists: p => p === codexLogin() || p === '/p/web/.codex' || p === '/p/api/.agents' })).toEqual([loads('/p/api/.agents'), loads('/p/web/.codex')]);
+  expect(await one({ exists: p => good.exists(p) || p === '/p/web/.codex' || p === '/p/api/.agents' })).toEqual([loads('/p/api/.agents'), loads('/p/web/.codex')]);
   expect(await one({ exists: () => true }, ['codex'])).toEqual([loads('/p/api/.codex'), loads('/p/api/.agents'), loads('/p/web/.codex'), loads('/p/web/.agents')]);
   expect(await one({ exists: () => true }, ['claude'])).toEqual([]); // Claude Code is started without the project's settings
   expect(await one({ codexFeatures: async () => null })).toEqual(['codex features list could not be read, so drover cannot switch off the Codex tools that run outside the sandbox']);
@@ -398,7 +398,9 @@ test('preflight: each refusal with its message; the agents are asked as drover s
   const notZsh = (account: string, pane: string) => `Codex agents run only where both your account's shell (${account}) and the shell herdr starts their pane with, the daemon's SHELL (${pane}), are zsh: `
     + 'Codex runs drover\'s hook through those shells, and bash and sh obey BASH_ENV, SHELLOPTS and PS4 and read start files that can run code before that hook, which drover cannot stop; '
     + 'make zsh your login shell (chsh -s /bin/zsh) and start herdr\'s server and the drover daemon with SHELL set to it, or give the stage to a claude persona';
-  const shells = (account: string | null, pane: string | undefined) => ({ accountShell: async () => account, env: (name: string) => (name === 'SHELL' ? pane : undefined) });
+  const shells = (account: string | null, pane: string | undefined, present = true) => ({
+    accountShell: async () => account, env: (name: string) => (name === 'SHELL' ? pane : undefined), exists: (p: string) => p === codexLogin() || (present && p === account),
+  });
   expect(await one(shells('/bin/bash', '/bin/zsh'))).toEqual([notZsh('/bin/bash', '/bin/zsh')]);
   expect(await one(shells('/bin/zsh', '/bin/bash'))).toEqual([notZsh('/bin/zsh', '/bin/bash')]);
   expect(await one(shells('/bin/sh', '/bin/sh'), ['codex'])).toEqual([notZsh('/bin/sh', '/bin/sh')]);
@@ -407,6 +409,8 @@ test('preflight: each refusal with its message; the agents are asked as drover s
   expect(await one(shells('/bin/zsh', undefined), ['codex'])).toEqual([notZsh('/bin/zsh', 'unset')]); // herdr would start /bin/sh
   expect(await one(shells('/bin/zsh', ''), ['codex'])).toEqual([notZsh('/bin/zsh', '')]);
   expect(await one(shells('/opt/homebrew/bin/zsh', '/usr/local/bin/zsh'), ['codex'])).toEqual([]);
+  // An account shell that is no file: Codex would run its hook with another shell (`which zsh`, `/bin/zsh`, bash on Linux).
+  expect(await one(shells('/usr/local/bin/zsh', '/bin/zsh', false), ['codex'])).toEqual([notZsh('/usr/local/bin/zsh, no such file', '/bin/zsh')]);
   expect(await one(shells('/bin/bash', '/bin/bash'), ['claude', 'opencode'])).toEqual([]); // asked for Codex only
   for (const state of ['/private/tmp', '/private/tmp/x', '/private/var/folders/x/T/drover-state-1']) {
     for (const agents of [['claude'], ['codex'], ['opencode'], ['cursor']] as AgentKind[][]) {
@@ -794,30 +798,35 @@ test('the Codex hook command starts with no word an imported shell function can 
   }
 });
 
-test('the account\'s shell is read from the user database for the daemon\'s user, not from SHELL', async () => {
+test('the account\'s shell is read from the user database for the daemon\'s uid, not from SHELL or USER', async () => {
   const dir = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
   temps.push(dir);
   const bin = join(dir, 'bin');
   const seen = join(dir, 'seen');
   mkdirSync(bin);
   // Stand-ins on PATH, never the machine's own: each says how it was asked and answers as the real one does.
-  writeFileSync(join(bin, 'dscl'), `#!/bin/sh\nprintf '%s ' "$@" > '${seen}'\nprintf 'UserShell: /opt/homebrew/bin/zsh\\n'\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'id'), `#!/bin/sh\nprintf '%s ' "$@" > '${seen}'\nprintf 'u:********:501:20::0:0:U:/Users/u:/opt/homebrew/bin/zsh\\n'\n`, { mode: 0o755 });
   writeFileSync(join(bin, 'getent'), `#!/bin/sh\nprintf '%s ' "$@" > '${seen}'\nprintf 'u:x:501:20:U:/home/u:/usr/bin/zsh\\n'\n`, { mode: 0o755 });
-  const path = process.env.PATH;
-  const shell = process.env.SHELL;
-  process.env.PATH = `${bin}:${path}`;
+  const saved = { PATH: process.env.PATH, SHELL: process.env.SHELL, USER: process.env.USER, LOGNAME: process.env.LOGNAME };
+  process.env.PATH = `${bin}:${saved.PATH}`;
   process.env.SHELL = '/bin/bash';
   try {
-    const user = userInfo().username;
     const mac = process.platform === 'darwin';
-    expect(await realProbe.accountShell()).toBe(mac ? '/opt/homebrew/bin/zsh' : '/usr/bin/zsh');
-    expect(readFileSync(seen, 'utf8')).toBe(mac ? `. -read /Users/${user} UserShell ` : `passwd ${user} `);
-    writeFileSync(join(bin, mac ? 'dscl' : 'getent'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+    for (const user of [undefined, 'root']) {
+      if (user === undefined) {
+        delete process.env.USER;
+        delete process.env.LOGNAME;
+      } else process.env.USER = process.env.LOGNAME = user;
+      expect(await realProbe.accountShell()).toBe(mac ? '/opt/homebrew/bin/zsh' : '/usr/bin/zsh');
+      expect(readFileSync(seen, 'utf8')).toBe(mac ? `-P ${process.getuid!()} ` : `passwd ${process.getuid!()} `);
+    }
+    writeFileSync(join(bin, mac ? 'id' : 'getent'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
     expect(await realProbe.accountShell()).toBeNull();
   } finally {
-    process.env.PATH = path;
-    if (shell === undefined) delete process.env.SHELL;
-    else process.env.SHELL = shell;
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   }
 });
 

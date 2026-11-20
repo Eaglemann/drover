@@ -51,7 +51,7 @@
  * powers (persona.ts).
  */
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir, userInfo } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { readRegular, writeAtomic } from '../engine/folder';
 import type { GitReader } from '../engine/git';
@@ -507,10 +507,12 @@ export async function preflight(config: ProjectConfig, probe: Probe, stateDir: s
     }
     if (kind === 'codex' && (await probe.codexFeatures(homes.codex)) === null) problems.push('codex features list could not be read, so drover cannot switch off the Codex tools that run outside the sandbox');
     if (kind === 'codex') {
-      // Codex runs drover's hook with the account's shell, inside the pane herdr starts with the daemon's `SHELL`.
+      // Codex runs drover's hook with the account's shell, inside the pane herdr starts with the daemon's `SHELL`. An account shell that is
+      // no file Codex replaces with another (shell-command/src/shell_detect.rs: `which zsh`, `/bin/zsh`, then bash on Linux): refused.
       const account = await probe.accountShell();
       const pane = probe.env('SHELL');
-      if (![account, pane].every(s => s !== null && s !== undefined && basename(s) === 'zsh')) problems.push(NOT_ZSH(account, pane));
+      const zsh = (s: string | null | undefined): boolean => s !== null && s !== undefined && basename(s) === 'zsh';
+      if (!zsh(account) || !probe.exists(account!) || !zsh(pane)) problems.push(NOT_ZSH(account === null || probe.exists(account) ? account : `${account}, no such file`, pane));
     }
     for (const repo of repos) {
       if (kind === 'claude') {
@@ -604,10 +606,11 @@ export const realProbe: Probe = {
       return [];
     }
   }))],
-  // From the user database, as Codex reads it (getpwuid), not `$SHELL`: macOS `UserShell: /bin/zsh`, Linux `name:x:uid:gid:gecos:home:shell`.
+  // From the user database for the daemon's uid, as Codex reads it (getpwuid(getuid())), not `$SHELL` or `$USER`:
+  // macOS `id -P <uid>` gives `name:pw:uid:gid:class:change:expire:gecos:home:shell`, Linux `getent passwd <uid>` `name:x:uid:gid:gecos:home:shell`.
   accountShell: async () => {
-    const user = userInfo().username;
-    if (process.platform === 'darwin') return /^UserShell:\s*(\S+)/m.exec((await run(['dscl', '.', '-read', `/Users/${user}`, 'UserShell'])) ?? '')?.[1] ?? null;
-    return (await run(['getent', 'passwd', user]))?.trim().split(':')[6] || null;
+    const uid = String(process.getuid!());
+    const mac = process.platform === 'darwin';
+    return (await run(mac ? ['id', '-P', uid] : ['getent', 'passwd', uid]))?.trim().split(':')[mac ? 9 : 6] || null;
   },
 };
