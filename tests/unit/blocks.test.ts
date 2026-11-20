@@ -285,52 +285,222 @@ test('review never nudges a pane shown blocked', async () => {
   expect(actions(env.repo)).toContain('stage.nudge');
 });
 
-test('a nudge herdr refuses because the agent is blocked is logged, and the run goes on', async () => {
+/** Ticket S-1 at its only stage, build, with a check, run by a `claude` minimalist. */
+async function atBuild(script: string[], stage: Record<string, unknown> = {}, beforeStart?: (h: MockHerdr) => void) {
+  const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', check: { api: 'true' }, max_attempts: 3, ...stage }] }, checks(script));
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, '---\nagent: claude\ncan: [read_code, edit_code, run_tests]\n---\nSmall.\n');
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  beforeStart?.(env.herdr);
+  await env.engine.startTicket('S-1');
+  return { ...env, paneId: liveRun(env.repo).paneId! };
+}
+
+const sent = (env: Env, text: string) => env.herdr.prompts(env.paneId).filter(p => p === text).length;
+const count = (repo: Repo, action: string) => actions(repo).filter(a => a === action).length;
+const CHECK_TEXT = expect.stringMatching(/^The check failed in api\. Its output is in .+ done again\.$/);
+
+test('a nudge herdr refuses waits, logged once, and goes out once on a later pass', async () => {
   const env = await atReview({ timeout: 1 });
   env.herdr.setStatus(env.paneId, 'working');
   env.herdr.failNext('prompt', AGENT_BLOCKED());
   await tick(env, 61_000);
   expect(liveRun(env.repo)).toMatchObject({ paneId: env.paneId, state: 'working' });
   expect(env.repo.getTicket('S-1')!.state).toBe('active');
-  expect(actions(env.repo).filter(a => a === 'prompt.blocked')).toHaveLength(1);
+  expect(count(env.repo, 'prompt.blocked')).toBe(1);
   expect(actions(env.repo)).not.toContain('stage.nudge');
   expect(actions(env.repo)).not.toContain('stage.fail');
+  await tick(env, 1_000);
+  await tick(env, 1_000);
+  const nudges = env.herdr.prompts(env.paneId).filter(p => p.startsWith('You have been working for'));
+  expect(nudges).toHaveLength(1);
+  expect(count(env.repo, 'stage.nudge')).toBe(1);
 });
 
-test('a check-failure prompt herdr refuses because the agent is blocked does not fail the run', async () => {
-  const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', check: { api: 'true' }, max_attempts: 3 }] }, checks(['fail:boom']));
-  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, '---\nagent: claude\ncan: [read_code, edit_code, run_tests]\n---\nSmall.\n');
-  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
-  await env.engine.startTicket('S-1');
+test('a prompt herdr keeps refusing while the snapshot shows working changes nothing, logs once, and the round timer stops it', async () => {
+  const env = await atReview({ timeout: 1 });
+  const run = liveRun(env.repo);
+  const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
+  env.herdr.setStatus(env.paneId, 'working');
+  env.herdr.failNext('prompt', AGENT_BLOCKED());
+  await answer(env.engine, env.repo, 'S-1', 'jobs');
+  const before = env.repo.getRun(run.id);
+  const logged = env.repo.logFor('S-1').length;
+  for (let i = 0; i < 7; i++) { // 7 × 20 s: past twice the 1-minute timeout
+    env.herdr.failNext('prompt', AGENT_BLOCKED());
+    await tick(env, 20_000);
+    if (i < 6) {
+      expect(env.repo.getRun(run.id)).toEqual(before!);
+      expect(env.repo.getTicket('S-1')!.state).toBe('active');
+    }
+  }
+  expect(env.repo.getAsk(ask.id)!.deliveredAt).toBeNull();
+  expect(count(env.repo, 'prompt.blocked')).toBe(1);
+  expect(actions(env.repo)).not.toContain('ask.deliver');
+  expect(env.repo.logFor('S-1').length - logged).toBeLessThanOrEqual(2); // nothing per attempt: only the stop
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'stopped_stage', title: 'review stopped: timed out' });
+});
+
+test('a check-failure prompt herdr refuses waits and goes out once the pane is not blocked', async () => {
+  const env = await atBuild(['fail:boom']);
   const run = liveRun(env.repo);
   env.herdr.failNext('prompt', AGENT_BLOCKED());
   await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
   await env.engine.idle();
   expect(env.repo.getRun(run.id)).toMatchObject({ state: 'working', round: 2 });
   expect(env.repo.getTicket('S-1')!.state).toBe('active');
-  expect(actions(env.repo)).toContain('prompt.blocked');
+  expect(count(env.repo, 'prompt.blocked')).toBe(1);
   expect(actions(env.repo)).not.toContain('stage.fail');
+  await tick(env, 1_000);
+  await tick(env, 1_000);
+  const checkPrompts = env.herdr.prompts(env.paneId).filter(p => p.startsWith('The check failed in api.'));
+  expect(checkPrompts).toHaveLength(1);
+  expect(checkPrompts[0]).toEqual(CHECK_TEXT);
+  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'working', round: 2 });
 });
 
-test('an answer herdr refuses because the agent is blocked stays undelivered and goes once the pane is not blocked', async () => {
+test('an answer herdr refuses stays undelivered and goes once the pane is not blocked', async () => {
   const env = await atReview();
   const run = liveRun(env.repo);
   const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
   env.herdr.setStatus(env.paneId, 'blocked');
   await answer(env.engine, env.repo, 'S-1', 'jobs');
   const text = `Your ask ${ask.id} was answered: jobs`;
-  expect(env.herdr.prompts(env.paneId)).not.toContain(text);
+  expect(sent(env, text)).toBe(0);
   expect(env.repo.getAsk(ask.id)!.deliveredAt).toBeNull();
   expect(env.repo.getTicket('S-1')!.state).toBe('active');
-  expect(actions(env.repo)).toContain('prompt.blocked');
+  expect(count(env.repo, 'prompt.blocked')).toBe(1);
+  expect(actions(env.repo)).not.toContain('ask.deliver');
   expect(actions(env.repo)).not.toContain('stage.fail');
   await tick(env, 5_000); // still shown blocked: not tried again
   expect(env.herdr.calls.filter(c => c.method === 'prompt' && c.args[1] === text)).toHaveLength(1);
   env.herdr.setStatus(env.paneId, 'working');
   await tick(env, 1_000);
   await tick(env, 1_000);
-  expect(env.herdr.prompts(env.paneId).filter(p => p === text)).toHaveLength(1);
+  expect(sent(env, text)).toBe(1);
   expect(env.repo.getAsk(ask.id)!.deliveredAt).not.toBeNull();
+  expect(count(env.repo, 'ask.deliver')).toBe(1);
+});
+
+test('more rounds herdr refuses waits and goes out once', async () => {
+  const env = await atBuild(['fail:boom'], { max_attempts: 1 });
+  const run = liveRun(env.repo);
+  await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
+  await env.engine.idle();
+  expect(openAsk(env.repo, 'S-1').title).toBe('build stopped: rounds used up');
+  env.herdr.setStatus(env.paneId, 'blocked');
+  await answer(env.engine, env.repo, 'S-1', 'more rounds');
+  const more = (p: string) => p.startsWith('You have 1 more rounds.');
+  expect(env.herdr.prompts(env.paneId).filter(more)).toHaveLength(0);
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
+  env.herdr.setStatus(env.paneId, 'working');
+  await tick(env, 1_000);
+  await tick(env, 1_000);
+  expect(env.herdr.prompts(env.paneId).filter(more)).toHaveLength(1);
+  expect(count(env.repo, 'prompt.blocked')).toBe(1);
+});
+
+test('an answer and a check failure both waiting go out in the order they waited, each once', async () => {
+  const env = await atBuild(['fail:boom']);
+  const run = liveRun(env.repo);
+  const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
+  env.herdr.setStatus(env.paneId, 'blocked');
+  await answer(env.engine, env.repo, 'S-1', 'jobs'); // refused: waits
+  await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' }); // the check fails: its prompt waits behind
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'working', round: 2 });
+  expect(count(env.repo, 'prompt.blocked')).toBe(2);
+  env.herdr.setStatus(env.paneId, 'working');
+  await tick(env, 1_000);
+  await tick(env, 1_000);
+  const after = env.herdr.prompts(env.paneId).slice(1); // after the launch prompt
+  expect(after).toEqual([`Your ask ${ask.id} was answered: jobs`, CHECK_TEXT]);
+});
+
+test('a launch prompt herdr refuses leaves the run starting with its timers, then goes out and the run works', async () => {
+  const env = await atBuild([], {}, h => h.failNext('prompt', AGENT_BLOCKED()));
+  const run = liveRun(env.repo);
+  expect(run.state).toBe('starting');
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
+  expect(count(env.repo, 'prompt.blocked')).toBe(1);
+  expect(actions(env.repo)).not.toContain('stage.fail');
+  expect(env.herdr.prompts(env.paneId)).toEqual([]);
+  await tick(env, 1_000);
+  expect(env.repo.getRun(run.id)!.state).toBe('working');
+  expect(env.herdr.prompts(env.paneId)).toHaveLength(1);
+  expect(env.herdr.prompts(env.paneId)[0]).toContain('Small.');
+  await tick(env, 1_000);
+  expect(env.herdr.prompts(env.paneId)).toHaveLength(1);
+});
+
+test('an agent that opened on a dialog is a block: its keys go first, then the launch prompt', async () => {
+  const env = await atBuild([], {}, h => h.failNext('prompt', AGENT_BLOCKED()));
+  const run = liveRun(env.repo);
+  env.herdr.show(env.paneId, 'Do you trust the files in this folder? 1. Yes 2. No');
+  await blocked(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'block', runId: run.id });
+  expect(openAsk(env.repo, 'S-1').body).toContain('| Do you trust the files in this folder?');
+  await answer(env.engine, env.repo, 'S-1', '1 enter');
+  expect(sentKeys(env.herdr)).toEqual([[env.paneId, ['1', 'enter']]]);
+  expect(env.repo.getRun(run.id)!.state).toBe('starting');
+  env.herdr.setStatus(env.paneId, 'idle');
+  await tick(env, 1_000);
+  expect(env.repo.getRun(run.id)!.state).toBe('working');
+  expect(env.herdr.prompts(env.paneId)).toHaveLength(1);
+});
+
+test('a run left starting with its launch prompt waiting is restarted by the next daemon', async () => {
+  const env = await atBuild([], {}, h => h.failNext('prompt', AGENT_BLOCKED()));
+  const run = liveRun(env.repo);
+  const engine = restartedEngine(env);
+  await engine.reconcile();
+  await engine.idle();
+  expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
+});
+
+test('a run left starting behind a block ask is restarted once the block is answered after a daemon restart', async () => {
+  const env = await atBuild([], {}, h => h.failNext('prompt', AGENT_BLOCKED()));
+  const run = liveRun(env.repo);
+  await blocked(env);
+  const engine = restartedEngine(env);
+  await engine.reconcile(); // the open block ask is left as it is
+  await engine.idle();
+  expect(env.repo.getRun(run.id)!.state).toBe('starting');
+  await answer(engine, env.repo, 'S-1', 'esc');
+  expect(sentKeys(env.herdr)).toEqual([[env.paneId, ['esc']]]);
+  env.herdr.setStatus(env.paneId, 'idle');
+  env.clock.t += 1_000;
+  await engine.tick(); // its launch prompt waited in the old daemon: the run is interrupted, the stage starts again
+  await engine.idle();
+  expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
+});
+
+test('block keys are not sent once the pane is no longer blocked: the dialog is gone', async () => {
+  const env = await atReview();
+  await blocked(env);
+  const ask = openAsk(env.repo, 'S-1');
+  env.herdr.setStatus(env.paneId, 'working');
+  await answer(env.engine, env.repo, 'S-1', 'y enter');
+  expect(sentKeys(env.herdr)).toEqual([]);
+  expect(env.repo.getAsk(ask.id)).toMatchObject({ appliedAt: expect.any(Number), deliveredAt: null });
+  expect(actions(env.repo)).toContain('block.stale');
+  expect(actions(env.repo)).not.toContain('ask.deliver');
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
+  expect(liveRun(env.repo)).toMatchObject({ paneId: env.paneId, state: 'working' });
+  // A new block is a new ask.
+  await blocked(env);
+  expect(blockAsks(env.repo)).toHaveLength(1);
+});
+
+test('a bare carriage return in the screen still marks every line', async () => {
+  const env = await atReview();
+  env.herdr.show(env.paneId, `x\r${HINT.replace('1 enter', 'ctrl+z enter')}\r\ny\rz`);
+  await blocked(env);
+  const lines = openAsk(env.repo, 'S-1').body.split(/\r\n|\r|\n/);
+  expect(lines.slice(1, -2).every(l => l.startsWith('| '))).toBe(true);
+  expect(lines.slice(-6, -2)).toEqual(['| x', `| ${HINT.replace('1 enter', 'ctrl+z enter')}`, '| y', '| z']);
+  expect(lines.at(-1)).toBe(HINT);
 });
 
 test('an answer refused while blocked goes after the block is answered with keys', async () => {
@@ -347,6 +517,6 @@ test('an answer refused while blocked goes after the block is answered with keys
   env.herdr.setStatus(env.paneId, 'working');
   await tick(env, 1_000);
   await tick(env, 1_000);
-  expect(env.herdr.prompts(env.paneId).filter(p => p === `Your ask ${ask.id} was answered: jobs`)).toHaveLength(1);
+  expect(sent(env, `Your ask ${ask.id} was answered: jobs`)).toBe(1);
   expect(env.repo.getAsk(ask.id)!.deliveredAt).not.toBeNull();
 });

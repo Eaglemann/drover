@@ -5,13 +5,12 @@ import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import {
-  answer, deliverPending, FAILED_OPTIONS, holdAtGate, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, STOP_OPTIONS, startHumanStage,
-  stopRejects,
+  answer, FAILED_OPTIONS, holdAtGate, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, STOP_OPTIONS, startHumanStage, stopRejects,
 } from './asks';
 import { type CheckRunner, normalise } from './check';
 import { applySetup, InFlight, setupBefore } from './commands';
 import {
-  cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, PaneGone, pause, promptRun, recordResult, resume, vetReport,
+  cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, PaneGone, pause, recordResult, resume, vetReport,
 } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
@@ -21,6 +20,7 @@ import type { GitReader } from './git';
 import { type CheckOutcome, checkSteps, RoundTimers } from './loop';
 import { buildPrompt } from './prompt';
 import { ours, panesOf, present } from './ownership';
+import { nudge, PendingPrompts, sendLaunch, sendPrompt, sendWaiting } from './pending';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
@@ -77,6 +77,7 @@ const CHECK_WAIT_MS = 60_000;
 export class Engine {
   private queue: Promise<unknown> = Promise.resolve();
   private timers = new RoundTimers();
+  private prompts = new PendingPrompts(); // prompts refused because the agent was blocked (pending.ts)
   private inFlight: InFlight; // each run's setup or check in flight (commands.ts)
   private checkWaits = new Map<number, number>(); // run id -> when it began waiting for its agent to stop working
   private herdrDown = false; // whether the last snapshot failed
@@ -92,6 +93,7 @@ export class Engine {
       stage: (ticket, id) => this.stage(ticket, id),
       snapshot: () => this.snapshot(),
       runPane: (ticket, run, panes) => this.runPane(ticket, run, panes),
+      prompts: this.prompts,
       foreign: this.foreign,
       startTimer: (runId, feedback) => this.timers.start(runId, deps.clock.now(), feedback ?? null),
       dropTimers: runId => {
@@ -384,7 +386,9 @@ export class Engine {
       await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, []);
       const stagePrompt = stage.prompt === undefined ? '' : config.prompts[stage.prompt]!;
       const fed = feedback === undefined ? undefined : feedbackFile(ticket.key, run.n, stage.id); // written by `startStage`
-      await herdr.prompt(paneId, buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: dir, worktreesFile, cli: cliPath(run.id), feedbackFile: fed }));
+      const text = buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: dir, worktreesFile, cli: cliPath(run.id), feedbackFile: fed });
+      // An agent that opened on a dialog stays `starting`, its prompt waiting (pending.ts); timers run, so a block ask shows the dialog.
+      if (!(await sendLaunch(this.core, ticket, { ...run, paneId }, text))) return this.timers.start(run.id, this.deps.clock.now());
     }
     runTo(repo, run.id, 'working');
     this.timers.start(run.id, this.deps.clock.now());
@@ -455,7 +459,7 @@ export class Engine {
    * round stops for no progress; at `maxAttempts` it stops for rounds; otherwise the output goes to
    * the same pane and a new round starts. A pane gone by then interrupts the run, as `review` would,
    * in the round it was in: the new one never started. A prompt herdr refuses because the agent is
-   * blocked is logged (`promptRun`), not sent again: the agent meets the failure at its next `done`.
+   * blocked waits, and is sent once the pane is no longer shown `blocked` (pending.ts).
    */
   private async checkOutcome(ticket: Ticket, run: StageRun, outcome: CheckOutcome): Promise<void> {
     const { repo, clock } = this.deps;
@@ -473,7 +477,8 @@ export class Engine {
     this.timers.start(run.id, clock.now(), failure.output);
     try {
       const file = note(ticket.key, run.n, 'check-output', failure.output);
-      await promptRun(this.core, ticket, run, `The check failed in ${failure.repo}. Its output is in ${file}. Fix it, then run ${cliPath(run.id)} done again.`);
+      const text = `The check failed in ${failure.repo}. Its output is in ${file}. Fix it, then run ${cliPath(run.id)} done again.`;
+      await sendPrompt(this.core, ticket, run, { kind: 'check', text });
     } catch (e) {
       if (e instanceof PaneGone) {
         repo.updateRun(run.id, { round: run.round }); // the new round never reached an agent
@@ -506,16 +511,19 @@ export class Engine {
   /**
    * One herdr snapshot against every live run of an active ticket: waiting checks may start, working
    * runs' timers fire (a pane shown `blocked` is never nudged), a real agent seen blocked long enough
-   * is asked about (`raiseBlock`), an answer herdr refused while the agent was blocked goes again
-   * (`deliverPending`). A run whose pane is gone from the snapshot (closed, or no longer the ticket's
-   * own, or back on a new terminal after herdr restarted) will not finish: it is interrupted at once,
-   * as recovery does, and its stage starts again within its rounds. Without a snapshot nothing is
-   * concluded about panes: only the forced start of a waiting check can happen.
+   * is asked about (`raiseBlock`), prompts herdr refused while the agent was blocked are sent once it
+   * is not (`sendWaiting`). A run left `starting` is one whose launch prompt waits, or, when none
+   * does, waited in a daemon that is gone: it is interrupted. A run whose pane is gone from the
+   * snapshot (closed, or no longer the ticket's own, or back on a new terminal after herdr
+   * restarted) will not finish: it is interrupted at once, as recovery does, and its stage starts
+   * again within its rounds. Without a snapshot nothing is concluded about panes: only the forced
+   * start of a waiting check can happen.
    */
   private async review(): Promise<void> {
     const { repo, clock } = this.deps;
     const panes = await this.snapshot();
     const live = repo.liveRuns();
+    this.prompts.keep(live.map(r => r.id));
     for (const run of live) {
       try {
         const ticket = this.ticket(run.ticket);
@@ -526,11 +534,13 @@ export class Engine {
           await interrupt(this.core, ticket, run, false, 'running');
         } else if (run.state === 'checking') {
           await this.considerCheck(ticket, run, stage, pane ? pane.status : 'working');
-        } else if (run.state === 'working' && panes) {
+        } else if (run.state === 'starting' && panes && this.prompts.first(run.id)?.kind !== 'launch') {
+          await interrupt(this.core, ticket, run, true, 'running');
+        } else if ((run.state === 'working' || run.state === 'starting') && panes) {
           if (this.timers.blocked(run.id, pane!.status, clock.now()) && await raiseBlock(this.core, ticket, run, stage)) continue;
-          if (await deliverPending(this.core, ticket, run, pane!)) continue;
+          if (pane!.status !== 'blocked') await sendWaiting(this.core, ticket, run, panes);
           const verdict = this.timers.observe(run.id, pane!.status, clock.now(), stage.timeoutMin * 60_000);
-          if (verdict === 'nudge') await this.nudge(ticket, run, panes);
+          if (verdict === 'nudge') await nudge(this.core, ticket, run, this.timers.minutes(run.id, clock.now()), panes);
           if (verdict === 'stop') this.stopStage(ticket, run, stage, 'timed out', this.timers.feedback(run.id) ?? run.lastOutput ?? '');
         }
       } catch (e) {
@@ -543,17 +553,6 @@ export class Engine {
         }
       }
     }
-  }
-
-  private async nudge(ticket: Ticket, run: StageRun, panes: PaneInfo[]): Promise<void> {
-    const n = this.timers.minutes(run.id, this.deps.clock.now());
-    const cli = cliPath(run.id);
-    try {
-      if (!(await promptRun(this.core, ticket, run, `You have been working for ${n} minutes. If you are finished, run ${cli} done. If you are stuck, run ${cli} ask.`, panes))) return;
-    } catch (e) {
-      return this.failRun(ticket, run, e);
-    }
-    this.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.nudge', reason: `${n} minutes into round ${run.round}` });
   }
 
   /**

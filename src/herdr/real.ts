@@ -59,8 +59,8 @@
  *   <pane_id> <key>...` ("Send key presses to a pane") has the same note. Seen by hand: every argument
  *   after the target is a key, `--` included (`send-keys <t> --` reaches the server, while `send-keys
  *   <t>` alone is a usage error), and so are `--help` and `-x`; so no `--` separator is used.
- *   `sendKeys` sends only keys that pass `isKey` (driver.ts), none of which starts with `-`, each in
- *   herdr's spelling (HERDR_KEYS).
+ *   `sendKeys` sends only keys that pass `isKey` (driver.ts), none of which starts with `-`, as they
+ *   are spelt there: only `esc` is named by herdr's help; that herdr knows the others is V12.
  * - `agent read <target> [--source --lines --format --ansi]` addresses agents; `read()` uses
  *   `pane read <pane> --source recent --lines <n>` instead, which works for any pane and prints plain text
  *   (ANSI stripped) plus a trailing newline; a missing pane is `pane_not_found`.
@@ -108,7 +108,7 @@
  */
 import { connect, type Socket } from 'node:net';
 import type { AgentKind } from '../types';
-import { type AgentStatus, FAKE_CONTINUE, type HerdrDriver, HerdrError, isKey, type KeyName, type PaneInfo, type WorktreeInfo } from './driver';
+import { type AgentStatus, FAKE_CONTINUE, type HerdrDriver, HerdrError, isKey, type PaneInfo, type WorktreeInfo } from './driver';
 
 export const SUPPORTED_PROTOCOLS: number[] = [22];
 
@@ -119,11 +119,6 @@ const BACKOFF_MAX_MS = 10_000;
 const RESUBSCRIBE_MIN_MS = 250; // new panes come in bursts; each resubscription costs two herdr commands
 const LIFECYCLE = ['pane.created', 'pane.closed', 'pane.exited', 'pane.agent_detected', 'workspace.created', 'workspace.closed'];
 const STATUSES = new Set<AgentStatus>(['working', 'blocked', 'done', 'idle', 'unknown']);
-// herdr's spelling of drover's key names; a letter or digit is sent as it is. Only `esc` is named by
-// herdr's help; the others are herdr's usual names, unverified (V12).
-const HERDR_KEYS: Record<KeyName, string> = {
-  enter: 'enter', esc: 'esc', tab: 'tab', space: 'space', backspace: 'backspace', up: 'up', down: 'down', left: 'left', right: 'right',
-};
 
 /** A failed herdr command; keeps herdr's own error code for the methods that map it. */
 class CommandError extends HerdrError {
@@ -264,7 +259,7 @@ export class RealHerdr implements HerdrDriver {
 
   async sendKeys(paneId: string, keys: string[]): Promise<void> {
     if (!keys.length || !keys.every(isKey)) throw new HerdrError('failed', 'not a key drover sends');
-    await this.herdr(['agent', 'send-keys', paneId, ...keys.map(k => HERDR_KEYS[k as KeyName] ?? k)], 'none');
+    await this.herdr(['agent', 'send-keys', paneId, ...keys], 'none');
   }
 
   async read(paneId: string, lines: number): Promise<string> {

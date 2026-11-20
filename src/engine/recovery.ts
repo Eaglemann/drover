@@ -8,12 +8,13 @@ import {
   restartLostScope, STOP_OPTIONS, startHumanStage, unapplied, undeliveredAnswer,
 } from './asks';
 import { CHECK_PGID, killRecordedCheck } from './check';
-import { cancel, closeLeftPanes, closePane, openRun, pause, promptRun, restartStage } from './control';
+import { cancel, closeLeftPanes, closePane, openRun, pause, restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
 import { feedbackFile, readKept, readTicketRepos } from './folder';
 import { scopeKept } from './gates';
 import { present } from './ownership';
+import { sendPrompt } from './pending';
 import { discardPendingFeedback, park, pendingFeedback, slotFree, undelivered } from './schedule';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, worktreeAsks } from './worktree-recovery';
@@ -219,6 +220,8 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
   }
   if (run.state === 'starting' && core.hasCheck(run.id)) return; // its setup, in flight in this engine, goes on
   const there = core.runPane(ticket, run, panes) !== undefined;
+  // A run still `starting` with its pane there may be one whose launch prompt waited for a dialog
+  // to close (pending.ts): that prompt was in the old daemon's memory, so the run is restarted too.
   if (!there || run.state === 'starting') {
     return interrupt(core, ticket, run, there, cause === 'reconnect' ? 'herdr_restarted' : 'daemon_restarted', panes);
   }
@@ -359,7 +362,7 @@ async function startWithFeedback(
 
 async function nudge(core: Core, ticket: Ticket, run: StageRun, panes: PaneInfo[]): Promise<void> {
   try {
-    if (!(await promptRun(core, ticket, run, nudgeText(run), panes))) return; // the agent is blocked: logged, a block ask follows
+    if (!(await sendPrompt(core, ticket, run, { kind: 'nudge', text: nudgeText(run) }, panes))) return; // the agent is blocked: it waits (pending.ts)
   } catch (e) {
     return core.failRun(ticket, run, e);
   }

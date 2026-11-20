@@ -18,7 +18,6 @@ export const FAKE_CONTINUE = 'drover-continue';
  * or digit, or one of these names, matched exactly. No chord, no modifier, nothing that starts with `-`.
  */
 export const KEY_NAMES = ['enter', 'esc', 'tab', 'space', 'backspace', 'up', 'down', 'left', 'right'] as const;
-export type KeyName = (typeof KEY_NAMES)[number];
 export const isKey = (k: string): boolean => /^[A-Za-z0-9]$/.test(k) || (KEY_NAMES as readonly string[]).includes(k);
 
 /** `agent_blocked`: herdr refused a prompt because the agent is blocked, before any input was sent. */

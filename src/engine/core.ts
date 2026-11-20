@@ -1,6 +1,7 @@
 import type { PaneInfo } from '../herdr/driver';
 import type { Actor, Ask, Proof, Stage, StageRun, Ticket } from '../types';
 import type { EngineDeps } from './engine';
+import type { PendingPrompts } from './pending';
 
 /** What the ask and ticket-command operations use of the engine; all of it runs inside the engine's queue. */
 export interface Core {
@@ -11,6 +12,7 @@ export interface Core {
   // The run's pane as the snapshot shows it, while it is the ticket's own (ownership.ts) and still on
   // the terminal first seen for the run (`terminalId`); undefined when it is gone.
   runPane(ticket: Ticket, run: StageRun, panes: PaneInfo[]): PaneInfo | undefined;
+  prompts: PendingPrompts; // prompts herdr refused because the agent was blocked, waiting to be sent (pending.ts)
   foreign: Set<string>; // `<ticket> <paneId>` of panes already logged as `pane.foreign` by this engine (ownership.ts)
   startTimer(runId: number, feedback?: string | null): void; // the round timer, from now
   dropTimers(runId: number): void; // round, quiet and pre-check timers, and the run's check in flight (killed)

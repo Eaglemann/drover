@@ -746,13 +746,14 @@ test('a human stage held without its task ask has it raised again', async () => 
   await secondChangesNothing(env, engine);
 });
 
-test('deliver logs ask.deliver just before the prompt, and before the restart when the pane is gone', async () => {
+test('deliver records deliveredAt before the prompt (ask.deliver once it went out), and logs ask.deliver before the restart when the pane is gone', async () => {
   const env = await atStage('SHOP-1', 'build');
   const run = liveRun(env.repo);
   const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
   env.herdr.failNext('prompt');
   await answer(env.engine, env.repo, 'SHOP-1', 'jobs');
-  expect(actions(env.repo).slice(-4)).toEqual(['ask.answer', 'ask.deliver', 'stage.fail', 'ask.raise']);
+  expect(actions(env.repo).slice(-3)).toEqual(['ask.answer', 'stage.fail', 'ask.raise']); // the prompt failed: it did not go out
+  expect(env.repo.getAsk(ask.id)!.deliveredAt).not.toBeNull(); // at most once: a failed send is not tried again
   await secondChangesNothing(env, await reconciled(env));
   teardown();
 

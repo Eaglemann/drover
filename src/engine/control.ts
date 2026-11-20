@@ -96,8 +96,8 @@ export function fakeRun(ticket: Ticket, persona: string): boolean {
  * id now names something else, is never prompted, and neither is any pane while herdr cannot be
  * read; both throw, the first as `PaneGone`. drover's fake agent is a plain program, so it gets the
  * driver's fixed continue line (`fake: true`) instead of the text; a real agent gets the text.
- * Returns false when herdr refused the prompt because the agent is blocked (`prompt.blocked` is
- * logged): nothing was typed, and that is not a failure of the run (herdr's state is a hint).
+ * Returns false when herdr refused the prompt because the agent is blocked: nothing was typed,
+ * and that is not a failure of the run (the caller makes it wait: `sendPrompt` in pending.ts).
  */
 export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text: string, panes?: PaneInfo[]): Promise<boolean> {
   const seen = panes ?? await core.snapshot();
@@ -107,7 +107,6 @@ export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text:
     await core.deps.herdr.prompt(run.paneId!, text, fakeRun(ticket, run.persona!) ? { fake: true } : undefined);
   } catch (e) {
     if (!(e instanceof HerdrError && e.code === 'agent_blocked')) throw e;
-    core.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'prompt.blocked', reason: `run ${run.id}: herdr refused the prompt, the agent is blocked` });
     return false;
   }
   return true;
