@@ -353,8 +353,9 @@ test('restart after the commit was made and before the pass: nothing is committe
   env.git.commit = commit;
   await restarted(env);
   expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
-  // The second attempt found the tree already committed: the daemon's own commit is not held against the stage.
-  expect(env.commits().filter(c => c.startsWith('api'))).toHaveLength(2);
+  // The commit the stopped daemon made is found and taken as made: it is not made again, nor held against the stage.
+  expect(env.commits().filter(c => c.startsWith('api'))).toHaveLength(1);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit').map(e => e.reason)).toEqual([expect.stringMatching(/^api c\d+ \(made before the daemon stopped or the stage paused\)$/)]);
   expect(env.repo.openAsks()).toEqual([]);
 });
 
@@ -395,9 +396,9 @@ test('paused while the commit is being made, resumed while herdr cannot be read:
   env.herdr.snapshot = snapshot;
   await tick(env);
   expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
-  // The commit goes on and finds the tree committed already (by the commit the pause did not kill): nothing is committed twice.
-  expect(env.commits()).toEqual(['api S-1: build t1', 'web S-1: build t0', 'api S-1: build t1', 'web S-1: build t0']);
-  expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit')).toEqual([]);
+  // The commit goes on and finds api's made already (by the commit the pause did not kill): nothing is committed twice, and that commit is logged.
+  expect(env.commits()).toEqual(['api S-1: build t1', 'web S-1: build t0', 'web S-1: build t0']);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit').map(e => e.reason)).toEqual([expect.stringMatching(/^api c\d+ \(made before the daemon stopped or the stage paused\)$/)]);
   expect(actions(env.repo)).not.toContain('stage.restart');
   expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.pass').at(-1)!.actor).toBe('human'); // the approval was for this very tree
   expect(env.repo.logFor('S-1').filter(e => e.action === 'gate.wait')).toHaveLength(1);
@@ -427,7 +428,7 @@ test('paused while the commit is being made and parked at resume: the commit goe
   await tick(env);
   expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
   expect(actions(env.repo)).not.toContain('stage.restart');
-  expect(env.commits().filter(c => c.startsWith('api'))).toEqual(['api S-1: build t1', 'api S-1: build t1']); // the second found it committed
+  expect(env.commits().filter(c => c.startsWith('api'))).toEqual(['api S-1: build t1']); // the commit the pause did not kill is found, not made again
 });
 
 test('an ask raised while the stage\'s commit is in flight is not raised: the commit goes on and the stage passes once', async () => {
@@ -487,13 +488,17 @@ test('committing that throws is said and is a refused commit: a fresh agent is t
 
 /** The next commit in api is one a hook changed: its tree is `hooktree`, which differs from the judged one by `delta`. */
 function hooked(env: Awaited<ReturnType<typeof at>>, delta: Change[]): void {
-  const { commit, changes, snapshot } = env.git;
+  const { commit, changes, snapshot, commitInfo } = env.git;
   env.git.commit = async (co, ...rest) => {
     const r = await commit(co, ...rest);
     if (!r.ok || r.sha === null) return r;
     env.git.commit = async (c, message, tree, ...more) => (c.path === env.api && tree === 'hooktree' ? { ok: true, sha: null, tree } : commit(c, message, tree, ...more));
     // The worktree is as the commit left it.
-    env.git.snapshot = async (c, index) => (c.path === env.api ? { tree: 'hooktree', ignored: [], submodules: [] } : snapshot(c, index));
+    env.git.snapshot = async (c, index) => (c.path === env.api ? { tree: 'hooktree', ignored: [], submodules: [], absent: [] } : snapshot(c, index));
+    env.git.commitInfo = async (c, sha) => {
+      const info = await commitInfo(c, sha);
+      return info && sha === r.sha ? { ...info, tree: 'hooktree' } : info;
+    };
     return { ...r, committed: 'hooktree' };
   };
   env.git.changes = async (co, from, to) => (to === 'hooktree' ? delta : from === 'hooktree' ? [] : changes(co, from, to));
@@ -1042,4 +1047,116 @@ test('a ticket moved to the same stage while the stage sent back from its commit
   await env.engine.idle();
   expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', round: 1, lastOutput: null });
   expect(env.repo.getRun(env.run.id)!.lastOutput).toMatch(/^commit api\nhusky/); // the output is kept, without the mark
+});
+
+// ---- a commit a killed job made (plan 3, task 2) ----
+
+/** Build passes and its commit is held; the ticket is paused while git commits, then `finish` ends that commit. The job's outcome is discarded. */
+async function pausedInCommit(env: Awaited<ReturnType<typeof at>>, finish: (...a: Parameters<FakeGit['commit']>) => Promise<Committed>): Promise<void> {
+  let release!: () => void;
+  const held = new Promise<void>(r => (release = r));
+  env.git.commit = async (...a) => {
+    await held;
+    return finish(...a);
+  };
+  await env.engine.agentDone({ runId: env.run.id }, pass);
+  for (let i = 0; i < 200 && liveRun(env.repo).paneId !== null; i++) await Bun.sleep(1);
+  await env.engine.pauseTicket('S-1');
+  release();
+  await env.engine.idle();
+  expect(env.repo.logFor('S-1').at(-1)!.action).toBe('commit.discard');
+  expect(actions(env.repo)).not.toContain('stage.commit');
+}
+
+test.each([
+  ['its changes need nobody', [{ path: 'src/formatted.ts', status: 'M' }]],
+  ['one of its changes needs a human', [{ path: 'package.json', status: 'M' }]],
+] as [string, Change[]][])('a commit made by a killed job is found on resume, logged once and its hook delta judged (%s)', async (what, delta) => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  hooked(env, delta);
+  const { commit } = env.git;
+  await pausedInCommit(env, commit); // git made the commit, and a hook changed it
+  const rec = () => JSON.parse(readFileSync(join(ticketDir('S-1'), 'diffs', '03-build.json'), 'utf8'));
+  expect(rec().committing).toEqual({ api: 'h0', web: 'h0' });
+  await env.engine.resumeTicket('S-1');
+  await tick(env);
+  expect(env.commits().filter(c => c.startsWith('api'))).toEqual(['api S-1: build t1']); // not made again
+  const made = env.repo.logFor('S-1').filter(e => e.action === 'stage.commit');
+  expect(made.map(e => e.reason)).toEqual([expect.stringMatching(/^api c\d+ \(made before the daemon stopped or the stage paused\)$/)]);
+  const differs = env.repo.logFor('S-1').filter(e => e.action === 'commit.differs').map(e => e.reason);
+  if (what === 'its changes need nobody') {
+    expect(differs).toEqual(['api: a commit hook changed what was committed; its changes were judged and need nobody']);
+    expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+    expect(endTree()).toBe('hooktree');
+    expect(env.repo.openAsks()).toEqual([]);
+    expect(rec().committing).toEqual({ web: 'h0' }); // api's commit is applied
+    return;
+  }
+  expect(differs).toEqual(['api: a commit hook changed what was committed; 1 of its changes need a human']);
+  expect(env.repo.openAsks()).toMatchObject([{ kind: 'diff', title: 'build: a commit hook made 1 change(s) that need your approval', body: 'ask_first: api:package.json: dependencies', runId: env.run.id }]);
+  expect(env.repo.getRun(env.run.id)!.state).toBe('checking');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+  expect(endTree()).toBe('hooktree');
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit')).toHaveLength(1);
+});
+
+test.each([['wip', 'h0'], ['S-1: build', 'h7']])('a HEAD moved by something else is not taken for drover\'s commit (subject %p, parent %p)', async (subject, parent) => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  const { commit, facts, commitInfo } = env.git;
+  await pausedInCommit(env, async () => REFUSED); // git made no commit
+  env.git.commit = commit;
+  // Someone else commits in the worktree while the ticket is paused.
+  env.git.facts = async co => (co.path === env.api ? { ...(await facts(co))!, head: 'h9' } : facts(co));
+  env.git.commitInfo = async (co, sha) => (sha === 'h9' ? { parent, subject, tree: 't9' } : commitInfo(co, sha));
+  env.git.refuse(env.api, CHANGED);
+  await env.engine.resumeTicket('S-1');
+  await tick(env);
+  expect(env.commits().filter(c => c.startsWith('api'))).toEqual(['api S-1: build t1']);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'commit.fail').map(e => e.reason)).toEqual(['api: the worktree changed after it was judged']);
+  fresh(env, 2);
+  expect(actions(env.repo)).not.toContain('stage.commit');
+});
+
+test('a killed job that made no commit commits on resume as today', async () => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  const { commit } = env.git;
+  await pausedInCommit(env, async () => REFUSED); // the daemon stopped the job before git committed
+  env.git.commit = commit;
+  await env.engine.resumeTicket('S-1');
+  await tick(env);
+  expect(env.commits()).toEqual(['api S-1: build t1', 'web S-1: build t0']);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit').map(e => e.reason)).toEqual([expect.stringMatching(/^api c\d+$/)]);
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+});
+
+test('what a sparse worktree lacked at the stage\'s base is what its later snapshots and its commit keep out of the cone', async () => {
+  const env = await at('spec');
+  env.git.absent(env.api, ['docs/x.md']); // from the spec's base on
+  const shots: unknown[] = [];
+  const kept: unknown[] = [];
+  const { snapshot, commit } = env.git;
+  env.git.snapshot = async (co, index, opts) => {
+    if (co.path === env.api) shots.push(opts);
+    return snapshot(co, index, opts);
+  };
+  env.git.commit = async (co, ...rest) => {
+    if (co.path === env.api) kept.push(rest[6]);
+    return commit(co, ...rest);
+  };
+  await env.engine.agentDone({ runId: env.run.id }, pass);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const build = liveRun(env.repo);
+  expect(build.stageId).toBe('build');
+  expect(JSON.parse(readFileSync(join(ticketDir('S-1'), 'diffs', '03-build.json'), 'utf8')).base.api.absent).toEqual(['docs/x.md']);
+  shots.length = 0;
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  await done(env);
+  expect(env.repo.getRun(build.id)!.state).toBe('passed');
+  expect(shots.length).toBeGreaterThan(0);
+  expect(shots.every(o => JSON.stringify(o) === JSON.stringify({ absentAtBase: ['docs/x.md'] }))).toBe(true);
+  expect(kept).toEqual([{ absentAtBase: ['docs/x.md'] }]);
 });

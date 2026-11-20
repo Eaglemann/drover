@@ -17,6 +17,11 @@ export interface Change { path: string; status: 'A' | 'M' | 'D' | 'R'; from?: st
 export interface Facts { head: string | null; branch: string | null; hooksPath: string | null }
 /** `ignored`: what git ignores in the worktree, a wholly ignored folder as one entry ending in `/`. `submodules`: the paths the index holds as submodule entries. */
 export interface Snapshot { tree: string; ignored: string[]; submodules: string[] }
+/**
+ * `absentAtBase`: the `absent` list of the snapshot taken at the stage's base. In a sparse checkout a skip-worktree entry with nothing on
+ * disk keeps its mark (outside the cone, no deletion) only when that list holds it; one that was on disk at the base was removed since.
+ */
+export interface SnapOpts { absentAtBase?: string[] }
 /** `tree`: what was handed to `git commit`. `committed`: the commit's tree, when a hook made it another. */
 export type Committed = { ok: true; sha: string | null; tree: string; committed?: string } | { ok: false; changed: boolean; output: string };
 
@@ -37,9 +42,10 @@ export interface GitReader {
   /**
    * The working tree as it is, as a tree: tracked and untracked files, `.gitignore` respected. Built in
    * the private index `indexFile` (a copy of the checkout's own, which is not touched); the only trace
-   * in the repository is unreferenced objects.
+   * in the repository is unreferenced objects. `absent`: the skip-worktree entries with nothing on disk whose mark it kept (always
+   * empty outside a sparse checkout); without `opts` (the stage's base) that is every one of them.
    */
-  snapshot(co: Checkout, indexFile: string): Promise<Snapshot | null>;
+  snapshot(co: Checkout, indexFile: string, opts?: SnapOpts): Promise<(Snapshot & { absent: string[] }) | null>;
   /** What differs from tree `from` to tree `to`, renames found. */
   changes(co: Checkout, from: string, to: string): Promise<Change[] | null>;
   /** The lines added to `files` from tree `from` to tree `to`, without their `+`. */
@@ -56,9 +62,11 @@ export interface GitReader {
    * its hooks running. Nothing to commit is
    * `sha: null`. A refusal (a hook, no git user, signing, the time limit) is `ok: false` with what git
    * printed; nothing is reset, stashed, cleaned or checked out. `pgidFile`: as for a check (check.ts).
-   * `before`: asked right before git commits; a sentence refuses the commit as `changed`.
+   * `before`: asked right before git commits; a sentence refuses the commit as `changed`. `opts`: as for the `snapshot` it re-takes.
    */
-  commit(co: Checkout, message: string, tree: string, branch: string, indexFile: string, pgidFile?: string, before?: () => Promise<string | null>): Promise<Committed>;
+  commit(co: Checkout, message: string, tree: string, branch: string, indexFile: string, pgidFile?: string, before?: () => Promise<string | null>, opts?: SnapOpts): Promise<Committed>;
+  /** A commit's first parent (null for a root commit), subject and tree; null when git fails. */
+  commitInfo(co: Checkout, sha: string): Promise<{ parent: string | null; subject: string; tree: string } | null>;
 }
 
 const TIMEOUT_MS = 30_000;
@@ -209,10 +217,10 @@ export async function gitTooOld(version = (): Promise<string | null> => text({ p
 }
 
 /** `was`: the tree of the checkout's index as it was copied (null: it cannot be a tree), `stamp` what that index file held. */
-interface Staged extends Snapshot { keys: string[]; was: string | null; stamp: string }
+interface Staged extends Snapshot { absent: string[]; keys: string[]; was: string | null; stamp: string }
 
 /** `snapshot`, with what `commit` goes on from: the config's driver keys, and the checkout's index as it was. */
-async function stage(co: Checkout, index: string): Promise<Staged | null> {
+async function stage(co: Checkout, index: string, absentAtBase?: string[]): Promise<Staged | null> {
   // An `index.lock` a killed daemon left behind is drover's own when its mark names it: removed, at the first look after. Any other
   // lock is someone's git at work, or theirs to remove: it is left, and a commit that meets it is refused.
   const lock = join(co.gitDir, 'index.lock');
@@ -240,13 +248,17 @@ async function stage(co: Checkout, index: string): Promise<Staged | null> {
   const held = list(entries).some(e => pathOf(e) === CC_WRITES || pathOf(e).startsWith(`${CC_WRITES}/`));
   // An entry the checkout's index marks as not to be looked at is looked at: the tree is what is on disk, as a check sees it, outside a
   // sparse checkout's cone too (`add --sparse`). Submodule entries stay hidden, and in a sparse checkout a skip-worktree entry with nothing
-  // on disk keeps its mark: a file outside its cone, not a deletion. Where the checkout is not sparse, such an entry is a deletion.
+  // on disk keeps its mark: a file outside its cone, not a deletion; unless it was on disk at the stage's base (`absentAtBase` does not
+  // hold it), when it was removed since. Where the checkout is not sparse, such an entry is a deletion.
   const sparse = await run(co, ['config', '--type=bool', '--get', 'core.sparseCheckout'], { plain: true });
   if (sparse.code !== 0 && sparse.code !== 1) return null; // 1: not set
   const isSparse = sparse.out.toString('utf8').trim() === 'true';
-  const outOfCone = (p: string): boolean => isSparse && lstatSync(join(co.path, p), { throwIfNoEntry: false }) === undefined;
+  const atBase = absentAtBase && new Set(absentAtBase);
+  const outOfCone = (p: string): boolean => isSparse && lstatSync(join(co.path, p), { throwIfNoEntry: false }) === undefined && (!atBase || atBase.has(p));
   const assumed = list(entries).filter(e => !gitlink(e) && /^[a-z] /.test(e)).map(pathOf);
-  const skipped = list(entries).filter(e => !gitlink(e) && /^[Ss] /.test(e)).map(pathOf).filter(p => !outOfCone(p));
+  const marked = list(entries).filter(e => !gitlink(e) && /^[Ss] /.test(e)).map(pathOf);
+  const absent = new Set(marked.filter(outOfCone));
+  const skipped = marked.filter(p => !absent.has(p));
   if (assumed.length && await text(co, ['update-index', '-z', '--no-assume-unchanged', '--stdin'], { ...o, stdin: nul(assumed) }) === null) return null;
   if (skipped.length && await text(co, ['update-index', '-z', '--no-skip-worktree', '--stdin'], { ...o, stdin: nul(skipped) }) === null) return null;
   if (hidden.length && await text(co, ['update-index', '-z', '--skip-worktree', '--stdin'], { ...o, stdin: nul(hidden) }) === null) return null;
@@ -257,7 +269,7 @@ async function stage(co: Checkout, index: string): Promise<Staged | null> {
   const ignored = listed === null ? null : held ? list(listed) : notIgnored(co.path, list(listed));
   if (hidden.length && await text(co, ['update-index', '-z', '--no-skip-worktree', '--stdin'], { ...o, stdin: nul(hidden) }) === null) return null;
   if (tree === null || ignored === null || listed!.includes('\uFFFD')) return null;
-  return { tree: tree.trim(), ignored, submodules, keys, was, stamp };
+  return { tree: tree.trim(), ignored, submodules, absent: [...absent], keys, was, stamp };
 }
 
 /**
@@ -389,9 +401,9 @@ export const realGit: GitReader = {
     return { head: value(head), branch: full?.startsWith('refs/heads/') ? full.slice('refs/heads/'.length) : full, hooksPath: value(hooks) };
   },
 
-  async snapshot(co, indexFile) {
-    const staged = await stage(co, indexFile);
-    return staged && { tree: staged.tree, ignored: staged.ignored, submodules: staged.submodules };
+  async snapshot(co, indexFile, opts) {
+    const staged = await stage(co, indexFile, opts?.absentAtBase);
+    return staged && { tree: staged.tree, ignored: staged.ignored, submodules: staged.submodules, absent: staged.absent };
   },
 
   // Tree against tree: the working tree and the index are not read, and nothing is converted.
@@ -465,9 +477,9 @@ export const realGit: GitReader = {
    * automatic maintenance: its hooks run (outside every sandbox, on code an agent edited: the same
    * exposure as a check), and so does a signing program when one is configured.
    */
-  async commit(co, message, tree, branch, indexFile, pgidFile, before) {
+  async commit(co, message, tree, branch, indexFile, pgidFile, before, opts) {
     const refused = (output: string, changed = false): Committed => ({ ok: false, changed, output });
-    const staged = await stage(co, indexFile);
+    const staged = await stage(co, indexFile, opts?.absentAtBase);
     try {
       if (!staged) return refused('the worktree could not be read');
       if (staged.tree !== tree) return refused('', true);
@@ -561,5 +573,12 @@ export const realGit: GitReader = {
     } finally {
       rmSync(indexFile, { force: true });
     }
+  },
+
+  // `--no-show-signature`: a configured `log.showSignature` would run the signing program.
+  async commitInfo(co, sha) {
+    const out = await text(co, ['log', '-1', '--no-show-signature', '--format=%P%x00%s%x00%T', sha]);
+    const [parents, subject, tree] = out?.replace(/\n$/, '').split('\0') ?? [];
+    return tree ? { parent: parents!.split(' ')[0] || null, subject: subject!, tree } : null;
   },
 };

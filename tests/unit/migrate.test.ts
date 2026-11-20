@@ -187,6 +187,10 @@ function seedV2(file: string): void {
   db.run(`INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at, queued_seq, budget_grants) VALUES ('S-1', 'shop', 't', 'active', 'build', 0, NULL, 1, 3, 1)`);
   db.run(`INSERT INTO stage_runs (id, ticket, stage_id, n, round, persona, state, started_at) VALUES (1, 'S-1', 'build', 1, 1, 'maker', 'working', 1)`);
   db.run(`INSERT INTO asks (id, ticket, run_id, type, title, body, options_json, state, created_at) VALUES (1, 'S-1', 1, 'question', 'which db?', '', '[]', 'open', 1)`);
+  db.run(`INSERT INTO grants (id, ticket, run_id, kind, key, detail, state, ask_id, created_at) VALUES (1, 'S-1', 1, 'once', 'shell:ls', '{}', 'granted', NULL, 1)`);
+  db.run(`INSERT INTO worktrees (ticket, repo, path, workspace_id, root_pane_id, branch, setup_done, kept) VALUES ('S-1', 'api', '/wt/api', 'w1', 'w1:p1', 'drover/S-1', 1, 0)`);
+  db.run(`INSERT INTO log (ts, ticket, actor, action, reason, source) VALUES (5, 'S-1', 'daemon', 'stage.start', 'build run 1', NULL)`);
+  db.run(`INSERT INTO meta (key, value) VALUES ('herdr_session', 'drover-test')`);
   db.close();
 }
 
@@ -201,6 +205,10 @@ test('a version 2 store is migrated and keeps its rows', () => {
   expect(r.getRun(1)).toMatchObject({ persona: 'maker', state: 'working' });
   expect(r.liveTurns()).toEqual([]);
   expect(r.mainWorkspaces()).toEqual([]);
+  expect(r.grantsForTicket('S-1')).toMatchObject([{ id: 1, runId: 1, kind: 'once', key: 'shell:ls', state: 'granted' }]);
+  expect(r.worktreesFor('S-1')).toMatchObject([{ repo: 'api', path: '/wt/api', branch: 'drover/S-1', setupDone: true, kept: false }]);
+  expect(r.logFor('S-1')).toMatchObject([{ action: 'stage.start', reason: 'build run 1' }]);
+  expect(r.getMeta('herdr_session')).toBe('drover-test');
 });
 
 test('a failed version 2 migration leaves version 2 untouched', () => {
@@ -210,4 +218,5 @@ test('a failed version 2 migration leaves version 2 untouched', () => {
   const after = new Database(file);
   expect(after.query('PRAGMA user_version').get()).toEqual({ user_version: 2 });
   expect(after.query(`SELECT name FROM sqlite_master WHERE name = 'proposals'`).get()).toBeNull();
+  expect((after.query('PRAGMA table_info(projects)').all() as { name: string }[]).map(c => c.name)).toEqual(['name', 'path']);
 });

@@ -3,8 +3,8 @@ import type { RunState, StageRun, SupervisorRun, Ticket, TicketState, TurnState 
 import { EngineError } from './errors';
 
 /*
- * The legal state moves of tickets and runs, and the only place that writes a state: every ticket
- * and run state change goes through `ticketTo` or `runTo`.
+ * The legal state moves of tickets, runs and supervisor turns, and the only place that writes a state:
+ * every ticket, run and turn state change goes through `ticketTo`, `runTo` or `turnTo`.
  */
 
 export const TICKET_TRANSITIONS: Record<TicketState, readonly TicketState[]> = {

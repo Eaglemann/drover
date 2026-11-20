@@ -309,6 +309,15 @@ test('nothing changed gives sha null and no commit', async () => {
   expect(sh(wt, 'log', '--format=%s')).toBe('init\n');
 });
 
+test('commitInfo reads parent, subject and tree', async () => {
+  const { co, tree, head } = await edited();
+  const r = await realGit.commit(co, 'S-1: build', tree, BRANCH, index());
+  const sha = (r as { sha: string }).sha;
+  expect(await realGit.commitInfo(co, sha)).toEqual({ parent: head, subject: 'S-1: build', tree });
+  expect(await realGit.commitInfo(co, head)).toEqual({ parent: null, subject: 'init', tree: sh(co.path, 'rev-parse', `${head}^{tree}`).trim() }); // the root commit
+  expect(await realGit.commitInfo(co, '0'.repeat(40))).toBeNull();
+});
+
 test('no configured git user is a failure with git\'s message', async () => {
   const { main, wt, co, tree, head } = await edited();
   sh(main, 'config', '--unset', 'user.name');
