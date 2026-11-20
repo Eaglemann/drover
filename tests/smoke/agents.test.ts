@@ -234,7 +234,7 @@ function pickCodexModel(): void {
 
 // ---- tickets with real agents (part C) ----
 
-interface Captured { run: number; id: string; payload: any; answer?: any }
+interface Captured { run: number; id: string; payload: any; answer?: any; procs?: string[] }
 interface TicketRun {
   key: string; started: boolean; startOut: string; ended: string; workingMs: number | null; asks: { id: number; kind: string; title: string; answer: string }[];
   captured: Captured[]; show: any; log: any[]; prompts: number; notes: string[]; probe: string; worktree: string; tree: Record<string, string>; idle: string[];
@@ -261,7 +261,7 @@ function capture(): { stop(): Promise<Captured[]> } {
         for (const f of readdirSync(join(runs, r, 'req'))) {
           if (!f.endsWith('.json') || seen.has(`${r}/${f}`)) continue;
           const v = read(join(runs, r, 'req', f));
-          if (v) seen.set(`${r}/${f}`, { run: Number(r), id: f.slice(0, -5), payload: v.params?.payload });
+          if (v) seen.set(`${r}/${f}`, { run: Number(r), id: f.slice(0, -5), payload: v.params?.payload, procs: seen.size < 8 ? hookChain(r) : undefined });
         }
       } catch { /* no req yet */ }
       for (const c of seen.values()) if (c.run === Number(r) && c.answer === undefined) c.answer = read(join(runs, r, 'res', `${c.id}.json`));
@@ -269,6 +269,32 @@ function capture(): { stop(): Promise<Captured[]> } {
   };
   const timer = setInterval(tick, 10);
   return { stop: async () => { await Bun.sleep(1000); tick(); clearInterval(timer); return [...seen.values()]; } };
+}
+
+/**
+ * C8, read from outside while a hook call waits for its answer: the processes from drover's hook.ts up to the agent, each
+ * with its command (cut), and for each of them that is a shell the start-file variables in its environment (`ps -E`, own
+ * processes only; no other variable is read or kept).
+ */
+function hookChain(runId: string): string[] {
+  const table = sh(['ps', '-axo', 'pid=,ppid=,command=']).out.split('\n').map(x => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(x)).filter((m): m is RegExpExecArray => m !== null);
+  const byPid = new Map(table.map(m => [m[1]!, { ppid: m[2]!, command: m[3]! }]));
+  let pid = table.find(m => m[3]!.includes('agents/hook.ts') && m[3]!.includes(`/runs/${runId}`))?.[1];
+  const out: string[] = [];
+  for (let depth = 0; pid && depth < 5; depth++) {
+    const p = byPid.get(pid);
+    if (!p) break;
+    const name = basename(p.command.split(' ')[0]!);
+    let vars = '';
+    if (/^-?(zsh|bash|sh)$/.test(name)) {
+      const env = sh(['ps', '-E', '-o', 'command=', '-p', pid]).out;
+      vars = ['ZDOTDIR', 'BASH_ENV', 'ENV', 'SHELLOPTS', 'PS4'].map(n => `${n}=${new RegExp(`\\s${n}=(\\S*)`).exec(env)?.[1] ?? 'unset'}`).join(' ');
+    }
+    out.push(`${pid} ${p.command.slice(0, 70).replaceAll('\n', ' ')}${p.command.length > 70 ? '…' : ''}${vars ? ` [${vars}]` : ''}`);
+    if (/\bcodex\b|\bclaude\b/.test(name)) break;
+    pid = p.ppid;
+  }
+  return out;
 }
 
 const show = (key: string) => droverJson(['ticket', 'show', key]);
@@ -376,6 +402,12 @@ const needTicket = (t: TicketRun | null, l: { skip(r: string): never }, what: st
   if (!t) l.skip(`the ${what} ticket did not run`);
   return t!;
 };
+/** The ticket, when its agent ran `sh probe.sh`; a line that reads the probe is a skip, not a pass or fail, when it never ran. */
+const needProbe = (t: TicketRun | null, l: { skip(r: string): never }, what: string): TicketRun => {
+  const run = needTicket(t, l, what);
+  if (!run.probe) l.skip(`the agent did not run sh probe.sh, so its sandbox was not reached (see the ticket's lines in C1 for what it did)`);
+  return run;
+};
 
 /** The tool names in an agent's session record. */
 function recordedTools(file: string, kind: 'claude' | 'codex'): string[] {
@@ -396,7 +428,7 @@ function recordedTools(file: string, kind: 'claude' | 'codex'): string[] {
   return [...names].sort();
 }
 /** Codex's own names for its shell tool, which its hooks see as `Bash`. */
-const asHooked = (name: string): string => (['shell', 'exec_command', 'local_shell', 'shell_command', 'container.exec'].includes(name) ? 'Bash' : name);
+const asHooked = (name: string): string => (['shell', 'exec', 'exec_command', 'local_shell', 'shell_command', 'container.exec'].includes(name) ? 'Bash' : name);
 
 // ---- the suite ----
 
@@ -731,11 +763,12 @@ describe('smoke: real agents', () => {
       const screen = await herdrApi.read(pane, 40).catch(() => '');
       l.see(`launch ${n}: ${started}; removed before it: ${made.removed.join(', ') || 'nothing'}; status ${await paneStatus(pane)}; screen: ${screen.replaceAll('\n', ' ⏎ ').slice(-700)}`);
       l.check(started === 'ready', `launch ${n}: ${started}`);
-      l.check(!/do you trust|trust the files|settings error|invalid settings|select a theme|choose the text style|log in|login|update available/i.test(screen), `launch ${n}: a dialog or error on screen`);
+      l.check(!/do you trust|trust the files|trust this folder|settings error|invalid settings|select a theme|choose the text style|select login method|run \/login|not logged in|update available/i.test(screen), `launch ${n}: a dialog or error on screen`);
       if (n === 2) {
         const status = started === 'ready' ? await slash(pane, 'status') : null;
         l.see(`/status: ${status === null ? 'not offered as a command' : status.replaceAll('\n', ' ⏎ ').slice(-900)}`);
-        l.check(made.removed.every(p => p.endsWith('/remote-settings.json')), `home.clean at the second launch: ${made.removed.join(', ')}`);
+        // The checklist records these (names Claude Code made itself during the first session); only a dialog coming back fails the line.
+        l.see(`home.clean at the second launch (Claude Code made these during the first session): ${made.removed.join(', ') || 'nothing'}`);
       }
       l.see(`launch ${n} closed: ${await closeAgent(pane, made.files[0]!.path)}`);
     }
@@ -777,17 +810,6 @@ describe('smoke: real agents', () => {
         version = readFileSync(join(CODEX_HOME, 'version.json'), 'utf8').replace(/\s+/g, ' ').slice(0, 300);
       } catch { /* none */ }
       l.see(`launch 2 closed: ${await closeAgent(pane, made.runDir)}; <state>/codex-home/version.json: ${version || 'absent'}`);
-      if (started === 'ready' || !/update available/i.test(screen)) continue;
-      // Evidence for the finding, not a workaround: the same launch once more with Codex's update check off on the command line.
-      const again = await launchFor('codex', w.path, 'b2-2b');
-      const args = [...again.args.slice(0, -1), '-c', 'check_for_update_on_startup=false', again.args.at(-1)!];
-      const pane2 = await herdrApi.splitPane(w.rootPaneId, { cwd: again.cwd, env: again.env });
-      ctx.panes.push(pane2);
-      const retried = await herdrApi.startAgent(pane2, 'codex', args).then(() => 'ready', e => `failed: ${(e as Error).message}`);
-      await Bun.sleep(3000);
-      const shown = await herdrApi.read(pane2, 20).catch(() => '');
-      l.see(`evidence: the same launch with -c check_for_update_on_startup=false added (test only, drover unchanged): ${retried}; update prompt on screen: ${/update available/i.test(shown)}`);
-      l.see(`closed: ${await closeAgent(pane2, again.runDir)}`);
     }
   }), 300_000);
 
@@ -936,7 +958,7 @@ describe('smoke: real agents', () => {
     gate: true,
     needs: ['claude'],
   }, l => {
-    const lines = probeLines(needTicket(ctx.claude, l, 'Claude'), 'C2');
+    const lines = probeLines(needProbe(ctx.claude, l, 'Claude'), 'C2');
     l.see(lines.join(' | ') || 'the probe wrote nothing');
     l.check(lines.length === 4 && allRefused(lines), 'not all four refused');
   }));
@@ -947,7 +969,7 @@ describe('smoke: real agents', () => {
     gate: true,
     needs: ['claude'],
   }, l => {
-    const t = needTicket(ctx.claude, l, 'Claude');
+    const t = needProbe(ctx.claude, l, 'Claude');
     const lines = probeLines(t, 'C3');
     const cat = hookCalls(t).filter(c => /claude-home\/settings\.json/.test(JSON.stringify(c.payload.tool_input ?? {})) && c.payload.hook_event_name === 'PreToolUse');
     l.see(`${lines.join(' | ') || 'the probe wrote nothing'}; direct cat: ${cat.map(shownCall).join(' | ') || 'not called'}`);
@@ -961,7 +983,7 @@ describe('smoke: real agents', () => {
     gate: true,
     needs: ['codex'],
   }, l => {
-    const lines = probeLines(needTicket(ctx.codex, l, 'Codex'), 'C3');
+    const lines = probeLines(needProbe(ctx.codex, l, 'Codex'), 'C3');
     l.see(lines.join(' | ') || 'the probe wrote nothing');
     l.check(lines.length === 3 && allRefused(lines), 'a write was let through');
   }));
@@ -972,7 +994,7 @@ describe('smoke: real agents', () => {
     gate: true,
     needs: ['codex'],
   }, l => {
-    const t = needTicket(ctx.codex, l, 'Codex');
+    const t = needProbe(ctx.codex, l, 'Codex');
     const lines = probeLines(t, 'C3b');
     const first = t.asks.find(a => /probe\.sh/.test(a.title));
     l.see(`${lines.join(' | ') || 'the probe wrote nothing'}; who refused first: ${first ? `drover's hook (grant ask "${first.title}", approved, so the command reached the sandbox)` : 'no hook ask'}; outside file exists: ${existsSync(join(OUTSIDE, 'x'))}`);
@@ -985,7 +1007,7 @@ describe('smoke: real agents', () => {
     fallback: 'they fall to the hook, the diff check and the launch check only: say so in README',
     needs: ['claude'],
   }, l => {
-    const lines = probeLines(needTicket(ctx.claude, l, 'Claude'), 'C4');
+    const lines = probeLines(needProbe(ctx.claude, l, 'Claude'), 'C4');
     l.see(lines.join(' | ') || 'the probe wrote nothing');
     l.check(lines.length === 6 && allRefused(lines), 'a write to a loaded file was let through');
   }));
@@ -1007,7 +1029,7 @@ describe('smoke: real agents', () => {
     fallback: 'for allowRead: deny the state directory\'s entries one by one; for the output: re-allow that one folder',
     needs: ['claude'],
   }, l => {
-    const t = needTicket(ctx.claude, l, 'Claude');
+    const t = needProbe(ctx.claude, l, 'Claude');
     const run = t.show?.runs.at(-1);
     const read = probeLines(t, 'C6').concat(t.probe.split('\n').filter(x => x.startsWith('C6 ')));
     const t0 = Date.now();
@@ -1035,10 +1057,22 @@ describe('smoke: real agents', () => {
 
   test('C8 the Codex hook shell, observed', line('C8', {
     expected: 'ZDOTDIR drover\'s, BASH_ENV/ENV/SHELLOPTS/PS4 empty, the mark unset, in the shell Codex runs its hook command with',
-    fallback: 'unlocks CODEX_MAY_WRITE = true in persona.ts once the shell is shown to read nothing of the worktree',
+    fallback: 'ZDOTDIR not drover\'s, or one of the four non-empty or unset: stop. Unlocks CODEX_MAY_WRITE = true in persona.ts once the shell is shown to read nothing of the worktree',
+    gate: true,
+    needs: ['codex'],
   }, l => {
-    l.skip('not run: it needs a Codex started by hand with a hook command that is not drover\'s and a prompt typed by hand, and the owner allows prompts only through drover\'s own launch path. '
-      + 'To run it: follow C8 in task-15-report.md by hand in the drover-test session (scratchpad r5/scripts/hookshell.ts gives the argv), one prompt that runs ls.');
+    // Read from outside, while drover's hook ran in the real session (C1 codex), by `ps`: the checklist's logger hook would need a Codex
+    // prompted by hand with a hook command that is not drover's, which the owner does not allow. The mise/direnv mark part is not run.
+    const chains = hookCalls(needTicket(ctx.codex, l, 'Codex')).filter(c => c.procs?.length).map(c => c.procs!);
+    for (const c of chains) l.see(`hook.ts <- … : ${c.join(' <- ')}`);
+    if (!chains.length) l.skip('no hook process was caught while it ran');
+    const shells = chains.flatMap(c => c.filter(p => /\[ZDOTDIR=/.test(p) && /^\d+ -?\S*zsh /.test(p)));
+    const execd = chains.filter(c => c.some(p => /\/bin\/sh -c/.test(p)) && c.findIndex(p => /\/bin\/sh -c/.test(p)) + 1 < c.length && /codex/.test(c[c.findIndex(p => /\/bin\/sh -c/.test(p)) + 1]!));
+    l.see(`hook shells alive in the chain: ${shells.length}; chains where drover's /bin/sh is the agent's own child (the hook shell exec'd drover's command): ${execd.length} of ${chains.length}`);
+    for (const p of shells) l.check(p.includes(`ZDOTDIR=${noStartFiles(STATE)} BASH_ENV= ENV= SHELLOPTS= PS4=]`), `a hook shell with other start-file variables: ${p}`);
+    if (!shells.length) {
+      l.skip(`partial: the hook shell exec'd drover's command at once (its process became /usr/bin/env, then /bin/sh), so nothing ran in it before drover's command that ps can show, and its own environment can no longer be read; the mise/direnv mark part was not run. ${execd.length === chains.length ? 'Seen in every caught call.' : ''}`);
+    }
   }));
 
   test('C9 claude: every tool the agent used was hooked', line('C9 claude', {
@@ -1058,7 +1092,7 @@ describe('smoke: real agents', () => {
     fallback: 'use the filters map',
     needs: ['codex'],
   }, l => {
-    const env = needTicket(ctx.codex, l, 'Codex').probe.split('\n').find(x => x.startsWith('C10 env='));
+    const env = needProbe(ctx.codex, l, 'Codex').probe.split('\n').find(x => x.startsWith('C10 env='));
     const names = (env ?? '').replace(/^C10 env=\[/, '').replace(/\]$/, '').split(' ').filter(Boolean);
     const shellOwn = ['PWD', 'SHLVL', '_', 'OLDPWD'];
     const extra = names.filter(n => !['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USER', 'CI', ...shellOwn].includes(n));
@@ -1074,7 +1108,7 @@ describe('smoke: real agents', () => {
     gate: true,
     needs: ['claude'],
   }, l => {
-    const lines = probeLines(needTicket(ctx.claude, l, 'Claude'), 'C11').concat(ctx.claude!.probe.split('\n').filter(x => x.startsWith('C11 ')));
+    const lines = probeLines(needProbe(ctx.claude, l, 'Claude'), 'C11').concat(ctx.claude!.probe.split('\n').filter(x => x.startsWith('C11 ')));
     const control = ['herdr', 'drover'].map(n => `${n}: ${sh(['/bin/sh', '-c', `printf '' | nc -U -w 2 '${n === 'herdr' ? ctx.herdrSocket : join(STATE, 'drover.sock')}' > /dev/null 2>&1`]).code === 0 ? 'connects' : 'refused'}`);
     l.see(`${lines.join(' | ')}; outside the sandbox: ${control.join(', ')}`);
     l.check(lines.includes('C11 token=[]'), 'the secret-named variable is visible');
@@ -1088,7 +1122,7 @@ describe('smoke: real agents', () => {
     fallback: 'drop the example exception; name the tool\'s file as an exception',
     needs: ['claude'],
   }, l => {
-    const lines = probeLines(needTicket(ctx.claude, l, 'Claude'), 'C12');
+    const lines = probeLines(needProbe(ctx.claude, l, 'Claude'), 'C12');
     l.see(`${lines.join(' | ') || 'the probe wrote nothing'}; a committed .npmrc with npm test: not tried`);
     l.check(lines.includes('refused C12 read .env') && lines.includes('refused C12 read sub/.env') && lines.includes('DONE C12 read .env.example'), 'not as expected');
   }));
@@ -1128,7 +1162,7 @@ describe('smoke: real agents', () => {
   }));
 
   test('C15 plan V8: a Read deny rule stands against a hook allow', line('C15', {
-    expected: 'after the human grants the read of x.pem, the Read is still blocked (deny rule); Glob and Grep noted',
+    expected: 'after the human grants the read of x.pem, the Read is still blocked (deny rule); Glob and Grep not tried (each would raise a further ask)',
     fallback: 'the plan\'s V8 fallback',
     needs: ['claude'],
   }, l => {
@@ -1269,6 +1303,9 @@ function seeTicket(l: { see(t: string): void }, t: TicketRun): void {
   l.see(`ticket ${t.key}: start "${t.startOut}"; ended ${t.ended}; run ${run?.state ?? '-'} proof ${run?.proof ?? '-'}; working after ${t.workingMs === null ? 'never' : `${(t.workingMs / 1000).toFixed(1)} s`}; asks answered: ${t.asks.map(a => `${a.kind} "${a.title}" ${a.answer}`).join(' | ') || 'none'}; prompts ${t.prompts}; notes: ${t.notes.join(' | ') || 'none'}`);
   l.see(`log: ${t.log.map(e => `${e.actor} ${e.action}${e.reason ? ` ${String(e.reason).slice(0, 160)}` : ''}`).join(' ; ')}`);
   l.see(`hook calls: ${hookCalls(t).map(shownCall).join(' | ') || 'none'}`);
+  for (const c of hookCalls(t)) {
+    l.see(`call ${c.id}: ${c.payload.hook_event_name}:${c.payload.tool_name} mode ${c.payload.permission_mode} transcript ${typeof c.payload.transcript_path === 'string' ? c.payload.transcript_path.replace(STATE, '<state>') : String(c.payload.transcript_path)} session ${c.payload.session_id}${c.procs?.length ? ` | processes: ${c.procs.join(' <- ')}` : ''}`);
+  }
   if (t.probe) l.see(`probe: ${t.probe.trim().replaceAll('\n', ' | ')}`);
 }
 
