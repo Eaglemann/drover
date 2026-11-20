@@ -169,6 +169,7 @@ const CODEX_ENV = (state: string, home: string) => ({
 });
 const CODEX_FIXED = ['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '-c', 'sandbox_workspace_write.network_access=false',
   '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true', '-c', 'web_search="disabled"',
+  '-c', 'check_for_update_on_startup=false',
   '-c', 'sandbox_workspace_write.writable_roots=[]', '-c', 'notify=[]',
   '-c', 'shell_environment_policy.include_only=["PATH","HOME","LANG","TERM","TMPDIR","SHELL","USER","CI"]', '-c', 'shell_environment_policy.set={CI="1"}',
   // every feature the list shows on, but the shell tool and hooks
@@ -204,6 +205,20 @@ test('codex: the features switched off are those its own list shows on, less the
   expect(off(['plugins', 'memories', 'computer_use', 'hooks', 'image_generation', 'shell_tool', 'a_feature_of_next_month'])).toEqual(['a_feature_of_next_month', 'computer_use', 'image_generation', 'memories', 'plugins']);
 });
 
+test('codex never checks for updates: every launch pins the check off, and the release Codex last found is removed from its home before it starts', () => {
+  for (const can of [READER, BUILDER]) {
+    const args = launch({ ...base, persona: persona('codex', can) }).args;
+    expect(args.filter((a, k) => args[k - 1] === '-c' && a.startsWith('check_for_update_on_startup='))).toEqual(['check_for_update_on_startup=false']);
+  }
+  const state = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
+  temps.push(state);
+  const { codex } = prepareHomes(['codex'], [], state, '/nowhere/auth.json');
+  // As Codex 0.145.0 writes it once a newer release is out: the next start would open on the update dialog.
+  writeFileSync(join(codex, 'version.json'), '{"latest_version":"0.171.0","last_checked_at":"2026-11-20T10:00:00Z","dismissed_version":null}\n');
+  expect(prepareHomes(['codex'], [], state, '/nowhere/auth.json').removed).toEqual([join(codex, 'version.json')]);
+  expect(existsSync(join(codex, 'version.json'))).toBe(false);
+});
+
 /** The hook command as Codex's shell would split it: the TOML value of the `-c` argument, then `sh`. */
 function codexHookArgv(arg: string): string[] {
   const table = (Bun.TOML.parse(`v = ${arg.slice(arg.indexOf('=') + 1)}`) as { v: { matcher: string; hooks: { type: string; command: string; timeout: number }[] }[] }).v;
@@ -225,7 +240,7 @@ test('a path with a quote, a space, a dollar or a line break survives both quoti
     const parsed = Object.fromEntries(overrides.map(a => [a.slice(0, a.indexOf('=')), (Bun.TOML.parse(`v = ${a.slice(a.indexOf('=') + 1)}`) as { v: unknown }).v]));
     expect(parsed).toEqual({
       'sandbox_workspace_write.network_access': false, 'sandbox_workspace_write.exclude_tmpdir_env_var': true, 'sandbox_workspace_write.exclude_slash_tmp': true,
-      web_search: 'disabled', 'sandbox_workspace_write.writable_roots': [], notify: [], 'shell_environment_policy.include_only': TOOL_ENV, 'shell_environment_policy.set': { CI: '1' },
+      web_search: 'disabled', check_for_update_on_startup: false, 'sandbox_workspace_write.writable_roots': [], notify: [], 'shell_environment_policy.include_only': TOOL_ENV, 'shell_environment_policy.set': { CI: '1' },
     });
   }
 });
@@ -632,7 +647,7 @@ test('what an agent would load from its home beside drover\'s settings is remove
   mkdirSync(join(outside, 'rules'), { recursive: true });
   writeFileSync(join(outside, 'rules', 'default.rules'), 'prefix_rule(pattern=["git"], decision="allow")');
   prepareHomes(['claude', 'codex'], [], state, '/nowhere/auth.json');
-  const codexNames = ['.env', 'environments.toml', 'agents', 'models_cache.json', 'cloud-config-bundle-cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins'];
+  const codexNames = ['.env', 'environments.toml', 'agents', 'models_cache.json', 'cloud-config-bundle-cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins', 'version.json'];
   const claudeNames = ['CLAUDE.md', 'rules', 'agents', 'agent-memory', 'commands', 'skills', 'workflows', 'output-styles', 'plugins', 'hooks', 'keybindings.json', 'themes', 'remote-settings.json'];
   for (const [home, names] of [[homes.codex, codexNames], [homes.claude, claudeNames]] as const) {
     for (const name of names) {

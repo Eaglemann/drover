@@ -35,7 +35,7 @@
  *   to run anything in a worktree that is no longer a folder of its own.
  *
  * Codex (0.145.0; config-reference, agent-approvals-security, rules and hooks pages): `workspace-write`
- * with the two temp exclusions, no network, no web search, approvals never, every feature off but the
+ * with the two temp exclusions, no network, no web search, approvals never, no update check, every feature off but the
  * shell and hooks (`KEPT_FEATURES`), no MCP server (none in drover's config, which drover rebuilds
  * from an allow-list at every launch), no extra writable root or notify program whatever a config
  * layer says, tool commands given a short list of variables. Its
@@ -255,6 +255,9 @@ function codex(i: LaunchInput, writable: boolean): Launch {
       ...(i.persona.effort === undefined ? [] : ['-c', `model_reasoning_effort=${JSON.stringify(i.persona.effort)}`]),
       '--sandbox', 'workspace-write', '--ask-for-approval', 'never', '-c', 'sandbox_workspace_write.network_access=false',
       '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true', '-c', 'web_search="disabled"',
+      // No update check: with a newer release known, Codex opens on an update dialog whose default runs a global install, and herdr's
+      // start fails. This config key is the only switch (tui/src/updates.rs, update_prompt.rs); no flag or variable turns it off.
+      '-c', 'check_for_update_on_startup=false',
       // What no config layer may widen: arrays given here replace theirs. The roots drover gives come from `--add-dir`, which Codex adds beside these.
       '-c', 'sandbox_workspace_write.writable_roots=[]', '-c', 'notify=[]',
       '-c', `shell_environment_policy.include_only=${JSON.stringify(TOOL_ENV)}`, '-c', 'shell_environment_policy.set={CI="1"}',
@@ -304,13 +307,14 @@ const CODEX_KEPT = new Map<string, (v: unknown) => boolean>([
  * it, fetched again when missing), `cloud-config-bundle-cache.json` (a cached cloud config bundle,
  * whose signing key is in Codex's source: its config and requirements layers, hooks and MCP servers
  * among them, would load below `config.toml`: cloud-config/src/cache.rs, config/src/loader/mod.rs),
- * instructions, command rules, hooks, skills, prompts, plugins.
+ * instructions, command rules, hooks, skills, prompts, plugins, and `version.json` (the latest release
+ * it found, which brings up its update dialog at startup: tui/src/updates.rs, updates_cache.rs).
  * Claude Code 2.1.328 (the `claude-directory` page): instructions, rules, subagents and their
  * memory, commands, skills, workflows, output styles, plugins, hooks, key bindings, themes, and
  * `remote-settings.json`, a cached copy of server-managed settings it fetches again.
  */
 const FOREIGN = {
-  codex: ['.env', 'environments.toml', 'agents', 'models_cache.json', 'cloud-config-bundle-cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins'],
+  codex: ['.env', 'environments.toml', 'agents', 'models_cache.json', 'cloud-config-bundle-cache.json', 'hooks.json', 'rules', 'AGENTS.md', 'AGENTS.override.md', 'skills', 'prompts', 'plugins', 'version.json'],
   claude: ['CLAUDE.md', 'rules', 'agents', 'agent-memory', 'commands', 'skills', 'workflows', 'output-styles', 'plugins', 'hooks', 'keybindings.json', 'themes', 'remote-settings.json'],
 };
 const MAX_CONFIG = 1024 * 1024;
