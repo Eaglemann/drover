@@ -3,6 +3,7 @@ import { mkdirSync, renameSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Change } from '../../src/engine/git';
 import { checkDiff, isTestFile, type StageDiff, watches } from '../../src/policy/diff';
+import { evaluate } from '../../src/policy/evaluate';
 import { layout } from './helpers-policy';
 
 // The pure part of the diff check: `checkDiff` on a worktree on disk, the diff given as data.
@@ -56,13 +57,22 @@ test('skipped test', () => {
 
 test.each([
   [{ headMoved: true }, 'power', 'committed without the commit power'],
-  [{ branch: 'main' }, 'never_auto', 'left the ticket branch for main'],
-  [{ branch: null }, 'never_auto', 'left the ticket branch for a detached head'],
   [{ merges: 1 }, 'never_auto', 'merge commit'],
-  [{ readable: false }, 'fence', 'the stage\'s changes could not be read'],
-  [{ unseen: true }, 'fence', 'the worktree could not be looked through for the secret, agent and hook files that git ignores'],
 ] as [Partial<StageDiff>, string, string][])('%j', (over, reason, detail) => {
   expect(found(over)).toEqual([[reason, '.', detail]]);
+});
+
+// An unchecked diff does not pass, and drover commits on the ticket branch only: no approval, and no earlier grant, covers these.
+test.each([
+  [{ branch: 'main' }, 'never_auto', 'left the ticket branch for main: switch back to feat/S-1-x'],
+  [{ branch: null }, 'never_auto', 'left the ticket branch for a detached head: switch back to feat/S-1-x'],
+  [{ readable: false }, 'fence', 'the stage\'s changes could not be read'],
+  [{ readable: false, unreadable: 'more than 200 changed links' }, 'fence', 'the stage\'s changes could not be read: more than 200 changed links'],
+  [{ unseen: true }, 'fence', 'the worktree could not be looked through for the secret, agent and hook files that git ignores (too many files, or hooks kept in a dependency folder)'],
+] as [Partial<StageDiff>, string, string][])('%j cannot be approved', (over, reason, detail) => {
+  expect(found(over)).toEqual([[reason, '.', detail, 'fixed']]);
+  const [v] = checkDiff(policy(), wt, d(over), []);
+  expect(checkDiff(policy(), wt, d(over), [v!.key])).toHaveLength(1); // a grant under its key removes nothing
 });
 
 test('a commit by a persona that holds the power is no finding', () => {
@@ -86,7 +96,7 @@ test('granted keys are dropped', () => {
 test('a new top-level folder is seen after the fact', () => {
   L.file(join(L.wt, 'newpkg/a.ts'));
   const v = checkDiff(policy({ fence: { api: ['.'] } }), wt, d({ baseTops: ['src', 'package.json'], changes: [{ path: 'newpkg/a.ts', status: 'A' }, { path: 'newpkg/b.ts', status: 'A' }, { path: 'src/c.ts', status: 'A' }] }), []);
-  expect(v.map(x => [x.reason, x.path, x.detail])).toEqual([['fence', 'newpkg', 'new top-level folder or file newpkg']]);
+  expect(v.map(x => [x.reason, x.path, x.detail])).toEqual([['fence', 'newpkg', 'new top-level folder newpkg']]);
   expect(v[0]!.key).toBe('diff:api:newpkg:fence');
   // The spec named it, or something in it: no finding.
   expect(found({ baseTops: ['src'], changes: [{ path: 'newpkg/a.ts', status: 'A' }] }, policy({ fence: { api: ['src', 'newpkg/a.ts'] } }))).toEqual([]);
@@ -100,10 +110,38 @@ test('path-. keys name the run and the finding', () => {
   expect(v!.key).toBe('diff:api:.:never_auto:9:merge commit');
 });
 
-test('a submodule entry is always a finding', () => {
-  expect(found({ changes: [{ path: 'src/vendor', status: 'A', gitlink: true }, { path: 'src/gone', status: 'D', gitlink: true }] })).toEqual([
-    ['never_auto', 'src/vendor', 'config: a submodule entry was added, changed or removed'], ['never_auto', 'src/gone', 'config: a submodule entry was added, changed or removed'],
+const REPOSITORY = 'config: a repository appeared or changed inside the worktree; git would run what its config names, so no approval covers it: remove it';
+
+test('a submodule entry is always a finding; one added or changed is a repository in the worktree, which nothing approves', () => {
+  expect(found({ changes: [{ path: 'src/vendor', status: 'A', gitlink: true }, { path: 'src/moved', status: 'M', gitlink: true }, { path: 'src/gone', status: 'D', gitlink: true }] })).toEqual([
+    ['never_auto', 'src/vendor', REPOSITORY, 'fixed'], ['never_auto', 'src/moved', REPOSITORY, 'fixed'], ['never_auto', 'src/gone', 'config: a submodule entry was removed'],
   ]);
+});
+
+test('a .git entry that is new or changed, anywhere below the top, cannot be approved', () => {
+  const watched: Change[] = [{ path: 'sub/.git', status: 'M', sha: 'dir:x' }, { path: 'src/deep/.git', status: 'A', sha: 'file:y' }, { path: '.git', status: 'M', sha: 'dir:' }, { path: 'gone/.git', status: 'D' }];
+  const v = checkDiff(policy(), wt, d({ watched }), watched.map(c => `diff:api:${c.path}:never_auto`));
+  expect(v.map(x => [x.path, x.detail, x.fixed])).toEqual(watched.map(c => [c.path, REPOSITORY, true]));
+});
+
+test('what cannot be approved is not hidden behind an approvable finding with its key, nor removed by a grant', () => {
+  // A link outside the fence that leads out of the worktree: both findings have the key of the path's fence finding.
+  const out: Partial<StageDiff> = { changes: [{ path: 'lib/l', status: 'A', link: '/etc/passwd' }] };
+  expect(found(out)).toEqual([['fence', 'lib/l', 'a link that leads outside the worktree', 'fixed']]);
+  expect(found(out, policy(), ['diff:api:lib/l:fence'])).toEqual([['fence', 'lib/l', 'a link that leads outside the worktree', 'fixed']]);
+  // A plain file approved earlier, turned into such a link.
+  expect(found({ changes: [{ path: 'lib/x.ts', status: 'A' }] }, policy(), ['diff:api:lib/x.ts:fence'])).toEqual([]);
+  expect(found({ changes: [{ path: 'lib/x.ts', status: 'M', link: '/etc/passwd' }] }, policy(), ['diff:api:lib/x.ts:fence']))
+    .toEqual([['fence', 'lib/x.ts', 'a link that leads outside the worktree', 'fixed']]);
+  // The same for a link to what may not be written, and for a path that moved under the judgement.
+  expect(found({ changes: [{ path: 'lib/x.ts', status: 'M', link: '../.env' }] }, policy(), ['diff:api:lib/x.ts:fence', 'diff:api:lib/x.ts:never_auto']).map(x => x.slice(0, 2).concat(x.slice(3))))
+    .toEqual([['never_auto', 'lib/x.ts', 'fixed']]);
+});
+
+test('a path longer than an ask shows cannot be approved', () => {
+  const long = `lib/${'a'.repeat(300)}.ts`;
+  expect(found({ changes: [{ path: long, status: 'A' }] }).map(x => x.slice(3))).toEqual([['fixed']]);
+  expect(found({ changes: [{ path: `lib/${'a'.repeat(200)}.ts`, status: 'A' }] }).map(x => x.slice(3))).toEqual([[]]);
 });
 
 test('a link is judged by its own path and by where the tree says it leads', () => {
@@ -121,16 +159,26 @@ test('a link is judged by its own path and by where the tree says it leads', () 
   expect(found(link('../src/a.ts', 'lib/l'))).toEqual([['fence', 'lib/l', 'edit outside the fence: api:lib/l']]);
 });
 
-test('a file that runs at the stage\'s commit', () => {
+test('a file read at the stage\'s commit: approved for what it holds, in this run', () => {
   const free = policy({ fence: { api: ['.'] } });
-  const at = 'config: git or a hook manager reads this file when the stage is committed';
   for (const path of ['.gitattributes', 'src/.gitattributes', '.gitmodules', '.husky/pre-commit', '.pre-commit-config.yaml', 'lefthook.yml', '.lefthook.yaml', 'lefthook-local.yml']) {
-    expect(found({ changes: [{ path, status: 'M' }], baseTops: ['.husky', 'src'] }, free)).toEqual([['never_auto', path, at]]);
+    const v = checkDiff(free, wt, d({ runId: 7, changes: [{ path, status: 'M', sha: 'b10b' }], baseTops: ['.husky', 'src'] }), []);
+    expect(v.map(x => [x.reason, x.path, short(x.detail), x.key])).toEqual([['never_auto', path, `config: <wt>/${path}`, `diff:api:${path}:never_auto:7:b10b`]]);
   }
   expect(found({ changes: [{ path: 'src/husky.ts', status: 'M' }, { path: 'docs/lefthook.yml.md', status: 'M' }] }, free)).toEqual([]);
-  // The folder `core.hooksPath` names, when it lies in the worktree.
-  const hooked: Partial<StageDiff> = { changes: [{ path: 'tools/hooks/pre-commit', status: 'M' }, { path: 'tools/other', status: 'M' }], baseTops: ['tools'] };
+  // Approved once: the same content passes in that run; other content, another run, or its removal asks again.
+  const hook = (sha: string | undefined, runId = 7): StageDiff => d({ runId, changes: [{ path: '.husky/pre-commit', status: sha ? 'M' : 'D', ...(sha ? { sha } : {}) }], baseTops: ['.husky'] });
+  const granted = ['diff:api:.husky/pre-commit:never_auto:7:b10b', 'diff:api:.husky/pre-commit:never_auto'];
+  expect(checkDiff(free, wt, hook('b10b'), granted)).toEqual([]);
+  expect(checkDiff(free, wt, hook('0ther'), granted).map(x => x.key)).toEqual(['diff:api:.husky/pre-commit:never_auto:7:0ther']);
+  expect(checkDiff(free, wt, hook('b10b', 8), granted).map(x => x.key)).toEqual(['diff:api:.husky/pre-commit:never_auto:8:b10b']);
+  expect(checkDiff(free, wt, hook(undefined), granted).map(x => x.key)).toEqual(['diff:api:.husky/pre-commit:never_auto:7:gone']);
+  // The folder `core.hooksPath` names, when it lies in the worktree: the repository's config says so, not the policy's list. Case is the volume's.
+  const at = 'config: git runs the hooks in this folder when the stage is committed';
+  const hooked: Partial<StageDiff> = { changes: [{ path: 'tools/hooks/pre-commit', status: 'M', sha: 'aa' }, { path: 'tools/other', status: 'M' }], baseTops: ['tools'] };
   expect(found({ ...hooked, hooksPath: 'tools/hooks' }, free)).toEqual([['never_auto', 'tools/hooks/pre-commit', at]]);
+  expect(found({ ...hooked, hooksPath: 'Tools/Hooks' }, free)).toEqual([['never_auto', 'tools/hooks/pre-commit', at]]);
+  expect(checkDiff(free, wt, d({ ...hooked, hooksPath: 'tools/hooks' }), [])[0]!.key).toBe('diff:api:tools/hooks/pre-commit:never_auto:1:aa');
   expect(found(hooked, free)).toEqual([]);
   expect(found({ changes: [{ path: 'pre-commit', status: 'A' }, { path: 'src/x', status: 'M' }], baseTops: ['pre-commit'], hooksPath: '' }, free)).toEqual([['never_auto', 'pre-commit', at]]);
 });
@@ -141,7 +189,7 @@ test('what git ignores: new entries are held to the never-auto list and the fenc
   // an ask-first pattern does not apply to what is never committed
   expect(found({ ignored: ['src/schema.generated'] })).toEqual([]);
   expect(found({ ignored: ['lib/out/'] })).toEqual([['fence', 'lib/out', 'edit outside the fence: api:lib/out']]);
-  expect(found({ ignored: ['coverage/'] }, policy({ fence: { api: ['.'] } }))).toEqual([['fence', 'coverage', 'new top-level folder or file coverage']]);
+  expect(found({ ignored: ['coverage/'] }, policy({ fence: { api: ['.'] } }))).toEqual([['fence', 'coverage', 'new top-level folder coverage']]);
   expect(found({ ignored: ['coverage/'], baseTops: ['coverage'] }, policy({ fence: { api: ['.'] } }))).toEqual([]);
   expect(found({ ignored: ['debug.log'] }, policy({ fence: { api: ['.'] } }))).toEqual([]); // a file at the top is no new folder
   expect(found({ ignored: ['src/.env.local'] })).toEqual([['never_auto', 'src/.env.local', 'secrets: <wt>/src/.env.local']]);
@@ -151,8 +199,8 @@ test('what git ignores: new entries are held to the never-auto list and the fenc
 test('watched files that git ignores are judged in full, once', () => {
   const free = policy({ fence: { api: ['.'] } });
   expect(found({ watched: [{ path: '.env', status: 'M' }, { path: '.claude/settings.local.json', status: 'A' }, { path: '.git', status: 'D' }] }, free).map(v => `${v[0]} ${v[1]} ${String(v[2]).split(':')[0]}`))
-    .toEqual(['never_auto .env secrets', 'never_auto .claude/settings.local.json config', 'never_auto .git drover does not let a file tool write inside a .git folder']);
-  expect(found({ watched: [{ path: '.husky/_/pre-commit', status: 'M' }] }, free)).toEqual([['never_auto', '.husky/_/pre-commit', 'config: git or a hook manager reads this file when the stage is committed']]);
+    .toEqual(['never_auto .git config', 'never_auto .env secrets', 'never_auto .claude/settings.local.json config']);
+  expect(found({ watched: [{ path: '.husky/_/pre-commit', status: 'M', sha: 'f1' }] }, free)).toEqual([['never_auto', '.husky/_/pre-commit', 'config: <wt>/.husky/_/pre-commit']]);
   // one the tree diff shows is judged there
   expect(found({ changes: [{ path: 'CLAUDE.md', status: 'M' }], watched: [{ path: 'CLAUDE.md', status: 'M' }] }, free)).toHaveLength(1);
 });
@@ -168,7 +216,7 @@ test('which files are watched, and which are test files', () => {
 
 test('more files than can be judged is one finding', () => {
   const changes: Change[] = Array.from({ length: 2001 }, (_, i) => ({ path: `lib/f${i}.ts`, status: 'A' as const }));
-  expect(found({ changes })).toEqual([['fence', '.', '2001 files changed: too many to judge']]);
+  expect(found({ changes })).toEqual([['fence', '.', '2001 files changed, more than the 2000 that are judged at once', 'fixed']]);
 });
 
 test('a file name that reads as a path-. key cannot be approved', () => {
@@ -198,4 +246,13 @@ test('a folder that became a link since the snapshot is not judged by where it n
   } finally {
     M.remove();
   }
+});
+
+test('the hook asks about a write to a file read at a commit, as the diff check does: one rule', () => {
+  const free = policy({ fence: { api: ['.'] } });
+  for (const rel of ['.husky/pre-commit', '.gitattributes', '.gitmodules', '.pre-commit-config.yaml', 'lefthook.yml', 'tools/.lefthook.yaml', 'lefthook-local.yaml']) {
+    const v = evaluate(free, { kind: 'write', path: join(L.wt, rel) });
+    expect([rel, v.decision, v.decision === 'deny' && v.reason, v.decision === 'deny' && 'title' in v && v.title.split(':')[0]]).toEqual([rel, 'deny', 'never_auto', 'config']);
+  }
+  expect(evaluate(free, { kind: 'write', path: join(L.wt, 'src/a.ts') }).decision).toBe('allow');
 });

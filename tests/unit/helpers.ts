@@ -81,7 +81,7 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     facts: async co => ({ head: head(co.path).sha, branch: branchOf(co.path), hooksPath: null }),
     snapshot: async co => {
       calls.push(`snapshot ${co.path}`);
-      return { tree: of(co.path).at(-1)!.id, ignored: [] };
+      return { tree: of(co.path).at(-1)!.id, ignored: [], submodules: [] };
     },
     changes: async (co, from, to) => between(co.path, from, to).flatMap(t => t.changes),
     addedLines: async (co, from, to) => between(co.path, from, to).flatMap(t => t.added),

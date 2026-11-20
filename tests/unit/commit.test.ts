@@ -164,12 +164,12 @@ test('what changed after it was judged is judged, not committed unseen', async (
   env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
   const commit = env.git.commit;
   let first = true;
-  env.git.commit = async (co, message, tree, index, pgid) => {
+  env.git.commit = async (co, message, tree, branch, index, pgid) => {
     if (first && co.path === env.api) {
       first = false;
       env.git.edit(env.api, [{ path: '.env', status: 'A' }]); // slipped in between the judgement and the commit
     }
-    return commit(co, message, tree, index, pgid);
+    return commit(co, message, tree, branch, index, pgid);
   };
   await done(env);
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff' });
@@ -275,8 +275,8 @@ test('restart after the commit was made and before the pass: nothing is committe
   const env = await at('build');
   env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
   const commit = env.git.commit;
-  env.git.commit = async (co, message, tree, index, pgid) => {
-    await commit(co, message, tree, index, pgid); // git made the commit
+  env.git.commit = async (co, message, tree, branch, index, pgid) => {
+    await commit(co, message, tree, branch, index, pgid); // git made the commit
     return new Promise(() => {}); // and the daemon died before it knew
   };
   await env.engine.agentDone({ runId: env.run.id }, pass);
@@ -309,4 +309,55 @@ test('paused while an approved gate\'s commit is being made: resume carries the 
   expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
   expect(env.repo.getAsk(gate.id)).toMatchObject({ appliedAt: expect.any(Number) });
   expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit')).toHaveLength(1);
+});
+
+// ---- fix round 1 ----
+
+test('committing that throws is said and is a refused commit: the agent is sent back, nothing hangs', async () => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  const commit = env.git.commit;
+  env.git.commit = async () => {
+    throw new Error('disk on fire');
+  };
+  const said = console.error;
+  const errors: unknown[] = [];
+  console.error = (...a: unknown[]) => void errors.push(a);
+  try {
+    await done(env);
+  } finally {
+    console.error = said;
+  }
+  expect(errors).toHaveLength(1);
+  expect(liveRun(env.repo)).toMatchObject({ id: env.run.id, state: 'working', round: 2 });
+  expect(readFileSync(join(ticketDir('S-1'), 'notes', '03-01-commit-output.txt'), 'utf8')).toBe('drover failed while committing: disk on fire (see daemon.log)');
+  env.git.commit = commit;
+  await done(env);
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+});
+
+test('a commit a hook changed is logged, and the judged tree stays the next stage\'s base', async () => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  const commit = env.git.commit;
+  env.git.commit = async (co, ...rest) => {
+    const r = await commit(co, ...rest);
+    return r.ok && r.sha !== null ? { ...r, hooked: true } : r;
+  };
+  await done(env);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'commit.differs').map(e => e.reason)).toEqual(['api: a commit hook changed what was committed; the difference is judged at the next stage']);
+  expect(JSON.parse(readFileSync(join(ticketDir('S-1'), 'diffs', '03-build.json'), 'utf8')).end.api.tree).toBe('t1');
+});
+
+test('the commit is made on the ticket\'s branch: the engine names it', async () => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  const branches: string[] = [];
+  const commit = env.git.commit;
+  env.git.commit = async (co, message, tree, branch, ...rest) => {
+    branches.push(branch);
+    return commit(co, message, tree, branch, ...rest);
+  };
+  await done(env);
+  expect(branches).toEqual(['feat/S-1-ticket-s-1', 'feat/S-1-ticket-s-1']);
 });

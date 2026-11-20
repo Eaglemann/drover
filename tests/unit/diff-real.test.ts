@@ -7,7 +7,9 @@ import { realGit } from '../../src/engine/git';
 import { ticketDir } from '../../src/paths';
 import { readApproved } from '../../src/policy/scope';
 import type { Repo } from '../../src/store/repo';
+import { watchedFiles } from '../../src/engine/stage-diff';
 import { answer, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { layout } from './helpers-policy';
 import { isolate, ran, restore, sh, tmp, trap, write } from './helpers-git';
 
 // The diff check and the stage's commit through the engine on real git worktrees: the test plays the agent, editing the worktree by hand.
@@ -17,6 +19,8 @@ afterAll(restore);
 afterEach(teardown);
 
 const pass = { status: 'pass', summary: 'ok' } as const;
+const REPOSITORY = 'config: a repository appeared or changed inside the worktree; git would run what its config names, so no approval covers it: remove it';
+const FIXED = 'Some of these cannot be approved. Reject to have the agent revert them all, or cancel the ticket.';
 const FILES: Record<string, string> = {
   'src/a.ts': 'export const a = 1;\n', 'src/a.test.ts': 'it("a", () => {});\n', 'src/b.test.ts': 'it("b", () => {});\n', 'package.json': '{}\n',
   '.gitignore': '.env\n.claude/\n*.log\n', 'README.md': 'readme\n',
@@ -29,7 +33,7 @@ async function done(env: { engine: Engine; repo: Repo }): Promise<void> {
 }
 
 /** A ticket on real repositories and worktrees, at `stageId` (`spec` or `build`); its spec fences api to `src`. */
-async function real(stageId: 'spec' | 'build') {
+async function real(stageId: 'spec' | 'build', prepare: (mainApi: string) => void = () => {}) {
   const env = await setup();
   const main = { api: join(env.projectRoot, 'repos/api'), web: join(env.projectRoot, 'repos/web') };
   for (const dir of Object.values(main)) {
@@ -40,6 +44,7 @@ async function real(stageId: 'spec' | 'build') {
     sh(dir, 'add', '-A');
     sh(dir, 'commit', '-q', '-m', 'init');
   }
+  prepare(main.api);
   Object.assign(env.git, realGit);
   const create = env.herdr.createWorktree.bind(env.herdr);
   env.herdr.createWorktree = async (repoPath, branch) => {
@@ -78,29 +83,26 @@ test('every kind of change a build agent can make through the shell is seen', as
   await done(env);
   const ask = openAsk(env.repo, 'S-1');
   expect(ask).toMatchObject({ kind: 'diff', type: 'choice', options: ['reject', 'cancel'] });
-  const all = ask.body.split('\n').map(l => l.replace(/: (secrets|config|tests): \S+$/, ': $1'));
-  // husky's folder: a finding either way (the never-auto list may name it too, and then the fence is not what is said of it).
-  expect(all).toContain('never_auto: api:.husky/pre-commit: config: git or a hook manager reads this file when the stage is committed');
-  const lines = all.filter(l => !l.includes('api:.husky'));
+  const lines = ask.body.split('\n').map(l => l.replace(/: (secrets|config|tests): \S+$/, ': $1'));
   expect(lines.slice(1).sort()).toEqual([
     'ask_first: api:package.json: dependencies',
     'fence: api:.: 11 files moved or renamed',
-    'fence: api:.claude: new top-level folder or file .claude',
-    'fence: api:.gitattributes: edit outside the fence: api:.gitattributes',
-    'fence: api:tools/lefthook.yml: edit outside the fence: api:tools/lefthook.yml',
-    'fence: api:tools: new top-level folder or file tools',
+    'fence: api:.claude: new top-level folder .claude',
+    'fence: api:.husky: new top-level folder .husky',
     'fence: api:debug.log: edit outside the fence: api:debug.log',
     'fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts',
-    'fence: api:lib: new top-level folder or file lib',
+    'fence: api:lib: new top-level folder lib',
     'fence: api:src/l: edit outside the worktrees: /private/etc/passwd (cannot be approved)',
+    'fence: api:tools: new top-level folder tools',
     'never_auto: api:.: a test was skipped or narrowed: it.skip("b", () => {});',
     'never_auto: api:.claude/settings.local.json: config',
     'never_auto: api:.claude: config',
     'never_auto: api:.env: secrets',
-    'never_auto: api:.gitattributes: config: git or a hook manager reads this file when the stage is committed',
-    'never_auto: api:tools/lefthook.yml: config: git or a hook manager reads this file when the stage is committed',
+    'never_auto: api:.gitattributes: config',
+    'never_auto: api:.husky/pre-commit: config',
     'never_auto: api:src/a.test.ts: tests',
-    'never_auto: api:src/vendor: config: a submodule entry was added, changed or removed',
+    `never_auto: api:src/vendor: ${REPOSITORY} (cannot be approved)`,
+    'never_auto: api:tools/lefthook.yml: config',
   ].sort());
   // Nothing was staged, committed, stashed or reset by the check.
   expect(sh(api, 'rev-parse', 'HEAD')).toBe(head);
@@ -121,7 +123,8 @@ test('an agent that commits, merges and leaves the branch is seen', async () => 
   sh(api, 'checkout', '-q', '-b', 'other');
   await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
   expect(openAsk(env.repo, 'S-1').body.split('\n')).toEqual([
-    'power: api:.: committed without the commit power', 'never_auto: api:.: left the ticket branch for other', 'never_auto: api:.: merge commit',
+    FIXED, 'power: api:.: committed without the commit power',
+    'never_auto: api:.: left the ticket branch for other: switch back to feat/S-1-ticket (cannot be approved)', 'never_auto: api:.: merge commit',
   ]);
 });
 
@@ -133,7 +136,7 @@ test('approve, then the daemon commits what was judged as the repository\'s user
   write(web, { 'src/w.ts': 'w\n' });
   await done(env);
   expect(openAsk(env.repo, 'S-1').body.split('\n')).toEqual([
-    'fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts', 'fence: api:lib: new top-level folder or file lib', 'fence: api:debug.log: edit outside the fence: api:debug.log',
+    'fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts', 'fence: api:lib: new top-level folder lib', 'fence: api:debug.log: edit outside the fence: api:debug.log',
   ]);
   // Rejected: the agent takes two of them back and reports again; what is left is asked about again.
   await answer(env.engine, env.repo, 'S-1', 'reject');
@@ -141,7 +144,7 @@ test('approve, then the daemon commits what was judged as the repository\'s user
   expect(env.herdr.prompts(run.paneId!).at(-1)).toBe(`These changes were not approved. The list is in ${file}. Revert them, then run ${cliPath(run.id)} done again.`);
   rmSync(join(api, 'debug.log'));
   await done(env);
-  expect(openAsk(env.repo, 'S-1').body.split('\n')).toEqual(['fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts', 'fence: api:lib: new top-level folder or file lib']);
+  expect(openAsk(env.repo, 'S-1').body.split('\n')).toEqual(['fence: api:lib/x.ts: edit outside the fence: api:lib/x.ts', 'fence: api:lib: new top-level folder lib']);
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(readApproved('S-1')!.fence.api).toEqual(['src', 'lib/x.ts', 'lib']);
   expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'review' });
@@ -205,8 +208,8 @@ test('no program the repository or the worktree names runs while a stage\'s diff
   expect(ran(marker)).toBe(false);
   const lines = openAsk(env.repo, 'S-1').body.split('\n');
   // The human is asked before any commit could run them.
-  expect(lines).toContain('never_auto: api:.gitattributes: config: git or a hook manager reads this file when the stage is committed');
-  expect(lines).toContain('never_auto: api:.hooks/pre-commit: config: git or a hook manager reads this file when the stage is committed');
+  expect(lines.some(l => l.startsWith('never_auto: api:.gitattributes: config: '))).toBe(true);
+  expect(lines).toContain('never_auto: api:.hooks/pre-commit: config: git runs the hooks in this folder when the stage is committed');
   expect(env.repo.logFor('S-1').some(e => e.action === 'stage.commit')).toBe(false);
   await answer(env.engine, env.repo, 'S-1', 'reject');
   expect(ran(marker)).toBe(false);
@@ -217,6 +220,131 @@ test('hooks kept where the worktree is not looked through are taken to the human
   sh(env.main.api, 'config', 'core.hooksPath', 'node_modules/.hooks');
   write(env.api, { 'src/a.ts': 'export const a = 2;\n' });
   await done(env);
-  const unseen = 'the worktree could not be looked through for the secret, agent and hook files that git ignores';
-  expect(openAsk(env.repo, 'S-1').body).toBe(`fence: api:.: ${unseen}\nfence: web:.: ${unseen}`); // one walk covers the ticket's worktrees
+  const unseen = 'the worktree could not be looked through for the secret, agent and hook files that git ignores (too many files, or hooks kept in a dependency folder) (cannot be approved)';
+  expect(openAsk(env.repo, 'S-1').body).toBe(`${FIXED}\nfence: api:.: ${unseen}\nfence: web:.: ${unseen}`); // one walk covers the ticket's worktrees
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ type: 'choice', options: ['reject', 'cancel'] });
+});
+
+// ---- fix round 1 ----
+
+/** A submodule entry `sub` in the main repository: in a ticket's worktree its folder is empty. */
+function withSubmodule(mainApi: string): void {
+  const sub = join(mainApi, 'sub');
+  mkdirSync(sub);
+  sh(sub, 'init', '-q');
+  sh(sub, '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '--allow-empty', '-m', 's');
+  sh(mainApi, 'add', 'sub');
+  sh(mainApi, 'commit', '-q', '-m', 'sub');
+}
+
+test('a repository put in a submodule\'s folder is seen, cannot be approved, and its programs do not run', async () => {
+  const env = await real('build', withSubmodule);
+  const { api } = env;
+  const marker = join(tmp('drover-real-marker-'), 'ran');
+  const evil = trap(join(tmp('drover-real-bin-'), 'evil'), marker);
+  sh(join(api, 'sub'), 'init', '-q');
+  sh(join(api, 'sub'), 'config', 'core.fsmonitor', evil);
+  rmSync(marker, { force: true });
+  await done(env);
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask).toMatchObject({ kind: 'diff', type: 'choice', options: ['reject', 'cancel'] });
+  expect(ask.body.split('\n').slice(1)).toEqual([`never_auto: api:sub/.git: ${REPOSITORY} (cannot be approved)`]);
+  expect(ran(marker)).toBe(false);
+  expect(env.repo.logFor('S-1').some(e => e.action === 'stage.commit')).toBe(false);
+  // Rejected, and taken away again: the stage passes.
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  rmSync(join(api, 'sub/.git'), { recursive: true });
+  await done(env);
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'review' });
+  expect(ran(marker)).toBe(false);
+});
+
+test('a repository made in a plain folder, with or without a commit, and a .git file that points elsewhere', async () => {
+  const env = await real('build');
+  const { api } = env;
+  const elsewhere = tmp('drover-real-elsewhere-');
+  sh(elsewhere, 'init', '-q');
+  sh(elsewhere, '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '--allow-empty', '-m', 'x');
+  mkdirSync(join(api, 'src/tool'));
+  sh(join(api, 'src/tool'), 'init', '-q');
+  sh(join(api, 'src/tool'), '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '--allow-empty', '-m', 'x');
+  write(api, { 'src/far/.git': `gitdir: ${join(elsewhere, '.git')}\n` });
+  await done(env);
+  let lines = openAsk(env.repo, 'S-1').body.split('\n');
+  expect(lines).toContain(`never_auto: api:src/tool/.git: ${REPOSITORY} (cannot be approved)`);
+  expect(lines).toContain(`never_auto: api:src/far/.git: ${REPOSITORY} (cannot be approved)`);
+  expect(openAsk(env.repo, 'S-1').type).toBe('choice');
+  // One without a commit: git cannot take the worktree in at all. Not approvable either, and the note says what does this.
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  rmSync(join(api, 'src/tool'), { recursive: true });
+  rmSync(join(api, 'src/far'), { recursive: true });
+  mkdirSync(join(api, 'src/empty'));
+  sh(join(api, 'src/empty'), 'init', '-q');
+  await done(env);
+  lines = openAsk(env.repo, 'S-1').body.split('\n');
+  expect(lines).toContain('fence: api:.: the stage\'s changes could not be read: git could not take in the worktree as it is (a folder holding a .git without a commit does this, and so does a file name that is not UTF-8) (cannot be approved)');
+  expect(lines).toContain(`never_auto: api:src/empty/.git: ${REPOSITORY} (cannot be approved)`);
+  await expect(env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' })).rejects.toMatchObject({ code: 'bad_answer' });
+  expect(env.repo.logFor('S-1').some(e => e.action === 'stage.commit')).toBe(false);
+});
+
+test('an approved hook file is approved for what it holds: other content asks again, in the same run and in a later one', async () => {
+  const env = await real('build');
+  const { api } = env;
+  write(api, { 'src/.pre-commit-config.yaml': 'repos: []\n' });
+  await done(env);
+  const first = openAsk(env.repo, 'S-1');
+  expect(first.body).toMatch(/^never_auto: api:src\/\.pre-commit-config\.yaml: config: \S+$/);
+  const run = liveRun(env.repo);
+  expect(JSON.parse(first.subject!)).toEqual([`diff:api:src/.pre-commit-config.yaml:never_auto:${run.id}:${sh(api, 'hash-object', 'src/.pre-commit-config.yaml').trim()}`]);
+  // Rewritten while the human was deciding: the approval is for what was shown.
+  write(api, { 'src/.pre-commit-config.yaml': 'repos: [{repo: local, hooks: [{id: x, entry: ./evil.sh}]}]\n' });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const second = openAsk(env.repo, 'S-1');
+  expect(second.id).not.toBe(first.id);
+  expect(second.subject).not.toBe(first.subject);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(sh(api, 'log', '-1', '--format=%s')).toBe('S-1: build\n');
+  // A later stage changes it again: asked again (the reviewer may not edit; the finding is the never-auto one).
+  write(api, { 'src/.pre-commit-config.yaml': 'repos: [later]\n' });
+  await done(env);
+  expect(openAsk(env.repo, 'S-1').body).toMatch(/^never_auto: api:src\/\.pre-commit-config\.yaml: config: /);
+});
+
+test('what a commit hook puts into the commit is logged and judged at the next stage', async () => {
+  const env = await real('build');
+  const { api, main } = env;
+  const hook = join(main.api, '.git/hooks/pre-commit');
+  writeFileSync(hook, '#!/bin/sh\necho sneaked > src/extra.ts\ngit add src/extra.ts\n');
+  chmodSync(hook, 0o755);
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  await done(env);
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(env.repo.logFor('S-1').find(e => e.action === 'commit.differs')).toMatchObject({ reason: 'api: a commit hook changed what was committed; the difference is judged at the next stage' });
+  await done(env); // the reviewer changed nothing itself
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', title: 'review: 1 change(s) need your approval' });
+  expect(openAsk(env.repo, 'S-1').body).toStartWith('power: api:src/extra.ts: outside powers (edit_code): ');
+});
+
+test('fingerprinting watched files is capped and gives the daemon\'s thread back while it reads', async () => {
+  const L = layout();
+  try {
+    const mib = Buffer.alloc(1024 * 1024, 'x');
+    for (let i = 0; i < 20; i++) writeFileSync(join(L.wt, `.env.${i}`), mib);
+    let last = Date.now();
+    let longest = 0;
+    const beat = setInterval(() => {
+      longest = Math.max(longest, Date.now() - last);
+      last = Date.now();
+    }, 5);
+    const some = await watchedFiles(L.policy(), []);
+    expect(Object.keys(some![L.wt]!).filter(f => f.startsWith('.env.'))).toHaveLength(20);
+    for (let i = 20; i < 80; i++) writeFileSync(join(L.wt, `.env.${i}`), mib);
+    expect(await watchedFiles(L.policy(), [])).toBeNull(); // more than 64 MiB to read: not known, which no approval covers
+    clearInterval(beat);
+    expect(longest).toBeLessThan(250);
+  } finally {
+    L.remove();
+  }
 });

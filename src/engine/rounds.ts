@@ -19,8 +19,7 @@ export function stopStage(core: Core, ticket: Ticket, run: StageRun, stage: Stag
   core.dropTimers(run.id);
   repo.atomically(() => {
     repo.countStop(run.id, cause);
-    if (run.state === 'waiting_gate') runTo(repo, run.id, 'checking');
-    if (run.state === 'checking' || run.state === 'waiting_gate') runTo(repo, run.id, 'working', { proof: null }); // a `starting` run stays so until its launch prompt is sent
+    if (run.state === 'checking') runTo(repo, run.id, 'working', { proof: null }); // a `starting` run stays so until its launch prompt is sent
     ticketTo(repo, ticket.key, 'waiting_human');
   });
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.stop', reason: cause });

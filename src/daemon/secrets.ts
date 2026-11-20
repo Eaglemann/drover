@@ -106,6 +106,7 @@ export function secretsOf(
             }
             const path = join(dir, e.name);
             if (e.isDirectory()) {
+              if (also && e.name === '.git') f.secrets.push(path); // a repository inside the worktree: found for the diff check, never entered
               if (!SKIPPED.includes(e.name)) f.folders.push(path);
             } else {
               if (e.name === '.gitignore') f.ignores.push(path);

@@ -14,13 +14,14 @@
  * its open diff ask.
  */
 import { createHash } from 'node:crypto';
-import { closeSync, constants, lstatSync, mkdirSync, openSync, readlinkSync, readSync, rmSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readlinkSync, readSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { cliPath, ctlDir } from '../agents/channel';
 import { secretsOf, SKIPPED } from '../daemon/secrets';
 import { ticketDir } from '../paths';
 import { inside, real } from '../policy/actions';
-import { checkDiff, isTestFile, type StageDiff, type Violation, watches } from '../policy/diff';
+import { fold } from '../policy/glob';
+import { checkDiff, isTestFile, MAX_SHOWN, type StageDiff, type Violation, watches } from '../policy/diff';
 import type { RunPolicy } from '../policy/evaluate';
 import type { NeverContext } from '../policy/never';
 import { policyFor } from '../policy/run-policy';
@@ -48,6 +49,10 @@ interface Ctl { signal: AbortSignal; until: number }
 const MAX_ASKED = 100;
 const BASE_MS = 30_000;
 const MAX_HASHED = 1024 * 1024;
+/** Watched files fingerprinted for one look at a ticket's worktrees, and the bytes read for it; over either, the files count as not known. */
+export const MAX_WATCHED = 5000;
+export const MAX_WATCHED_BYTES = 64 * 1024 * 1024;
+const SLICE_MS = 40; // the daemon's thread is given back at least this often while files are read
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
 const named = (ticket: Ticket, run: StageRun): string => join(ticketDir(ticket.key), 'diffs', basename(runPath(ticket.key, run.n, run.stageId)));
@@ -60,31 +65,70 @@ function readRec(ticket: Ticket, run: StageRun): Rec | null {
 
 const writeRec = (ticket: Ticket, run: StageRun, rec: Rec): void => keepFile(`${named(ticket, run)}.json`, `${JSON.stringify(rec)}\n`);
 
-/** Work outside the queue with a time limit and a way to end it; work that throws ends as `failed`. */
-function job<T>(ms: number, failed: T, work: (ctl: Ctl) => Promise<T>): Job<T> {
+/**
+ * Work outside the queue with a time limit and a way to end it. Work that throws is not left hanging
+ * and not tried again in silence: it is said in the daemon's log and ends as `failed` makes of it, a
+ * diff nobody could read or a commit that was refused, which goes the way those go.
+ */
+function job<T>(ms: number, failed: (e: unknown) => T, work: (ctl: Ctl) => Promise<T>): Job<T> {
   const abort = new AbortController();
   const outcome = work({ signal: abort.signal, until: Date.now() + ms }).catch(e => {
     console.error('drover: git work for a stage failed:', e);
-    return failed;
+    return failed(e);
   });
   return { outcome, kill: () => abort.abort() };
 }
 
 const neverCtx = (p: RunPolicy): NeverContext => ({ cwd: p.cwd, worktrees: p.worktrees.map(w => w.path), runDir: p.runDir, projectRoot: p.projectRoot, extra: [] });
 
-/** What a watched file holds, so that a change shows: its target for a link, a hash of at most 1 MiB, else its size and times. */
-function fingerprint(file: string): string {
+/** The first `max` bytes of a regular file (a link is not followed, a FIFO not waited on); null when it is none or cannot be read. */
+function bytes(file: string, max: number): Buffer | null {
   try {
-    const st = lstatSync(file);
-    if (st.isSymbolicLink()) return `link:${readlinkSync(file)}`;
-    if (!st.isFile() || st.size > MAX_HASHED) return `stat:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
     const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
-      const buf = Buffer.alloc(st.size);
-      return createHash('sha256').update(buf.subarray(0, readSync(fd, buf, 0, st.size, 0))).digest('hex');
+      if (!fstatSync(fd).isFile()) return null;
+      const buf = Buffer.alloc(max);
+      return buf.subarray(0, readSync(fd, buf, 0, max, 0));
     } finally {
       closeSync(fd);
     }
+  } catch {
+    return null;
+  }
+}
+
+const hash = (data: Buffer | string): string => createHash('sha256').update(data).digest('hex');
+
+/**
+ * What a `.git` entry is: nothing, a file (with what it says), or a folder, and, unless it is the
+ * worktree's own (`own`: its head moves with every commit), the commit its repository has checked
+ * out. Read from the files alone: git is never run on a repository found inside a worktree.
+ */
+function gitEntry(path: string, own: boolean): string {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return 'none';
+  if (st.isSymbolicLink()) return `link:${readlinkSync(path)}`;
+  const said = st.isDirectory() ? null : bytes(path, 4096)?.toString('utf8') ?? '';
+  const dir = said === null ? path : /^gitdir: (.+)$/m.test(said) ? resolve(dirname(path), /^gitdir: (.+)$/m.exec(said)![1]!.trim()) : null;
+  let head = '';
+  if (!own && dir !== null) {
+    head = bytes(join(dir, 'HEAD'), 4096)?.toString('utf8').trim() ?? 'none';
+    const ref = /^ref: (refs\/[^\0\n]+)$/.exec(head);
+    if (ref && !ref[1]!.split('/').includes('..')) head += `=${bytes(join(dir, ref[1]!), 256)?.toString('utf8').trim() ?? 'unborn or packed'}`;
+  }
+  return said === null ? `dir:${head}` : `file:${hash(said)}:${head}`;
+}
+
+/** What a watched file holds, so that a change shows: its target for a link, a hash of at most 1 MiB, else its size and times. `read` is told the bytes read. */
+function fingerprint(file: string, read: (bytes: number) => void): string {
+  try {
+    if (basename(file) === '.git') return gitEntry(file, false);
+    const st = lstatSync(file);
+    if (st.isSymbolicLink()) return `link:${readlinkSync(file)}`;
+    if (!st.isFile() || st.size > MAX_HASHED) return `stat:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    const data = bytes(file, MAX_HASHED);
+    read(data?.length ?? 0);
+    return data ? hash(data) : 'unreadable';
   } catch {
     return 'unreadable';
   }
@@ -93,17 +137,35 @@ function fingerprint(file: string): string {
 /**
  * The watched files (`watches` in policy/diff.ts) of each worktree, by the worktree's path, each with
  * its fingerprint: found by the bounded walk the hook's secret search uses (secrets.ts), so files git
- * ignores are seen too. Null when the walk cannot finish (more than its cap of entries). The walk
- * keeps what it read, so it is tried again while it gets further, the daemon's loop running between.
+ * ignores are seen too, and so is every `.git` entry below the top (a repository inside the
+ * worktree). Null when they cannot be known: the walk cannot finish (more than its cap of entries),
+ * or there are more than MAX_WATCHED of them or MAX_WATCHED_BYTES to read. The walk keeps what it
+ * read, so it is tried again while it gets further; between its passes, and at least every SLICE_MS
+ * while files are read, the daemon's thread is given back.
  */
-async function watchedFiles(policy: RunPolicy, hookDirs: string[]): Promise<Record<string, Record<string, string>> | null> {
+export async function watchedFiles(policy: RunPolicy, hookDirs: string[]): Promise<Record<string, Record<string, string>> | null> {
   const ctx = neverCtx(policy);
   for (let tries = 0; tries < 20; tries++) {
     const found = secretsOf(`${policy.ticketDir}:diff:${hookDirs.join(':')}`, policy, Date.now, undefined, path => watches(ctx, hookDirs, path));
-    if (found.groups) {
-      return Object.fromEntries(found.groups.map(g => [g.root, Object.fromEntries(g.files.map(f => [f.slice(g.real.length + 1), fingerprint(f)]))]));
+    if (!found.groups) {
+      await Bun.sleep(1);
+      continue;
     }
-    await Bun.sleep(1);
+    if (found.groups.reduce((n, g) => n + g.files.length, 0) > MAX_WATCHED) return null;
+    const out: Record<string, Record<string, string>> = {};
+    let total = 0;
+    let since = Date.now();
+    for (const g of found.groups) {
+      const prints: Record<string, string> = out[g.root] = {};
+      for (const f of g.files) {
+        prints[f.slice(g.real.length + 1)] = fingerprint(f, n => (total += n));
+        if (total > MAX_WATCHED_BYTES) return null;
+        if (Date.now() - since < SLICE_MS) continue;
+        await Bun.sleep(0);
+        since = Date.now();
+      }
+    }
+    return out;
   }
   return null;
 }
@@ -112,7 +174,7 @@ async function watchedFiles(policy: RunPolicy, hookDirs: string[]): Promise<Reco
 function hooksDir(wt: Worktree, facts: Facts | null): string | null {
   if (!facts?.hooksPath) return null;
   const dir = resolve(real(wt.path), facts.hooksPath);
-  return inside(real(wt.path), dir) ? dir : null;
+  return inside(fold(real(wt.path)), fold(dir)) ? dir : null; // the volume may ignore case
 }
 
 const dirId = (path: string): string => {
@@ -146,7 +208,11 @@ async function survey(core: Core, ticket: Ticket, run: StageRun, worktrees: Work
     mkdirSync(dirname(index), { recursive: true });
     const shot = await git.snapshot(co, index);
     rmSync(index, { force: true });
-    if (shot) Object.assign(state, shot);
+    if (shot) Object.assign(state, { tree: shot.tree, ignored: shot.ignored });
+    if (!state.watched) continue;
+    // Repositories inside the worktree: its own `.git`, and what stands where each submodule's checkout goes (the walk skips some folders).
+    state.watched['.git'] = gitEntry(join(wt.path, '.git'), true);
+    for (const sub of shot?.submodules ?? []) state.watched[`${sub}/.git`] = gitEntry(join(wt.path, sub, '.git'), false);
   }
   return seen;
 }
@@ -200,44 +266,56 @@ export async function recordBase(core: Core, ticket: Ticket, run: StageRun): Pro
 
 function changed(base: Record<string, string>, end: Record<string, string>): Change[] {
   const out: Change[] = [];
-  for (const path of Object.keys(end)) if (base[path] !== end[path]) out.push({ path, status: Object.hasOwn(base, path) ? 'M' : 'A' });
+  for (const path of Object.keys(end)) if (base[path] !== end[path]) out.push({ path, status: Object.hasOwn(base, path) ? 'M' : 'A', sha: end[path]! });
   for (const path of Object.keys(base)) if (!Object.hasOwn(end, path)) out.push({ path, status: 'D' });
   return out;
 }
+
+const NO_DIFF: StageDiff = {
+  runId: 0, changes: [], added: [], merges: 0, headMoved: false, branch: null, readable: false, baseTops: [], ignored: [], watched: [], unseen: false, hooksPath: null,
+};
 
 /** One worktree's diff from its base to what `now` shows; not `readable` when any part of it could not be read. */
 async function compare(core: Core, run: StageRun, policy: RunPolicy, wt: Worktree, base: Base | undefined, now: Seen): Promise<StageDiff> {
   const { git } = core.deps;
   const { co, facts, state } = now;
-  const diff: StageDiff = {
-    runId: run.id, changes: [], added: [], merges: 0, headMoved: false, branch: facts?.branch ?? null, readable: false, baseTops: [],
-    ignored: [], watched: [], unseen: false, hooksPath: null,
-  };
-  if (!base || base.tree === null || base.dir !== state.dir || !co || !facts || state.tree === null) return diff;
+  const diff: StageDiff = { ...NO_DIFF, runId: run.id, branch: facts?.branch ?? null };
+  // What is known of repositories inside the worktree is said also when the rest cannot be read: one of them is the usual cause.
+  const watched = base?.watched && state.watched ? changed(base.watched, state.watched) : [];
+  const unread = (unreadable: string): StageDiff => ({ ...diff, unreadable, watched });
+  if (!base || base.tree === null) return unread('no base was recorded for this worktree when the stage started');
+  if (base.dir !== state.dir) return unread('the worktree\'s folder was replaced since the stage started');
+  if (!co || !facts) return unread('git could not read the worktree\'s repository');
+  if (state.tree === null) return unread('git could not take in the worktree as it is (a folder holding a .git without a commit does this, and so does a file name that is not UTF-8)');
   const changes = await git.changes(co, base.tree, state.tree);
-  if (!changes) return diff;
+  if (!changes) return unread('the changes could not be listed (more than 200 changed links, a file name that is not UTF-8, or git ran out of time)');
   const ctx = neverCtx(policy);
   const tests = changes.filter(c => c.status !== 'D').flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])]).filter(rel => isTestFile(ctx, real(wt.path), rel));
   const added = tests.length ? await git.addedLines(co, base.tree, state.tree, tests) : [];
   const tops = await git.tops(co, base.tree);
   const merges = base.head !== null && facts.head !== null && base.head !== facts.head ? await git.merges(co, base.head, facts.head) : 0;
-  if (!added || !tops || merges === null) return diff;
+  if (!added) return unread('what the stage added to test files could not be read (more than 8 MiB, or git ran out of time)');
+  if (!tops || merges === null) return unread('the stage\'s base is gone from the repository, or git ran out of time');
   const hooks = hooksDir(wt, facts);
   return {
     ...diff, readable: true, changes, added, merges, headMoved: base.head !== facts.head,
     baseTops: [...tops, ...base.ignored.map(p => p.split('/')[0]!)],
     ignored: state.ignored.filter(p => !base.ignored.includes(p)),
-    watched: base.watched && state.watched ? changed(base.watched, state.watched) : [],
+    watched,
     unseen: base.watched === null || state.watched === null,
     hooksPath: hooks === null ? null : hooks.slice(real(wt.path).length + 1),
   };
 }
 
-function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job<Found | null> {
+function diffJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job<Found> {
   const worktrees = orderedWorktrees(core.deps.repo, ticket);
   const policy = policyFor(core.deps, ticket, run, false);
   const rec = readRec(ticket, run);
-  return job(stage.timeoutMin * 60_000, null, async ctl => {
+  const broken = (e: unknown): Found => Object.fromEntries(worktrees.map(wt => [wt.repo, {
+    diff: { ...NO_DIFF, runId: run.id, branch: wt.branch, unreadable: `drover failed while reading it (${message(e).slice(0, 200)}; see daemon.log)` },
+    end: { tree: null, ignored: [], watched: null, dir: '' },
+  }]));
+  return job(stage.timeoutMin * 60_000, broken, async ctl => {
     const seen = await survey(core, ticket, run, worktrees, policy, ctl, () => true);
     const found: Found = {};
     for (const wt of worktrees) found[wt.repo] = { diff: await compare(core, run, policy, wt, rec?.base[wt.repo], seen[wt.repo]!), end: seen[wt.repo]!.state };
@@ -289,7 +367,7 @@ async function applyDiff(core: Core, runId: number, round: number, found: Found 
     }
     const asked = all.slice(0, MAX_ASKED);
     const fixed = asked.some(v => v.fixed);
-    const shown = (s: string): string => s.replace(UNPRINTABLE, '?').slice(0, 300);
+    const shown = (s: string): string => s.replace(UNPRINTABLE, '?').slice(0, MAX_SHOWN);
     const lines = asked.map(v => `${v.reason}: ${shown(v.repo)}:${shown(v.path)}: ${shown(v.detail)}${v.fixed ? ' (cannot be approved)' : ''}`);
     if (all.length > asked.length) lines.push(`and ${all.length - asked.length} more, shown once these are answered`);
     if (fixed) lines.unshift('Some of these cannot be approved. Reject to have the agent revert them all, or cancel the ticket.');
@@ -350,7 +428,7 @@ export async function answerDiff(core: Core, ticket: Ticket, run: StageRun, stag
 
 // ---- the commit, and the pass ----
 
-interface Made { made: { repo: string; sha: string; tree: string }[]; failed: { repo: string; changed: boolean; output: string } | null }
+interface Made { made: { repo: string; sha: string; tree: string; hooked: boolean }[]; failed: { repo: string; changed: boolean; output: string } | null }
 
 /** Commits each worktree's accepted end tree, in config order, as `<ticket key>: <stage id>`; stops at the first that cannot be. */
 function commitJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job<Made | null> {
@@ -358,17 +436,18 @@ function commitJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job
   const worktrees = orderedWorktrees(repo, ticket);
   const end = readRec(ticket, run)?.end ?? {};
   const pgidFile = join(ctlDir(run.id), CHECK_PGID);
-  return job(stage.timeoutMin * 60_000, null, async ctl => {
-    const done: Made = { made: [], failed: null };
+  const done: Made = { made: [], failed: null };
+  const broken = (e: unknown): Made => ({ ...done, failed: { repo: worktrees[0]?.repo ?? '', changed: false, output: `drover failed while committing: ${message(e)} (see daemon.log)` } });
+  return job(stage.timeoutMin * 60_000, broken, async ctl => {
     for (const wt of worktrees) {
       const tree = end[wt.repo]?.tree;
       const gitDir = tree ? await git.gitDir(ticket.config!.repos[wt.repo]!, wt.path) : null;
       const index = indexFile(ticket, run, wt.repo);
       mkdirSync(dirname(index), { recursive: true });
-      const r = tree && gitDir ? await git.commit({ path: wt.path, gitDir, ...ctl }, `${ticket.key}: ${stage.id}`, tree, index, pgidFile)
+      const r = tree && gitDir ? await git.commit({ path: wt.path, gitDir, ...ctl }, `${ticket.key}: ${stage.id}`, tree, wt.branch, index, pgidFile)
         : { ok: false as const, changed: false, output: 'the worktree could not be read' };
       if (!r.ok) return { ...done, failed: { repo: wt.repo, changed: r.changed, output: r.output } };
-      if (r.sha !== null) done.made.push({ repo: wt.repo, sha: r.sha, tree: r.tree });
+      if (r.sha !== null) done.made.push({ repo: wt.repo, sha: r.sha, tree: r.tree, hooked: r.hooked === true });
     }
     return done;
   });
@@ -422,6 +501,8 @@ async function applyCommit(
   const rec = readRec(ticket, run);
   for (const m of done?.made ?? []) {
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.commit', reason: `${m.repo} ${m.sha}` });
+    // A hook changed what was committed: the next stage's base stays the judged tree, so what the hook put in is judged then, not adopted unseen.
+    if (m.hooked) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.differs', reason: `${m.repo}: a commit hook changed what was committed; the difference is judged at the next stage` });
     if (rec?.end?.[m.repo]) rec.end[m.repo]!.tree = m.tree;
   }
   if (rec && done?.made.length) writeRec(ticket, run, rec);

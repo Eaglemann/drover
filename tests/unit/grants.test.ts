@@ -818,11 +818,11 @@ test('git says which files it ignores, in one call, with a stripped environment'
   temps.push(dir);
   Bun.spawnSync(['git', 'init', '-q', dir]);
   writeFileSync(join(dir, '.gitignore'), '.env\n*.pem\n');
-  expect(await realGit.ignored(dir, ['.env', 'a b/x.pem', 'src/a.ts', 'id_rsa'])).toEqual(['.env', 'a b/x.pem']);
-  expect(await realGit.ignored(dir, ['src/a.ts'])).toEqual([]);
-  expect(await realGit.ignored(dir, [])).toEqual([]);
-  expect(await realGit.ignored(tmpdir(), ['.env'])).toBeNull(); // not a repository: not known
-  expect(readFileSync('src/engine/git.ts', 'utf8')).toContain('env: gitEnv()');
+  expect(await realGit.ignored(dir, ['.env', 'a b/x.pem', 'src/a.ts', 'id_rsa'], dir)).toEqual(['.env', 'a b/x.pem']);
+  expect(await realGit.ignored(dir, ['src/a.ts'], dir)).toEqual([]);
+  expect(await realGit.ignored(dir, [], dir)).toEqual([]);
+  expect(await realGit.ignored(tmpdir(), ['.env'], tmpdir())).toBeNull(); // not a repository: not known
+  expect(readFileSync('src/engine/git.ts', 'utf8')).toContain('const env = gitEnv();'); // the one place git is started from
 });
 
 // ---- re-review items ----

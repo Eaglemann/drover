@@ -107,10 +107,11 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   const over = overBudget(repo, at.ticket) || repo.openAsks().some(a => a.ticket === at.ticket.key && a.kind === 'budget');
   const base = policyFor(deps, at.ticket, at.run, over);
   // Nothing here follows a path the agent gave: its working directory and its transcript are looked at by the judge, off this thread.
+  const mains = Object.fromEntries(repo.worktreesFor(at.ticket.key).map(w => [w.path, at.ticket.config!.repos[w.repo]!]));
   const transcript = at.run.transcript === null
     ? { path: payload.transcript_path, session: payload.session_id, under: join(process.env.HOME || homedir(), agent === 'claude' ? '.claude/projects' : '.codex/sessions') }
     : undefined;
-  const judged = await deps.judge.judge(at.run.id, { agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: base, owner: ticketDir(at.ticket.key), transcript });
+  const judged = await deps.judge.judge(at.run.id, { agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: base, owner: ticketDir(at.ticket.key), transcript, mains });
 
   // The store may have changed while the call was judged: everything below reads it again and writes in one step.
   const now = live();

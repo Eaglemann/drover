@@ -107,7 +107,7 @@ export async function answerMissingWorktree(core: Core, ticket: Ticket, ask: Ask
   let created: WorktreeInfo;
   try {
     if (existsSync(wt.path)) {
-      const on = await git.branch(wt.path);
+      const on = await git.branch(wt.path, ticket.config!.repos[name]!);
       if (on !== wt.branch) throw new HerdrError('failed', `the checkout at ${wt.path} is on ${on ?? 'no branch'}, not ${wt.branch}`);
       created = await herdr.openWorktree(wt.path);
     } else created = await herdr.createWorktree(ticket.config!.repos[name]!, wt.branch);

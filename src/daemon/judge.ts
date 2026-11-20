@@ -110,11 +110,13 @@ export function startJudge(git: GitReader, script = SCRIPT, deadlineMs = JUDGE_D
   }
 
   /** The files with what git says of each: one call per worktree; a file git could not be asked about counts as not ignored. */
-  async function flagged(groups: { root: string; real: string; files: string[] }[]): Promise<SecretFile[]> {
+  async function flagged(groups: { root: string; real: string; files: string[] }[], mains: Record<string, string>): Promise<SecretFile[]> {
     const out: SecretFile[] = [];
     for (const g of groups) {
       const rel = g.files.map(f => f.slice(g.real.length + 1));
-      const ignored = new Set(rel.length ? await git.ignored(g.root, rel) ?? [] : []);
+      // Git is asked through the main repository's own record of the worktree, never through the worktree's `.git` (git.ts).
+      const main = Object.hasOwn(mains, g.root) ? mains[g.root]! : null;
+      const ignored = new Set(rel.length && main !== null ? await git.ignored(g.root, rel, main) ?? [] : []);
       out.push(...g.files.map((path, i) => ({ path, ignored: ignored.has(rel[i]!) })));
     }
     return out;
@@ -129,7 +131,7 @@ export function startJudge(git: GitReader, script = SCRIPT, deadlineMs = JUDGE_D
         const { groups, version } = reply.need;
         let timer: ReturnType<typeof setTimeout> | undefined;
         // Kept whenever git answers, also after the deadline: the next call has it.
-        const flagging = flagged(groups!).then(files => {
+        const flagging = flagged(groups!, job.mains ?? {}).then(files => {
           remember(job.owner, version, files);
           return files;
         }, () => null);

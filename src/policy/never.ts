@@ -39,8 +39,17 @@ const SECRET_TEXT = /(^|[^\w.-])(\.env(\.[\w.-]*)?|[\w.-]*\.(pem|key|p12|pfx)|id
 // `.git`: its hooks and config run outside every sandbox.
 const AGENT_FILES = ['**/claude.md', '**/claude.local.md', '**/agents.md', '**/.claude/**', '**/.codex/**', '**/.agents/**', '**/.cursor/**',
   '**/.cursorrules', '**/.opencode/**', '**/opencode.json', '**/.mcp.json', '**/drover.yaml', '**/.drover/**', '**/.git', '**/.git/**',
-  // read by Codex before `AGENTS.md`; scripts git runs on a commit
-  '**/agents.override.md', '**/.husky/**'];
+  // read by Codex before `AGENTS.md`
+  '**/agents.override.md'];
+/**
+ * Files that make git, or a hook manager, run a program when the daemon commits a stage, outside every
+ * sandbox: attributes choose a configured filter per file, `.gitmodules` configures submodules, and
+ * husky, pre-commit and lefthook read their hooks from these. They are config like the agent files.
+ * Out of reach: what such a hook goes on to run (`npm test`, a `lint-staged` entry in `package.json`,
+ * the project's own scripts) is the project's code, as at a check.
+ */
+const COMMIT_FILES = ['**/.husky/**', '**/.gitattributes', '**/.gitmodules', '**/.pre-commit-config.yaml', '**/lefthook.yml', '**/lefthook.yaml',
+  '**/.lefthook.yml', '**/.lefthook.yaml', '**/lefthook-local.yml', '**/lefthook-local.yaml'];
 const TEST_FILES = ['**/*.test.*', '**/*.spec.*', '**/test/**', '**/tests/**', '**/__tests__/**', '**/test_*.py', '**/*_test.go'];
 
 const PR_TOOLS = ['gh', 'hub', 'glab'];
@@ -69,7 +78,8 @@ const compile = (patterns: string[]) => patterns.map(pattern => {
   return { pattern, parts, anchored: !pattern.startsWith('**/') };
 });
 const SECRETS = compile(SECRET_FILES);
-const AGENTS = compile(AGENT_FILES);
+const AGENTS = compile([...AGENT_FILES, ...COMMIT_FILES]);
+const AT_COMMIT = compile(COMMIT_FILES);
 const TESTS = compile(TEST_FILES);
 const listed = (list: ReturnType<typeof compile>, at: string, skip?: string): boolean => {
   const have = at.split('/');
@@ -88,6 +98,13 @@ const foldedFiles = (files: SecretFile[]) => {
   if (!made) foldedOnce.set(files, made = files.map(f => ({ path: f.path, folded: fold(f.path.slice(1)), ignored: f.ignored })));
   return made;
 };
+
+/**
+ * Whether `rel`, a path from the top of its worktree, is one of the files read when a stage is
+ * committed (part of the `config` rule). The diff check asks: an approval of such a file is for what
+ * it holds then, not for the path.
+ */
+export const readAtCommit = (rel: string): boolean => listed(AT_COMMIT, fold(rel));
 
 /** Whether every pattern is found in `text`, in this order, between two separators. */
 const inOrder = (text: string, patterns: RegExp[]): boolean => text.split(/[|;&\n]/).some(part => {

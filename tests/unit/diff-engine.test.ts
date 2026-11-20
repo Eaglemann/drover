@@ -160,7 +160,10 @@ test('approving a skipped test does not pass a later branch switch', async () =>
   const facts = env.git.facts;
   env.git.facts = async co => ({ ...(await facts(co))!, ...(co.path === env.api ? { branch: 'main' } : {}) });
   await done(env);
-  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', runId: review.id, body: 'never_auto: api:.: left the ticket branch for main' });
+  // The approval of the skipped test, in the build run, covers nothing here; and no approval moves a commit off the ticket branch.
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask).toMatchObject({ kind: 'diff', runId: review.id, type: 'choice', options: ['reject', 'cancel'] });
+  expect(ask.body.split('\n')[1]).toBe('never_auto: api:.: left the ticket branch for main: switch back to feat/S-1-ticket-s-1 (cannot be approved)');
 });
 
 test('an ask-first change approved at the diff check is listed at the pr gate', async () => {
@@ -252,14 +255,50 @@ test('a file name cannot forge a line of the ask', async () => {
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ type: 'choice', options: ['reject', 'cancel'] }); // no approval can be recorded for such a name
 });
 
-test('a diff that cannot be read is taken to the human', async () => {
+test('a diff that cannot be read cannot be approved: the agent is told why, and nothing unjudged is committed', async () => {
   const env = await atBuild();
+  env.git.edit(env.api, [{ path: '.husky/pre-commit', status: 'A' }]); // what an approval of "could not be read" would have let through
+  const snapshot = env.git.snapshot;
   env.git.snapshot = async () => null;
   await done(env);
-  expect(openAsk(env.repo, 'S-1').body).toBe('fence: api:.: the stage\'s changes could not be read\nfence: web:.: the stage\'s changes could not be read');
-  // Approved for this run only.
-  await answer(env.engine, env.repo, 'S-1', 'approve');
-  expect(env.repo.grantsForTicket('S-1').map(g => g.key)).toEqual([`diff:api:.:fence:${env.run.id}:the stage's changes could not be read`, `diff:web:.:fence:${env.run.id}:the stage's changes could not be read`]);
+  const ask = openAsk(env.repo, 'S-1');
+  const why = 'the stage\'s changes could not be read: git could not take in the worktree as it is (a folder holding a .git without a commit does this, and so does a file name that is not UTF-8)';
+  expect(ask).toMatchObject({ kind: 'diff', type: 'choice', options: ['reject', 'cancel'] });
+  expect(ask.body.split('\n').slice(1)).toEqual([`fence: api:.: ${why} (cannot be approved)`, `fence: web:.: ${why} (cannot be approved)`]);
+  await expect(env.engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'bad_answer' });
+  await answer(env.engine, env.repo, 'S-1', 'reject');
+  expect(readFileSync(join(ticketDir('S-1'), 'notes', '03-01-revert.txt'), 'utf8')).toContain(why);
+  expect(env.repo.grantsForTicket('S-1')).toEqual([]);
+  expect(env.git.calls.filter(c => c.startsWith('commit'))).toEqual([]);
+  // Readable again: what is in it is judged.
+  env.git.snapshot = snapshot;
+  await done(env);
+  expect(openAsk(env.repo, 'S-1').body).toContain('never_auto: api:.husky/pre-commit: config');
+});
+
+test('work on a diff that throws is said and goes the way of a diff nobody could read', async () => {
+  const env = await atBuild();
+  env.git.changes = async () => {
+    throw new Error('boom');
+  };
+  env.git.edit(env.api, OUTSIDE);
+  const said = console.error;
+  const errors: unknown[] = [];
+  console.error = (...a: unknown[]) => void errors.push(a);
+  try {
+    await done(env);
+  } finally {
+    console.error = said;
+  }
+  expect(errors).toHaveLength(1);
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask.type).toBe('choice');
+  expect(ask.body.split('\n')[1]).toBe('fence: api:.: the stage\'s changes could not be read: drover failed while reading it (boom; see daemon.log) (cannot be approved)');
+  // Not read again and again behind the human's back.
+  const calls = env.git.calls.length;
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(env.git.calls.length).toBe(calls);
 });
 
 test('the diff is read outside the queue: a ticket command is taken meanwhile and its result is then discarded', async () => {

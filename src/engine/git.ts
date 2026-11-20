@@ -1,4 +1,5 @@
-import { constants, copyFileSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { constants, copyFileSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { KEEP_ENV, runGroup } from './check';
 
@@ -9,24 +10,26 @@ import { KEEP_ENV, runGroup } from './check';
  * kills the command that is running; `until` is when the whole piece of work must be over.
  */
 export interface Checkout { path: string; gitDir: string; signal?: AbortSignal; until?: number }
-/** One path that differs between two trees. `link`: it is a symlink now, to this target as the tree holds it. `gitlink`: a submodule entry. */
-export interface Change { path: string; status: 'A' | 'M' | 'D' | 'R'; from?: string; link?: string; gitlink?: true }
+/** One path that differs between two trees. `link`: it is a symlink now, to this target as the tree holds it. `gitlink`: a submodule entry. `sha`: what it holds now (none when deleted). */
+export interface Change { path: string; status: 'A' | 'M' | 'D' | 'R'; from?: string; link?: string; gitlink?: true; sha?: string }
 /** `hooksPath`: `core.hooksPath` as configured, null when it is not set. */
 export interface Facts { head: string | null; branch: string | null; hooksPath: string | null }
-/** `ignored`: what git ignores in the worktree, a wholly ignored folder as one entry ending in `/`. */
-export interface Snapshot { tree: string; ignored: string[] }
-export type Committed = { ok: true; sha: string | null; tree: string } | { ok: false; changed: boolean; output: string };
+/** `ignored`: what git ignores in the worktree, a wholly ignored folder as one entry ending in `/`. `submodules`: the paths the index holds as submodule entries. */
+export interface Snapshot { tree: string; ignored: string[]; submodules: string[] }
+/** `tree`: what was handed to `git commit`. `hooked`: a hook changed what was committed, so the commit's tree is another. */
+export type Committed = { ok: true; sha: string | null; tree: string; hooked?: true } | { ok: false; changed: boolean; output: string };
 
 /**
- * What the engine reads from git, and the one thing it writes: the stage's commit. Everything from
- * `gitDir` down is for the diff check and the commit (stage-diff.ts) and answers null when git fails,
- * takes too long or prints more than the caller can hold.
+ * What the engine reads from git, and the one thing it writes: the stage's commit. Every method
+ * answers null when git fails, takes too long or prints more than the caller can hold. No git
+ * process is started anywhere else in the daemon, and none finds its repository through a worktree's
+ * `.git` (see `run`).
  */
 export interface GitReader {
-  /** The branch checked out at `path`; null when `path` is not a checkout, its HEAD is detached, or git fails. */
-  branch(path: string): Promise<string | null>;
-  /** Which of `files` (paths relative to the checkout at `path`) git ignores there; null when git fails or takes too long. One call for all of them. */
-  ignored(path: string, files: string[]): Promise<string[] | null>;
+  /** The branch checked out at `path`, a worktree of the repository whose main checkout is `main`; null when it is none, its HEAD is detached, or git fails. */
+  branch(path: string, main: string): Promise<string | null>;
+  /** Which of `files` (paths relative to the checkout at `path`, of `main`) git ignores there; null when git fails or takes too long. One call for all of them. */
+  ignored(path: string, files: string[], main: string): Promise<string[] | null>;
   /** The git directory of the worktree at `path` of the repository whose main checkout is `main`. */
   gitDir(main: string, path: string): Promise<string | null>;
   facts(co: Checkout): Promise<Facts | null>;
@@ -45,12 +48,13 @@ export interface GitReader {
   /** The top-level entries of a tree. */
   tops(co: Checkout, tree: string): Promise<string[] | null>;
   /**
-   * Commits `tree`, which must be what `snapshot` gives now (else `changed`, nothing committed), on the
-   * checked-out branch as the repository's configured user, its hooks running. Nothing to commit is
+   * Commits `tree`, which must be what `snapshot` gives now (else `changed`, nothing committed), on
+   * `branch`, which must be what is checked out (else a refusal), as the repository's configured user,
+   * its hooks running. Nothing to commit is
    * `sha: null`. A refusal (a hook, no git user, signing, the time limit) is `ok: false` with what git
    * printed; nothing is reset, stashed, cleaned or checked out. `pgidFile`: as for a check (check.ts).
    */
-  commit(co: Checkout, message: string, tree: string, indexFile: string, pgidFile?: string): Promise<Committed>;
+  commit(co: Checkout, message: string, tree: string, branch: string, indexFile: string, pgidFile?: string): Promise<Committed>;
 }
 
 const TIMEOUT_MS = 30_000;
@@ -59,11 +63,25 @@ const COMMIT_TIMEOUT_MS = 120_000;
 const MAX_OUTPUT = 32 * 1024 * 1024;
 const MAX_LINKS = 200;
 const MAX_FILES = 200; // paths per `addedLines` call
+/** In a worktree's git directory: the tree drover last put in its index, and the mark of an `index.lock` that is drover's own. */
+const OURS = 'drover-staged';
+const LOCK_MARK = 'drover-index-lock';
+const readText = (file: string): string | null => {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+};
 
-/** The stripped environment of a check (check.ts), with no prompts and no optional locks. */
+/**
+ * The stripped environment of a check (check.ts), with no prompts and no optional locks. Where the
+ * daemon was told which global config git reads (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`: places,
+ * not credentials), its git is told the same.
+ */
 function gitEnv(): Record<string, string> {
   const env: Record<string, string> = { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
-  for (const k of KEEP_ENV) if (process.env[k] !== undefined) env[k] = process.env[k];
+  for (const k of [...KEEP_ENV, 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM']) if (process.env[k] !== undefined) env[k] = process.env[k];
   return env;
 }
 
@@ -102,9 +120,10 @@ function withConfig(env: Record<string, string>, pairs: [string, string][]): Rec
   return env;
 }
 
-interface Opts { index?: string; filters?: string[]; stdin?: string | Buffer; plain?: boolean; max?: number }
+/** `magic`: the command does not take `--literal-pathspecs` (`check-ignore`); a name it reads as pathspec magic makes it fail. */
+interface Opts { index?: string; filters?: string[]; stdin?: string | Buffer; plain?: boolean; max?: number; magic?: boolean }
 
-const base = (co: Checkout): string[] => ['git', '--no-pager', '--literal-pathspecs', ...(co.gitDir ? [`--git-dir=${co.gitDir}`, `--work-tree=${co.path}`] : [])];
+const base = (co: Checkout, magic = false): string[] => ['git', '--no-pager', ...(magic ? [] : ['--literal-pathspecs']), ...(co.gitDir ? [`--git-dir=${co.gitDir}`, `--work-tree=${co.path}`] : [])];
 
 /** One git command on the checkout; `code` is -1 when it could not run, was killed, ran out of time or printed more than `max`. */
 async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: number; out: Buffer }> {
@@ -120,7 +139,7 @@ async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: 
   }
   try {
     const stdin = o.stdin === undefined ? 'ignore' : Buffer.from(o.stdin);
-    const proc = Bun.spawn([...base(co), ...args], { cwd: co.path, env, stdin, stdout: 'pipe', stderr: 'ignore', timeout, signal: co.signal });
+    const proc = Bun.spawn([...base(co, o.magic), ...args], { cwd: co.path, env, stdin, stdout: 'pipe', stderr: 'ignore', timeout, signal: co.signal });
     const chunks: Uint8Array[] = [];
     let size = 0;
     for await (const chunk of proc.stdout) {
@@ -155,10 +174,16 @@ async function driverKeys(co: Checkout): Promise<string[] | null> {
 const filterNames = (keys: string[], vars = OFF): string[] =>
   [...new Set(keys.filter(k => k.startsWith('filter.') && vars.includes(k.slice(k.lastIndexOf('.') + 1))).map(k => k.slice('filter.'.length, k.lastIndexOf('.'))))];
 
-interface Staged extends Snapshot { keys: string[]; hidden: string[] }
+/** `was`: the tree of the checkout's index as it was copied (null: it cannot be a tree), `stamp` what that index file held. */
+interface Staged extends Snapshot { keys: string[]; was: string | null; stamp: string }
 
-/** `snapshot`, with what `commit` goes on from: the config's driver keys, and the submodule entries it hid. */
+/** `snapshot`, with what `commit` goes on from: the config's driver keys, and the checkout's index as it was. */
 async function stage(co: Checkout, index: string): Promise<Staged | null> {
+  // An `index.lock` a killed daemon left behind is drover's own when its mark names it: removed, at the first look after. Any other
+  // lock is someone's git at work, or theirs to remove: it is left, and a commit that meets it is refused.
+  const lock = join(co.gitDir, 'index.lock');
+  const stale = lstatSync(lock, { throwIfNoEntry: false });
+  if (stale && readText(join(co.gitDir, LOCK_MARK)) === String(stale.ino)) rmSync(lock, { force: true });
   const keys = await driverKeys(co);
   if (!keys) return null;
   try {
@@ -168,14 +193,19 @@ async function stage(co: Checkout, index: string): Promise<Staged | null> {
     rmSync(index, { force: true }); // nothing was ever staged there
   }
   const o: Opts = { index, filters: filterNames(keys) };
+  const stamp = indexStamp(index);
+  const was = (await text(co, ['write-tree'], o))?.trim() ?? null;
   const entries = await text(co, ['ls-files', '-z', '-s', '-t'], o);
   if (entries === null) return null;
+  const submodules = list(entries).filter(e => /^\S 160000 /.test(e)).map(e => e.slice(e.indexOf('\t') + 1));
   const hidden = list(entries).filter(e => e.startsWith('H 160000 ')).map(e => e.slice(e.indexOf('\t') + 1));
   if (hidden.length && await text(co, ['update-index', '-z', '--skip-worktree', '--stdin'], { ...o, stdin: nul(hidden) }) === null) return null;
   if (await text(co, ['add', '-A'], o) === null) return null;
   const tree = await text(co, ['write-tree'], o);
   const ignored = await text(co, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'], o);
-  return tree === null || ignored === null || ignored.includes('�') ? null : { tree: tree.trim(), ignored: list(ignored), keys, hidden };
+  if (hidden.length && await text(co, ['update-index', '-z', '--no-skip-worktree', '--stdin'], { ...o, stdin: nul(hidden) }) === null) return null;
+  if (tree === null || ignored === null || ignored.includes('\uFFFD')) return null;
+  return { tree: tree.trim(), ignored: list(ignored), submodules, keys, was, stamp };
 }
 
 /**
@@ -190,6 +220,14 @@ function copyIndex(from: string, to: string, mode?: number): void {
   utimesSync(to, atime, mtime);
 }
 
+const indexStamp = (file: string): string => {
+  try {
+    return createHash('sha256').update(readFileSync(file)).digest('hex');
+  } catch {
+    return 'none';
+  }
+};
+
 const real = (p: string): string | null => {
   try {
     return realpathSync(p);
@@ -198,29 +236,25 @@ const real = (p: string): string | null => {
   }
 };
 
+/** The worktree at `path` of `main`, to be done with in `ms`; null when the main repository knows no such worktree. */
+async function at(main: string, path: string, ms: number): Promise<Checkout | null> {
+  const until = Date.now() + ms;
+  const gitDir = await realGit.gitDir(main, path);
+  return gitDir === null ? null : { path, gitDir, until };
+}
+
 /** The git CLI, with the stripped environment of a check (check.ts) and no prompts or optional locks. */
 export const realGit: GitReader = {
-  async branch(path) {
-    try {
-      const proc = Bun.spawn(['git', '-C', path, 'rev-parse', '--abbrev-ref', 'HEAD'],
-        { env: gitEnv(), stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: TIMEOUT_MS });
-      const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-      const branch = out.trim();
-      return code === 0 && branch !== '' && branch !== 'HEAD' ? branch : null; // `HEAD`: detached
-    } catch {
-      return null; // git cannot be run
-    }
+  async branch(path, main) {
+    const co = await at(main, path, TIMEOUT_MS);
+    return (co && (await realGit.facts(co))?.branch) ?? null;
   },
-  async ignored(path, files) {
+  async ignored(path, files, main) {
     if (!files.length) return [];
-    try {
-      const proc = Bun.spawn(['git', '-C', path, 'check-ignore', '-z', '--stdin'],
-        { env: gitEnv(), stdin: Buffer.from(files.map(f => `${f}\0`).join('')), stdout: 'pipe', stderr: 'ignore', timeout: IGNORED_TIMEOUT_MS });
-      const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-      return code === 0 || code === 1 ? out.split('\0').filter(Boolean) : null; // 1: none is ignored
-    } catch {
-      return null;
-    }
+    const co = await at(main, path, IGNORED_TIMEOUT_MS);
+    if (!co) return null;
+    const r = await run(co, ['check-ignore', '-z', '--stdin'], { stdin: nul(files), magic: true });
+    return r.code === 0 || r.code === 1 ? list(r.out.toString('utf8')) : null; // 1: none is ignored
   },
 
   // Asked in the main checkout, which no agent can write: there the repository is found the usual way.
@@ -251,7 +285,7 @@ export const realGit: GitReader = {
 
   async snapshot(co, indexFile) {
     const staged = await stage(co, indexFile);
-    return staged && { tree: staged.tree, ignored: staged.ignored };
+    return staged && { tree: staged.tree, ignored: staged.ignored, submodules: staged.submodules };
   },
 
   // Tree against tree: the working tree and the index are not read, and nothing is converted.
@@ -267,6 +301,7 @@ export const realGit: GitReader = {
       const c: Change = status.startsWith('R') ? { path: parts[i++]!, status: 'R', from: first }
         : { path: first, status: status === 'A' || status === 'D' ? status : 'M' };
       if (oldMode === '160000' || mode === '160000') c.gitlink = true;
+      if (status !== 'D') c.sha = sha;
       if (mode === '120000') {
         const target = ++links > MAX_LINKS ? null : await text(co, ['cat-file', 'blob', sha], { max: 8192 });
         if (target === null) return null;
@@ -277,10 +312,11 @@ export const realGit: GitReader = {
     return changes;
   },
 
+  // `--text`: a NUL byte or a `-diff` attribute in the worktree does not turn a file into "binary files differ".
   async addedLines(co, from, to, files) {
     const added: string[] = [];
     for (let at = 0; at < files.length; at += MAX_FILES) {
-      const out = await text(co, ['diff-tree', '-r', '-p', '-U0', '-M', '--no-ext-diff', '--no-textconv', '--no-color', from, to, '--', ...files.slice(at, at + MAX_FILES)],
+      const out = await text(co, ['diff-tree', '-r', '-p', '-U0', '-M', '--text', '--no-ext-diff', '--no-textconv', '--no-color', from, to, '--', ...files.slice(at, at + MAX_FILES)],
         { max: 8 * 1024 * 1024 });
       if (out === null) return null;
       let hunk = false; // the lines before a file's first `@@` are its headers, `+++ b/...` among them
@@ -315,12 +351,16 @@ export const realGit: GitReader = {
    * automatic maintenance: its hooks run (outside every sandbox, on code an agent edited: the same
    * exposure as a check), and so does a signing program when one is configured.
    */
-  async commit(co, message, tree, indexFile, pgidFile) {
+  async commit(co, message, tree, branch, indexFile, pgidFile) {
     const refused = (output: string, changed = false): Committed => ({ ok: false, changed, output });
     const staged = await stage(co, indexFile);
     try {
       if (!staged) return refused('the worktree could not be read');
       if (staged.tree !== tree) return refused('', true);
+      const on = await run(co, ['symbolic-ref', '-q', '--short', 'HEAD']);
+      if (on.code !== 0 || on.out.toString('utf8').trim() !== branch) {
+        return refused(`the worktree is not on the ticket's branch ${branch} (it is on ${on.code === 0 ? on.out.toString('utf8').trim() : 'a detached head'}): nothing was committed. Switch back to ${branch}.`);
+      }
       const o: Opts = { index: indexFile, filters: filterNames(staged.keys) };
       const head = (await text(co, ['rev-parse', '-q', '--verify', 'HEAD^{tree}']))?.trim();
       if (!head) return refused('the checkout has no commit to build on');
@@ -351,31 +391,46 @@ export const realGit: GitReader = {
         if (!commits) return refused('the filtered files could not be staged');
       }
       if (commits === head) return { ok: true, sha: null, tree: commits };
-      if (staged.hidden.length && await text(co, ['update-index', '-z', '--no-skip-worktree', '--stdin'], { ...o, stdin: nul(staged.hidden) }) === null) {
-        return refused('the index could not be written');
+      // What a person staged here is not dropped: the index must be as HEAD has it, as drover last left it, or already what is committed now.
+      const ours = readText(join(co.gitDir, OURS));
+      if (staged.was === null) return refused('the worktree\'s index holds entries that are not merged; nothing was committed');
+      if (![head, ours, commits].includes(staged.was)) {
+        const differs = async (from: string, to: string) => list(await text(co, ['diff-tree', '-r', '-z', '--name-only', '--no-renames', from, to]) ?? '\0?');
+        const mine = new Set(await differs(staged.was, head));
+        const lost = (await differs(staged.was, commits)).find(path => mine.has(path));
+        if (lost !== undefined) return refused(`something is staged in this worktree that drover did not stage (${lost.slice(0, 200)}); committing would drop it, so nothing was committed. Commit or unstage it by hand.`);
       }
       const lock = join(co.gitDir, 'index.lock');
+      const mark = join(co.gitDir, LOCK_MARK);
       try {
         copyIndex(indexFile, lock, constants.COPYFILE_EXCL); // refused while another git holds the index
+        writeFileSync(mark, String(lstatSync(lock).ino));
       } catch (e) {
-        return refused(`the checkout's index is locked or cannot be written: ${e instanceof Error ? e.message : String(e)}`);
+        return refused(`the worktree's index is locked or cannot be written (${join(co.gitDir, 'index.lock')}): ${e instanceof Error ? e.message : String(e)}`);
       }
       try {
+        if (indexStamp(join(co.gitDir, 'index')) !== staged.stamp) throw new Error('it changed while the commit was being prepared');
         renameSync(lock, join(co.gitDir, 'index'));
+        writeFileSync(join(co.gitDir, OURS), commits);
       } catch (e) {
         rmSync(lock, { force: true });
-        return refused(`the checkout's index cannot be written: ${e instanceof Error ? e.message : String(e)}`);
+        return refused(`the worktree's index cannot be written: ${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        rmSync(mark, { force: true });
       }
       const left = co.until === undefined ? COMMIT_TIMEOUT_MS : Math.min(COMMIT_TIMEOUT_MS, co.until - Date.now());
       if (left <= 0 || co.signal?.aborted) return refused('there was no time left to commit');
-      const env = withConfig({ ...gitEnv(), GIT_EDITOR: ':' }, [['core.fsmonitor', 'false'], ['gc.auto', '0'], ['maintenance.auto', 'false']]);
+      // `XDG_CONFIG_HOME`: where git looks for the committer's own config when there is no `~/.gitconfig`; given to the commit alone.
+      const xdg: Record<string, string> = process.env.XDG_CONFIG_HOME === undefined ? {} : { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+      const env = withConfig({ ...gitEnv(), ...xdg, GIT_EDITOR: ':' }, [['core.fsmonitor', 'false'], ['gc.auto', '0'], ['maintenance.auto', 'false']]);
       const running = runGroup([...base(co), 'commit', '-q', '-m', message], co.path, env, left, pgidFile);
       co.signal?.addEventListener('abort', running.kill, { once: true });
       const r = await running.result;
       if (r.code !== 0 || r.timedOut) return refused(r.output);
       const sha = (await text(co, ['rev-parse', '-q', '--verify', 'HEAD^{commit}']))?.trim();
       const made = (await text(co, ['rev-parse', '-q', '--verify', 'HEAD^{tree}']))?.trim();
-      return sha && made ? { ok: true, sha, tree: made } : refused('the commit was made, but could not be read back');
+      if (!sha || !made) return refused('the commit was made, but could not be read back');
+      return made === commits ? { ok: true, sha, tree: commits } : { ok: true, sha, tree: commits, hooked: true }; // a hook changed what was committed
     } finally {
       rmSync(indexFile, { force: true });
     }

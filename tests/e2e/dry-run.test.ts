@@ -16,7 +16,7 @@ if (skip) console.log(`skipping the dry-run e2e tests: ${skip}`);
 
 const MAIN = resolve(import.meta.dir, '../../src/daemon/main.ts');
 const git = ['git', '-c', 'user.name=test', '-c', 'user.email=test@example.com'];
-const ENV = ['DROVER_STATE_DIR', 'DROVER_HERDR_SESSION', 'HERDR_CONFIG_PATH'] as const;
+const ENV = ['DROVER_STATE_DIR', 'DROVER_HERDR_SESSION', 'HERDR_CONFIG_PATH', 'GIT_CONFIG_GLOBAL'] as const;
 const savedEnv = Object.fromEntries(ENV.map(k => [k, process.env[k]]));
 
 let root = ''; // herdr config and worktrees
@@ -98,8 +98,8 @@ function makeProject(): string {
   writeFileSync(file, stringify(cfg));
   for (const name of ['api', 'web']) {
     const repo = join(dir, 'repos', name);
-    // A local git user (and no signing, whatever the developer's own config says): the daemon commits each passing build as the repository's user.
-    const local = [['user.name', 'test'], ['user.email', 'test@example.com'], ['commit.gpgsign', 'false']].map(([k, v]) => ['git', '-C', repo, 'config', k!, v!]);
+    // A local git user: the daemon commits each passing build as the repository's user.
+    const local = [['user.name', 'test'], ['user.email', 'test@example.com']].map(([k, v]) => ['git', '-C', repo, 'config', k!, v!]);
     for (const cmd of [['git', 'init', '-q', '-b', 'main', repo], ...local, [...git, '-C', repo, 'commit', '-q', '--allow-empty', '-m', 'init']]) {
       if (Bun.spawnSync(cmd, { timeout: GIT_MS }).exitCode !== 0) throw new Error(`${cmd.join(' ')} failed`);
     }
@@ -195,6 +195,9 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     root = mkdtempSync(join(tmpdir(), 'drover-dry-'));
     state = mkdtempSync(join(tmpdir(), 'drv-'));
     const config = herdrConfig(root);
+    // An empty global git config for the test's own git, the herdr server's and the daemon's: the developer's is neither used nor at risk.
+    writeFileSync(join(root, 'gitconfig'), '');
+    process.env.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
     clearSession();
     server = await startServer(config);
     project = makeProject();

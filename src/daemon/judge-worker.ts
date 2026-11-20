@@ -22,6 +22,7 @@ export interface Job {
   known: { version: string; files: SecretFile[] } | null; // what the daemon knows of them, from an earlier `need`
   // The transcript the hook input names, its session id, and the agent's session folder it must lie in.
   transcript?: { path: unknown; session: unknown; under: string };
+  mains?: Record<string, string>; // per worktree path, its repository's main checkout: how the daemon reaches git for it (left out: git is not asked)
 }
 /**
  * `need`: the secret files changed (or are not known to the daemon yet); it asks git which are

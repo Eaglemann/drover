@@ -181,9 +181,9 @@ test('a reopened checkout on its branch is adopted', async () => {
   const env = await closedCheckout();
   const asked: string[] = [];
   const branch = env.git.branch;
-  env.git.branch = async path => {
+  env.git.branch = async (path, main) => {
     asked.push(path);
-    return branch(path);
+    return branch(path, main);
   };
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(asked).toEqual([env.web.path]);

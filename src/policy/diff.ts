@@ -13,8 +13,9 @@
  *   always a violation.
  * - of what git ignores: every entry new since the base (a wholly ignored folder is one entry), by
  *   the never-auto list and the fence only, since it is never committed; and every watched file
- *   (`watches`: secrets, agent and config files, hook files) added, changed or removed anywhere
- *   outside dependency and build folders, in full.
+ *   (`watches`: secrets, agent and config files, files read at a commit) added, changed or removed
+ *   anywhere outside dependency and build folders, in full; and every `.git` entry below the top of
+ *   the worktree (a repository inside it), which no approval covers.
  * Not judged: a change inside a file git ignores that is not watched; anything inside a submodule's
  * own checkout; a watched file inside a dependency or build folder (secrets.ts `SKIPPED`).
  */
@@ -22,22 +23,26 @@ import { dirname, isAbsolute, join, normalize } from 'node:path';
 import type { Change } from '../engine/git';
 import { inside, kindOf, lookups, real, realNearest } from './actions';
 import { evaluate, type RunPolicy, type Verdict } from './evaluate';
-import { fold, matches } from './glob';
-import { neverAuto, type NeverContext } from './never';
+import { fold } from './glob';
+import { neverAuto, type NeverContext, readAtCommit } from './never';
 import { widenProblem } from './scope';
 
 /**
  * `key`: `diff:<repo>:<path>:<reason>` for a file, approved for the whole ticket; for path `.`,
- * `diff:<repo>:.:<reason>:<run id>:<detail>`, approved for that run and that finding only.
- * `fixed`: no approval can cover it (the answers are reject and cancel).
+ * `diff:<repo>:.:<reason>:<run id>:<detail>`, approved for that run and that finding only; for a
+ * file read when the stage is committed, `diff:<repo>:<path>:never_auto:<run id>:<what it holds>`,
+ * approved for that run and that content only.
+ * `fixed`: no approval can cover it (the answers are reject and cancel), and no grant removes it.
  */
 export interface Violation { repo: string; path: string; reason: 'never_auto' | 'power' | 'ask_first' | 'fence'; detail: string; key: string; fixed?: true }
 
 export interface StageDiff {
-  runId: number; changes: Change[]; added: string[]; merges: number; headMoved: boolean; branch: string | null; readable: boolean; baseTops: string[];
+  runId: number; changes: Change[]; added: string[]; merges: number; headMoved: boolean; branch: string | null; baseTops: string[];
+  /** False when any part of the diff could not be read; `unreadable` then says what is known of why. */
+  readable: boolean; unreadable?: string;
   /** What git ignores in the worktree and was not there at the stage's base. */
   ignored: string[];
-  /** Watched files (`watches`) added, changed or removed since the base, wherever they lie. */
+  /** Watched files (`watches`) and `.git` entries added, changed or removed since the base, wherever they lie; `sha` stands for what one holds now. */
   watched: Change[];
   /** The watched files could not be looked for: the worktrees are too large (secrets.ts), or hooks are kept in a folder that is not looked into. */
   unseen: boolean;
@@ -47,23 +52,20 @@ export interface StageDiff {
 
 const SKIPPED_TEST = /\.(skip|only)\(|\bx(it|describe|test)\(|@pytest\.mark\.skip|@unittest\.skip|\bt\.Skip\(|#\[ignore\]/;
 const BULK = 10;
-const MAX_JUDGED = 2000;
-/**
- * Files that make git, or a hook manager, run a program when the daemon commits the stage, outside
- * every sandbox: attributes choose a configured filter per file, `.gitmodules` configures
- * submodules, and husky, pre-commit and lefthook read their hooks from these. A change to one needs
- * a human before the commit. Out of reach: what such a hook goes on to run (`npm test`, a
- * `lint-staged` entry in `package.json`, the project's own scripts) is the project's code, as at a check.
- */
-const HOOK_FILES = ['**/.gitattributes', '**/.gitmodules', '**/.husky/**', '**/.pre-commit-config.yaml', '**/lefthook.yml', '**/lefthook.yaml',
-  '**/.lefthook.yml', '**/.lefthook.yaml', '**/lefthook-local.yml', '**/lefthook-local.yaml'];
-const AT_COMMIT = 'config: git or a hook manager reads this file when the stage is committed';
-const hookFile = (path: string): boolean => HOOK_FILES.some(p => matches(p, fold(path)));
+export const MAX_JUDGED = 2000;
+/** How much of a path or a detail an ask shows; a finding whose path is longer cannot be approved, since the human would approve text they did not see. */
+export const MAX_SHOWN = 300;
+const REPOSITORY = 'config: a repository appeared or changed inside the worktree; git would run what its config names, so no approval covers it: remove it';
 const tidy = (entry: string): string => entry.replace(/^\.\/+/, '').replace(/\/+$/, '');
+const under = (dir: string, path: string): boolean => inside(fold(dir), fold(path)); // the volume may ignore case: both sides folded
 
-/** Whether the diff check watches the real path `path` wherever it lies: the never-auto list keeps it from being written, or it runs at a commit. */
+/**
+ * Whether the diff check watches the real path `path` wherever it lies: the never-auto list keeps it
+ * from being written (secrets, agent and config files, the files read at a commit), or it lies in a
+ * folder `core.hooksPath` names (`hookDirs`, real paths: a fact about one repository, not a rule).
+ */
 export function watches(ctx: NeverContext, hookDirs: string[], path: string): boolean {
-  return neverAuto({ kind: 'write', path }, ctx) !== null || hookFile(path.slice(1)) || hookDirs.some(dir => inside(dir, path));
+  return neverAuto({ kind: 'write', path }, ctx) !== null || hookDirs.some(dir => under(dir, path));
 }
 
 /** Whether a stage that changed `rel` (from the top of its worktree) may have skipped a test: only added lines of test files are read. */
@@ -72,30 +74,50 @@ export function isTestFile(ctx: NeverContext, worktree: string, rel: string): bo
 }
 
 /**
- * What of a stage's diff in one worktree needs a human, less the findings whose key is in `granted`.
- * `policy`: the run's, with its grants emptied and not over budget.
+ * What of a stage's diff in one worktree needs a human, less the approvable findings whose key is in
+ * `granted`. `policy`: the run's, with its grants emptied and not over budget.
  */
 export function checkDiff(policy: RunPolicy, wt: { repo: string; path: string; branch: string }, diff: StageDiff, granted: string[]): Violation[] {
   const found: Violation[] = [];
-  const add = (v: Omit<Violation, 'key'>): void => {
-    const key = v.path === '.' ? `diff:${wt.repo}:.:${v.reason}:${diff.runId}:${v.detail}` : `diff:${wt.repo}:${v.path}:${v.reason}`;
-    // No approval is recorded for a name `widen` would refuse, nor for one that reads as a path-`.` key.
-    const cannot = v.path !== '.' && (v.path.startsWith('.:') || ((v.reason === 'fence' || v.reason === 'ask_first') && widenProblem({ path: v.path }) !== null));
-    if (!found.some(f => f.key === key)) found.push({ ...v, key, ...(cannot ? { fixed: true as const } : {}) });
+  /** `content`: the finding is about what the file holds now, and its approval is for that and this run. */
+  const add = (v: Omit<Violation, 'key'>, content?: string): void => {
+    const key = v.path === '.' ? `diff:${wt.repo}:.:${v.reason}:${diff.runId}:${v.detail}`
+      : `diff:${wt.repo}:${v.path}:${v.reason}${content === undefined ? '' : `:${diff.runId}:${content}`}`;
+    // No approval is recorded for a name `widen` would refuse, for one that reads as a path-`.` key, or for one too long to show whole.
+    const cannot = v.fixed || (v.path !== '.' && (v.path.startsWith('.:') || v.path.length > MAX_SHOWN
+      || ((v.reason === 'fence' || v.reason === 'ask_first') && widenProblem({ path: v.path }) !== null)));
+    const made: Violation = { repo: v.repo, path: v.path, reason: v.reason, detail: v.detail, key, ...(cannot ? { fixed: true as const } : {}) };
+    const at = found.findIndex(f => f.key === key);
+    if (at < 0) found.push(made);
+    else if (made.fixed && !found[at]!.fixed) found[at] = made; // what cannot be approved is never hidden behind what can
   };
   const whole = (reason: Violation['reason'], detail: string, fixed?: true): void => add({ repo: wt.repo, path: '.', reason, detail, ...(fixed ? { fixed } : {}) });
-  const done = (): Violation[] => found.filter(v => !granted.includes(v.key));
+  const done = (): Violation[] => found.filter(v => v.fixed || !granted.includes(v.key));
+  // An unread diff is an unchecked one: it never passes on an approval (spec section 12).
+  const repositories = (): void => {
+    // Git runs what a repository's config names (a file-system monitor, a filter) whenever git is run in it, also by a commit hook or by hand.
+    for (const c of diff.watched) if (c.path === '.git' || c.path.endsWith('/.git')) add({ repo: wt.repo, path: c.path, reason: 'never_auto', detail: REPOSITORY, fixed: true });
+  };
   if (!diff.readable) {
-    whole('fence', 'the stage\'s changes could not be read');
+    whole('fence', `the stage's changes could not be read${diff.unreadable ? `: ${diff.unreadable}` : ''}`, true);
+    repositories();
     return done();
   }
 
   const root = real(wt.path);
+  const atCommit = (rel: string): boolean =>
+    readAtCommit(rel) || (diff.hooksPath !== null && (diff.hooksPath === '' ? !rel.includes('/') : under(diff.hooksPath, rel)));
+  const holds = new Map<string, string>(); // per path, what it holds now
+  for (const c of [...diff.watched, ...diff.changes]) {
+    holds.set(c.path, c.sha ?? 'gone');
+    if (c.from !== undefined) holds.set(c.from, 'gone');
+  }
   const denied = (path: string, v: Verdict, lead = '', fixed = false): void => {
     if (v.decision !== 'deny') return;
     const always = fixed || v.reason === 'hard' || (v.reason === 'fence' && v.repo === null);
     const detail = v.reason === 'hard' ? v.message : v.reason === 'ask_first' ? v.category : v.title;
-    add({ repo: wt.repo, path, reason: v.reason === 'hard' ? 'never_auto' : v.reason, detail: `${lead}${detail}`, ...(always ? { fixed: true as const } : {}) });
+    const reason = v.reason === 'hard' ? 'never_auto' : v.reason;
+    add({ repo: wt.repo, path, reason, detail: `${lead}${detail}`, ...(always ? { fixed: true as const } : {}) }, reason === 'never_auto' && !always && atCommit(path) ? holds.get(path) ?? 'gone' : undefined);
   };
   /**
    * A path of the end tree, judged as the tree spells it. A tree holds no folder that is a link, so
@@ -118,28 +140,30 @@ export function checkDiff(policy: RunPolicy, wt: { repo: string; path: string; b
     if (v === null) moved(rel);
     else denied(rel, v);
   };
+  // A file in the folder `core.hooksPath` names: the policy's list does not know that folder, the repository's config does.
+  const hook = (rel: string): void => {
+    if (!readAtCommit(rel) && atCommit(rel)) add({ repo: wt.repo, path: rel, reason: 'never_auto', detail: 'config: git runs the hooks in this folder when the stage is committed' }, holds.get(rel) ?? 'gone');
+  };
 
+  repositories();
   const n = diff.changes.length + diff.ignored.length + diff.watched.length;
-  if (n > MAX_JUDGED) whole('fence', `${n} files changed: too many to judge`);
+  if (n > MAX_JUDGED) whole('fence', `${n} files changed, more than the ${MAX_JUDGED} that are judged at once`, true);
   const fence = Object.hasOwn(policy.fence, wt.repo) ? policy.fence[wt.repo]! : [];
   // A new top-level folder, as the hook's rule has it: a file at the top itself makes none.
   const top = (rel: string, folder = rel.includes('/')): void => {
     const segment = rel.split('/')[0]!;
     if (!folder || diff.baseTops.includes(segment) || fence.some(e => e !== '.' && inside(segment, tidy(e)))) return;
-    add({ repo: wt.repo, path: segment, reason: 'fence', detail: `new top-level folder or file ${segment}` });
+    add({ repo: wt.repo, path: segment, reason: 'fence', detail: `new top-level folder ${segment}` });
   };
-  const atCommit = (rel: string): boolean =>
-    hookFile(rel) || (diff.hooksPath !== null && (diff.hooksPath === '' ? !rel.includes('/') : inside(diff.hooksPath, rel)));
 
   for (const c of n > MAX_JUDGED ? [] : diff.changes) {
     if (c.gitlink) {
-      add({ repo: wt.repo, path: c.path, reason: 'never_auto', detail: 'config: a submodule entry was added, changed or removed' });
+      // Added or changed: a repository stands there now (also where the walk for `.git` entries does not go). Removed: only the entry went.
+      add(c.status === 'D' ? { repo: wt.repo, path: c.path, reason: 'never_auto', detail: 'config: a submodule entry was removed' }
+        : { repo: wt.repo, path: c.path, reason: 'never_auto', detail: REPOSITORY, fixed: true });
       continue;
     }
-    // First, so that it is what the human reads when the never-auto list names the file too.
-    for (const rel of c.status === 'R' ? [c.from!, c.path] : [c.path]) {
-      if (atCommit(rel)) add({ repo: wt.repo, path: rel, reason: 'never_auto', detail: AT_COMMIT });
-    }
+    for (const rel of c.status === 'R' ? [c.from!, c.path] : [c.path]) hook(rel);
     if (c.status === 'R') tree(c.from!, true);
     tree(c.path, c.status === 'D', c.link !== undefined);
     if (c.status === 'A' || c.status === 'R') top(c.path);
@@ -164,17 +188,18 @@ export function checkDiff(policy: RunPolicy, wt: { repo: string; path: string; b
   }
   const seen = new Set(diff.changes.flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])]));
   for (const c of n > MAX_JUDGED ? [] : diff.watched) {
-    if (seen.has(c.path)) continue; // judged with the tree
-    if (atCommit(c.path)) add({ repo: wt.repo, path: c.path, reason: 'never_auto', detail: AT_COMMIT });
+    if (c.path === '.git' || c.path.endsWith('/.git') || seen.has(c.path)) continue; // a repository (above), or judged with the tree
+    hook(c.path);
     denied(c.path, evaluate(policy, c.status === 'D' ? { kind: 'write', path: join(root, c.path), remove: true } : { kind: 'write', path: join(root, c.path) }));
   }
-  if (diff.unseen) whole('fence', 'the worktree could not be looked through for the secret, agent and hook files that git ignores');
+  if (diff.unseen) whole('fence', 'the worktree could not be looked through for the secret, agent and hook files that git ignores (too many files, or hooks kept in a dependency folder)', true);
 
   for (const line of diff.added.filter(l => SKIPPED_TEST.test(l)).slice(0, 20)) whole('never_auto', `a test was skipped or narrowed: ${line.trim().slice(0, 80)}`);
   const renames = diff.changes.filter(c => c.status === 'R').length;
   if (renames > BULK) whole('fence', `${renames} files moved or renamed`);
   if (diff.headMoved && !policy.can.includes('commit')) whole('power', 'committed without the commit power');
-  if (diff.branch !== wt.branch) whole('never_auto', `left the ticket branch for ${diff.branch ?? 'a detached head'}`);
+  // drover commits on the ticket branch only: no approval moves a stage's commit elsewhere.
+  if (diff.branch !== wt.branch) whole('never_auto', `left the ticket branch for ${diff.branch ?? 'a detached head'}: switch back to ${wt.branch}`, true);
   if (diff.merges > 0) whole('never_auto', 'merge commit');
   return done();
 }
