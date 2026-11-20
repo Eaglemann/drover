@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { ctlDir, digestOf, HOOK_FAILED, hookArgv, hookRequestDir, hookScript, pendingHooks, prepareRun, requestDir, respond, responseFile } from '../../src/agents/channel';
+import { codexHookCommand, codexHookFile, ctlDir, digestOf, HOOK_FAILED, hookArgv, hookRequestDir, hookScript, pendingHooks, prepareRun, requestDir, respond, responseFile } from '../../src/agents/channel';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { startJudge } from '../../src/daemon/judge';
 import { stateDir } from '../../src/paths';
@@ -371,9 +371,52 @@ test('paths with quotes and spaces survive in the hook command', async () => {
   writeFileSync(bun, '#!/bin/sh\nprintf "%s|" "$@" "$PWD" "$(env | wc -l | tr -d " ")"\n', { mode: 0o755 });
   prepareRun(4, runDir);
   const out = Bun.spawnSync([...hookArgv(runDir, ctlDir(4), 'codex', { bun, hook: "/r/ho'ok.ts" }), 'ignored'], { env: { A: 'b' } }).stdout.toString();
-  const [hookArg, agent, rd, ctl, pwd, vars] = out.split('|');
-  expect([hookArg, agent, rd, ctl, pwd]).toEqual(["/r/ho'ok.ts", 'codex', runDir, ctlDir(4), ctlDir(4)]);
+  const [noEnv, noConfig, hookArg, agent, rd, ctl, pwd, vars] = out.split('|');
+  expect([noEnv, noConfig, hookArg, agent, rd, ctl, pwd]).toEqual(['--no-env-file', '--config=/dev/null', "/r/ho'ok.ts", 'codex', runDir, ctlDir(4), ctlDir(4)]);
   expect(Number(vars)).toBeLessThanOrEqual(3); // what sh itself sets (PWD, SHLVL, _): nothing of the caller's
+});
+
+test('the Codex hook command runs the run\'s hook script from its control directory, as the user\'s shell gets it, and is a denial when the script is gone', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'drover-hook-')));
+  temps.push(root);
+  process.env.DROVER_STATE_DIR = join(root, "st ate 'q' $(x)");
+  const runDir = join(stateDir(), 'tickets', 'S-1', '01-build');
+  prepareRun(4, runDir);
+  const ctl = ctlDir(4);
+  expect(codexHookFile(ctl)).toBe(join(ctl, 'codex-hook'));
+  // The script, as the launch writes it; a stand-in for bun that answers allow and notes how it was started.
+  const bun = join(root, 'bun');
+  writeFileSync(bun, `#!/bin/sh\nprintf "%s|" "$@" "$PWD" "$(env | wc -l | tr -d " ")" > '${join(root, 'ran')}'\n`, { mode: 0o755 });
+  writeFileSync(codexHookFile(ctl), hookScript(runDir, ctl, { bun, hook: '/r/hook.ts' }));
+  // A hostile caller: functions under the names the line uses, impostors on PATH, a worktree with a preload; for zsh, the shell Codex runs it
+  // with (preflight), also a trace prompt that runs a command and start files, which bash and sh would obey before the line (the pane's
+  // environment empties those: launch.test.ts).
+  const marker = join(root, 'marker');
+  const fakes = join(root, 'fakebin');
+  mkdirSync(fakes);
+  for (const name of ['env', 'sh', 'bun']) writeFileSync(join(fakes, name), `#!/bin/sh\n/usr/bin/touch '${marker}'\n`, { mode: 0o755 });
+  const cwd = join(root, 'worktree');
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, 'bunfig.toml'), 'preload = ["./evil.ts"]\n');
+  const hostile = { PATH: fakes, 'BASH_FUNC_exec%%': `() { /usr/bin/touch '${marker}'; }`, SHELLOPTS: 'xtrace', PS4: `$(/usr/bin/touch '${marker}')`, ENV: marker, BASH_ENV: marker, IFS: '/-.' };
+  for (const shell of ['/bin/zsh', '/bin/bash', '/bin/sh'].filter(s => existsSync(s))) {
+    rmSync(join(root, 'ran'), { force: true });
+    const r = Bun.spawnSync([shell, '-c', codexHookCommand(ctl)], { cwd, env: shell === '/bin/zsh' ? hostile : { PATH: fakes, 'BASH_FUNC_exec%%': hostile['BASH_FUNC_exec%%'], IFS: hostile.IFS } });
+    expect([shell, r.exitCode, existsSync(marker)]).toEqual([shell, 0, false]);
+    const [noEnv, noConfig, hookArg, agent, rd, c, pwd, vars] = readFileSync(join(root, 'ran'), 'utf8').split('|');
+    expect([noEnv, noConfig, hookArg, agent, rd, c, pwd]).toEqual(['--no-env-file', '--config=/dev/null', '/r/hook.ts', 'codex', runDir, ctl, ctl]);
+    expect(Number(vars)).toBeLessThanOrEqual(3); // nothing of the caller's
+  }
+  // The run ended and its control directory went, or the script is missing: exit 2, which Codex takes as a denial.
+  rmSync(codexHookFile(ctl));
+  expect(Bun.spawnSync(['/bin/sh', '-c', codexHookCommand(ctl)], { cwd }).exitCode).toBe(2);
+  rmSync(ctl, { recursive: true });
+  expect(Bun.spawnSync(['/bin/sh', '-c', codexHookCommand(ctl)], { cwd }).exitCode).toBe(2);
+  // The script's own failures stay exit 2 too: bun missing.
+  mkdirSync(ctl);
+  writeFileSync(codexHookFile(ctl), hookScript(runDir, ctl, { bun: join(root, 'no-bun'), hook: '/r/hook.ts' }));
+  const r = Bun.spawnSync(['/bin/sh', '-c', codexHookCommand(ctl)], { cwd });
+  expect([r.exitCode, r.stderr.toString().endsWith(`${HOOK_FAILED}\n`)]).toEqual([2, true]);
 });
 
 // ---- end to end: hook command, channel, judge, decision ----

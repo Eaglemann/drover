@@ -188,6 +188,28 @@ test.each([[['ctrl+c']], [['--session']], [['-x']], [['--']], [['hello']], [[]]]
   expect(f.calls()).toEqual([]);
 });
 
+test('agent start refused because the pane\'s shell is still starting is tried once more after a pause; no other refusal is', async () => {
+  const dir = mkdtempSync('/tmp/drv-');
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const refusal = (n: number, error: object) => `  "agent start drover-w1-p${n}"*) if [ -e '${dir}/${n}' ]; then echo '{"id":"x","result":{"agent":{}}}'; else : > '${dir}/${n}'; echo '${JSON.stringify({ error })}' >&2; exit 1; fi ;;`;
+  // As herdr 0.9.5 refused a launch in the smoke suite's run 3. Pane 3 refuses always; pane 2 with another error.
+  const canonical = { code: 'pane_send_failed', message: 'input contains a 1100-byte line but the terminal is in canonical mode with a 1024-byte limit; wait for the shell prompt and retry' };
+  const f = await fakeHerdr(['w1:p1'], { cases: [
+    refusal(1, canonical), refusal(2, { code: 'agent_start_failed', message: 'agent did not become ready' }),
+    `  "agent start drover-w1-p3"*) echo '${JSON.stringify({ error: canonical })}' >&2; exit 1 ;;`,
+  ].join('\n') });
+  (f.h as any).restartAgentMs = 300;
+  const t = Date.now();
+  await f.h.startAgent('w1:p1', 'codex', ['--x', 'a b']);
+  expect(Date.now() - t).toBeGreaterThanOrEqual(300);
+  const start = (n: number) => `agent start drover-w1-p${n} --kind codex --pane w1:p${n} --timeout 25000 -- --x a b`;
+  expect(f.calls()).toEqual([start(1), start(1)]);
+  await expect(f.h.startAgent('w1:p2', 'codex', ['--x', 'a b'])).rejects.toMatchObject({ code: 'failed', message: 'agent did not become ready' });
+  expect(f.calls().slice(2)).toEqual([start(2)]);
+  await expect(f.h.startAgent('w1:p3', 'codex', ['--x', 'a b'])).rejects.toMatchObject({ code: 'failed', message: canonical.message });
+  expect(f.calls().slice(3)).toEqual([start(3), start(3)]); // once more only
+});
+
 test('a prompt herdr refuses because the agent is blocked is agent_blocked; other refusals stay failed', async () => {
   const f = await fakeHerdr(['w1:p1'], { cases: `  "agent prompt w1:p1 blocked"*) echo '{"error":{"code":"agent_blocked","message":"agent w1:p1 is blocked"}}' >&2; exit 1 ;;\n${NOT_FOUND}` });
   await expect(f.h.prompt('w1:p1', 'blocked')).rejects.toMatchObject({ code: 'agent_blocked', message: 'agent w1:p1 is blocked' });

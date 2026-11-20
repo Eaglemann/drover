@@ -3,7 +3,6 @@
 // Prints a header line, then one line per case (8); exit 1 on any unexpected result.
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { HOOK_FAILED } from '../../src/agents/channel';
 import { launch, prepareHomes, realProbe } from '../../src/agents/launch';
 
 const state = process.argv[2];
@@ -19,6 +18,8 @@ const l = launch({
   agentHome: join(state, 'codex-home'), worktrees: [{ repo: 'api', path: state }], gitDirs: [], mains: [], others: [], loaded: [], features: ['shell_tool', 'hooks'], envNames: [],
   bun: process.execPath, hook: resolve(import.meta.dir, '../../src/agents/hook.ts'),
 });
+mkdirSync(join(state, 'runs', '9'), { recursive: true });
+for (const f of l.files) writeFileSync(f.path, f.text); // the hook script the command line runs, as the launch writes it
 const arg = l.args.find(a => a.startsWith('hooks.PreToolUse='))!;
 const command = (Bun.TOML.parse(`v = ${arg.slice(arg.indexOf('=') + 1)}`) as any).v[0].hooks[0].command as string;
 const account = await realProbe.accountShell();
@@ -42,7 +43,7 @@ for (const [shell, flag] of [[account, '-c'], [login, '-lc']]) {
     rmSync(marks, { force: true });
     const r = Bun.spawnSync([shell!, flag!, command], { env: { ...process.env, ...vars }, cwd: state, stdin: new TextEncoder().encode('{}') });
     const ran = existsSync(marks) ? readFileSync(marks, 'utf8').trim().replaceAll('\n', '; ') : '';
-    const answered = r.exitCode === 2 && r.stderr.toString().includes(HOOK_FAILED);
+    const answered = r.exitCode === 2 && r.stderr.toString().includes('drover: the policy check could not be made'); // hook.ts's denial of `{}`
     const ok = expectRun ? ran !== '' : ran === '' && answered;
     if (!ok) failed = true;
     console.log(`${ok ? 'ok  ' : 'FAIL'} ${shell} ${flag} | ${label}: exit ${r.exitCode}, drover answered: ${answered}, planted: ${ran || 'none'}`);

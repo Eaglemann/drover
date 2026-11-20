@@ -37,8 +37,7 @@
  * Codex (0.145.0; config-reference, agent-approvals-security, rules and hooks pages): `workspace-write`
  * with the two temp exclusions, no network, no web search, approvals never, no update check, every feature off but the
  * shell and hooks (`KEPT_FEATURES`), no MCP server (none in drover's config, which drover rebuilds
- * from an allow-list at every launch), no extra writable root or notify program whatever a config
- * layer says, tool commands given a short list of variables and run by a shell that is no login shell and reads no start file. Its
+ * from an allow-list at every launch and which no project layer overrides), no extra writable root or notify program, tool commands given a short list of variables and run by a shell that is no login shell and reads no start file. Its
  * sandbox denies no read, and cannot write-protect its working directory. Its hook command is a
  * string Codex hands to the user's shell (the account's shell from the user database, with `-c`;
  * `$SHELL -lc` when it has no local environment: core/src/session/mod.rs `build_hooks_for_config`,
@@ -50,7 +49,7 @@
  * shell reaches drover's hook with nothing of the worktree read first, Codex personas hold read-only
  * powers (persona.ts).
  */
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { readRegular, writeAtomic } from '../engine/folder';
@@ -61,7 +60,7 @@ import { NOT_SECRET, SECRET_FILES } from '../policy/never';
 import { SECRET_NAME } from '../policy/shell';
 import type { Repo } from '../store/repo';
 import type { AgentKind, Persona, Power, ProjectConfig, Worktree } from '../types';
-import { ctlDir, hookArgv, quote } from './channel';
+import { codexHookCommand, codexHookFile, ctlDir, hookArgv, hookScript, quote } from './channel';
 
 const HOOK = resolve(import.meta.dir, 'hook.ts');
 
@@ -115,8 +114,7 @@ export const TOOL_ENV = ['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USE
  * What a Codex tool command's environment is given (`shell_environment_policy.set`): `CI=1`, and no start file for the shell that runs
  * it: zsh reads `$ZDOTDIR/.zshenv` (drover's empty folder) even with `-c`, bash `$BASH_ENV`, sh `$ENV`. With `allow_login_shell = false`
  * that shell is never a login shell (`<shell> -c`, not `-lc`; the model's `login` parameter is gone and `login = true` refused:
- * config/src/config_toml.rs, core/src/tools/handlers/shell/shell_command.rs, unified_exec.rs). Pinned on the command line and in
- * drover's `config.toml`.
+ * config/src/config_toml.rs, core/src/tools/handlers/shell/shell_command.rs, unified_exec.rs). Pinned in drover's `config.toml`.
  */
 const toolSet = (state: string): Record<string, string> => ({ CI: '1', ZDOTDIR: noStartFiles(state), BASH_ENV: '', ENV: '' });
 /**
@@ -249,31 +247,29 @@ function claude(i: LaunchInput, writable: boolean): Launch {
   };
 }
 
+/**
+ * The command line holds only what differs between runs or has no config key; every other pin is in drover's `config.toml` (`codexPins`),
+ * which one Codex home gives every Codex agent drover runs, and which herdr's 1024-byte limit for a shell still starting leaves no room
+ * for here (F11). Here: the persona's model and effort and the run's writable roots and hooks (`config.toml` serves other runs at the same
+ * time); `--sandbox` and `--ask-for-approval`, which Codex was seen to start with and no trust dialog (V6); and the hook trust flag, which
+ * has no key.
+ */
 function codex(i: LaunchInput, writable: boolean): Launch {
   const [first, ...others] = i.worktrees.map(w => w.path);
-  // One string, which Codex hands to the user's shell (`<shell> -c`): drover's command, each word single-quoted, then the whole as a
-  // TOML string (JSON's escapes are TOML's). Its first word is an absolute path, not `exec`: bash runs an imported function
-  // `BASH_FUNC_exec%%` in place of the builtin, and imports none whose name holds a `/`.
-  const command = JSON.stringify(hookArgv(i.runDir, i.ctl, 'codex', { bun: i.bun, hook: i.hook }).map(quote).join(' '));
+  // One string, which Codex hands to the user's shell (`<shell> -c`), as a TOML string (JSON's escapes are TOML's). Its first word is an
+  // absolute path, not `exec`: bash runs an imported function `BASH_FUNC_exec%%` in place of the builtin, and imports none whose name holds a `/`.
+  const command = JSON.stringify(codexHookCommand(i.ctl));
   const hooks = (event: string): string[] => ['-c', `hooks.${event}=[{matcher="*",hooks=[{type="command",command=${command},timeout=15}]}]`];
   return {
     // What a shell reads before that command: zsh `$ZDOTDIR/.zshenv` (an empty folder of drover's), bash `$BASH_ENV`, sh `$ENV` (none),
     // and bash's `SHELLOPTS`/`PS4` (empty). The exec-server names, empty, which Codex counts as unset: set, they make Codex run commands
     // through a remote exec server, outside drover's sandbox (exec-server/src/environment.rs, environment_provider.rs).
-    cwd: first!, env: { CODEX_HOME: i.agentHome, ZDOTDIR: noStartFiles(i.stateDir), BASH_ENV: '', ENV: '', SHELLOPTS: '', PS4: '', ...Object.fromEntries(EXEC_SERVER_VARS.map(n => [n, ''])) }, files: [],
+    cwd: first!, env: { CODEX_HOME: i.agentHome, ZDOTDIR: noStartFiles(i.stateDir), BASH_ENV: '', ENV: '', SHELLOPTS: '', PS4: '', ...Object.fromEntries(EXEC_SERVER_VARS.map(n => [n, ''])) },
+    files: [{ path: codexHookFile(i.ctl), text: hookScript(i.runDir, i.ctl, { bun: i.bun, hook: i.hook }) }],
     args: [
       ...(i.persona.model === undefined ? [] : ['--model', i.persona.model]),
       ...(i.persona.effort === undefined ? [] : ['-c', `model_reasoning_effort=${JSON.stringify(i.persona.effort)}`]),
-      '--sandbox', 'workspace-write', '--ask-for-approval', 'never', '-c', 'sandbox_workspace_write.network_access=false',
-      '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true', '-c', 'web_search="disabled"',
-      // No update check: with a newer release known, Codex opens on an update dialog whose default runs a global install, and herdr's
-      // start fails. This config key is the only switch (tui/src/updates.rs, update_prompt.rs); no flag or variable turns it off.
-      '-c', 'check_for_update_on_startup=false',
-      // What no config layer may widen: arrays given here replace theirs. The roots drover gives come from `--add-dir`, which Codex adds beside these.
-      '-c', 'sandbox_workspace_write.writable_roots=[]', '-c', 'notify=[]',
-      '-c', 'allow_login_shell=false',
-      '-c', `shell_environment_policy.include_only=${JSON.stringify(TOOL_ENV)}`, '-c', `shell_environment_policy.set=${tomlValue(toolSet(i.stateDir))}`,
-      ...i.features.filter(f => !KEPT_FEATURES.includes(f)).sort().flatMap(f => ['--disable', f]),
+      '--sandbox', 'workspace-write', '--ask-for-approval', 'never',
       '--add-dir', i.runDir, ...(writable ? others : []).flatMap(w => ['--add-dir', w]),
       ...hooks('PreToolUse'), ...hooks('PermissionRequest'),
       // Lets Codex run the hook defined on this command line without a review step nobody is there to make; it switches no check off.
@@ -332,6 +328,24 @@ const FOREIGN = {
 const MAX_CONFIG = 1024 * 1024;
 
 /**
+ * What drover's `config.toml` pins for every Codex agent, whatever a found file said: no network, the temp directories not writable, no
+ * writable root but those the command line adds (`--add-dir`), no web search, no notify program, no update check (with a newer release
+ * known, Codex opens on an update dialog whose default runs a global install, and herdr's start fails; this key is the only switch:
+ * tui/src/updates.rs, update_prompt.rs), tool commands run as `toolSet` says by a shell that is no login shell, and every feature in
+ * `features` off but `KEPT_FEATURES` (`--disable <f>` is `-c features.<f>=false`: codex --help). This file is Codex's user layer, which
+ * only the command line overrides: drover marks a ticket's worktrees untrusted, so Codex reads no project layer above it.
+ */
+const codexPins = (state: string, features: string[]): Table => ({
+  allow_login_shell: false,
+  check_for_update_on_startup: false,
+  notify: [],
+  web_search: 'disabled',
+  features: Object.fromEntries([...new Set(features)].filter(f => !KEPT_FEATURES.includes(f)).sort().map(f => [f, false])),
+  sandbox_workspace_write: { network_access: false, exclude_tmpdir_env_var: true, exclude_slash_tmp: true, writable_roots: [] },
+  shell_environment_policy: { include_only: TOOL_ENV, set: toolSet(state) },
+});
+
+/**
  * Writes one of drover's files in its homes, private: whatever stands at `file` and is not a regular
  * file (a link, a FIFO, a folder) is removed first, never followed or read; the text goes into a new
  * file under a name nobody can guess and is renamed into place.
@@ -350,13 +364,13 @@ function putFile(file: string, text: string): void {
  * records and its session records there. Codex's holds a `config.toml` of drover's and `auth.json` as
  * a link to the user's own login file (`login`), so no secret is copied; a regular file found there
  * (Codex wrote one) is kept, mode 0600. The `config.toml` is rebuilt each time from an allow-list:
- * drover's `cli_auth_credentials_store`, how tool commands run (`toolSet`) and `trust_level = "untrusted"` for every path in `projects` (a
+ * drover's `cli_auth_credentials_store`, its pins (`codexPins`) and `trust_level = "untrusted"` for every path in `projects` (a
  * ticket's worktrees), so Codex skips a project's own `.codex/` settings, hooks and rules; from the
- * file found, if it is a regular file Bun reads as TOML, `CODEX_KEPT` and the `trust_level` of other
- * folders, but an `untrusted` one whose folder is gone. It is written whenever its bytes differ from
- * that text. For Codex also the empty folder `noStartFiles`, made anew each time.
+ * file found, if it is a regular file Bun reads as TOML, `CODEX_KEPT`, the `trust_level` of other
+ * folders, but an `untrusted` one whose folder is gone, and every feature it switches off. It is written whenever its bytes differ from
+ * that text. For Codex also the empty folder `noStartFiles`, made anew each time. `features`: what `codex features list` shows on.
  */
-export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state: string = stateDir(), login: string = codexLogin()): Homes & { removed: string[] } {
+export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state: string = stateDir(), login: string = codexLogin(), features: string[] = []): Homes & { removed: string[] } {
   const homes = agentHomes(state);
   const removed: string[] = [];
   const make = (dir: string, kind: keyof typeof FOREIGN): void => {
@@ -394,15 +408,17 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
     const keep = (level === 'trusted' || level === 'untrusted') && (level === 'trusted' || existsSync(p));
     return keep ? [[p, { trust_level: level }] as const] : [];
   });
+  // Kept switched off: `codex features list` reads this file, so a feature switched off here no longer shows on, and a launch that
+  // dropped it would switch it on again for every Codex agent that starts after.
+  const wasOff = Object.entries(isTable(had?.features) ? had.features : {}).flatMap(([f, v]) => (v === false ? [f] : []));
   const want: Table = {
     ...Object.fromEntries(Object.entries(had ?? {}).filter(([k, v]) => CODEX_KEPT.get(k)?.(v) === true)),
     cli_auth_credentials_store: 'file',
-    allow_login_shell: false,
-    shell_environment_policy: { include_only: TOOL_ENV, set: toolSet(realpathSync(state)) },
+    ...codexPins(realpathSync(state), [...wasOff, ...features]),
     projects: Object.fromEntries([...marks, ...projects.map(p => [p, MARK] as const)]),
   };
   if (!Object.keys(want.projects as Table).length) delete want.projects;
-  const text = `# Written by drover for the Codex agents it starts; not your own Codex settings. Rebuilt at every launch: only notices, model and display choices and other folders' trust levels are kept.\n${toml(want)}`;
+  const text = `# Written by drover for the Codex agents it starts; not your own Codex settings. Rebuilt at every launch: only notices, model and display choices, other folders' trust levels and features switched off are kept.\n${toml(want)}`;
   if (found !== text) putFile(file, text);
   const link = join(homes.codex, 'auth.json');
   const st = lstatSync(link, { throwIfNoEntry: false });
@@ -430,7 +446,7 @@ export async function prepareLaunch(o: {
   // herdr names the worktrees: refused before they go into Codex's config or Claude Code's settings, by the rule the other paths meet.
   const odd = kind === 'codex' || kind === 'claude' ? oddPath(worktrees.map(w => w.path)) : undefined;
   if (odd !== undefined) throw new Error(ODD(odd));
-  const homes = prepareHomes(kind === 'codex' || kind === 'claude' ? [kind] : [], worktrees.map(w => w.path));
+  const homes = prepareHomes(kind === 'codex' || kind === 'claude' ? [kind] : [], worktrees.map(w => w.path), stateDir(), codexLogin(), o.features);
   if (kind === 'codex' && !existsSync(join(homes.codex, 'auth.json'))) throw new Error(NO_CODEX_LOGIN(homes.codex)); // logged out since the ticket started: the link leads nowhere
   const gitDirs: string[] = [];
   for (const w of o.worktrees) {
@@ -450,7 +466,7 @@ export async function prepareLaunch(o: {
     mains: Object.values(o.mains).map(m => realpathSync(m)), others: o.others.flatMap(p => (existsSync(p) ? [realpathSync(p)] : [])),
     features: o.features, envNames: Object.keys(process.env), bun: process.execPath, hook: HOOK,
   });
-  for (const f of made.files) writeFileSync(f.path, f.text, { mode: 0o600 });
+  for (const f of made.files) writeAtomic(f.path, f.text, 0o600);
   return { ...made, removed: homes.removed };
 }
 

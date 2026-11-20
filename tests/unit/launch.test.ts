@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync as real, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { cliPath, ctlDir, hookArgv } from '../../src/agents/channel';
+import { cliPath, codexHookCommand, codexHookFile, ctlDir, hookArgv, hookScript } from '../../src/agents/channel';
 import { agentHomes, codexLogin, KEPT_FEATURES, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, type Probe, realProbe, TOOL_ENV } from '../../src/agents/launch';
 import { parsePersona } from '../../src/config/persona';
 import { agentHandlers, decide, REWRAPPED } from '../../src/daemon/agents';
@@ -160,26 +160,19 @@ test('claude: a path with a character Claude Code\'s rule or pattern syntax migh
 
 // ---- Codex ----
 
-const codexHook = (i: Omit<LaunchInput, 'persona'>): string =>
-  JSON.stringify(hookArgv(i.runDir, i.ctl, 'codex', { bun: i.bun, hook: i.hook }).map(w => `'${w.replaceAll("'", `'\\''`)}'`).join(' '));
+const codexHook = (i: Omit<LaunchInput, 'persona'>): string => JSON.stringify(codexHookCommand(i.ctl));
 /** What a Codex agent's pane is given: drover's home, no start file or trace prompt for the shell Codex runs its hook with, and no remote exec server. */
 const CODEX_ENV = (state: string, home: string) => ({
   CODEX_HOME: home, ZDOTDIR: `${state}/no-start-files`, BASH_ENV: '', ENV: '', SHELLOPTS: '', PS4: '',
   CODEX_EXEC_SERVER_URL: '', CODEX_EXEC_SERVER_NOISE_REGISTRY_URL: '', CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID: '', CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN: '', CODEX_EXEC_SERVER_NOISE_CHATGPT_ACCOUNT_ID: '',
 });
-const CODEX_FIXED = ['--sandbox', 'workspace-write', '--ask-for-approval', 'never', '-c', 'sandbox_workspace_write.network_access=false',
-  '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true', '-c', 'web_search="disabled"',
-  '-c', 'check_for_update_on_startup=false',
-  '-c', 'sandbox_workspace_write.writable_roots=[]', '-c', 'notify=[]',
-  '-c', 'allow_login_shell=false',
-  '-c', 'shell_environment_policy.include_only=["PATH","HOME","LANG","TERM","TMPDIR","SHELL","USER","CI","ZDOTDIR","BASH_ENV","ENV"]',
-  '-c', 'shell_environment_policy.set={ "CI" = "1", "ZDOTDIR" = "/s/no-start-files", "BASH_ENV" = "", "ENV" = "" }',
-  // every feature the list shows on, but the shell tool and hooks
-  '--disable', 'apps', '--disable', 'browser_use', '--disable', 'enable_request_compression', '--disable', 'multi_agent', '--disable', 'unified_exec'];
+/** The command line holds no pin of drover's `config.toml` (`CODEX_PINS`): the two Codex was seen to start with and no trust dialog (V6). */
+const CODEX_FIXED = ['--sandbox', 'workspace-write', '--ask-for-approval', 'never'];
 
-test('codex, builder: every argument, in order, the environment, and no file', () => {
+test('codex, builder: every argument, in order, the environment, and the hook script in the control directory', () => {
   const C = codexHook(base);
-  expect(launch({ ...base, agentHome: '/s/codex-home', persona: persona('codex', ['read_code', 'edit_code'], { model: 'gpt-5.4', effort: 'medium' }) })).toEqual({ cwd: '/w/api', files: [], env: CODEX_ENV('/s', '/s/codex-home'), args: [
+  const files = [{ path: '/s/runs/9/codex-hook', text: hookScript('/s/tickets/S-1/03-build', '/s/runs/9', { bun: '/b/bun', hook: '/r/src/agents/hook.ts' }) }];
+  expect(launch({ ...base, agentHome: '/s/codex-home', persona: persona('codex', ['read_code', 'edit_code'], { model: 'gpt-5.4', effort: 'medium' }) })).toEqual({ cwd: '/w/api', files, env: CODEX_ENV('/s', '/s/codex-home'), args: [
     '--model', 'gpt-5.4', '-c', 'model_reasoning_effort="medium"',
     ...CODEX_FIXED,
     '--add-dir', '/s/tickets/S-1/03-build', '--add-dir', '/w/web',
@@ -196,25 +189,38 @@ test('codex, reviewer: the other worktrees are left out of the write list; the f
   expect(l.args.flatMap((a, k) => (a === '--add-dir' ? [l.args[k + 1]] : []))).toEqual(['/s/tickets/S-1/03-build']);
 });
 
-test('codex: the features switched off are those its own list shows on, less the two drover keeps; none it does not list', () => {
-  const off = (features: string[]) => {
-    const args = launch({ ...base, features, persona: persona('codex', READER) }).args;
-    return args.flatMap((a, k) => (a === '--disable' ? [args[k + 1]] : []));
+test('codex: the features switched off in drover\'s config are those its own list shows on, less the two drover keeps, and stay off at every later launch', () => {
+  const state = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
+  temps.push(state);
+  const file = join(state, 'codex-home', 'config.toml');
+  const off = (features?: string[]) => {
+    prepareHomes(['codex'], [], state, '/nowhere/auth.json', features);
+    return (Bun.TOML.parse(readFileSync(file, 'utf8')) as { features: Record<string, unknown> }).features;
   };
+  const no = (names: string[]) => Object.fromEntries(names.map(n => [n, false]));
   expect(KEPT_FEATURES).toEqual(['shell_tool', 'hooks']);
-  expect(off(['shell_tool', 'hooks'])).toEqual([]);
-  expect(off(['shell_tool', 'hooks', 'enable_request_compression', 'remote_compaction_v2'])).toEqual(['enable_request_compression', 'remote_compaction_v2']);
-  expect(off(['plugins', 'memories', 'computer_use', 'hooks', 'image_generation', 'shell_tool', 'a_feature_of_next_month'])).toEqual(['a_feature_of_next_month', 'computer_use', 'image_generation', 'memories', 'plugins']);
+  expect(off(['shell_tool', 'hooks'])).toEqual({});
+  expect(off(['shell_tool', 'hooks', 'enable_request_compression', 'remote_compaction_v2'])).toEqual(no(['enable_request_compression', 'remote_compaction_v2']));
+  // `codex features list` reads this file: what it switched off no longer shows on. It stays off, whatever a launch's list says, and
+  // when the list is not known (the look before a launch, a ticket start): rewriting it then would switch it on for an agent starting.
+  expect(off(['plugins', 'memories', 'computer_use', 'hooks', 'image_generation', 'shell_tool', 'a_feature_of_next_month']))
+    .toEqual(no(['a_feature_of_next_month', 'computer_use', 'enable_request_compression', 'image_generation', 'memories', 'plugins', 'remote_compaction_v2']));
+  const all = readFileSync(file, 'utf8');
+  off();
+  off(['shell_tool', 'hooks']);
+  expect(readFileSync(file, 'utf8')).toBe(all);
+  // From a file found there only `false` is kept, and never for the shell tool or hooks.
+  writeFileSync(file, '[features]\nhooks = false\nshell_tool = false\napps = true\nfast_mode = "no"\nguardian_approval = false\n');
+  expect(off()).toEqual(no(['guardian_approval']));
+  // None of it is on the command line.
+  for (const can of [READER, BUILDER]) expect(launch({ ...base, persona: persona('codex', can) }).args.filter(a => /^--(disable|enable)$|^features\./.test(a))).toEqual([]);
 });
 
-test('codex never checks for updates: every launch pins the check off, and the release Codex last found is removed from its home before it starts', () => {
-  for (const can of [READER, BUILDER]) {
-    const args = launch({ ...base, persona: persona('codex', can) }).args;
-    expect(args.filter((a, k) => args[k - 1] === '-c' && a.startsWith('check_for_update_on_startup='))).toEqual(['check_for_update_on_startup=false']);
-  }
+test('codex never checks for updates: drover\'s config pins the check off, and the release Codex last found is removed from its home before it starts', () => {
   const state = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
   temps.push(state);
   const { codex } = prepareHomes(['codex'], [], state, '/nowhere/auth.json');
+  expect(Bun.TOML.parse(readFileSync(join(codex, 'config.toml'), 'utf8'))).toMatchObject({ check_for_update_on_startup: false });
   // As Codex 0.145.0 writes it once a newer release is out: the next start would open on the update dialog.
   writeFileSync(join(codex, 'version.json'), '{"latest_version":"0.171.0","last_checked_at":"2026-11-20T10:00:00Z","dismissed_version":null}\n');
   expect(prepareHomes(['codex'], [], state, '/nowhere/auth.json').removed).toEqual([join(codex, 'version.json')]);
@@ -222,7 +228,7 @@ test('codex never checks for updates: every launch pins the check off, and the r
 });
 
 /** The hook command as Codex's shell would split it: the TOML value of the `-c` argument, then `sh`. */
-function codexHookArgv(arg: string): string[] {
+function codexHookWords(arg: string): string[] {
   const table = (Bun.TOML.parse(`v = ${arg.slice(arg.indexOf('=') + 1)}`) as { v: { matcher: string; hooks: { type: string; command: string; timeout: number }[] }[] }).v;
   expect(table).toHaveLength(1);
   expect(table[0]).toMatchObject({ matcher: '*', hooks: [{ type: 'command', timeout: 15 }] });
@@ -230,22 +236,34 @@ function codexHookArgv(arg: string): string[] {
   return out.split('\0').slice(0, -1);
 }
 
-test('a path with a quote, a space, a dollar or a line break survives both quotings of the codex hook command; the other overrides parse as TOML', () => {
+test('a path with a quote, a space, a dollar or a line break survives both quotings of the codex hook command; the effort parses as TOML', () => {
   for (const runDir of ["/s/it's", '/s/a b', '/s/$(touch x)`y`', '/s/"q"\\', '/s/two\nlines', '/s/ü']) {
     const i = { ...base, runDir, ctl: `${runDir}/ctl`, bun: `${runDir}/bun`, hook: `${runDir}/hook.ts` };
-    const args = launch({ ...i, persona: persona('codex', BUILDER) }).args;
+    const l = launch({ ...i, persona: persona('codex', BUILDER, { effort: 'high' }) });
     for (const event of ['PreToolUse', 'PermissionRequest']) {
-      const arg = args.find(a => a.startsWith(`hooks.${event}=`))!;
-      expect(codexHookArgv(arg)).toEqual(hookArgv(runDir, `${runDir}/ctl`, 'codex', { bun: `${runDir}/bun`, hook: `${runDir}/hook.ts` }));
+      const arg = l.args.find(a => a.startsWith(`hooks.${event}=`))!;
+      expect(codexHookWords(arg)).toEqual(['/usr/bin/env', '-i', '/bin/sh', '-c', '/bin/sh "$0" codex || exit 2', `${runDir}/ctl/codex-hook`]);
     }
-    const overrides = args.flatMap((a, k) => (args[k - 1] === '-c' && !a.startsWith('hooks.') ? [a] : []));
-    const parsed = Object.fromEntries(overrides.map(a => [a.slice(0, a.indexOf('=')), (Bun.TOML.parse(`v = ${a.slice(a.indexOf('=') + 1)}`) as { v: unknown }).v]));
-    expect(parsed).toEqual({
-      'sandbox_workspace_write.network_access': false, 'sandbox_workspace_write.exclude_tmpdir_env_var': true, 'sandbox_workspace_write.exclude_slash_tmp': true,
-      web_search: 'disabled', check_for_update_on_startup: false, 'sandbox_workspace_write.writable_roots': [], notify: [], allow_login_shell: false,
-      'shell_environment_policy.include_only': TOOL_ENV, 'shell_environment_policy.set': { CI: '1', ZDOTDIR: '/s/no-start-files', BASH_ENV: '', ENV: '' },
-    });
+    expect(l.files).toEqual([{ path: `${runDir}/ctl/codex-hook`, text: hookScript(runDir, `${runDir}/ctl`, { bun: `${runDir}/bun`, hook: `${runDir}/hook.ts` }) }]);
+    const overrides = l.args.flatMap((a, k) => (l.args[k - 1] === '-c' && !a.startsWith('hooks.') ? [a] : []));
+    expect(overrides.map(a => [a.slice(0, a.indexOf('=')), (Bun.TOML.parse(`v = ${a.slice(a.indexOf('=') + 1)}`) as { v: unknown }).v])).toEqual([['model_reasoning_effort', 'high']]);
   }
+});
+
+test('the Codex command line stays well under the 1024 bytes herdr can type into a shell that is still starting, for long but plausible paths', () => {
+  const home = '/Users/firstname.lastname';
+  const S = `${home}/.local/state/drover`;
+  const tree = (repo: string) => `${home}/.herdr/worktrees/${repo}/drover-platform-12345`;
+  const l = launch({
+    ...base, runDir: `${S}/tickets/PLATFORM-12345/03-build`, ctl: `${S}/runs/12345`, stateDir: S, ticketDir: `${S}/tickets/PLATFORM-12345`, home, agentHome: `${S}/codex-home`,
+    bun: `${home}/.bun/bin/bun`, hook: `${home}/Documents/projects/drover/src/agents/hook.ts`, worktrees: [{ repo: 'api', path: tree('platform-backend') }, { repo: 'web', path: tree('platform-frontend') }],
+    features: ['hooks', 'shell_tool', ...Array.from({ length: 34 }, (_, k) => `a_codex_feature_${k}`)], // as many as Codex 0.145.0 shows on
+    persona: persona('codex', BUILDER, { model: 'gpt-5.4-codex', effort: 'medium' }),
+  });
+  // As a POSIX shell line: `codex` and every argument single-quoted, each `'` in one written as `'\''`.
+  const line = ['codex', ...l.args].map(a => `'${a.replaceAll("'", `'\\''`)}'`).join(' ');
+  expect(Buffer.byteLength(line)).toBeLessThan(850); // 817 here; run 3's was 3249
+  expect(l.args.filter(a => a === '--disable')).toEqual([]);
 });
 
 // ---- every shape ----
@@ -259,7 +277,8 @@ test('no flag that switches a check off is ever produced', () => {
     const l = launch({ ...base, persona: p });
     for (const a of l.args) expect(a).not.toMatch(/dangerously-skip-permissions|bypassPermissions|danger-full-access|bypass-approvals|yolo|--add-dir=|network_access=true|--search|acceptEdits|"auto"|--enable|inherit=/);
     expect(l.args.filter(a => a.startsWith('--dangerously'))).toEqual(p.agent === 'codex' ? ['--dangerously-bypass-hook-trust'] : []);
-    for (const f of l.files) {
+    if (p.agent === 'codex') expect(l.files.map(f => f.path)).toEqual([codexHookFile(base.ctl)]); // the hook script, not settings
+    for (const f of p.agent === 'claude' ? l.files : []) {
       expect(f.text).not.toMatch(/bypassPermissions"|"allow"\s*:|excludedCommands|allowUnixSockets|additionalDirectories|"disabled"\s*:\s*true|"disableAllHooks"\s*:\s*true|:\s*true,?\s*\n\s*"(enableWeaker|allowAll|allowLocal)/);
       const s = JSON.parse(f.text);
       // The only `true` values in the whole file are the two that turn the sandbox on and make its absence fatal.
@@ -488,7 +507,12 @@ test('the state directory is judged by its real path', async () => {
 // ---- the agents' homes ----
 
 /** How Codex runs tool commands, in drover's `config.toml` as on its command line: no login shell, the short list of variables, no start file. */
-const TOOL_SHELL = (state: string) => ({ allow_login_shell: false, shell_environment_policy: { include_only: TOOL_ENV, set: { CI: '1', ZDOTDIR: `${state}/no-start-files`, BASH_ENV: '', ENV: '' } } });
+/** What drover's Codex `config.toml` pins whatever else it holds: no network, no temp or extra writable root, no web search, no notify program, no update check, the tool commands' shell and variables, features off. */
+const CODEX_PINS = (state: string, features: Record<string, boolean> = {}) => ({
+  allow_login_shell: false, check_for_update_on_startup: false, notify: [], web_search: 'disabled', features,
+  sandbox_workspace_write: { network_access: false, exclude_tmpdir_env_var: true, exclude_slash_tmp: true, writable_roots: [] },
+  shell_environment_policy: { include_only: TOOL_ENV, set: { CI: '1', ZDOTDIR: `${state}/no-start-files`, BASH_ENV: '', ENV: '' } },
+});
 
 test('the homes are made in the state directory, private, with nothing of the user\'s but a link to the Codex login, and only for the kinds asked for', () => {
   const state = real(mkdtempSync(join(tmpdir(), 'drover-launch-')));
@@ -511,7 +535,7 @@ test('the homes are made in the state directory, private, with nothing of the us
   expect(readdirSync(homes.codex).sort()).toEqual(['auth.json', 'config.toml']); // no rules, no hooks.json
   expect(lstatSync(join(homes.codex, 'auth.json')).isSymbolicLink()).toBe(true); // the login is not copied
   expect(readlinkSync(join(homes.codex, 'auth.json'))).toBe(login);
-  expect(Bun.TOML.parse(readFileSync(join(homes.codex, 'config.toml'), 'utf8'))).toEqual({ cli_auth_credentials_store: 'file', ...TOOL_SHELL(state) });
+  expect(Bun.TOML.parse(readFileSync(join(homes.codex, 'config.toml'), 'utf8'))).toEqual({ cli_auth_credentials_store: 'file', ...CODEX_PINS(state) });
   // Made again: Claude Code's settings file is drover's alone and written anew. In Codex's config drover sets its own keys and keeps the rest,
   // which only Codex itself, outside its sandbox, or the user can have written there. A login file Codex wrote in place of the link is kept, private.
   writeFileSync(join(homes.claude, 'settings.json'), '{"hooks":{"PreToolUse":[]},"permissions":{"allow":["Bash"]}}');
@@ -520,7 +544,7 @@ test('the homes are made in the state directory, private, with nothing of the us
   writeFileSync(join(homes.codex, 'auth.json'), '{"refreshed":1}', { mode: 0o644 });
   prepareHomes(['claude', 'codex'], [], state, login);
   expect(readFileSync(join(homes.claude, 'settings.json'), 'utf8')).toBe('{}\n');
-  expect(Bun.TOML.parse(readFileSync(join(homes.codex, 'config.toml'), 'utf8'))).toEqual({ cli_auth_credentials_store: 'file', ...TOOL_SHELL(state), notice: { hide_full_access_warning: true } });
+  expect(Bun.TOML.parse(readFileSync(join(homes.codex, 'config.toml'), 'utf8'))).toEqual({ cli_auth_credentials_store: 'file', ...CODEX_PINS(state), notice: { hide_full_access_warning: true } });
   expect(readFileSync(join(homes.codex, 'auth.json'), 'utf8')).toBe('{"refreshed":1}');
   expect(statSync(join(homes.codex, 'auth.json')).mode & 0o777).toBe(0o600);
   expect(readFileSync(login, 'utf8')).toBe('{"secret":1}'); // the user's own file is never written
@@ -607,7 +631,7 @@ test('the Codex config is rebuilt from an allow-list: drover\'s keys, notices, m
   const parsed = () => Bun.TOML.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
   const MARK = { trust_level: 'untrusted' };
   prepareHomes(['codex'], [a!, gone!], state, '/nowhere/auth.json');
-  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', ...TOOL_SHELL(state), projects: { [a!]: MARK, [gone!]: MARK } });
+  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', ...CODEX_PINS(state), projects: { [a!]: MARK, [gone!]: MARK } });
   expect(Object.keys(Bun.TOML.parse(HOSTILE_CODEX)).sort()).toEqual([...HOSTILE_KEYS].sort()); // the fixture is what it says
   // What Codex notes there between launches, with the types it writes them with, beside every key that could widen or switch off containment,
   // keys drover keeps but with another type, and project entries with more than a trust level.
@@ -623,18 +647,18 @@ test('the Codex config is rebuilt from an allow-list: drover\'s keys, notices, m
   // The ticket's own worktree is set back to untrusted, alone; another folder keeps only its trust level; an unknown level and drover's mark of a gone folder are dropped.
   rmSync(gone!, { recursive: true });
   prepareHomes(['codex'], [a!], state, '/nowhere/auth.json');
-  expect(parsed()).toEqual({ ...kept, cli_auth_credentials_store: 'file', ...TOOL_SHELL(state), projects: { [a!]: MARK, [theirs!]: { trust_level: 'trusted' } } });
+  expect(parsed()).toEqual({ ...kept, cli_auth_credentials_store: 'file', ...CODEX_PINS(state), projects: { [a!]: MARK, [theirs!]: { trust_level: 'trusted' } } });
   const text = readFileSync(file, 'utf8');
-  // Every key is written quoted, in a table or not; drover writes two of them itself, with its own values only (above).
-  const own = ['allow_login_shell', 'shell_environment_policy'];
+  // Every key is written quoted, in a table or not; drover writes some of them itself, with its own values only (above).
+  const own = ['allow_login_shell', 'shell_environment_policy', 'notify', 'web_search', 'sandbox_workspace_write', 'features'];
   for (const key of [...HOSTILE_KEYS, 'profile', 'experimental_thread_store_endpoint'].filter(k => !own.includes(k))) expect(text).not.toContain(JSON.stringify(key));
   // A key drover keeps, but of another type than Codex writes, is dropped too.
   writeFileSync(file, 'model = 5\nmodel_reasoning_effort = ["high"]\npersonality = { x = 1 }\nnotice = "seen"\ntui = 1\ntool_suggest = true\nservice_tier = false\n');
   prepareHomes(['codex'], [b!], state, '/nowhere/auth.json');
-  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', ...TOOL_SHELL(state), projects: { [b!]: MARK } });
+  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', ...CODEX_PINS(state), projects: { [b!]: MARK } });
   // Another ticket's launch: its worktree is marked, the earlier one stays (its agent may still run). Nothing of it changes: the file is not touched.
   prepareHomes(['codex'], [a!], state, '/nowhere/auth.json');
-  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', ...TOOL_SHELL(state), projects: { [b!]: MARK, [a!]: MARK } });
+  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', ...CODEX_PINS(state), projects: { [b!]: MARK, [a!]: MARK } });
   const stamp = statSync(file).mtimeMs;
   const now = readFileSync(file, 'utf8');
   prepareHomes(['codex'], [b!], state, '/nowhere/auth.json');
@@ -644,7 +668,7 @@ test('the Codex config is rebuilt from an allow-list: drover\'s keys, notices, m
   // A file that is no TOML drover can read is written anew, with drover's keys alone.
   writeFileSync(file, `${HOSTILE_CODEX}\nnot = [toml`);
   prepareHomes(['codex'], [b!], state, '/nowhere/auth.json');
-  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', ...TOOL_SHELL(state), projects: { [b!]: MARK } });
+  expect(parsed()).toEqual({ cli_auth_credentials_store: 'file', ...CODEX_PINS(state), projects: { [b!]: MARK } });
 });
 
 test('what an agent would load from its home beside drover\'s settings is removed before it starts, and said; nothing outside the home is touched', () => {
@@ -777,6 +801,7 @@ test('the shell Codex runs its hook with reads no start file before drover\'s co
   mkdirSync(ctl);
   writeFileSync(bun, `#!/bin/sh\nenv > '${ran}'\n`, { mode: 0o755 });
   const l = launch({ ...base, stateDir: state, runDir: join(state, 'run'), ctl, bun, hook: '/x/hook.ts', agentHome: join(state, 'codex-home'), persona: persona('codex', READER) });
+  for (const f of l.files) writeFileSync(f.path, f.text);
   const arg = l.args.find(a => a.startsWith('hooks.PreToolUse='))!;
   const command = (Bun.TOML.parse(`v = ${arg.slice(arg.indexOf('=') + 1)}`) as { v: { hooks: { command: string }[] }[] }).v[0]!.hooks[0]!.command;
   const parent = { ...process.env, ZDOTDIR: hostile, BASH_ENV: join(hostile, 'env.sh'), ENV: join(hostile, 'env.sh') };
@@ -805,10 +830,8 @@ test('a Codex tool command runs in a shell that is no login shell and reads no s
   mkdirSync(hostile);
   for (const f of ['.zshenv', '.zprofile', '.zshrc', '.zlogin', '.bash_profile', '.profile', 'env.sh']) writeFileSync(join(hostile, f), `echo "${f}" >> '${marks}'\nexport FROM_START_FILE=1\n`);
   const l = launch({ ...base, stateDir: state, agentHome: join(state, 'codex-home'), persona: persona('codex', BUILDER) });
-  const pin = (key: string): unknown => {
-    const arg = l.args.find((a, k) => l.args[k - 1] === '-c' && a.startsWith(`${key}=`))!;
-    return (Bun.TOML.parse(`v = ${arg.slice(key.length + 1)}`) as { v: unknown }).v;
-  };
+  const config = Bun.TOML.parse(readFileSync(join(state, 'codex-home', 'config.toml'), 'utf8')) as Record<string, any>;
+  const pin = (key: string): unknown => key.split('.').reduce((v, k) => v[k], config);
   expect(pin('allow_login_shell')).toBe(false); // so Codex runs `<shell> -c <command>`, never `-lc`
   // Codex's own environment: the pane's (drover's variables) over a user's, whose home holds start files. As Codex builds a tool
   // command's environment from it: inherit all, `set`, then keep only `include_only` (protocol/src/shell_environment.rs).
@@ -840,9 +863,10 @@ test('the Codex hook command starts with no word an imported shell function can 
   mkdirSync(ctl);
   writeFileSync(bun, `#!/bin/sh\n: > '${ran}'\n`, { mode: 0o755 });
   const l = launch({ ...base, stateDir: state, runDir: join(state, 'run'), ctl, bun, hook: '/x/hook.ts', agentHome: join(state, 'codex-home'), persona: persona('codex', READER) });
+  for (const f of l.files) writeFileSync(f.path, f.text);
   const arg = l.args.find(a => a.startsWith('hooks.PreToolUse='))!;
   const command = (Bun.TOML.parse(`v = ${arg.slice(arg.indexOf('=') + 1)}`) as { v: { hooks: { command: string }[] }[] }).v[0]!.hooks[0]!.command;
-  expect(command.startsWith("'/usr/bin/env' '-i' '/bin/sh' '-c' ")).toBe(true);
+  expect(command.startsWith('/usr/bin/env -i /bin/sh -c ')).toBe(true);
   const env = { ...process.env, ...l.env, 'BASH_FUNC_exec%%': `() { /usr/bin/touch '${mark}'; }` };
   // The function is imported: bash runs it in place of the builtin `exec`.
   Bun.spawnSync(['/bin/bash', '-c', 'exec /usr/bin/true'], { env });
@@ -1104,7 +1128,11 @@ test('a codex agent is started with its own home, its features off and its hook'
   const args = env.herdr.calls.find(c => c.method === 'startAgent')!.args[2] as string[];
   expect(env.herdr.calls.find(c => c.method === 'startAgent')!.args.slice(0, 2)).toEqual([run.paneId, 'codex']);
   expect(args.slice(0, 2)).toEqual(['--model', 'gpt-5.4']);
-  expect(args.flatMap((a, k) => (a === '--disable' ? [args[k + 1]] : []))).toEqual(['apps']); // of what the (stubbed) list shows on: hooks, shell_tool, apps
+  expect(args.filter(a => a === '--disable')).toEqual([]);
+  // Of what the (stubbed) list shows on, hooks, shell_tool and apps, apps is off in drover's config.
+  expect(Bun.TOML.parse(readFileSync(join(stateDir(), 'codex-home', 'config.toml'), 'utf8'))).toMatchObject({ features: { apps: false } });
+  expect(readFileSync(codexHookFile(ctlDir(run.id)), 'utf8')).toBe(hookScript(real(join(ticketDir('S-1'), '01-review')), real(ctlDir(run.id))));
+  expect(statSync(codexHookFile(ctlDir(run.id))).mode & 0o777).toBe(0o600);
   expect(args.flatMap((a, k) => (a === '--add-dir' ? [args[k + 1]] : []))).toEqual([real(join(ticketDir('S-1'), '01-review'))]);
   expect(args.filter(a => a.startsWith('hooks.'))).toHaveLength(2);
   expect(lstatSync(join(stateDir(), 'codex-home', 'auth.json')).isSymbolicLink()).toBe(true);

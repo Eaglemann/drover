@@ -43,7 +43,13 @@
  * - `agent start <name> --kind <k> --pane <pane> [--timeout <ms>] -- <args>`: the name must match
  *   [a-z][a-z0-9_-]{0,31} and be unique among live agents, so it is derived from the pane id. Returns
  *   `result.agent` once the agent is ready; default startup wait 30 s, so 25 s is passed to fail inside
- *   this driver's 30 s command timeout. Not exercised by tests: it would launch a real agent.
+ *   this driver's 30 s command timeout. Not exercised by tests: it would launch a real agent. herdr types
+ *   the agent's command line into the pane's shell, and while that shell is still starting (before its
+ *   prompt, the terminal in canonical mode) it refuses a line over 1024 bytes: "input contains a 3249-byte
+ *   line but the terminal is in canonical mode with a 1024-byte limit; wait for the shell prompt and retry"
+ *   (seen in the smoke run, a Codex launch). Nothing in herdr tells when a pane's shell is at its prompt
+ *   (`pane get`, `pane process-info` and the API schema give no such state; the shell is the foreground
+ *   process both while it starts and at its prompt), so `startAgent` tries once more after a pause.
  * - `agent prompt <target> <text>` (also --wait, --until, --timeout; never waits here). Untrusted text is
  *   never typed into a pane without a recognised agent: `agent_not_found` (a plain pane, or a shell left
  *   after an agent exited), `agent_not_ready` (an agent herdr does not treat as a named supported agent,
@@ -114,6 +120,7 @@ export const SUPPORTED_PROTOCOLS: number[] = [22];
 
 const COMMAND_TIMEOUT_MS = 30_000;
 const AGENT_START_TIMEOUT_MS = 25_000;
+const CANONICAL = /terminal is in canonical mode/; // herdr's refusal of a long line to a shell not yet at its prompt
 const BACKOFF_MIN_MS = 500;
 const BACKOFF_MAX_MS = 10_000;
 const RESUBSCRIBE_MIN_MS = 250; // new panes come in bursts; each resubscription costs two herdr commands
@@ -137,6 +144,7 @@ type Output = 'result' | 'status' | 'text' | 'none';
 export class RealHerdr implements HerdrDriver {
   private supported = SUPPORTED_PROTOCOLS;
   private startTimeoutMs = 10_000; // from connecting to `subscription_started`
+  private restartAgentMs = 2000; // before the one more `agent start` after a refusal for canonical mode
   private readonly session?: string;
   private readonly bin: string;
   private listeners: (() => void)[] = [];
@@ -236,7 +244,14 @@ export class RealHerdr implements HerdrDriver {
 
   async startAgent(paneId: string, kind: Exclude<AgentKind, 'fake'>, args: string[]): Promise<void> {
     const name = `drover-${paneId.toLowerCase().replace(/[^a-z0-9_-]/g, '-')}`.slice(0, 32);
-    await this.herdr(['agent', 'start', name, '--kind', kind, '--pane', paneId, '--timeout', String(AGENT_START_TIMEOUT_MS), '--', ...args], 'none');
+    const start = () => this.herdr(['agent', 'start', name, '--kind', kind, '--pane', paneId, '--timeout', String(AGENT_START_TIMEOUT_MS), '--', ...args], 'none');
+    try {
+      await start();
+    } catch (e) {
+      if (!(e instanceof CommandError && CANONICAL.test(e.message))) throw e;
+      await Bun.sleep(this.restartAgentMs); // the shell was still starting: herdr says to wait for its prompt and retry
+      await start();
+    }
   }
 
   async runInPane(paneId: string, command: string): Promise<void> {

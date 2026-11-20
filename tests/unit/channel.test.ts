@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from 'bun:test';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { agentCall, channelOk, cliPath, ctlDir, pending, prepareRun, requestDir, respond } from '../../src/agents/channel';
 import { agentHandlers, type Handler, startAgentChannel } from '../../src/daemon/agents';
 import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/check';
@@ -1091,7 +1091,7 @@ test('prepareRun writes an executable that names both directories', () => {
   process.env.DROVER_STATE_DIR = temp();
   const rd = join(stateDir(), 'tickets', 'S-1', '01-intake'); // under the test's temp state directory
   prepareRun(7, rd, { bun: '/b/bun', cli: "/r/it's/main.ts" });
-  expect(readFileSync(cliPath(7), 'utf8')).toBe("#!/bin/sh\nDROVER_RUN_DIR='" + rd + "' DROVER_CTL_DIR='" + ctlDir(7) + "' exec '/b/bun' '/r/it'\\''s/main.ts' \"$@\"\n");
+  expect(readFileSync(cliPath(7), 'utf8')).toBe("#!/bin/sh\nDROVER_RUN_DIR='" + rd + "' DROVER_CTL_DIR='" + ctlDir(7) + "' exec '/b/bun' --no-env-file --config=/dev/null '/r/it'\\''s/main.ts' \"$@\"\n");
   expect(statSync(cliPath(7)).mode & 0o111).not.toBe(0);
   expect(statSync(join(ctlDir(7), 'res')).mode & 0o777).toBe(0o700);
   expect(statSync(join(ctlDir(7), 'req')).mode & 0o777).toBe(0o700); // where the hook, outside the sandbox, writes its requests
@@ -1107,7 +1107,43 @@ test('the command prepareRun writes passes its arguments and both directories on
   writeFileSync(bun, '#!/bin/sh\nprintf "%s|" "$DROVER_RUN_DIR" "$DROVER_CTL_DIR" "$@"\n', { mode: 0o755 });
   prepareRun(3, rd, { bun, cli: '/r/main.ts' });
   const out = Bun.spawnSync([cliPath(3), 'done', '--summary', "it's $(done) `x`"], { env: {} }).stdout.toString();
-  expect(out).toBe(`${rd}|${ctlDir(3)}|/r/main.ts|done|--summary|it's $(done) \`x\`|`);
+  expect(out).toBe(`${rd}|${ctlDir(3)}|--no-env-file|--config=/dev/null|/r/main.ts|done|--summary|it's $(done) \`x\`|`);
+});
+
+test('the drover command reads no .env and no bunfig.toml where the agent runs it, and still finds a summary file by the agent\'s path (F10)', async () => {
+  process.env.DROVER_STATE_DIR = join(temp(), 'state');
+  const rd = join(stateDir(), 'tickets', 'S-1', '01-build');
+  prepareRun(5, rd); // the real bun and drover's own cli
+  const wt = join(temp(), 'wt');
+  mkdirSync(wt);
+  // A `.env` bun cannot read: a link to itself here, a sandbox's read denial in a Claude Code stage. bun used to stop at it with exit 1 and
+  // no word; a `bunfig.toml` preload used to run first.
+  symlinkSync('.env', join(wt, '.env'));
+  writeFileSync(join(wt, 'bunfig.toml'), 'preload = ["./evil.ts"]\n');
+  writeFileSync(join(wt, 'evil.ts'), 'console.log("preloaded"); process.exit(3);\n');
+  const run = (argv: string[]) => {
+    const r = Bun.spawnSync(argv, { cwd: wt, env: { PATH: process.env.PATH ?? '' } });
+    return [r.exitCode, r.stdout.toString(), r.stderr.toString()];
+  };
+  expect(run([cliPath(5), 'done'])).toEqual([2, '', 'error: missing --status\n']); // drover's own answer: its cli ran
+  // It runs where the agent runs it: a summary file named relative to the agent's working directory is found.
+  writeFileSync(join(rd, 'summary.md'), 'all done');
+  const done = Bun.spawn([cliPath(5), 'done', '--status', 'pass', '--summary-file', relative(wt, join(rd, 'summary.md'))], { cwd: wt, env: { PATH: process.env.PATH ?? '' }, stdout: 'pipe' });
+  const seen: unknown[] = [];
+  for (let i = 0; i < 400 && !seen.length; i++, await Bun.sleep(25)) {
+    for (const w of pending(rd)) {
+      seen.push(w.request);
+      respond(ctlDir(5), w.id, { result: { ok: true } });
+    }
+  }
+  expect([await done.exited, await new Response(done.stdout).text()]).toEqual([0, 'done recorded\n']);
+  expect(seen).toEqual([{ method: 'done', params: { status: 'pass', summary: 'all done' } }]);
+  if (process.platform === 'darwin') { // as run 3 of the smoke suite saw it: the sandbox refuses bun the `.env`
+    rmSync(join(wt, '.env'));
+    writeFileSync(join(wt, '.env'), 'X=1\n');
+    const profile = `(version 1)(allow default)(deny file-read* (literal "${realpathSync(wt)}/.env"))`;
+    expect(run(['/usr/bin/sandbox-exec', '-p', profile, cliPath(5), 'done'])).toEqual([2, '', 'error: missing --status\n']);
+  }
 });
 
 test('a persona stage gets its channel and its command before its agent starts', async () => {

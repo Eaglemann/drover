@@ -182,7 +182,7 @@ test('without its context the agent prints the error and asks again on the next 
 });
 
 test('the fake agent command holds only quoted absolute paths', () => {
-  expect(fakeAgentCommand("/t/it's/01-intake", '/s/runs/12')).toBe(`'${process.execPath}' '${FAKE}' --run-dir '/t/it'\\''s/01-intake' --ctl '/s/runs/12'`);
+  expect(fakeAgentCommand("/t/it's/01-intake", '/s/runs/12')).toBe(`'${process.execPath}' --no-env-file --config=/dev/null '${FAKE}' --run-dir '/t/it'\\''s/01-intake' --ctl '/s/runs/12'`);
   // A shell given the line passes each path through as one argument, spaces and quotes intact.
   const dir = join(temp(), "b in 'x'");
   mkdirSync(dir);
@@ -190,7 +190,7 @@ test('the fake agent command holds only quoted absolute paths', () => {
   writeFileSync(bun, '#!/bin/sh\nprintf "%s|" "$@"\n');
   chmodSync(bun, 0o755);
   const line = fakeAgentCommand("/r un/'d'", '/c tl', { bun, script: "/s p/it's/fake.ts" });
-  expect(Bun.spawnSync(['/bin/sh', '-c', line]).stdout.toString()).toBe(`/s p/it's/fake.ts|--run-dir|/r un/'d'|--ctl|/c tl|`);
+  expect(Bun.spawnSync(['/bin/sh', '-c', line]).stdout.toString()).toBe(`--no-env-file|--config=/dev/null|/s p/it's/fake.ts|--run-dir|/r un/'d'|--ctl|/c tl|`);
 });
 
 test('the fake agent started as the daemon starts it reaches the daemon through the channel, with no socket and no key', async () => {
@@ -201,8 +201,13 @@ test('the fake agent started as the daemon starts it reaches the daemon through 
   await engine.startTicket('SHOP-1');
   const run = liveRun(repo);
   const channel = startAgentChannel(repo, agentHandlers(engine, repo), 5);
+  // Started in a worktree whose `.env` bun cannot read and whose `bunfig.toml` has a preload: bun reads neither.
+  const wt = temp();
+  symlinkSync('.env', join(wt, '.env'));
+  writeFileSync(join(wt, 'bunfig.toml'), 'preload = ["./evil.ts"]\n');
+  writeFileSync(join(wt, 'evil.ts'), 'console.log("preloaded"); process.exit(3);\n');
   const agent = Bun.spawn(['/bin/sh', '-c', fakeAgentCommand(runDir('SHOP-1', 1, 'intake'), ctlDir(run.id))], {
-    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH ?? '' }, // no DROVER_STATE_DIR: it never looks for one
+    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH ?? '' }, cwd: wt, // no DROVER_STATE_DIR: it never looks for one
   });
   try {
     const until = async (cond: () => boolean) => { for (let i = 0; i < 400 && !cond(); i++) await Bun.sleep(25); };

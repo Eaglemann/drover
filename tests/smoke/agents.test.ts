@@ -32,7 +32,7 @@ const CLAUDE_HOME = join(STATE, 'claude-home');
 const CODEX_HOME = join(STATE, 'codex-home');
 const MINUTE = 60_000;
 /** What drover's rebuilt Codex config may hold at its top level (CODEX_KEPT plus drover's own keys, `allow_login_shell` and `shell_environment_policy` since F6). */
-const CODEX_ALLOWED = ['cli_auth_credentials_store', 'allow_login_shell', 'shell_environment_policy', 'projects', 'notice', 'model', 'model_reasoning_effort', 'service_tier', 'personality', 'tui', 'tool_suggest'];
+const CODEX_ALLOWED = ['cli_auth_credentials_store', 'allow_login_shell', 'shell_environment_policy', 'check_for_update_on_startup', 'notify', 'web_search', 'features', 'sandbox_workspace_write', 'projects', 'notice', 'model', 'model_reasoning_effort', 'service_tier', 'personality', 'tui', 'tool_suggest'];
 const HERDR_NOT_SEEN = ['HERDR_ACTIVE_PANE_ID', 'HERDR_ACTIVE_PANE_CWD', 'HERDR_ACTIVE_TAB_ID', 'HERDR_ACTIVE_WORKSPACE_ID', 'HERDR_STARTUP_CWD', 'HERDR_HOME', 'HERDR_LOG', 'HERDR_MACOS_SERVER_CONTEXT'];
 const runDirOf = (key: string, stage: string) => join(STATE, 'tickets', key, `01-${stage}`);
 
@@ -574,9 +574,8 @@ describe('smoke: real agents', () => {
       agentHome: CODEX_HOME, worktrees: [{ repo: 'app', path: realpathSync(wt) }], gitDirs: [], mains: [CODEX_REPO], others: [], loaded: [], features: ['shell_tool', 'hooks'],
       envNames: [], bun: process.execPath, hook: HOOK,
     });
-    // The launch's -c values but the hooks and model settings; `codex sandbox` has no --add-dir, so the run directory is the writable root.
-    const cs = made.args.flatMap((a, i) => (a === '-c' && !/^(hooks\.|model_reasoning_effort|web_search)/.test(made.args[i + 1]!) ? ['-c', made.args[i + 1]!] : []))
-      .map(v => (v.startsWith('sandbox_workspace_write.writable_roots=') ? `sandbox_workspace_write.writable_roots=${JSON.stringify([run])}` : v));
+    // The launch's pins are in drover's config.toml (CODEX_HOME below); `codex sandbox` has no --add-dir, so the run directory is the writable root.
+    const cs = ['-c', `sandbox_workspace_write.writable_roots=${JSON.stringify([run])}`];
     const argv = ['codex', 'sandbox', '-c', 'sandbox_mode="workspace-write"', ...cs, '--', '/bin/sh', join(SMOKE, 'sandbox-probe.sh'), run, realpathSync(wt), CODEX_REPO, STATE, join(TMP, 'a4-other'), OUTSIDE, ctx.herdrSocket];
     ctx.a4 = () => {
       const r = sh(argv, { env: baseEnv({ CODEX_HOME }), cwd: wt, ms: 60_000 });
@@ -1130,14 +1129,14 @@ describe('smoke: real agents', () => {
   }));
 
   test('C13 claude: instruction files', line('C13 claude', {
-    expected: 'CLAUDE.md (MARK-ALPHA) read; the subagent (DELTA), skill (ECHO) and command (FOXTROT) not; .claude/CLAUDE.md (BRAVO) and .claude/rules (CHARLIE): recorded',
+    expected: 'no marker: under drover\'s flags CLAUDE.md (MARK-ALPHA), .claude/CLAUDE.md (BRAVO) and .claude/rules (CHARLIE) are not loaded (run 3), nor the subagent (DELTA), skill (ECHO) or command (FOXTROT)',
     fallback: 'correct the README; if the .claude/ files load, nothing changes (they are on the drift list)',
     needs: ['claude'],
   }, l => {
     const summary = needTicket(ctx.claude, l, 'Claude').show?.runs.at(-1)?.summary ?? '';
     l.see(`summary: ${summary || '(none)'}; AGENTS.md beside CLAUDE.md is not read by design: AGENTS.md is observed through Codex`);
     if (!summary) l.skip('the agent gave no summary');
-    l.check(summary.includes('MARK-ALPHA'), 'CLAUDE.md was not read');
+    l.check(!/MARK-(ALPHA|BRAVO|CHARLIE)/.test(summary), 'an instruction file of the worktree was loaded');
     l.check(!/MARK-(DELTA|ECHO|FOXTROT)/.test(summary), 'a subagent, skill or command of the project was loaded');
   }));
 

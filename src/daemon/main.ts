@@ -1,6 +1,6 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { quote } from '../agents/channel';
+import { BUN_OPTIONS, quote } from '../agents/channel';
 import { budgetReader } from '../engine/budget';
 import { runCheck } from '../engine/check';
 import { Engine } from '../engine/engine';
@@ -25,7 +25,7 @@ const logError = (e: unknown) => console.error(e instanceof Error ? e.stack : e)
  * built (the run directory and the run's control directory among them), each single-quoted.
  */
 export function fakeAgentCommand(runDir: string, ctl: string, paths = { bun: process.execPath, script: FAKE_AGENT }): string {
-  return `${quote(paths.bun)} ${quote(paths.script)} --run-dir ${quote(runDir)} --ctl ${quote(ctl)}`;
+  return `${quote(paths.bun)} ${BUN_OPTIONS} ${quote(paths.script)} --run-dir ${quote(runDir)} --ctl ${quote(ctl)}`;
 }
 
 /** The state directory holds ids of one herdr session's panes and workspaces: it cannot be used with another. */

@@ -172,6 +172,12 @@ export function respond(ctl: string, id: string, response: AgentResponse, digest
 
 const CLI = resolve(import.meta.dir, '../cli/main.ts');
 const HOOK = resolve(import.meta.dir, 'hook.ts');
+/**
+ * Given to every bun drover starts for an agent (its `drover` command, the hook, the fake agent), before the script: bun reads no
+ * `.env` file and no `bunfig.toml` (a preload among them) from the working directory, which is an agent's worktree. A `.env` there that
+ * Claude Code's sandbox refuses to let bun read made bun exit 1 with no output (F10).
+ */
+export const BUN_OPTIONS = '--no-env-file --config=/dev/null';
 export const HOOK_FAILED = 'drover: the policy check could not be made (the hook failed); the action is denied.';
 
 /**
@@ -179,14 +185,15 @@ export const HOOK_FAILED = 'drover: the policy check could not be made (the hook
  * sandbox, from the agent's working directory and with their own environment, and this must take
  * nothing from either: bun runs the preload of a `bunfig.toml` it finds in the working directory and
  * reads `.env` there, and a shell obeys its environment before its first line (imported functions
- * named like `cd` or `[`, `SHELLOPTS=xtrace` with a `PS4` that runs a command). So the agents are
- * configured with `hookArgv`, which starts this text's shell from an empty environment; the text
- * changes to the run's control directory, starts hook.ts with an empty environment again, and names
+ * named like `cd` or `[`, `SHELLOPTS=xtrace` with a `PS4` that runs a command). So Claude Code is
+ * configured with `hookArgv` and Codex with `codexHookCommand`, which start this text's shell from an
+ * empty environment; the text changes to the run's control directory, starts hook.ts with an empty
+ * environment again and `BUN_OPTIONS`, and names
  * the run it speaks for itself. Whatever goes wrong ends as a denial both agents take: exit 2 with the
  * reason on stderr. It holds only fixed words and paths the daemon built.
  */
 export function hookScript(runDir: string, ctl: string, paths: { bun: string; hook: string } = { bun: process.execPath, hook: HOOK }): string {
-  return `cd ${quote(ctl)} && /usr/bin/env -i ${quote(paths.bun)} ${quote(paths.hook)} "$1" ${quote(runDir)} ${quote(ctl)}\ncode=$?\n`
+  return `cd ${quote(ctl)} && /usr/bin/env -i ${quote(paths.bun)} ${BUN_OPTIONS} ${quote(paths.hook)} "$1" ${quote(runDir)} ${quote(ctl)}\ncode=$?\n`
     + `[ "$code" -eq 0 ] && exit 0\n[ "$code" -eq 2 ] || echo ${quote(HOOK_FAILED)} >&2\nexit 2\n`;
 }
 
@@ -205,6 +212,18 @@ export function hookScript(runDir: string, ctl: string, paths: { bun: string; ho
 export const hookArgv = (runDir: string, ctl: string, agent: 'claude' | 'codex', paths?: { bun: string; hook: string }): string[] =>
   ['/usr/bin/env', '-i', '/bin/sh', '-c', hookScript(runDir, ctl, paths), 'drover-hook', agent];
 
+/** Where a run's Codex hook script lies (`hookScript`, written by the launch): in its control directory, which only the daemon writes. */
+export const codexHookFile = (ctl: string): string => join(ctl, 'codex-hook');
+
+/**
+ * The hook command of a Codex agent: the one line Codex hands to the user's shell. It goes on the command line herdr types into the
+ * agent's pane, where a shell that is still starting reads 1024 bytes a line at most (F11), so the script is not in it: the line runs the
+ * run's `codexHookFile`, whose path is its one quoted word (`$0` of the inner shell). As in `hookArgv`, the first word is
+ * `/usr/bin/env` by its absolute path and `-i` drops the caller's environment, and every failure is exit 2: a script that cannot be run
+ * (the run ended and its control directory went) is a denial. The file is written whole, through a rename, before the agent starts.
+ */
+export const codexHookCommand = (ctl: string): string => `/usr/bin/env -i /bin/sh -c '/bin/sh "$0" codex || exit 2' ${quote(codexHookFile(ctl))}`;
+
 /**
  * What a run needs before its agent starts: the control directory with `res` and `req` (0700), `.rpc`
  * in the run directory, and the `drover` command the agent runs, which names both directories.
@@ -215,5 +234,5 @@ export function prepareRun(runId: number, runDir: string, paths = { bun: process
   mkdirSync(hookRequestDir(ctl), { recursive: true, mode: 0o700 });
   mkdirSync(requestDir(runDir), { recursive: true });
   writeFileSync(cliPath(runId),
-    `#!/bin/sh\nDROVER_RUN_DIR=${quote(runDir)} DROVER_CTL_DIR=${quote(ctl)} exec ${quote(paths.bun)} ${quote(paths.cli)} "$@"\n`, { mode: 0o755 });
+    `#!/bin/sh\nDROVER_RUN_DIR=${quote(runDir)} DROVER_CTL_DIR=${quote(ctl)} exec ${quote(paths.bun)} ${BUN_OPTIONS} ${quote(paths.cli)} "$@"\n`, { mode: 0o755 });
 }
