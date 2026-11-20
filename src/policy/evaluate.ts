@@ -2,29 +2,30 @@
  * The one policy function. The agents' pre-tool hooks call it before an action and the diff check
  * calls it after each stage; no rule lives anywhere else. What it does not recognise it denies.
  *
- * What the shell policy is, and is not. Policy is enforced in four places (spec section 12): the
- * persona's launch permissions, this hook, the check of the diff after each stage, and the agent's
- * own sandbox. Rules alone can be walked round: an agent allowed to run tests can run a script
- * that pushes. So:
+ * What the hook does for a shell command, and what it does not. Three hostile reviews showed that
+ * reading the text of a shell line cannot be made a wall, for any persona. So a shell command
+ * (`Bash`) is screened here and contained by the agent's sandbox. A persona without write powers
+ * is launched in a sandbox that cannot write the worktrees, has no network and, under Claude Code,
+ * cannot read the daemon-only files or the secret files: whatever its line says, it changes
+ * nothing outside its run directory and sends nothing anywhere. What this policy still does, for
+ * every persona: it refuses or asks about what is written plainly (a push, a deploy, a deletion
+ * outside, a secret or one of drover's files by name), keeps a persona without `run_tests` to the
+ * read class as far as text can tell, answers quickly, and claims no more than that. The task
+ * report lists what it does not see and what stops each of those.
  *
- * - The file tools (Write, Edit, apply_patch, Read, Grep, Glob) are judged exactly, for every persona.
- * - For a persona without `run_tests` the shell policy is an allow-list, and tight: nothing it
- *   allows writes outside the run directory, runs a program, or reads a secret or a file only the
- *   daemon may read. A line that is more than plain commands is refused outright.
- * - For a persona with `run_tests` the shell policy is screening, not containment. It catches what
- *   is written plainly and what is cheap to catch, turns it into the right ask or denial, and is
- *   never slow. What it cannot see is stopped elsewhere: by the sandbox (no network, so a push, a
- *   pull request, a deploy or a publish cannot leave the machine; writes only in the worktrees and
- *   the run directory, so nothing outside can be written or deleted, the ticket's `scope.json` and
- *   every daemon-only file included; no `.git` of the main repository), and by the diff check
- *   (shell edits to ask-first files or outside the fence, deleted or skipped tests, a left branch).
+ * The file tools are another matter and are judged exactly, for every persona: `Read`, `Write`,
+ * `Edit`, `NotebookEdit`, `Grep`, `Glob` and `apply_patch` are not held by the shell's sandbox
+ * under Claude Code. Every path they name is judged by its real path, with no shortcut for a
+ * spelling: a path that starts where drover does not look (another volume, `/proc`, a second name
+ * for the disk) is refused, not guessed at.
  *
- * One call asks the file system at most `MAX_LOOKUPS` times (see `lookups` in actions.ts) and a
- * call over that, or naming a path with more than 64 parts, is denied before they are spent.
+ * One call asks the file system at most `MAX_LOOKUPS` times (see `lookups` in actions.ts); a call
+ * over that, a path with more than 64 parts, or a command naming more than 4000 path parts in
+ * all, is denied before the work is done.
  */
 import { basename, dirname, join } from 'node:path';
 import type { AgentKind, Power } from '../types';
-import { type Action, actionKey, findUnder, inside, kindOf, lookups, MAX_COMMAND, Over, real, realNearest, realPaths } from './actions';
+import { type Action, actionKey, findUnder, inside, kindOf, looksInto, lookups, MAX_COMMAND, Over, real, realNearest, realPaths } from './actions';
 import { fold, globBase, matches } from './glob';
 import { neverAuto, type SecretFile } from './never';
 import { classify, parse } from './shell';
@@ -168,6 +169,10 @@ function judge(p: RunPolicy, a: Action): Verdict {
 
   /** A read or a write of one real path. */
   const judgeFile = (file: Extract<Action, { kind: 'read' | 'write' }>, path: string): Verdict => {
+    // A file tool is not held by the shell's sandbox: no path under a second name for the disk, and none whose start drover cannot place.
+    if (!looksInto(path)) return hard(`That path is under a location drover does not resolve: ${path.slice(0, 80)}. Use the file's path under ${worktrees[0]?.path ?? cwd} or your home folder.`);
+    // git runs what a `.git` folder's config names, wherever the folder lies: a file tool makes or changes none, the run directory included
+    if (file.kind === 'write' && fold(path).split('/').includes('.git')) return hard(`drover does not let a file tool write inside a .git folder: ${path.slice(0, 80)}`);
     const mine = ownFiles(path, file.kind === 'write', file.kind === 'read' && (file.search !== undefined || file.list === true));
     if (mine) return mine === 'allow' ? { decision: 'allow' } : own(path);
     const judged = { ...file, path };
@@ -239,7 +244,13 @@ function judge(p: RunPolicy, a: Action): Verdict {
       if (mine === 'allow' && !inside(run, globBase(q) ?? q) && (parsed.unread || c.redirected.includes(q) || !(c.cls === 'read' || c.copied.includes(q)))) return own(q);
     }
   }
+  // `echo <state>/*`, `test -r <state>/human.key`: text to those programs, but the shell lists the names and the test tells what is there
+  const peeked = parsed.commands.flatMap(c => c.mentioned).find(q => ownFiles(q, false, false) === 'deny');
+  if (peeked !== undefined) return own(peeked);
   if (spells(a.command, [state, p.stateDir], [ticket, p.ticketDir])) return own(state);
+  // a second name for the disk (`/Volumes/<disk>/...`, `/proc/<pid>/root/...`): refused where the line is held to reading, asked about below otherwise
+  const aliased = parsed.commands.find(c => c.elsewhere !== null)?.elsewhere;
+  if (aliased != null && !p.can.includes('run_tests')) return hard(`That path is under a location drover does not resolve: ${aliased.slice(0, 80)}. Use the file's path under ${worktrees[0]?.path ?? cwd} or your home folder.`);
   if (parsed.unread) {
     // Where a path may be put together from a variable, the names of drover's own files are enough.
     const named = /human\.key|drover\.db|\/runs\/|\/scopes\//i.exec(a.command);
@@ -255,11 +266,13 @@ function judge(p: RunPolicy, a: Action): Verdict {
   if (p.grants.includes(key)) return { decision: 'allow', uses: key };
   const subject = a.command.trim().slice(0, 80);
   const rule = neverAuto(a, never, parsed);
+  if (rule === 'outside' && aliased != null) return { decision: 'deny', reason: 'never_auto', key, title: `outside: ${subject}: names a path under a location drover does not resolve` };
   if (rule === 'outside') return { decision: 'deny', reason: 'never_auto', key, title: `outside: ${subject}: writes outside the worktrees; scratch files belong in ${run}` };
   if (rule) return { decision: 'deny', reason: 'never_auto', key, title: `${rule}: ${subject}` };
 
   // A `cd`, or a `git -C`, is reading only when it stays in the worktrees or the ticket folder.
-  const stays = parsed.cds.every(dir => inside(ticket, dir) || worktrees.some(w => inside(w.path, dir)));
+  // And `git` reads only in a worktree of the ticket: anywhere else the folder's own `.git/config` decides what it runs.
+  const stays = parsed.cds.every(dir => inside(ticket, dir) || worktrees.some(w => inside(w.path, dir))) && parsed.gitDirs.every(dir => worktrees.some(w => inside(w.path, dir)));
   const cls = parsed.cls === 'read' && !stays ? 'exec' : parsed.cls;
   const power = ({ drover: null, read: 'read_code', commit: 'commit', exec: 'run_tests' } as const)[cls];
   if (power && !p.can.includes(power)) return { decision: 'deny', reason: 'power', key, title: `outside powers (${power}): ${subject}` };

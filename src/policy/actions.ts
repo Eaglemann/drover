@@ -69,6 +69,14 @@ export function lookups<T>(roots: string[], fn: () => T): T {
   }
 }
 
+/** Whether drover looks into the place `path` starts in: its first part is that of a folder the caller vouched for, the home folder or a temp folder. */
+export const looksInto = (path: string): boolean => path === '/' || (session?.tops.has(top(path)) ?? false);
+// Second names for the disk, for other disks and for other processes' files: `/Volumes/<boot volume>` is `/`, `/System/Volumes/Data/x` is `/x`,
+// `/proc/<pid>/root` is `/`. Compared with case ignored, as the volume does.
+const ALIASES = ['volumes', 'system', 'proc', 'dev', '.vol', 'net', 'home', 'mnt', 'media', 'cores'];
+/** Whether `path` starts in such a place, and drover does not look into it. */
+export const elsewhere = (path: string): boolean => ALIASES.includes(top(path)) && !looksInto(path);
+
 /** How many times the running call has asked the file system. For tests. */
 export const lookupsUsed = (): number => session?.used ?? 0;
 
@@ -136,8 +144,7 @@ export function findUnder(dir: string, hit: (path: string) => boolean): string |
 /** The walk of `realNearest`. `trusted`: a folder the caller vouches for, looked up wherever it lies. */
 function walk(p: string, trusted: boolean): string {
   const s = session!;
-  // macOS shows the data volume a second time under this name
-  const todo = (process.platform === 'darwin' ? p.replace(/^\/System\/Volumes\/Data(?=\/)/, '') : p).split('/');
+  const todo = p.split('/');
   if (todo.filter(part => part !== '' && part !== '.').length > MAX_PARTS) throw new Over('too many parts');
   let cur = '/';
   let links = 0;
@@ -152,10 +159,11 @@ function walk(p: string, trusted: boolean): string {
     }
     if (cur === '/') {
       if (trusted) s.tops.add(fold(part));
-      else if (!s.tops.has(fold(part)) || part === '.vol') {
-        // Not a place drover looks into: the path is what it is spelled, unless the spelling itself hides where it leads.
+      else if (!s.tops.has(fold(part))) {
+        // Not a place drover looks into: the path is what it is spelled (the policy refuses it for a file tool, see `looksInto`), unless
+        // the spelling itself hides where it leads.
         const rest = [part, ...todo].filter(x => x !== '' && x !== '.');
-        if (rest.includes('..') || part === '.vol' || (part === 'proc' && /^(cwd|root|fd)$/.test(rest[2] ?? ''))) throw new Error(`cannot resolve ${p.slice(0, 80)}`);
+        if (rest.includes('..')) throw new Error(`cannot resolve ${p.slice(0, 80)}`);
         return `/${rest.join('/')}`;
       }
     }

@@ -29,7 +29,8 @@ const SECRET_FILES = ['**/.env', '**/.env.*', '**/.envrc', '**/*.pem', '**/*.key
   // the logins of the tools on the pr and deploy lists, and other places a password is kept
   '**/.config/hub', '**/.config/glab-cli/**', '**/.config/gcloud/**', '**/.azure/**', '**/.fly/**', '**/.config/vercel/**', '**/.wrangler/**',
   '**/.terraform.d/credentials.tfrc.json', '**/terraform.tfstate*', '**/.cargo/credentials*', '**/.gem/credentials', '**/.pgpass', '**/.vault-token', '**/.my.cnf',
-  '**/.bash_history', '**/.zsh_history', '**/.python_history', '**/.node_repl_history',
+  '**/.*_history', '**/fish_history', '**/.zsh_sessions/**', '**/.aws/config', '**/.aws/sso/**', '**/.boto', '**/.s3cfg', '**/.config/rclone/**', '**/.config/op/**',
+  '**/.yarnrc.yml', '**/pip.conf', '**/.gitconfig', '**/library/keychains/**',
   // the environment of a process, as Linux shows it
   'proc/*/environ', 'proc/*/task/*/environ'];
 const NOT_SECRET = ['.env.example', '.env.sample', '.env.template'];
@@ -54,6 +55,28 @@ const FORCE = /^(-[a-zA-Z]*f[a-zA-Z]*|--force)$/;
 const LOOPBACK = /^(https?:\/\/)?(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i;
 const ADDRESS = /:\/\/|^(localhost|127\.|\[::1\])|^[\w-]+(\.[\w-]+)+(:\d+)?(\/|$)/i;
 const REMOTE = /^[^/.~-][^/]*:/; // `host:path`
+
+/**
+ * A list as the parts a path must hold one after another, anywhere in it (from its start when the
+ * pattern does not begin with `**`). So a folder on a list is hit by its own name, and a path by
+ * any folder above it that is listed, at the cost of one look at each part.
+ */
+const compile = (patterns: string[]) => patterns.map(pattern => {
+  const parts = pattern.split('/').filter(part => part !== '**');
+  return { pattern, parts, anchored: !pattern.startsWith('**/') };
+});
+const SECRETS = compile(SECRET_FILES);
+const AGENTS = compile(AGENT_FILES);
+const TESTS = compile(TEST_FILES);
+const listed = (list: ReturnType<typeof compile>, at: string, skip?: string): boolean => {
+  const have = at.split('/');
+  const hit = (want: string, part: string): boolean => (/[*?[{]/.test(want) ? matches(want, part) : want === part);
+  return list.some(({ pattern, parts, anchored }) => {
+    if (pattern === skip) return false;
+    for (let i = 0; i + parts.length <= have.length && !(anchored && i > 0); i++) if (parts.every((want, j) => hit(want, have[i + j]!))) return true;
+    return false;
+  });
+};
 
 /** Whether every pattern is found in `text`, in this order, between two separators. */
 const inOrder = (text: string, patterns: RegExp[]): boolean => text.split(/[|;&\n]/).some(part => {
@@ -112,13 +135,7 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
     const dir = home(path);
     return fold(dir === undefined ? path.slice(1) : path.slice(dir.length + 1));
   };
-  // A folder on a list is hit by its own name (`x` stands for anything inside), and a path by any folder above it that is listed.
-  const listed = (patterns: string[], at: string, skip?: string): boolean => {
-    const parts = at.split('/');
-    const forms = [`${at}/x`, ...parts.map((_, i) => parts.slice(0, i + 1).join('/'))];
-    return patterns.some(p => p !== skip && forms.some(f => matches(p, f)));
-  };
-  const secret = (path: string): boolean => listed(SECRET_FILES, place(path), NOT_SECRET.includes(basename(place(path))) ? '**/.env.*' : undefined);
+  const secret = (path: string): boolean => listed(SECRETS, place(path), NOT_SECRET.includes(basename(place(path))) ? '**/.env.*' : undefined);
   /** A wildcard path: whether it matches a secret file that is there, or, where the files are not known, whether it can match one at all. */
   const ticket = ctx.ticketDir === undefined ? null : real(ctx.ticketDir);
   // `shell`: the wildcard is one a shell expands, which leaves names that start with a dot out unless the pattern starts with one.
@@ -126,31 +143,31 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
     ? known.some(file => (shell ? shellMatches : matches)(fold(path.slice(1)), fold(file.path.slice(1))))
     : SECRET_FILES.some(p => canMeet(place(path), p)));
   /**
-   * Whether a search of everything under `dir` reads a secret file. `all`: files git ignores are read too.
+   * Whether a search of everything under `dir` reads a secret file. `all`: files git ignores are read too. `hidden`: so are dot files.
    * `filter`: only names one of these globs lets through are read. With the files not known, every search may.
    */
-  const secretUnder = (dir: string, all: boolean, filter?: string[]): boolean => {
+  const secretUnder = (dir: string, all: boolean, hidden: boolean, filter?: string[]): boolean => {
     const passes = (filter ?? ['**']).flatMap(f => braces(f) ?? ['**']);
     // the daemon looked in the worktrees only: what a folder anywhere else holds is not known either
     if (!known || ![...worktrees, runDir, ...(ticket === null ? [] : [ticket])].some(w => inside(w, dir))) return true;
     return known.some(file => {
       const rel = file.path.slice(dir.length + 1);
-      if (file.path === dir || !inside(dir, file.path) || (file.ignored && !all)) return false;
+      if (file.path === dir || !inside(dir, file.path) || (file.ignored && !all) || (!hidden && rel.split('/').some(part => part.startsWith('.')))) return false;
       return passes.some(g => g === '**' || matches(fold(g), fold(rel)) || matches(`**/${fold(g)}`, fold(rel)));
     });
   };
   const config = (path: string): boolean => {
     const whole = fold(path);
-    return listed(AGENT_FILES, place(path)) || whole === `${root}/drover.yaml`
+    return listed(AGENTS, place(path)) || whole === `${root}/drover.yaml`
       || ['personas', 'prompts', 'scripts'].some(dir => inside(`${root}/${dir}`, whole));
   };
-  const test = (path: string): boolean => listed(TEST_FILES, place(path));
+  const test = (path: string): boolean => listed(TESTS, place(path));
 
   if (a.kind === 'read') {
     if (a.list) return null; // names are listed, nothing is read
     if (secret(a.path)) return 'secrets';
     // The Grep tool is ripgrep: it leaves out what git ignores, unless a filter is given, which may name such a file.
-    if (a.search !== undefined) return secretUnder(a.path, a.search !== '**', [a.search]) ? 'secrets' : null;
+    if (a.search !== undefined) return secretUnder(a.path, a.search !== '**', true, [a.search]) ? 'secrets' : null;
     return WILDCARD.test(a.path) && secretGlob(a.path) ? 'secrets' : null;
   }
   if (a.kind === 'write') {
@@ -194,13 +211,14 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
   const targets: Target[] = cmds.flatMap(c => c.writes);
   const kept = (t: Target): boolean => [...worktrees, runDir].some(dir => inside(dir, t.path) && (t.within || t.path !== dir));
   if (cmds.some(c => c.unknownTargets) || targets.some(t => t.remove && !kept(t)) || has(/\b(rm|rmdir|unlink|shred|truncate)\b/)) return 'delete-outside';
-  if (cmds.some(c => c.lostWrites) || targets.some(t => !kept(t))) return 'outside';
+  // also a path under a second name for the disk: where it leads is not looked up
+  if (cmds.some(c => c.lostWrites || c.elsewhere !== null) || targets.some(t => !kept(t))) return 'outside';
 
   // the agent's environment is the user's shell environment
   if (cmds.some(c => c.dumpsEnv || c.secretVar)) return 'secrets';
   for (const c of cmds) {
     if (c.named.some(q => (WILDCARD.test(q) ? !c.namesOnly && secretGlob(q, true) : secret(q)))) return 'secrets';
-    if (c.search?.roots.some(dir => secretUnder(dir, c.search!.all, c.search!.filter))) return 'secrets';
+    if (c.search?.roots.some(dir => secretUnder(dir, c.search!.all, c.search!.hidden, c.search!.filter))) return 'secrets';
     // a path put together from a variable: the name of a secret in what is written of it is enough
     if ([...c.vagueText.matchAll(SECRET_TEXT)].some(m => !NOT_SECRET.includes(m[2]!.toLowerCase()))) return 'secrets';
   }

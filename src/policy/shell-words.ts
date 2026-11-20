@@ -40,6 +40,8 @@ export interface Line {
   odd: boolean;
   /** It nests deeper than drover follows. */
   deep: boolean;
+  /** It holds a `#` comment. */
+  comment?: true;
 }
 
 export const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
@@ -227,6 +229,11 @@ function part(text: string, from: number, closer: ')' | null, out: Simple[], lin
         else if (d === '`') i = backtick(i);
         else word += d;
       }
+    } else if (c === '#' && word === null) {
+      // a comment up to the end of the line: nothing in it is quoting or a command
+      const stop = text.indexOf('\n', i);
+      line.comment = true;
+      i = (stop < 0 ? text.length : stop) - 1;
     } else if (c === '\\') {
       if (after === undefined) {
         odd();

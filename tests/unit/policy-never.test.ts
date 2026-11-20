@@ -266,13 +266,15 @@ test('a search asks only for the secret files it would read', () => {
     'tar cf - src', 'diff -r . ../other']) {
     expect([c, neverAuto({ kind: 'shell', command: c }, ignored)]).toEqual([c, 'secrets']);
   }
-  for (const c of ['rg KEY', 'rg --hidden KEY', 'git grep KEY', 'git ls-files | xargs cat']) expect([c, neverAuto({ kind: 'shell', command: c }, tracked)]).toEqual([c, 'secrets']);
+  for (const c of ['rg --hidden KEY', 'rg -. KEY', 'git grep KEY']) expect([c, neverAuto({ kind: 'shell', command: c }, tracked)]).toEqual([c, 'secrets']);
+  expect(neverAuto({ kind: 'shell', command: 'rg KEY' }, tracked)).toBeNull();   // round 5: plain ripgrep reads no dot file
   for (const c of ['rg KEY src', "rg -g '*.ts' KEY", 'git grep KEY -- src', "grep -rn KEY --include='*.ts' ."]) expect([c, neverAuto({ kind: 'shell', command: c }, tracked)]).toEqual([c, null]);
   // the Grep tool is ripgrep
   for (const input of [{ pattern: 'KEY' }, { pattern: 'KEY', path: wt }, { pattern: 'KEY', type: 'ts' }, { pattern: 'KEY', glob: '*.ts' }, { pattern: 'KEY', path: 'docs' }, { pattern: 'KEY', type: 'json' }]) expect(grep(input, ignored)).toBeNull();
   for (const input of [{ pattern: 'KEY', glob: '.env' }, { pattern: 'KEY', glob: '*.pem' }, { pattern: 'KEY', glob: '**/*' }, { pattern: 'KEY', type: 'pem' }]) expect(grep(input, ignored)).toBe('secrets');
   for (const input of [{ pattern: 'KEY' }, { pattern: 'KEY', path: wt }, { pattern: 'KEY', type: 'all' }, { pattern: 'KEY', type: 'sh' }]) expect(grep(input, tracked)).toBe('secrets');   // ripgrep's `sh` takes in `.env`
-  expect(neverAuto({ kind: 'shell', command: 'rg -t sh KEY' }, tracked)).toBe('secrets');
+  expect(neverAuto({ kind: 'shell', command: 'rg --hidden -t sh KEY' }, tracked)).toBe('secrets');
+  expect(neverAuto({ kind: 'shell', command: 'rg -t sh KEY' }, tracked)).toBeNull();   // round 5: no dot file without --hidden
   for (const input of [{ pattern: 'KEY', type: 'ts' }, { pattern: 'KEY', glob: '*.{ts,tsx}' }, { pattern: 'KEY', path: 'src' }]) expect(grep(input, tracked)).toBeNull();
   expect(actionsOf('claude', 'Grep', { pattern: 'KEY', type: 7 }, wt)).toEqual([{ kind: 'tool', name: 'Grep' }]);
 });

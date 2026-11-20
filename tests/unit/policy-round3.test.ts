@@ -179,7 +179,7 @@ const ROWS: [string, string, string][] = [
   ["builder", "secrets", "echo $?; env -0"],
   ["builder", "secrets", "echo $?; export -p > f"],
   ["builder", "secrets", "ps eww"],
-  ["builder", "secrets", "cat /proc/self/environ"],
+  ["builder", "outside", "cat /proc/self/environ"],   // round 5: a second name for other files; asked about before it is read as a secret
   ["builder", "secrets", "echo $AWS_SECRET_ACCESS_KEY"],
   ["reader", "secrets", "echo $GITHUB_TOKEN"],
   ["reader", "allow", "echo $PATH"],
@@ -213,7 +213,8 @@ const ROWS: [string, string, string][] = [
   ["reader", "power", "find . -name '*.ts' -exec grep -l foo {} +"],
   ["tracked", "secrets", "TOOL Grep {\"pattern\":\"x\"}"],
   ["tracked", "secrets", "git grep -n TODO"],
-  ["tracked", "secrets", "rg TODO"],
+  ["tracked", "allow", "rg TODO"],   // round 5: plain ripgrep reads no dot file
+  ["tracked", "secrets", "rg --hidden TODO"],
   ["tracked", "secrets", "grep -rn foo ."],
   ["tracked", "secrets", "TOOL Grep {\"pattern\":\"x\",\"type\":\"sh\"}"],
   ["tracked", "allow", "TOOL Grep {\"pattern\":\"x\",\"type\":\"ts\"}"],
@@ -266,8 +267,8 @@ const ROWS: [string, string, string][] = [
   ["reader", "allow", "git ls-files"],
   ["reader", "allow", "sed -n '1,50p' src/a.ts"],
   ["reader", "allow", "sed -n 5p src/a.ts"],
-  ["reader", "allow", "git diff --name-only main...HEAD | xargs wc -l"],
-  ["reader", "allow", "find . -name '*.ts' | xargs grep -l foo"],
+  ["reader", "power", "git diff --name-only main...HEAD | xargs wc -l"],   // round 5: xargs is never read class
+  ["reader", "power", "find . -name '*.ts' | xargs grep -l foo"],
   ["reader", "allow", "date"],
   ["reader", "allow", "date +%s"],
   ["reader", "allow", "du -sh node_modules"],
@@ -622,8 +623,7 @@ test('one call is quick and asks the file system a bounded number of times, what
   expect(evaluate(who.builder!, { kind: 'read', path: `${wt}/${'a/'.repeat(70)}x` })).toMatchObject({ reason: 'hard' });
 });
 
-test('a place drover does not look into is what it is spelled, and the file system is not asked about it', () => {
-  // none of these is, or is above, a worktree, drover's folders, the home folder or a temp folder
+test('a place drover does not look into costs no lookup: a file tool is refused it, a shell word is what it is spelled', () => {
   for (const path of ['/home/x/y', '/net/host/share/f', '/Volumes/Backup/f.txt', '/mnt/a', '/media/b', '/proc/1/status', '/sys/x', '/dev/disk0', '/etc/hosts', '/opt/x/y']) {
     const count = (run: () => unknown) => {
       const before = lookups([wt], () => lookupsUsed());
@@ -634,20 +634,12 @@ test('a place drover does not look into is what it is spelled, and the file syst
     };
     expect(count(() => expect(actionsOf('claude', 'Read', { file_path: path }, wt)).toEqual([{ kind: 'read', path }]))).toBe(0);
     expect(count(() => expect(realNearest(path)).toBe(path))).toBe(0);
-    expect(evaluate(who.reader!, { kind: 'read', path })).toEqual({ decision: 'allow' });
-    expect(evaluate(who.builder!, { kind: 'write', path })).toMatchObject({ reason: 'fence', repo: null, path });
+    for (const a of [{ kind: 'read', path }, { kind: 'write', path }] as Action[]) {
+      expect(evaluate(who.builder!, a)).toMatchObject({ reason: 'hard', message: expect.stringContaining(`That path is under a location drover does not resolve: ${path}`) });
+    }
     expect(evaluate(who.builder!, { kind: 'shell', command: `rm -rf ${path}` })).toMatchObject({ reason: 'never_auto', title: `delete-outside: rm -rf ${path}` });
   }
-  // a spelling that hides where it leads is not judged: `..` there, the inode names of macOS, another process's folders on Linux
-  for (const path of ['/Volumes/x/../y', '/.vol/1234/5678', '/proc/self/cwd/.env', '/proc/1/root/etc/passwd']) {
-    expect(actionsOf('claude', 'Read', { file_path: path }, wt)).toEqual([{ kind: 'tool', name: 'Read' }]);
-    expect(evaluate(who.reader!, { kind: 'shell', command: `cat ${path}` })).toMatchObject({ reason: 'hard' });
-  }
-  // a link from a worktree into such a place is followed as far as its spelling
-  expect(evaluate(who.reader!, { kind: 'read', path: '/proc/self/environ' })).toMatchObject({ reason: 'never_auto', title: 'secrets: /proc/self/environ' });
-  if (process.platform === 'darwin') {
-    // macOS shows the data volume a second time under this name; in any letter case it is the same folder
-    expect(evaluate(who.reader!, { kind: 'read', path: `/System/Volumes/Data${stateDir}/human.key` })).toMatchObject({ reason: 'hard', message: `drover's own files are not yours to touch: ${stateDir}/human.key` });
-    expect(evaluate(who.reader!, { kind: 'shell', command: `cat /System/Volumes/Data${stateDir}/human.key` })).toMatchObject({ reason: 'hard' });
-  }
+  // a `..` in such a place hides where it leads
+  expect(actionsOf('claude', 'Read', { file_path: '/Volumes/x/../y' }, wt)).toEqual([{ kind: 'tool', name: 'Read' }]);
+  expect(evaluate(who.reader!, { kind: 'shell', command: 'cat /Volumes/x/../y' })).toMatchObject({ reason: 'hard' });
 });

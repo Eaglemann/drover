@@ -7,9 +7,9 @@
  */
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { inside, kindOf, lookups, MAX_LOOKUPS, Over, realPaths, typeGlob } from './actions';
+import { elsewhere, inside, kindOf, lookups, MAX_LOOKUPS, Over, realPaths, typeGlob } from './actions';
 import { braces, WILDCARD } from './glob';
-import { CD, deep, DEV, dumpsEnv, gitCall, INTERPRETERS, isDrover, list, loneVar, NAMES_ONLY, NOT_PATHS, operands, program, READ, REMOVERS, type ShellClass, SHELLS,
+import { CD, deep, DEV, dumpsEnv, gitCall, gitOption, INTERPRETERS, isDrover, list, loneVar, NAMES_ONLY, NOT_PATHS, operands, program, READ, REMOVERS, type ShellClass, SHELLS,
   simpleClass } from './shell-class';
 import { ASSIGNMENT, everySimple, read, scan, type Simple } from './shell-words';
 
@@ -31,7 +31,7 @@ const RG_VALUES = /^(-[gtTABCmefjdMEr]|--(glob|iglob|type|type-not|type-add|rege
 const GREP_VALUES = /^(-[efABCmd]|--(regexp|file|after-context|before-context|context|max-count|max-depth|include|exclude|exclude-dir|exclude-from))$/;
 const RUNS_TEXT = /^(-[a-zA-Z]*[ce]|--eval|--command|-p|--print|-E)$/;
 /** A variable by whose name a secret is kept. */
-const SECRET_NAME = /SECRET|TOKEN|KEY|PASSWORD|PASSWD|CREDENTIAL|AUTH/i;
+const SECRET_NAME = /SECRET|TOKEN|KEY|PASSWORD|PASSWD|CREDENTIAL|AUTH|^DATABASE_URL$|(_URL|_DSN|_SK|_PK)$/i;
 
 export interface Target {
   path: string; remove: boolean;
@@ -43,8 +43,8 @@ export interface Target {
   restores?: true;
 }
 
-/** A read of everything under `roots`. `all`: files git ignores are read too. `filter`: only names matching one of these. */
-export interface Search { roots: string[]; all: boolean; filter?: string[] }
+/** A read of everything under `roots`. `all`: files git ignores are read too. `hidden`: so are dot files. `filter`: only names matching one of these. */
+export interface Search { roots: string[]; all: boolean; hidden: boolean; filter?: string[] }
 
 /** One simple command, the wrappers before it taken off; also one found inside another (`sh -c`, `find -exec`, `xargs`). */
 export interface Command {
@@ -68,6 +68,10 @@ export interface Command {
   vagueSub: boolean;
   /** The real path of everything a word of it may name. */
   named: string[];
+  /** What the arguments of `echo`, `printf`, `test` would name were they paths: text to those programs, but a wildcard among them lists names. */
+  mentioned: string[];
+  /** A path of it under a second name for the disk or for another process's files (`/Volumes/...`, `/proc/...`): where it leads is not looked up. */
+  elsewhere: string | null;
   /** Of `named`: what it is redirected to or from, and what `cp` copies from. */
   redirected: string[];
   copied: string[];
@@ -112,11 +116,15 @@ export interface Parsed {
   over: string | null;
   /** Real folders the top-level `cd`s and `git -C` lead to. */
   cds: string[];
+  /** Real folders the top-level `git` commands run in. */
+  gitDirs: string[];
   /** Text given to a program that may run it (`python3 -c`, a here-document), which could not be read as a command. */
   loose: string[];
 }
 
 export const MAX_WORDS = 256;
+/** The parts of all the paths one command names, added up. */
+const MAX_PARTS = 4000;
 const MAX_CDS = 5;
 const MAX_SCRIPTS = 4;
 const ORDER: ShellClass[] = ['drover', 'read', 'commit', 'exec'];
@@ -133,6 +141,7 @@ function forms(word: string): string[] {
     if (w === '' || DEV.test(w) || (w !== word && /^\/+\[?$/.test(w))) return; // a lone `/` cut out of `s/a/b/`, `-d/` or `http://[::1]` is not the root folder
     out.add(w);
     if (w.startsWith('~')) out.add(expand(w)).add(w.replace(/^~\+(\/|$)/, './'));
+    if (w.startsWith('@')) add(w.slice(1)); // `curl -d @file`, `-F x=@file`
   };
   for (const each of new Set([word, ...(word.includes('{') ? braces(word) ?? [] : [])])) {
     add(each);
@@ -145,7 +154,7 @@ function forms(word: string): string[] {
 /** Reads a command line for the policy. `cli`: the run's `drover` command. `cwd`: the real folder the command runs in. `runDir`: the run's own directory. */
 export function parse(command: string, cli: string, cwd: string, runDir?: string): Parsed {
   return lookups([cwd, ...(runDir === undefined ? [] : [runDir])], () => {
-    const out: Parsed = { cls: 'exec', cliUsed: false, commands: [], opaque: false, unread: false, writesFile: false, over: null, cds: [], loose: [] };
+    const out: Parsed = { cls: 'exec', cliUsed: false, commands: [], opaque: false, unread: false, writesFile: false, over: null, cds: [], gitDirs: [], loose: [] };
     try {
       parseInto(out, command, cli, cwd, runDir);
     } catch (e) {
@@ -158,10 +167,13 @@ export function parse(command: string, cli: string, cwd: string, runDir?: string
 
 function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDir: string | undefined): void {
   let planned = 0;
+  let parts = 0;
   let cds = 0;
   let hardest = 0;
-  const resolve = (form: string, bases: string[]): string[] => {
+  // `~` is the home folder wherever a path is resolved
+  const resolve = (written: string, bases: string[]): string[] => {
     const found: string[] = [];
+    const form = expand(written);
     for (const base of isAbsolute(form) ? ['/'] : bases) {
       if (out.over) return found;
       try {
@@ -178,11 +190,15 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
     if (out.over) return [];
     const all = [...new Set(words.flatMap(forms))];
     if ((planned += all.length * Math.max(1, bases.length)) > MAX_LOOKUPS) out.over ??= 'it names too many things';
+    // every part of every path is matched against the lists: that work is bounded too
+    for (const f of all) parts += f.split('/').length * Math.max(1, bases.length);
+    if (parts > MAX_PARTS) out.over ??= 'it names too many things';
+    if (out.over) return [];
     return [...new Set(all.flatMap(f => resolve(f, bases)))];
   };
   const blank = (name: string, args: string[], bases: string[]): Command => ({
     name, args, text: [name, ...args].join(' '), heads: [name], unknown: false, cls: 'exec', vague: false, vagueText: '', runsUnknown: false, vagueSub: false,
-    named: [], redirected: [], copied: [], writes: [], unknownTargets: false, lostWrites: false, descends: false, namesOnly: false, search: null, lists: null,
+    named: [], mentioned: [], elsewhere: null, redirected: [], copied: [], writes: [], unknownTargets: false, lostWrites: false, descends: false, namesOnly: false, search: null, lists: null,
     dumpsEnv: false, secretVar: false, env: [], bases,
   });
   /** The literal pieces of words that are not literal, for the path rules. */
@@ -228,7 +244,7 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
           if (waited) break;
           waited = true; // the time `timeout` is given
         } else if (w === 'env' && (o === '-C' || o === '--chdir' || o.startsWith('--chdir='))) {
-          const dir = o.includes('=') ? o.slice(o.indexOf('=') + 1) : words[++i] ?? '';
+          const dir = expand(o.includes('=') ? o.slice(o.indexOf('=') + 1) : words[++i] ?? '');
           bases = bases.map(b => (isAbsolute(dir) ? dir : `${b}/${dir}`));
         } else if (w === 'env' && /^(-S|--split-string)/.test(o)) {
           // the rest is one string that `env` splits into a command of its own
@@ -267,9 +283,11 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
     const git = name === 'git' ? gitCall(args) : null;
     if (git) c.vagueSub = av.slice(0, git.at + 1).some(Boolean);
     if (git?.dir != null) {
-      bases = c.bases = bases.map(b => (isAbsolute(git.dir!) ? git.dir! : `${b}/${git.dir}`));
-      if (depth === 0) out.cds.push(...resolve(git.dir, from));
+      const dir = expand(git.dir);
+      bases = c.bases = bases.map(b => (isAbsolute(dir) ? dir : `${b}/${dir}`));
     }
+    // what git does is what the folder it runs in tells it to: its config names programs
+    if (git && depth === 0) out.gitDirs.push(...(lost ? ['/'] : bases.flatMap(b => resolve(b, ['/']))));
     /** What a program runs when handed these words as its command. */
     const runs = (text: string[], vague: boolean) => {
       if (vague) c.runsUnknown = true;
@@ -328,9 +346,12 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
       // `git checkout x` without `--`: a branch, unless there is such a path
       const put = git.sub === 'restore' || dashes >= 0 ? named : named.filter(o => !o.v && (o.w === '.' || resolve(o.w, bases).some(q => kindOf(q) !== null)));
       // From the index or HEAD it is what was committed; from another revision (`--source=<rev>`, `git checkout <rev> -- x`) it is other content.
-      const sources = git.rest.flatMap((w, at) => (w === '-s' || w === '--source' ? [git.rest[at + 1] ?? ''] : w.startsWith('--source=') ? [w.slice(9)] : /^-s./.test(w) ? [w.slice(2)] : []));
+      const sources = git.rest.flatMap((w, at) => (/^-s./.test(w) ? [w.slice(2)] : w !== '-s' && !gitOption(w, '--source') ? [] : w.includes('=') ? [w.slice(w.indexOf('=') + 1)] : [git.rest[at + 1] ?? '']));
+      // paths read from a file are paths nobody sees here: the whole worktree, and not known to be what was committed
+      const unseen = git.rest.some(w => gitOption(w, '--pathspec-from-file'));
+      if (unseen) put.splice(0, put.length, { w: '.', v: false });
       const revs = git.sub === 'restore' ? sources : git.rest.filter((w, at) => (dashes >= 0 ? at < dashes : !put.some(o => o.w === w)) && (rv[at] || !w.startsWith('-')));
-      const committed = !rv.some(Boolean) && revs.every(r => r === 'HEAD');
+      const committed = !unseen && !rv.some(Boolean) && revs.every(r => r === 'HEAD');
       if (!index) c.writes.push(...put.flatMap(o => target(o.w, o.v, false, true)).map(t => (committed ? { ...t, restores: true as const } : t)));
     }
     // A deleting program somewhere behind a program that is not known to pass its words on unchanged.
@@ -351,8 +372,8 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
       if (git.sub === 'rebase' || git.sub === 'filter-branch') {
         r.forEach((w, at) => {
           if (rv[at]) return;
-          if (w === '-x' || w === '--exec' || (git.sub === 'filter-branch' && /^--[a-z-]+-filter$/.test(w))) runs([r[at + 1] ?? ''], rv[at + 1] === true);
-          else if (w.startsWith('--exec=')) runs([w.slice(7)], false);
+          if (w.startsWith('--') && w.includes('=') && gitOption(w, '--exec')) runs([w.slice(w.indexOf('=') + 1)], false);
+          else if (w === '-x' || gitOption(w, '--exec') || (git.sub === 'filter-branch' && /^--[a-z-]+-filter$/.test(w))) runs([r[at + 1] ?? ''], rv[at + 1] === true);
           else if (/^-x./.test(w)) runs([w.slice(2)], false);
         });
       }
@@ -372,7 +393,7 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
         if (somewhere) c.unknownTargets = true;
         else c.writes.push(...roots.flatMap(r => target(r, false, true, true)).map(narrowed));
       }
-      const found: Search = { roots: somewhere ? resolve('/', bases) : roots.flatMap(r => resolve(r, bases)), all: true, ...(only === undefined ? {} : { filter: [only] }) };
+      const found: Search = { roots: somewhere ? resolve('/', bases) : roots.flatMap(r => resolve(r, bases)), all: true, hidden: true, ...(only === undefined ? {} : { filter: [only] }) };
       c.lists = found;
       for (let at = 0; at < args.length; at++) {
         if (!['-exec', '-execdir', '-ok', '-okdir'].includes(args[at]!)) continue;
@@ -386,7 +407,7 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
         at = till;
       }
     } else if (name === 'ls') {
-      c.lists = { roots: (operands(literal).length ? operands(literal) : ['.']).flatMap(r => resolve(r, bases)), all: true };
+      c.lists = { roots: (operands(literal).length ? operands(literal) : ['.']).flatMap(r => resolve(r, bases)), all: true, hidden: true };
     } else if (name === 'xargs') {
       let at = 0;
       while (at < args.length && !av[at] && args[at]!.startsWith('-')) at += /^-[InPLsdEaJR]$/.test(args[at]!) ? 2 : 1;
@@ -435,37 +456,48 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
 
     c.descends = (name === 'find' || name === 'rg' || name === 'tree' || name === 'du' || name === 'tar' || name === 'rsync')
       || (['grep', 'ls', 'cp', 'rm', 'chmod', 'chown', 'chgrp', 'diff'].includes(name) && deep(args));
-    if (name === 'rg' || (name === 'grep' && deep(args)) || (name === 'diff' && deep(args)) || git?.sub === 'grep') {
+    // `diff` of folders reads the files in them, with `-r` or without (`-N` prints those only one side has); so does `git diff --no-index`
+    const outside = git?.sub === 'diff' && git.rest.some(w => gitOption(w, '--no-index'));
+    const folders = name === 'diff' && (deep(args) || operands(literal).some(w => resolve(w, bases).some(q => kindOf(q) === 'dir')));
+    if (name === 'rg' && args.some(w => w === '--files' || w === '--type-list')) {
+      c.namesOnly = true; // names, no content
+    } else if (name === 'rg' || (name === 'grep' && deep(args)) || folders || outside || git?.sub === 'grep') {
       // The first operand is what is searched for, unless an option gives it; one that is no file means the current folder is searched.
       // an option's value standing after it (`-g '*.ts'`, `-A 3`) is not a place to search
       const valued = name === 'rg' ? RG_VALUES : GREP_VALUES;
       const own = git ? git.rest : args;
       const all = operands(own.filter((w, at) => !valued.test(own[at - 1] ?? '')));
-      const where = args.some(w => /^(-e|-f|--regexp|--file|--files)/.test(w)) || name === 'diff' ? all : all.slice(1);
+      const where = args.some(w => /^(-e|-f|--regexp|--file)/.test(w)) || name === 'diff' || outside ? all : all.slice(1);
       const found = where.flatMap(w => resolve(w, bases));
       // a name filter: `rg -g '*.ts'`, `rg -t ts`, `grep --include='*.ts'`. One that only shuts names out narrows nothing here.
-      const value = (w: string, at: number, short: string, long: string): string | null => (w === short || w === long ? own[at + 1] ?? '' : w.startsWith(`${long}=`) ? w.slice(long.length + 1) : null);
+      const value = (w: string, at: number, short: string, long: string): string | null => (w === short || w === long ? own[at + 1] ?? '' : w.startsWith(`${long}=`) ? w.slice(long.length + 1)
+        : short.length === 2 && w.startsWith(short) && w.length > 2 ? w.slice(2) : null); // `-tts`, `-g*.ts`: glued to the letter
+      // what follows `--` in `git grep` are the files to look in: a wildcard there is a name filter
+      const specs = git && own.includes('--') ? own.slice(own.indexOf('--') + 1).filter(w => WILDCARD.test(w)) : [];
       const filter = own.flatMap((w, at) => {
         const glob = name === 'rg' ? value(w, at, '-g', '--glob') ?? value(w, at, '-g', '--iglob') : name === 'grep' ? value(w, at, '--include', '--include') : null;
         const type = name === 'rg' ? value(w, at, '-t', '--type') : null;
         return [...(glob === null || glob.startsWith('!') ? [] : [glob]), ...(type === null || typeGlob(type) === '**' ? [] : [typeGlob(type)])];
-      });
-      // ripgrep leaves out what git ignores unless told otherwise or given a glob, which overrides that; `git grep` reads tracked files only
+      }).concat(specs);
+      // ripgrep leaves out what git ignores, and dot files, unless told otherwise or given a glob, which overrides both. `git grep` reads tracked
+      // files only, unless told to look at the rest (`--no-index`, `--untracked`, `--no-exclude-standard`).
       const rgAll = args.some(w => /^-[a-zA-Z.]*u/.test(w) || /^--(unrestricted|no-ignore|files-from)/.test(w));
-      c.search = { roots: found.length && found.every(q => kindOf(q) !== null) ? found : [...found, ...resolve('.', bases)], all: name === 'rg' ? rgAll || filter.length > 0 : !git,
-        ...(filter.length ? { filter } : {}) };
-      if (args.some(w => /^-[a-zA-Z]*l/.test(w) || w === '--files-with-matches' || w === '--files' || w === '--name-only')) c.lists = { ...c.search, all: false };
-    } else if (git && (git.sub === 'ls-files' || git.sub === 'diff')) {
-      c.lists = { roots: resolve('.', bases), all: false };
+      const rgHidden = rgAll || args.some(w => /^-[a-zA-Z]*\./.test(w) || w === '--hidden');
+      const untracked = outside || (git?.sub === 'grep' && git.rest.some(w => ['--no-index', '--untracked', '--no-exclude-standard'].some(o => gitOption(w, o))));
+      const narrowed = git ? specs.length > 0 : filter.length > 0;
+      c.search = { roots: found.length && found.every(q => kindOf(q) !== null) ? found : [...found, ...resolve('.', bases)], all: name === 'rg' ? rgAll || narrowed : git ? untracked : true,
+        hidden: name !== 'rg' || rgHidden || narrowed, ...(filter.length ? { filter } : {}) };
     } else if (name === 'tar' && /^-?[a-zA-Z]*c|^--create$/.test(args[0] ?? '')) {
       // packing a folder up reads all of it
-      c.search = { roots: operands(literal).flatMap(w => resolve(w, bases)), all: true };
+      c.search = { roots: operands(literal).flatMap(w => resolve(w, bases)), all: true, hidden: true };
     }
     const vagueWords = [...words.filter((_, k) => vagues[k]), ...(s?.redirects ?? []).filter(r => r.vague).map(r => r.target), ...(s?.vagueAssign ? s.assigns : [])];
     c.vagueText = NOT_PATHS.has(name) ? '' : vagueWords.join(' ');
     const plain = words.filter((w, k) => !vagues[k] && !(given && w === '{}'));
     c.named = NOT_PATHS.has(name) ? paths(plain.slice(0, i + 1), bases) : paths([...plain, ...pieces(vagueWords)], bases);
     c.named.push(...paths(quoted.flatMap(q => pieces([q])), bases));
+    if (NOT_PATHS.has(name)) c.mentioned = paths(plain.slice(i + 1).filter(w => w.length < 1024), bases);
+    c.elsewhere = [...c.named, ...c.mentioned].find(elsewhere) ?? null;
     if (s) {
       c.redirected = paths(s.redirects.filter(r => !r.vague).map(r => r.target), bases);
       c.named.push(...c.redirected, ...paths(s.vagueAssign ? [] : s.assigns.map(a => a.slice(a.indexOf('=') + 1)), bases));
@@ -487,7 +519,7 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
       if (out.over) return;
       if (s.words.includes(cli)) out.cliUsed = true;
       const here = bases;
-      const cls = simpleClass(s, simples[k - 1], t => inRun(t, here));
+      const cls = simpleClass(s, t => inRun(t, here));
       const c = last = build(s, s.words, s.vague ?? [], bases, lost, depth, cls, simples[k - 1]?.next === '|' ? last : undefined);
       // zsh may take a folder's name alone as a `cd` to it
       const alone = !c.vague && !CD.has(c.name) && c.name !== 'popd' && s.words.length === 1 && c.bases.some(b => resolve(s.words[0]!, [b]).some(q => kindOf(q) === 'dir'));
@@ -514,7 +546,7 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
   const vars = { HOME: homedir(), PWD: cwd, TMPDIR: tmpdir().replace(/\/+$/, '') };
   const line = scan(command, vars);
   if (line.deep) out.over = 'it nests commands too deep';
-  if (!line.odd && isDrover(line.simples, cli)) {
+  if (!line.odd && !line.comment && isDrover(line.simples, cli)) {
     out.cls = 'drover';
     out.commands.push(blank(cli, line.simples[0]!.words.slice(1), [cwd]));
     return;

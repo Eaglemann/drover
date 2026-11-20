@@ -376,7 +376,7 @@ test('never-auto holds for every power and names its rule', () => {
   }
   expect(evaluate(all, { kind: 'read', path: `${wt}/.env` })).toMatchObject({ reason: 'never_auto', key: `read:${wt}/.env`, title: `secrets: ${tail(`${wt}/.env`)}` });
   expect(evaluate(all, write('.claude/settings.json'))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^config: /) });
-  expect(evaluate(all, write('.git/hooks/pre-commit'))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^config: /) });
+  expect(evaluate(all, write('.git/hooks/pre-commit'))).toMatchObject({ reason: 'hard', message: expect.stringContaining('.git folder') });   // round 5: no file tool writes inside a .git
   expect(evaluate(all, write('src/a.test.ts', true))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^tests: /) });
   expect(evaluate(all, write('src/a.test.ts')).decision).toBe('allow');
   expect(evaluate(all, { kind: 'write', path: `${projectRoot}/prompts/build.md` })).toMatchObject({ reason: 'never_auto' });
@@ -472,7 +472,9 @@ test('no spelling of a path leaves the worktree unseen', () => {
   outside(`${wt}/src/link/../x.ts`, `${root}/x.ts`);                         // the kernel: `..` of the link's target
   outside(`${wt}/src/deep/out/../x`, `${root}/x`);
   outside(`${unreal(wt)}/src/link/x.ts`, `${outsideDir}/x.ts`);
-  outside('/etc/hosts', '/etc/hosts');                                        // not a place drover looks into: it is what it is spelled
+  // round 5: a file tool's path that starts where drover does not look is refused, not judged by its spelling
+  expect(actionsOf('claude', 'Write', { file_path: '/etc/hosts', content: '' }, wt)).toEqual([{ kind: 'write', path: '/etc/hosts' }]);
+  for (const tool of ['Write', 'Edit', 'Read']) expect(call('claude', tool, { file_path: '/etc/hosts', content: '' }, p)).toMatchObject({ reason: 'hard', message: expect.stringContaining('does not resolve') });
   expect(call('claude', 'Write', { file_path: `${wt}/..`, content: '' }, p)).toMatchObject({ decision: 'deny' }); // the folder above: drover's files are in it
   outside(wt, wt);                                                           // the worktree itself is not a file in it
   outside(`${wt}/`, wt);
@@ -508,7 +510,7 @@ test('names that the file system holds to be the same are the same', () => {
   expect(call('claude', 'Write', { file_path: `${wt}/Claude.MD`, content: '' })).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^config: /) });
   expect(call('claude', 'Write', { file_path: `${wt}/PACKAGE.JSON`, content: '' })).toMatchObject({ reason: 'ask_first', path: 'package.json' });
   expect(call('claude', 'Write', { file_path: `${wt}/Src/new.ts`, content: '' })).toEqual({ decision: 'allow' }); // src is in the fence
-  expect(call('claude', 'Write', { file_path: `${wt}/.GIT`, content: '' })).toMatchObject({ reason: 'never_auto' });
+  expect(call('claude', 'Write', { file_path: `${wt}/.GIT`, content: '' })).toMatchObject({ reason: 'hard' });
   expect(call('claude', 'Write', { file_path: `${projectRoot.toUpperCase()}/Prompts/BUILD.md`, content: '' })).toMatchObject({ reason: 'never_auto' });
   // Unicode: one name in its two normal forms
   l.file(join(wt, 'src', 'café.ts'));
@@ -522,7 +524,8 @@ test('names that the file system holds to be the same are the same', () => {
 test('names not yet on disk are compared with case and Unicode form ignored where a rule protects them', () => {
   const p = policy({ fence: { api: ['.'] } });
   for (const rel of ['new/.ENV', 'new/.Env.Local', 'new/ID_RSA', 'new/ſecrets.json']) expect(evaluate(p, { kind: 'read', path: join(wt, rel) })).toMatchObject({ reason: 'never_auto' });
-  for (const rel of ['new/claude.md', 'new/Agents.MD', 'new/.Claude/x', 'new/.GIT/hooks/pre-commit', 'new/DROVER.yaml']) expect(evaluate(p, write(rel))).toMatchObject({ reason: 'never_auto' });
+  for (const rel of ['new/claude.md', 'new/Agents.MD', 'new/.Claude/x', 'new/DROVER.yaml']) expect(evaluate(p, write(rel))).toMatchObject({ reason: 'never_auto' });
+  expect(evaluate(p, write('new/.GIT/hooks/pre-commit'))).toMatchObject({ reason: 'hard' });
   for (const rel of ['src/new/Package.JSON', 'src/MIGRATIONS/1.sql', 'src/Dockerfile.DEV', 'src/x.PROTO']) expect(evaluate(p, write(rel))).toMatchObject({ reason: 'ask_first' });
 });
 
@@ -586,8 +589,8 @@ test('the scope fence', () => {
   expect(call('claude', 'Write', { file_path: `${wt}/src/../../web/app/x.ts`, content: '' }, two)).toEqual({ decision: 'allow' });
   expect(evaluate(policy({ fence: { web: ['.'] } }), write('src/a.ts'))).toMatchObject({ reason: 'fence', repo: 'api' });
   // outside every worktree: the absolute path, no repo
-  for (const path of [`${outsideDir}/x.ts`, `${root}/x.ts`, `${wt}x/src/a.ts`, wt, '/etc/hosts', `${projectRoot}/README.md`]) {
-    const real = path === '/etc/hosts' ? path : realNearest(path);
+  for (const path of [`${outsideDir}/x.ts`, `${root}/x.ts`, `${wt}x/src/a.ts`, wt, `${projectRoot}/README.md`]) {
+    const real = realNearest(path);
     expect(evaluate(policy({ fence: { api: ['.'] } }), { kind: 'write', path })).toEqual({ decision: 'deny', reason: 'fence', key: `write:${real}`, title: `edit outside the worktrees: ${real}`, repo: null, path: real });
   }
 });
@@ -745,7 +748,8 @@ test('a command that cannot be read: refused to a persona without run_tests, jud
   const builder = policy();
   const reader = policy({ can: ['read_code'] });
   const refused = { reason: 'hard', message: expect.stringContaining('drover cannot judge this command: part of it cannot be read. Write it plainly') };
-  for (const c of ['echo $HOME', 'ls $(pwd)', 'ls `pwd`', '(cd src && ls)', 'for f in a b; do echo $f; done', 'echo {a,b}', 'cat <<EOF\nx\nEOF', 'npm test "$@"',
+  expect(evaluate(reader, shell('echo $HOME'))).toEqual({ decision: 'allow' });   // round 5: one variable that is no secret
+  for (const c of ['echo $HOME/x $Y', 'ls $(pwd)', 'ls `pwd`', '(cd src && ls)', 'for f in a b; do echo $f; done', 'echo {a,b}', 'cat <<EOF\nx\nEOF', 'npm test "$@"',
     'x=$(npm test)', 'A=$B npm test', 'for f in src/*.ts; do wc -l "$f"; done', 'x=$(git rev-parse HEAD); echo $x', 'npm test 2>&1 | tee "$LOGS/out.txt"',
     'if [ -n "$CI" ]; then npm run build; fi', 'while read -r l; do echo "$l"; done < src/a.ts', 'cd "$(git rev-parse --show-toplevel)" && npm test']) {
     expect([c, evaluate(all, shell(c))]).toEqual([c, { decision: 'allow' }]);

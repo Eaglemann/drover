@@ -24,17 +24,18 @@ const GIT_LIST = /^(-a|-r|-v|-vv|-l|-n\d*|--all|--remotes|--verbose|--list|--sho
 const GIT_LIST_MODE = /^(-l|--list|-n\d*|--(no-)?(contains|merged)|--points-at)$/;
 /** Long options of the read commands that run a program or write a file. Any shortening of one counts, as the tools accept it. */
 const RUNS_OR_WRITES = ['--pre', '--output', '--open-files-in-pager', '--ext-diff', '--compress-program', '--hostname-bin', '--compile', '--pager'];
-export const FIND_ACTS = ['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls'];
+export const FIND_ACTS = ['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls', '-printf'];
 /** Short options, alone or in a group, that write a file: `sort -o`, `tree -o` and `-R`, `file -C`. */
 const SHORT_WRITES: Record<string, RegExp> = { sort: /^-[A-Za-z0-9]*o/, tree: /^-[A-Za-z0-9]*[oR]/, file: /^-[A-Za-z0-9]*C/ };
 /** Not files: writing to them or reading from them touches nothing on disk. */
-export const DEV = /^\/dev\/(null|stdout|stderr|stdin|tty|fd\/\d+)$/;
+export const DEV = /^\/dev\/(null|zero|random|urandom|stdout|stderr|stdin|tty|fd\/\d+)$/;
 /** A blob named by its hash, however it is dressed: what it holds cannot be told from the command. */
-const HASH = /^[0-9a-f]{4,64}(\^\{[a-z]*\})?$/i;
-/** After `xargs`: programs none of whose options writes a file or runs a program, whatever arguments they are handed. */
-const XARGS_SAFE = list('cat head tail wc grep ls stat cut diff du basename dirname realpath');
-const XARGS_VALUES = /^-[nLPIdsE]$/;
-const XARGS_FLAGS = /^-([0rtx]+|[nLPIdsE].+)$/;
+const HASH = /^[0-9a-f]{4,64}(\^\{[a-z]*\})?(\.{2,3}[0-9a-f]{4,64})?$/i;
+/** Whether `word` is the long option `full` as git takes it: any shortening of it that is still long enough to be told apart, with or without a value. */
+export const gitOption = (word: string, full: string): boolean => {
+  const name = word.split('=')[0]!;
+  return name.length >= 4 && full.startsWith(name);
+};
 
 /** `git [options] sub rest...`: its sub-command, behind the options that come first. `at`: where in `args` the sub-command stands. */
 export function gitCall(args: string[]): { sub: string; at: number; rest: string[]; alias: boolean; dir: string | null; settings: string[]; plain: boolean } {
@@ -62,7 +63,8 @@ function runsOrWrites(word: string, git: boolean): boolean {
 }
 
 /** Whether `rg`, `grep` and the like go down into folders, by their options. */
-export const deep = (args: string[]): boolean => args.some(w => /^-[A-Za-z]*[rR]/.test(w) || w === '--recursive' || w === '--dereference-recursive');
+export const deep = (args: string[]): boolean => args.some((w, at) => /^-[A-Za-z]*[rR]/.test(w) || w === '--recursive' || w === '--dereference-recursive'
+  || /^(-d|--directories=)recurse$/.test(w) || ((w === '-d' || w === '--directories') && args[at + 1] === 'recurse'));
 export const operands = (args: string[]): string[] => {
   const end = args.indexOf('--');
   return [...args.slice(0, end < 0 ? args.length : end).filter(w => !w.startsWith('-')), ...(end < 0 ? [] : args.slice(end + 1))];
@@ -79,34 +81,16 @@ export function dumpsEnv(name: string, args: string[]): boolean {
 
 /** `echo $NAME`: one variable printed, nothing else. */
 export const loneVar = (s: Simple): boolean => s.words.length === 2 && s.words[0] === 'echo' && s.vars?.length === 1 && !s.subs && !s.redirected
-  && s.assigns.length === 0 && s.fed === undefined && [`$${s.vars[0]}`, `\${${s.vars[0]}}`].includes(s.words[1]!);
-
-/** What `xargs` runs, behind its own options; null when one of them is not known to be harmless. */
-export function xargsRuns(args: string[]): string[] | null {
-  let at = 0;
-  for (; at < args.length && args[at]!.startsWith('-'); at++) {
-    if (XARGS_VALUES.test(args[at]!)) at++;
-    else if (!XARGS_FLAGS.test(args[at]!)) return null;
-  }
-  return args.slice(at);
-}
-
-/** Whether a command only prints names of files that are there: what `xargs` after it is handed is then known to be such names. */
-function listsNames(s: Simple): boolean {
-  const [first = '', ...args] = s.words;
-  if (first === 'find' || first === 'ls') return true;
-  const names = args.some(w => /^-[a-zA-Z]*l/.test(w) || w === '--files-with-matches' || w === '--files' || w === '--name-only');
-  if (first === 'rg' || first === 'grep') return names;
-  const g = first === 'git' ? gitCall(args) : null;
-  return g !== null && (g.sub === 'ls-files' || ((g.sub === 'diff' || g.sub === 'grep') && names));
-}
+  && s.assigns.length === 0 && s.fed === undefined && !s.vague?.[0] && !/[{}`]/.test(s.words[1]!)
+  // `$HOME`, `$PWD`, `$TMPDIR` are known: the word then holds their value, and whatever is glued to it is text `echo` prints
+  && ([`$${s.vars[0]}`, `\${${s.vars[0]}}`].includes(s.words[1]!) || (['HOME', 'PWD', 'TMPDIR'].includes(s.vars[0]!) && !s.vague?.[1]));
 
 /**
- * The class of one simple command. `cd` counts as reading: where it leads is for the caller to
- * check. `before`: the command whose output it is piped. `harmless`: whether writing to this target
- * needs no power (the caller's own run directory).
+ * The class of one simple command. `cd` counts as reading, and `git` as reading what the folder it
+ * runs in holds: where that is, is for the caller to check. `harmless`: whether writing to this
+ * target needs no power (the caller's own run directory).
  */
-export function simpleClass(s: Simple, before?: Simple, harmless: (target: string) => boolean = () => false): ShellClass {
+export function simpleClass(s: Simple, harmless: (target: string) => boolean = () => false): ShellClass {
   const [first = '', ...args] = s.words;
   const free = (target: string): boolean => DEV.test(target) || harmless(target);
   if (s.assigns.length || s.next === '&' || s.redirects.some(r => r.write && (r.vague || !free(r.target))) || s.vague?.[0]) return 'exec';
@@ -127,11 +111,11 @@ export function simpleClass(s: Simple, before?: Simple, harmless: (target: strin
     if (g.sub === 'stash') return rest[0] === 'list' && !rest.some(w => runsOrWrites(w, true)) ? 'read' : 'exec';
     if (!GIT_READ.has(g.sub)) return 'exec';
     // A blob named by its hash, or the list of hashes: what it holds cannot be told from the command.
-    if (g.sub === 'show' && rest.some(w => HASH.test(w))) return 'exec';
-    if (g.sub === 'diff' && rest.filter(w => HASH.test(w)).length > 1) return 'exec';
-    if (['log', 'show', 'diff'].includes(g.sub) && rest.includes('--raw')) return 'exec';
-    if (g.sub === 'ls-files' && rest.some(w => /^-[a-zA-Z]*s/.test(w) || (w.length > 3 && '--stage'.startsWith(w)) || w.startsWith('--format'))) return 'exec';
-    return args.some(w => runsOrWrites(w, true)) ? 'exec' : 'read';
+    if ((g.sub === 'show' || g.sub === 'diff') && rest.some(w => HASH.test(w))) return 'exec';
+    if (['log', 'show', 'diff'].includes(g.sub) && rest.some(w => gitOption(w, '--raw') || gitOption(w, '--patch-with-raw') || gitOption(w, '--full-index'))) return 'exec';
+    // the hashes of what is staged, and the files git does not track or ignores
+    if (g.sub === 'ls-files' && rest.some(w => /^-[a-zA-Z]*[soi]/.test(w) || ['--stage', '--others', '--ignored', '--format'].some(o => gitOption(w, o)))) return 'exec';
+    return args.some(w => runsOrWrites(w, true) || gitOption(w, '--pathspec-from-file')) ? 'exec' : 'read';
   }
   if (odd) return 'exec';
   if (CD.has(first)) return 'read';
@@ -140,10 +124,9 @@ export function simpleClass(s: Simple, before?: Simple, harmless: (target: strin
   // `sed -n 10,20p file`: lines printed, nothing else a script of digits, `,`, `$` and `p` can do.
   if (first === 'sed') return args[0] === '-n' && /^[0-9$]+(,[0-9$]+)?p$/.test(args[1] ?? '') && args.slice(2).every(w => !w.startsWith('-')) ? 'read' : 'exec';
   if (first === 'printenv') return dumpsEnv(first, args) ? 'exec' : 'read';
-  if (first === 'xargs') {
-    const ran = before && before.next === '|' && !before.odd && listsNames(before) && simpleClass({ ...before, next: '' }) === 'read' ? xargsRuns(args) : null;
-    return ran && XARGS_SAFE.has(ran[0] ?? '') ? 'read' : 'exec';
-  }
+  // setting the clock; temp files where it is told
+  if (first === 'date' && (args.some(w => /^(-s|--set)/.test(w)) || (args.some((w, at) => /^\d{8,}(\.\d\d)?$/.test(w) && args[at - 1] !== '-r') && !args.some(w => /^-[a-zA-Z]*j/.test(w))))) return 'exec';
+  if (first === 'sort' && args.some(w => /^(-[a-zA-Z]*T|--temporary-directory)/.test(w))) return 'exec';
   if (!READ.has(first) || dumpsEnv(first, args)) return 'exec';
   if (first === 'find' && args.some(w => FIND_ACTS.includes(w))) return 'exec';
   if (Object.hasOwn(SHORT_WRITES, first) && args.some(w => SHORT_WRITES[first]!.test(w))) return 'exec';
@@ -157,7 +140,7 @@ export const isDrover = (simples: Simple[], cli: string): boolean => simples.len
   && ['done', 'ask'].includes(simples[0]!.words[1] ?? '') && !simples[0]!.assigns.length && !simples[0]!.redirected && simples[0]!.next === '';
 /** The most demanding class among simple commands that follow one another. */
 export const hardest = (simples: Simple[], harmless?: (target: string) => boolean): ShellClass =>
-  ORDER[Math.max(1, ...simples.map((s, k) => ORDER.indexOf(simpleClass(s, simples[k - 1], harmless))))]!;
+  ORDER[Math.max(1, ...simples.map(s => ORDER.indexOf(simpleClass(s, harmless))))]!;
 
 /** The most demanding class among the command's simple commands. `cli` is the run's own `drover` command. */
 export function classify(command: string, cli: string): ShellClass {
