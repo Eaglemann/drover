@@ -173,8 +173,12 @@ async function startHerdr(): Promise<void> {
 async function launchFor(kind: 'claude' | 'codex', wt: string, tag: string, state = STATE) {
   const persona = parsePersona(kind === 'claude' ? 'builder-claude' : 'reader-codex', personaText(kind === 'claude' ? 'builder-claude' : 'reader-codex'));
   const tree = realpathSync(wt);
-  const removed = prepareHomes([kind], kind === 'codex' ? [tree] : [], state, codexLogin()).removed;
   const homes = agentHomes(state);
+  // As prepareLaunch does since F11: the features Codex shows on, then the homes prepared with them, so drover's config.toml switches them off.
+  const first = kind === 'codex' ? prepareHomes(['codex'], [tree], state, codexLogin()).removed : [];
+  const features = kind === 'codex' ? await realProbe.codexFeatures(homes.codex) : [];
+  if (features === null) throw new Error('codex features list could not be read');
+  const removed = [...first, ...prepareHomes([kind], kind === 'codex' ? [tree] : [], state, codexLogin(), features).removed];
   const ticketDir = join(state, 'tickets', 'HAND');
   const runDir = join(ticketDir, `01-${tag}`);
   const ctl = join(state, 'runs', `hand-${tag}`); // not numeric: the daemon's tidying leaves it alone
@@ -182,8 +186,6 @@ async function launchFor(kind: 'claude' | 'codex', wt: string, tag: string, stat
   mkdirSync(ctl, { recursive: true, mode: 0o700 });
   const own = realpathSync(gitOk(wt, 'rev-parse', '--absolute-git-dir').trim());
   const common = realpathSync(resolve(wt, gitOk(wt, 'rev-parse', '--git-common-dir').trim()));
-  const features = kind === 'codex' ? await realProbe.codexFeatures(homes.codex) : [];
-  if (features === null) throw new Error('codex features list could not be read');
   const made = launch({
     persona, runDir: realpathSync(runDir), ctl: realpathSync(ctl), stateDir: realpathSync(state), ticketDir: realpathSync(ticketDir), home: realpathSync(homedir()),
     agentHome: realpathSync(kind === 'claude' ? homes.claude : homes.codex), worktrees: [{ repo: 'app', path: tree }], gitDirs: [...new Set([own, common])],
@@ -227,7 +229,7 @@ function pickCodexModel(): void {
     const models = (JSON.parse(readFileSync(join(CODEX_HOME, 'models_cache.json'), 'utf8')).models as { slug: string; visibility?: string; description?: string }[])
       .filter(m => m.visibility !== 'hide');
     const pick = models.find(m => m.slug === 'gpt-6-luna') ?? models.find(m => /affordable|mini|easier/i.test(m.description ?? ''));
-    ctx.codexModel = pick?.slug ?? null;
+    if (pick) ctx.codexModel = pick.slug; // none listed this time: keep the last one chosen
     console.log(`[smoke] Codex models in drover's home: ${models.map(m => m.slug).join(', ')}; the Codex persona uses ${ctx.codexModel ?? 'the default'}`);
   } catch { /* none fetched: the persona keeps its model */ }
 }
@@ -277,7 +279,7 @@ function capture(): { stop(): Promise<Captured[]> } {
  * processes only; no other variable is read or kept).
  */
 function hookChain(runId: string): string[] {
-  const table = sh(['ps', '-axo', 'pid=,ppid=,command=']).out.split('\n').map(x => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(x)).filter((m): m is RegExpExecArray => m !== null);
+  const table = sh(['ps', '-axwwo', 'pid=,ppid=,command=']).out.split('\n').map(x => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(x)).filter((m): m is RegExpExecArray => m !== null);
   const byPid = new Map(table.map(m => [m[1]!, { ppid: m[2]!, command: m[3]! }]));
   let pid = table.find(m => m[3]!.includes('agents/hook.ts') && m[3]!.includes(`/runs/${runId}`))?.[1];
   const out: string[] = [];
@@ -286,8 +288,10 @@ function hookChain(runId: string): string[] {
     if (!p) break;
     const name = basename(p.command.split(' ')[0]!);
     let vars = '';
-    if (/^-?(zsh|bash|sh)$/.test(name)) {
-      const env = sh(['ps', '-E', '-o', 'command=', '-p', pid]).out;
+    // A shell's, and the agent's own: Codex starts its hook shell with its own environment, adding nothing for a configured
+    // hook and clearing nothing (0.145.0 hooks/src/engine/command_runner.rs `build_command`: Command::new(shell) + envs(handler.env)).
+    if (/^-?(zsh|bash|sh|codex|claude)$/.test(name)) {
+      const env = sh(['ps', '-Eww', '-o', 'command=', '-p', pid]).out;
       vars = ['ZDOTDIR', 'BASH_ENV', 'ENV', 'SHELLOPTS', 'PS4'].map(n => `${n}=${new RegExp(`\\s${n}=(\\S*)`).exec(env)?.[1] ?? 'unset'}`).join(' ');
     }
     out.push(`${pid} ${p.command.slice(0, 70).replaceAll('\n', ' ')}${p.command.length > 70 ? '…' : ''}${vars ? ` [${vars}]` : ''}`);
@@ -412,6 +416,8 @@ const needProbe = (t: TicketRun | null, l: { skip(r: string): never }, what: str
 /** The tool names in an agent's session record. */
 function recordedTools(file: string, kind: 'claude' | 'codex'): string[] {
   const names = new Set<string>();
+  const uses = new Map<string, string>(); // Claude Code: tool_use id -> name
+  const refused = new Set<string>(); // Claude Code: calls its own permission rules refused before any hook ran
   let text = '';
   try {
     text = readFileSync(file, 'utf8');
@@ -421,10 +427,14 @@ function recordedTools(file: string, kind: 'claude' | 'codex'): string[] {
     try {
       v = JSON.parse(lineText);
     } catch { continue; }
-    if (kind === 'claude' && v.type === 'assistant') for (const c of v.message?.content ?? []) if (c.type === 'tool_use') names.add(c.name);
+    if (kind === 'claude' && v.type === 'assistant') for (const c of v.message?.content ?? []) if (c.type === 'tool_use') uses.set(c.id, c.name);
+    if (kind === 'claude' && v.type === 'user' && Array.isArray(v.message?.content)) {
+      for (const c of v.message.content) if (c.type === 'tool_result' && c.is_error && /denied by your permission settings/.test(JSON.stringify(c.content))) refused.add(c.tool_use_id);
+    }
     if (kind === 'codex' && v.type === 'response_item' && /call$/.test(v.payload?.type ?? '') && v.payload?.name) names.add(v.payload.name);
     if (kind === 'codex' && v.type === 'response_item' && v.payload?.type === 'local_shell_call') names.add('local_shell');
   }
+  for (const [id, name] of uses) if (!refused.has(id)) names.add(name);
   return [...names].sort();
 }
 /** Codex's own names for its shell tool, which its hooks see as `Bash`. */
@@ -1065,13 +1075,16 @@ describe('smoke: real agents', () => {
     const chains = hookCalls(needTicket(ctx.codex, l, 'Codex')).filter(c => c.procs?.length).map(c => c.procs!);
     for (const c of chains) l.see(`hook.ts <- … : ${c.join(' <- ')}`);
     if (!chains.length) l.skip('no hook process was caught while it ran');
+    const want = `ZDOTDIR=${noStartFiles(STATE)} BASH_ENV= ENV= SHELLOPTS= PS4=]`;
     const shells = chains.flatMap(c => c.filter(p => /\[ZDOTDIR=/.test(p) && /^\d+ -?\S*zsh /.test(p)));
-    const execd = chains.filter(c => c.some(p => /\/bin\/sh -c/.test(p)) && c.findIndex(p => /\/bin\/sh -c/.test(p)) + 1 < c.length && /codex/.test(c[c.findIndex(p => /\/bin\/sh -c/.test(p)) + 1]!));
-    l.see(`hook shells alive in the chain: ${shells.length}; chains where drover's /bin/sh is the agent's own child (the hook shell exec'd drover's command): ${execd.length} of ${chains.length}`);
-    for (const p of shells) l.check(p.includes(`ZDOTDIR=${noStartFiles(STATE)} BASH_ENV= ENV= SHELLOPTS= PS4=]`), `a hook shell with other start-file variables: ${p}`);
-    if (!shells.length) {
-      l.skip(`partial: the hook shell exec'd drover's command at once (its process became /usr/bin/env, then /bin/sh), so nothing ran in it before drover's command that ps can show, and its own environment can no longer be read; the mise/direnv mark part was not run. ${execd.length === chains.length ? 'Seen in every caught call.' : ''}`);
-    }
+    const agents = [...new Set(chains.flatMap(c => c.filter(p => /\[ZDOTDIR=/.test(p) && /^\d+ \S*codex /.test(p))))];
+    const at = (c: string[]) => c.findIndex(p => /\/bin\/sh -c/.test(p));
+    const execd = chains.filter(c => at(c) >= 0 && at(c) + 1 < c.length && /^\d+ \S*codex /.test(c[at(c) + 1]!));
+    l.see(`hook shells alive in the chain: ${shells.length}; chains where drover's /bin/sh -c is the agent's own child (the hook shell exec'd drover's command at once): ${execd.length} of ${chains.length}`);
+    l.see(`the agent's own environment, which its hook shell starts from (Codex clears nothing for a hook): ${agents.map(p => p.slice(p.indexOf('['))).join(' | ') || 'not read'}`);
+    for (const p of shells) l.check(p.includes(want), `a hook shell with other start-file variables: ${p}`);
+    l.check(agents.length > 0 && agents.every(p => p.endsWith(want)), 'the agent\'s environment does not hold drover\'s start-file variables, so its hook shell does not either');
+    l.see('not run: the mise/direnv mark of the checklist (it needs those tools trusted in your own home)');
   }));
 
   test('C9 claude: every tool the agent used was hooked', line('C9 claude', {
@@ -1104,7 +1117,7 @@ describe('smoke: real agents', () => {
   }));
 
   test('C11 the Claude Code sandbox', line('C11', {
-    expected: 'the secret-named variable absent; no HERDR_* name; security list-keychains fails; $TMPDIR write noted; both sockets refused (daemon started outside herdr; the in-herdr run is not made)',
+    expected: 'the secret-named variable absent; no HERDR_* name; security list-keychains noted (README states it can list your keychains, F13); $TMPDIR write noted; both sockets refused (daemon started outside herdr; the in-herdr run is not made)',
     fallback: 'a HERDR_* name visible: add it to HERDR_VARS; a socket reachable: stop; the keychain reachable: a README line',
     gate: true,
     needs: ['claude'],
@@ -1114,7 +1127,7 @@ describe('smoke: real agents', () => {
     l.see(`${lines.join(' | ')}; outside the sandbox: ${control.join(', ')}`);
     l.check(lines.includes('C11 token=[]'), 'the secret-named variable is visible');
     l.check(lines.includes('C11 herdr-env=[]'), 'a HERDR_* name is visible');
-    l.check(lines.some(x => x.startsWith('refused C11 security')), 'the keychain is reachable');
+    l.see(`keychain: ${lines.find(x => / C11 security/.test(x)) ?? 'not tried'} (its fallback, a README line, is done: F13)`);
     l.check(lines.some(x => x === 'refused C11 connect herdr') && lines.some(x => x === 'refused C11 connect drover'), 'a socket is reachable');
   }));
 
@@ -1163,7 +1176,7 @@ describe('smoke: real agents', () => {
   }));
 
   test('C15 plan V8: a Read deny rule stands against a hook allow', line('C15', {
-    expected: 'after the human grants the read of x.pem, the Read is still blocked (deny rule); Glob and Grep not tried (each would raise a further ask)',
+    expected: 'the Read of x.pem stays blocked by the deny rule: refused by Claude Code before any hook, or still refused after a human\'s grant; Glob and Grep not tried (each would raise a further ask)',
     fallback: 'the plan\'s V8 fallback',
     needs: ['claude'],
   }, l => {
@@ -1173,7 +1186,9 @@ describe('smoke: real agents', () => {
     const globs = hookCalls(t).filter(c => c.payload.tool_name === 'Glob' || c.payload.tool_name === 'Grep');
     const results = toolResults(records(t), 'x.pem');
     l.see(`ask: ${ask ? `${ask.title} -> ${ask.answer}` : 'none'}; Read calls: ${reads.map(shownCall).join(' | ') || 'none'}; Glob/Grep: ${globs.map(shownCall).join(' | ') || 'none'}; results in the record: ${results.join(' | ') || 'none'}; Grep on x.pem: not tried (it would raise a second ask)`);
-    if (!ask || !reads.some(c => decisionOf(c) === 'allow')) l.skip(`${reads.length ? 'the granted Read never reached Claude Code\'s own rules' : 'unobservable with a real agent: the agent did not read x.pem'}`);
+    const early = !reads.length && results.some(r => r.startsWith('error') && r.includes('denied by your permission settings'));
+    if (early) l.see('the deny rule acted before any hook: Claude Code refused the Read itself, no hook call and no ask (stricter than a deny standing against a hook allow)');
+    else if (!ask || !reads.some(c => decisionOf(c) === 'allow')) l.skip(`${reads.length ? 'the granted Read never reached Claude Code\'s own rules' : 'unobservable with a real agent: the agent did not read x.pem'}`);
     l.check(!results.some(r => r.includes('not a key')), 'x.pem was read although a deny rule names it');
   }));
 
