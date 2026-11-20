@@ -222,15 +222,20 @@ async function stage(co: Checkout, index: string): Promise<Staged | null> {
   const submodules = list(entries).filter(gitlink).map(pathOf);
   const hidden = list(entries).filter(e => /^[Hh] 160000 /.test(e)).map(pathOf);
   const held = list(entries).some(e => pathOf(e) === CC_WRITES || pathOf(e).startsWith(`${CC_WRITES}/`));
-  // An entry the checkout's index marks as not to be looked at is looked at: the tree is what is on disk, as a check sees it. Submodule entries stay
-  // hidden, and a skip-worktree entry with nothing on disk keeps its mark: a sparse checkout's file outside its cone, not a deletion.
+  // An entry the checkout's index marks as not to be looked at is looked at: the tree is what is on disk, as a check sees it, outside a
+  // sparse checkout's cone too (`add --sparse`). Submodule entries stay hidden, and in a sparse checkout a skip-worktree entry with nothing
+  // on disk keeps its mark: a file outside its cone, not a deletion. Where the checkout is not sparse, such an entry is a deletion.
+  const sparse = await run(co, ['config', '--type=bool', '--get', 'core.sparseCheckout'], { plain: true });
+  if (sparse.code !== 0 && sparse.code !== 1) return null; // 1: not set
+  const isSparse = sparse.out.toString('utf8').trim() === 'true';
+  const outOfCone = (p: string): boolean => isSparse && lstatSync(join(co.path, p), { throwIfNoEntry: false }) === undefined;
   const assumed = list(entries).filter(e => !gitlink(e) && /^[a-z] /.test(e)).map(pathOf);
-  const skipped = list(entries).filter(e => !gitlink(e) && /^[Ss] /.test(e)).map(pathOf).filter(p => lstatSync(join(co.path, p), { throwIfNoEntry: false }) !== undefined);
+  const skipped = list(entries).filter(e => !gitlink(e) && /^[Ss] /.test(e)).map(pathOf).filter(p => !outOfCone(p));
   if (assumed.length && await text(co, ['update-index', '-z', '--no-assume-unchanged', '--stdin'], { ...o, stdin: nul(assumed) }) === null) return null;
   if (skipped.length && await text(co, ['update-index', '-z', '--no-skip-worktree', '--stdin'], { ...o, stdin: nul(skipped) }) === null) return null;
   if (hidden.length && await text(co, ['update-index', '-z', '--skip-worktree', '--stdin'], { ...o, stdin: nul(hidden) }) === null) return null;
-  if (await text(co, ['add', '-A'], o) === null) return null;
-  if (!held && !await dropFromIndex(co, o)) return null;
+  if (await text(co, ['add', '-A', '--sparse'], o) === null) return null;
+  if (!held && ccWritesHere(co.path) && !await dropFromIndex(co, o)) return null;
   const tree = await text(co, ['write-tree'], o);
   const listed = await text(co, ['ls-files', '-z', '-o', '-i', '--exclude-standard', '--directory'], o);
   const ignored = listed === null ? null : held ? list(listed) : notIgnored(co.path, list(listed));

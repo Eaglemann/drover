@@ -689,3 +689,14 @@ test('holds says which of the paths a tree has, also for a tracked folder that c
     chmodSync(join(wt, 'kept'), 0o755);
   }
 });
+
+test('a .claude folder renamed .CLAUDE: what is under its .cc-writes stays in the tree, as nothing removes or unignores it', async () => {
+  const main = repository({ 'a.txt': 'a\n', '.claude/settings.json': '{}\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  renameSync(join(wt, '.claude'), join(wt, '.CLAUDE'));
+  write(wt, { '.CLAUDE/.cc-writes/evil.json': 'x\n' });
+  const shot = (await realGit.snapshot(co, index()))!;
+  // On a file system that folds case, git enters it under the index's spelling, `.claude/.cc-writes/evil.json`.
+  expect(sh(wt, 'ls-tree', '-r', '--name-only', shot.tree).split('\n').filter(p => /^\.claude\/\.cc-writes\//i.test(p))).toHaveLength(1);
+});

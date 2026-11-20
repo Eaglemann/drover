@@ -878,3 +878,31 @@ test('a sparse checkout: files outside its cone, absent on disk, are no deletion
   expect(sh(api, 'ls-tree', '-r', '--name-only', 'HEAD', 'docs')).toBe('docs/d.md\n');
   expect(sh(api, 'ls-files', '-t', 'docs/d.md')).toBe('S docs/d.md\n'); // still outside the cone after drover's commit
 });
+
+test('a sparse checkout: an edit outside its cone is judged; an absent file outside it is still no deletion', async () => {
+  const env = await real('build', main => {
+    write(main, { 'docs/d.md': 'doc\n', 'docs/e.md': 'e\n' });
+    sh(main, 'add', '-A');
+    sh(main, 'commit', '-q', '-m', 'docs');
+  });
+  const { api } = env;
+  sh(api, 'sparse-checkout', 'set', 'src');
+  write(api, { 'src/a.ts': 'export const a = 2;\n', 'docs/d.md': 'changed\n' });
+  await done(env);
+  expect(findings(env)).toEqual(['fence: api:docs/d.md: edit outside the fence: api:docs/d.md']);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('docs/d.md\nsrc/a.ts\n');
+  expect(sh(api, 'ls-tree', '-r', '--name-only', 'HEAD', 'docs')).toBe('docs/d.md\ndocs/e.md\n');
+});
+
+test('a file the worktree\'s index marks --skip-worktree, deleted in a checkout that is not sparse, is a deletion that is judged', async () => {
+  const env = await real('build');
+  const { api } = env;
+  sh(api, 'update-index', '--skip-worktree', 'README.md');
+  rmSync(join(api, 'README.md'));
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  expect(sh(api, 'status', '--porcelain')).toBe(' M src/a.ts\n'); // git itself does not look at it
+  await done(env);
+  expect(findings(env)).toEqual(['fence: api:README.md: edit outside the fence: api:README.md']);
+});
