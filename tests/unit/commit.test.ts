@@ -3,6 +3,7 @@ import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
 import { Engine } from '../../src/engine/engine';
+import type { CheckRunner } from '../../src/engine/check';
 import type { Change, Committed } from '../../src/engine/git';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
@@ -29,8 +30,8 @@ async function tick(env: { engine: Engine }): Promise<void> {
   await env.engine.idle();
 }
 
-async function at(stageId: string, overrides: Record<string, unknown> = {}) {
-  const env = await atStage('S-1', stageId, checks(), overrides) as Env;
+async function at(stageId: string, overrides: Record<string, unknown> = {}, runCheck: CheckRunner = checks()) {
+  const env = await atStage('S-1', stageId, runCheck, overrides) as Env;
   const commits = () => env.git.calls.filter(c => c.startsWith('commit')).map(c => c.replace(`commit ${path(env.repo, 'api')}`, 'api').replace(`commit ${path(env.repo, 'web')}`, 'web'));
   return { ...env, api: path(env.repo, 'api'), web: path(env.repo, 'web'), run: liveRun(env.repo), commits };
 }
@@ -550,6 +551,8 @@ test.each([false, true])('approved, the close not confirmed, a diff reject on th
   env.git.edit(env.api, [{ path: '.env', status: 'A' }]); // the agent, still alive, went on
   await env.restart(restart);
   await tick(env);
+  await tick(env);
+  expect(actions(env.repo)).toContain('check.stale'); // a tree its check did not run on: the check ran again first
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', runId: env.run.id });
   await env.restart(restart);
   await answer(env.engine, env.repo, 'S-1', 'reject');
@@ -586,6 +589,13 @@ test('approved, the close not confirmed, and the worktree is another tree at the
   env.git.edit(env.api, [{ path: 'src/b.ts', status: 'M' }]); // nothing that needs an approval of its own
   env.closable();
   await tick(env);
+  // Not the tree its check ran on: the check runs again before the gate is asked again.
+  expect(actions(env.repo).slice(-1)).toEqual(['check.stale']);
+  expect(env.repo.openAsks()).toEqual([]);
+  await tick(env);
+  const log = actions(env.repo);
+  expect(log.lastIndexOf('check.pass')).toBeGreaterThan(log.lastIndexOf('check.stale'));
+  expect(log.lastIndexOf('gate.void')).toBeGreaterThan(log.lastIndexOf('check.pass'));
   expect(env.repo.logFor('S-1').filter(e => e.action === 'gate.void')).toHaveLength(1);
   expect(openAsk(env.repo, 'S-1').subject).toContain('t2');
   await gatedAgain(env);
@@ -694,17 +704,20 @@ test('while the close cannot be confirmed the diff is judged again only when a w
   env.git.edit(env.api, [{ path: '.env', status: 'A' }]);
   await tick(env);
   expect(compared).toBeGreaterThan(first);
-  expect(openAsk(env.repo, 'S-1').body).toMatch(/^never_auto: api:\.env: secrets: /); // what changed meanwhile is judged
+  expect(actions(env.repo).at(-1)).toBe('check.stale'); // what changed meanwhile is checked again, then judged
+  await tick(env);
+  expect(openAsk(env.repo, 'S-1').body).toMatch(/^never_auto: api:\.env: secrets: /);
   env.herdr.closePane = close;
 }, 30_000);
 
-test('a pane back under its id on another terminal is not closed for the commit: its agent is gone, and the commit is made', async () => {
+test('a pane back under its id on another terminal: its agent is gone, the fresh shell there is closed once the close is confirmed, and the commit is made', async () => {
   const env = await at('build');
   env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
   env.herdr.restart(); // behind the daemon's back: the id now names a fresh terminal in the ticket's own workspace
   await done(env);
-  expect(env.herdr.calls.filter(c => c.method === 'closePane').map(c => c.args[0])).not.toContain(env.run.paneId);
-  expect((await env.herdr.snapshot()).some(p => p.paneId === env.run.paneId)).toBe(true);
+  expect(env.herdr.calls.filter(c => c.method === 'closePane').map(c => c.args[0])).toContain(env.run.paneId);
+  expect((await env.herdr.snapshot()).some(p => p.paneId === env.run.paneId)).toBe(false);
+  expect(actions(env.repo).filter(a => a.startsWith('commit.') || a === 'stage.commit')).toEqual(['commit.restored', 'commit.closed', 'stage.commit']);
   expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
   expect(env.commits()).toEqual(['api S-1: build t1', 'web S-1: build t0']);
 });
@@ -760,4 +773,192 @@ test('the round and the last output of a run sent back from its commit survive a
   await env.engine.moveTicket('S-1', 'build');
   await env.engine.idle();
   expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', round: 1, lastOutput: null });
+});
+
+// ---- fix round 5: a proof is for the tree its check ran on; a pane meant to go stays meant to go ----
+
+/** A check runner that counts its calls and fails while `failing` is set. */
+function counted() {
+  const calls: string[] = [];
+  const state = { failing: false };
+  const runner: CheckRunner = (command, cwd) => {
+    calls.push(cwd);
+    const result = state.failing ? { code: 1, output: 'expected 2, got 3', timedOut: false } : { code: 0, output: '', timedOut: false };
+    return { result: Promise.resolve(result), kill() {} };
+  };
+  return { runner, calls, state };
+}
+
+/** An ungated build whose check passed and whose pane could not be closed: the agent is alive, nothing is committed. */
+async function checkedUnclosed() {
+  const check = counted();
+  const env = await at('build', {}, check.runner);
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  const close = env.herdr.closePane.bind(env.herdr);
+  env.herdr.closePane = async () => {
+    throw new Error('herdr says no');
+  };
+  const before = check.calls.length;
+  await done(env);
+  expect(check.calls.length).toBe(before + 2); // api and web
+  expect(env.repo.logFor('S-1').at(-1)).toMatchObject({ action: 'commit.wait' });
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'checking', proof: 'verified' });
+  return { ...env, check, checked: check.calls.length, closable: () => void (env.herdr.closePane = close) };
+}
+
+test('the agent changed the worktree after its check passed, while its pane could not be closed: the check runs again on the new tree before the commit', async () => {
+  const env = await checkedUnclosed();
+  env.git.edit(env.api, [{ path: 'src/b.ts', status: 'M' }]); // the agent, still alive, went on
+  await tick(env);
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'checking', proof: null });
+  expect(actions(env.repo).at(-1)).toBe('check.stale');
+  expect(env.commits()).toEqual([]);
+  env.closable();
+  await tick(env);
+  expect(env.check.calls.length).toBe(env.checked + 2);
+  expect(env.commits()).toEqual(['api S-1: build t2', 'web S-1: build t0']);
+  const log = actions(env.repo);
+  expect(log.slice(log.indexOf('check.stale'))).toEqual(['check.stale', 'check.pass', 'check.pass', 'commit.closed', 'stage.commit', 'stage.pass', 'stage.start']);
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
+}, 20_000);
+
+test('the check run again on the new tree fails: the run goes back to work as after any failed check, and nothing is committed', async () => {
+  const env = await checkedUnclosed();
+  env.git.edit(env.api, [{ path: 'src/b.ts', status: 'M' }]);
+  await tick(env);
+  env.check.state.failing = true;
+  await tick(env);
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'working', round: 2, proof: null });
+  expect(env.herdr.prompts(env.run.paneId!).at(-1)).toStartWith('The check failed in api.');
+  expect(env.commits()).toEqual([]);
+  // Its next pass is checked and judged afresh, and committed.
+  env.check.state.failing = false;
+  env.closable();
+  await done(env);
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+  expect(env.commits()).toEqual(['api S-1: build t2', 'web S-1: build t0']);
+}, 20_000);
+
+test('the check runs once on the normal path, also when the close is confirmed only at the next tick', async () => {
+  const env = await checkedUnclosed();
+  await tick(env); // nothing changed: the diff is as judged
+  env.closable();
+  await tick(env);
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+  expect(env.check.calls.length).toBe(env.checked);
+  expect(actions(env.repo)).not.toContain('check.stale');
+}, 20_000);
+
+test('a gated stage: after its gate was approved and the agent changed the worktree, the check runs again before the gate is asked again', async () => {
+  const check = counted();
+  const env = await at('build', GATED, check.runner);
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  env.herdr.closePane = async () => {
+    throw new Error('herdr says no');
+  };
+  await done(env);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const checked = check.calls.length;
+  env.git.edit(env.api, [{ path: 'src/b.ts', status: 'M' }]);
+  await tick(env);
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(check.calls.length).toBe(checked);
+  await tick(env);
+  expect(check.calls.length).toBe(checked + 1); // the gated build checks api only
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate', subject: expect.stringContaining('t2') });
+  expect(env.commits()).toEqual([]);
+}, 20_000);
+
+/** A build without a check whose pane was closed, but herdr could not be read right after: the close is not confirmed. */
+const UNCHECKED = {
+  stages: [
+    { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', max_attempts: 3 },
+    { id: 'review', owner: 'skeptic', prompt: 'prompts/review.md', on_reject: 'build' },
+  ],
+};
+
+async function closedUnconfirmed() {
+  const env = await at('build', UNCHECKED);
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  const close = env.herdr.closePane.bind(env.herdr);
+  const snapshot = env.herdr.snapshot.bind(env.herdr);
+  const herdr = { down: false };
+  env.herdr.closePane = async id => {
+    await close(id);
+    herdr.down = true;
+  };
+  env.herdr.snapshot = async () => {
+    if (herdr.down) throw new Error('herdr is down');
+    return snapshot();
+  };
+  await done(env);
+  expect(env.repo.logFor('S-1').at(-1)).toMatchObject({ action: 'commit.wait' });
+  herdr.down = false;
+  return { ...env, herdr: Object.assign(env.herdr, { state: herdr }) };
+}
+
+test('the close went through unconfirmed and a diff ask came in between: after the answer the close is confirmed, not taken for a vanished pane', async () => {
+  const env = await closedUnconfirmed();
+  env.git.edit(env.api, [{ path: 'package.json', status: 'M' }]); // someone else's change, which needs an approval
+  await tick(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', runId: env.run.id });
+  // The approval's diff is read again outside the queue; a review comes while it is.
+  const { snapshot } = env.git;
+  let release = (): void => {};
+  const held = new Promise<void>(r => (release = r));
+  env.git.snapshot = async (...a) => {
+    await held;
+    return snapshot(...a);
+  };
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
+  await env.engine.tick();
+  expect(env.repo.getRun(env.run.id)!.state).toBe('checking');
+  env.git.snapshot = snapshot;
+  release();
+  await env.engine.idle();
+  expect(actions(env.repo)).not.toContain('recover.interrupt');
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', paneId: null });
+  expect(env.commits()).toEqual(['api S-1: build t2', 'web S-1: build t0']);
+}, 20_000);
+
+test('the close went through unconfirmed and the ticket was paused: resumed, the close is confirmed and the commit made; the stage does not start again', async () => {
+  const env = await closedUnconfirmed();
+  await env.engine.pauseTicket('S-1');
+  await env.engine.resumeTicket('S-1');
+  await env.engine.idle();
+  expect(env.repo.getRun(env.run.id)!.state).toBe('checking');
+  await tick(env);
+  expect(actions(env.repo)).not.toContain('stage.restart');
+  expect(actions(env.repo)).not.toContain('recover.interrupt');
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', paneId: null });
+  expect(env.commits()).toEqual(['api S-1: build t1', 'web S-1: build t0']);
+}, 20_000);
+
+test('a ticket moved to the same stage while the stage sent back from its commit has not started again starts it in its first round', async () => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  env.git.refuse(env.api, REFUSED);
+  const snapshot = env.herdr.snapshot.bind(env.herdr);
+  const commit = env.git.commit;
+  let down = false;
+  env.herdr.snapshot = async () => {
+    if (down) throw new Error('herdr is down');
+    return snapshot();
+  };
+  env.git.commit = async (...a) => {
+    env.git.commit = commit;
+    down = true; // as in the test above: the stage sent back cannot start yet
+    void env.engine.reconcile('reconnect');
+    return commit(...a);
+  };
+  await done(env);
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'queued', stageId: 'build' });
+  await env.engine.pauseTicket('S-1'); // held there: no run of the stage has started since
+  down = false;
+  await tick(env);
+  expect(env.repo.liveRuns()).toEqual([]);
+  await env.engine.moveTicket('S-1', 'build');
+  await env.engine.idle();
+  expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', round: 1, lastOutput: null });
+  expect(env.repo.getRun(env.run.id)!.lastOutput).toMatch(/^commit api\nhusky/); // the output is kept, without the mark
 });

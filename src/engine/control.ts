@@ -11,6 +11,7 @@ import { realInside, resultFile, runPath, writeResult } from './folder';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
+import { closeAwaited, forgetCarried } from './stage-diff';
 import { runTo, ticketTo } from './transitions';
 import { createWorktrees, type Removal, removeWorktree } from './worktrees';
 
@@ -207,7 +208,7 @@ export function pause(core: Core, ticket: Ticket, answered?: Ask): void {
  * count (and any answer it was not given yet) once there is a slot, or, when the pane is gone or the
  * run never got its launch prompt (paused during its setup, or while its prompt waited), the stage
  * starts again, with the answers it was never given as feedback and its pane closed. A run whose pane
- * the daemon closed for its commit goes on with the commit. A ticket paused without an open run was
+ * the daemon closed, or meant to close, for its commit goes on with the commit. A ticket paused without an open run was
  * waiting for a slot and waits again.
  * An answer not delivered yet goes as it is: delivery copes with a gone pane by passing it on.
  */
@@ -238,9 +239,9 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
     return restartStage(core, ticket, run, 'paused before its agent started', feedback);
   }
   // Any answer still waiting (deferred for a slot, or held at the token budget) is delivered by `proceed`, which copes with a gone pane.
-  // A `checking` run without a pane had it closed by the daemon for its commit (stage-diff.ts): nothing is gone and nothing starts again;
-  // the next review goes on with the commit.
-  if (!undeliveredAnswers(repo, run).length && !(run.state === 'checking' && run.paneId === null)) {
+  // A `checking` run without a pane had it closed by the daemon for its commit, and one whose pane is meant to go for it (stage-diff.ts):
+  // nothing is gone and nothing starts again; the next review goes on with the commit.
+  if (!undeliveredAnswers(repo, run).length && !(run.state === 'checking' && (run.paneId === null || closeAwaited(core, run.id)))) {
     const panes = await core.snapshot();
     if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone at resume', answersAsFeedback(core, ticket, run));
     repo.updateRun(run.id, { round: 1, lastOutput: null });
@@ -326,5 +327,6 @@ export async function move(core: Core, ticket: Ticket, stageId: string, answered
   ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });
   if (answered) logApplied(repo, answered);
+  forgetCarried(repo, ticket.key); // the stage starts anew, in its first round, also when a run sent back from its commit waited for it
   await core.startStage(ticket, stage);
 }

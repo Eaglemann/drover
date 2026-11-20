@@ -17,7 +17,7 @@ import { scopeKept } from './gates';
 import { applyGrant, raiseUnraised } from './grants';
 import { present } from './ownership';
 import { sendPrompt } from './pending';
-import { answerDiff, resumeCommit } from './stage-diff';
+import { answerDiff, closeAwaited, resumeCommit } from './stage-diff';
 import { discardPendingFeedback, park, pendingFeedback, slotFree } from './schedule';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, worktreeAsks } from './worktree-recovery';
@@ -219,7 +219,8 @@ export async function settle(core: Core, ticket: Ticket, seen: Seen | null, sent
 /**
  * A live run of a ticket with no open ask. A parked ticket is left to the scheduler unless an answer
  * was neither delivered nor deferred. A run whose setup this engine is running is left to it.
- * Otherwise: a run whose pane is gone, or that was still starting, is interrupted; a stop whose ask
+ * Otherwise: a run whose pane is gone (unless this engine meant it to go for the commit: stage-diff.ts
+ * `closeAwaited`), or that was still starting, is interrupted; a stop whose ask
  * was never stored has it raised again; an answer never delivered is delivered (through the slot
  * check when the ticket is not active); else the ticket goes back to work through the slot check,
  * an ask a stopped daemon had queued for a denied tool call is raised, and without one a working
@@ -245,7 +246,7 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
   const there = core.runPane(ticket, run, panes) !== undefined;
   // A run still `starting` with its pane there may be one whose launch prompt waited for a dialog
   // to close (pending.ts): that prompt was in the old daemon's memory, so the run is restarted too.
-  if (!there || run.state === 'starting') {
+  if ((!there && !closeAwaited(core, run.id)) || run.state === 'starting') { // (a pane being closed for the commit is meant to go: the next review confirms it)
     return interrupt(core, ticket, run, there, cause === 'reconnect' ? 'herdr_restarted' : 'daemon_restarted', panes);
   }
   if (answers.length) {
