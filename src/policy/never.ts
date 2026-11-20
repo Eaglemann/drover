@@ -15,12 +15,14 @@ export interface NeverContext {
   cwd: string; worktrees: string[]; runDir: string; projectRoot: string; extra: string[];
   /** As `RunPolicy.secretFiles`. Left out or null: not known. */
   secretFiles?: SecretFile[] | null;
+  /** As `RunPolicy.searchIgnores`. */
+  searchIgnores?: boolean;
   /** The ticket folder: what a run may read there is drover's own text, which a wildcard may sweep up freely. */
   ticketDir?: string;
 }
 
 // All lists are matched with case and Unicode form ignored: `.ENV` is `.env` on macOS.
-const SECRET_FILES = ['**/.env', '**/.env.*', '**/.envrc', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/*.keystore', '**/id_rsa*', '**/id_ed25519*',
+export const SECRET_FILES = ['**/.env', '**/.env.*', '**/.envrc', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/*.keystore', '**/id_rsa*', '**/id_ed25519*',
   '**/id_ecdsa*', '**/id_dsa*', '**/.netrc', '**/.npmrc', '**/.pypirc', '**/.aws/credentials', '**/credentials.json',
   '**/secrets.{json,yaml,yml,toml,env,txt,ini,properties}', '**/kubeconfig',
   // where the tools an agent could push or publish with keep their logins
@@ -35,13 +37,15 @@ const SECRET_FILES = ['**/.env', '**/.env.*', '**/.envrc', '**/*.pem', '**/*.key
   '**/.gradle/gradle.properties', '**/*.kdbx',
   // the environment of a process, as Linux shows it
   'proc/*/environ', 'proc/*/task/*/environ'];
-const NOT_SECRET = ['.env.example', '.env.sample', '.env.template'];
+export const NOT_SECRET = ['.env.example', '.env.sample', '.env.template'];
 const SECRET_TEXT = /(^|[^\w.-])(\.env(\.[\w.-]*)?|[\w.-]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa|dsa)|\.netrc|\.npmrc|credentials\.json)\b/gi;
 // `.git`: its hooks and config run outside every sandbox.
 const AGENT_FILES = ['**/claude.md', '**/claude.local.md', '**/agents.md', '**/.claude/**', '**/.codex/**', '**/.agents/**', '**/.cursor/**',
   '**/.cursorrules', '**/.opencode/**', '**/opencode.json', '**/.mcp.json', '**/drover.yaml', '**/.drover/**', '**/.git', '**/.git/**',
   // read by Codex before `AGENTS.md`
-  '**/agents.override.md'];
+  '**/agents.override.md',
+  // read by ripgrep, and so by the Grep tool: one line in it makes a search read a file git ignores
+  '**/.ignore', '**/.rgignore'];
 /**
  * Files that make git, or a hook manager, run a program when the daemon commits a stage, outside every
  * sandbox: attributes choose a configured filter per file, `.gitmodules` configures submodules, and
@@ -50,7 +54,7 @@ const AGENT_FILES = ['**/claude.md', '**/claude.local.md', '**/agents.md', '**/.
  * the project's own scripts) is the project's code, as at a check.
  */
 const COMMIT_FILES = ['**/.husky/**', '**/.gitattributes', '**/.gitmodules', '**/.pre-commit-config.yaml', '**/lefthook.yml', '**/lefthook.yaml',
-  '**/.lefthook.yml', '**/.lefthook.yaml', '**/lefthook-local.yml', '**/lefthook-local.yaml'];
+  '**/.lefthook.yml', '**/.lefthook.yaml', '**/lefthook-local.yml', '**/lefthook-local.yaml', '**/{.,}lefthook{,-local}.{toml,json}', '**/.lefthook-local.{yml,yaml}'];
 const TEST_FILES = ['**/*.test.*', '**/*.spec.*', '**/test/**', '**/tests/**', '**/__tests__/**', '**/test_*.py', '**/*_test.go'];
 
 const PR_TOOLS = ['gh', 'hub', 'glab'];
@@ -184,7 +188,7 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
     // a filter matches a name at any depth (`**` spans no folder too)
     const deepGlobs = passes.map(g => (g === '**' ? g : `**/${fold(g)}`));
     return known.some(file => {
-      if (file.path === dir || !inside(dir, file.path) || (file.ignored && !all)) return false;
+      if (file.path === dir || !inside(dir, file.path) || (file.ignored && !all && !ctx.searchIgnores)) return false;
       const rel = fold(file.path.slice(dir.length + 1));
       if (!hidden && rel.split('/').some(part => part.startsWith('.'))) return false;
       return deepGlobs.some(g => g === '**' || matches(g, rel));
@@ -202,24 +206,22 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
     // A pattern of one part is a name at any depth: tried once against each name that occurs. Only a pattern with a `/` in it needs the
     // path, from the folder searched and from the folder the call runs in.
     const single = wants.filter(w => w.length === 1).map(w => w[0]!);
-    const pathed = wants.filter(w => w.length > 1);
+    const under = known.filter(file => file.path !== dir && inside(dir, file.path));
     const seen = new Set<string>();
-    for (const file of known) {
-      if (file.path === dir || !inside(dir, file.path)) continue;
-      const fromDir = file.lower.slice(dir.length + 1).split('/');
-      for (const part of fromDir) seen.add(part);
-      if (pathed.length === 0) continue;
-      const fromHere = here !== dir && inside(here, file.path) ? file.lower.slice(here.length + 1).split('/') : null;
-      if (pathed.some(w => simpleMatches(w, fromDir) || (fromHere !== null && simpleMatches(w, fromHere)))) return true;
-    }
+    for (const file of under) for (const part of file.lower.slice(dir.length + 1).split('/')) seen.add(part);
     for (const part of seen) if (single.some(w => partMatches(w, part))) return true;
-    return false;
+    // a pattern with a part of plain text that is no name on any of these paths (those from the folder the call runs in too) matches none
+    if (here !== dir && inside(here, dir)) for (const part of dir.toLowerCase().slice(here.length + 1).split('/')) seen.add(part);
+    const pathed = wants.filter(w => w.length > 1 && w.every(part => part.star || seen.has(part.chunks[0]!)));
+    if (pathed.length === 0) return false;
+    // bounded work for all patterns and files together: past it, a file is taken to be let in
+    const budget = { left: 300_000 };
+    return under.some(file => {
+      const fromDir = file.lower.slice(dir.length + 1).split('/');
+      const fromHere = here !== dir && inside(here, file.path) ? file.lower.slice(here.length + 1).split('/') : null;
+      return pathed.some(w => simpleMatches(w, fromDir, budget) || (fromHere !== null && simpleMatches(w, fromHere, budget)));
+    });
   };
-  /**
-   * A wildcard word of a shell command: whether drover matches it itself. Not when it holds `?`, a `[...]` class or a back-slash: matchers
-   * differ on those (a class with a range, an escaped letter), so such a word is taken to match any file under its folder.
-   */
-  const readable = (path: string): boolean => !/[\[\]?\\]/.test(path.slice((globBase(path) ?? path).length));
   const config = (path: string): boolean => {
     const whole = fold(path);
     return listed(AGENTS, place(path)) || whole === `${root}/drover.yaml`
@@ -230,6 +232,8 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
   // a remote's address in it may hold a token
   const gitConfig = (path: string): boolean => /(^|\/)\.git\/config$/.test(place(path));
   if (a.kind === 'read') {
+    // a search or a listing in git's own folder: the addresses of remotes and what is kept beside them
+    if ((a.list || a.search !== undefined || a.names !== undefined || a.wide) && /(^|\/)\.git(\/|$)/.test(place(a.path))) return 'secrets';
     if (a.list) return null; // names are listed, nothing is read
     if (secret(a.path) || gitConfig(a.path)) return 'secrets';
     // The Grep tool is ripgrep: it leaves out what git ignores, unless a filter is given, which may name such a file.
@@ -237,6 +241,8 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
       // a pattern drover does not read may let any file in, ignored or not
       if (a.wide && secretUnder(a.path, true, true)) return 'secrets';
       if (a.names !== undefined && namedUnder(a.path, a.names)) return 'secrets';
+      // a reading of the filter in which a space or a comma is part of a name, too long to write out
+      if (a.spaced && (!known || known.some(file => inside(a.path, file.path) && /[\s,]/.test(file.path.slice(a.path.length))))) return 'secrets';
       return a.search !== undefined && secretUnder(a.path, a.search !== '**', true, [a.search]) ? 'secrets' : null;
     }
     return WILDCARD.test(a.path) && secretGlob(a.path) ? 'secrets' : null;
@@ -288,8 +294,8 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
   // the agent's environment is the user's shell environment
   if (cmds.some(c => c.dumpsEnv || c.secretVar)) return 'secrets';
   for (const c of cmds) {
-    // a wildcard with `?`, `[...]` or a back-slash in it is not matched here: it may take in any file under its folder
-    if (c.named.some(q => (WILDCARD.test(q) ? !c.namesOnly && (readable(q) ? secretGlob(q, true) : secretUnder(globBase(q)!, true, true)) : secret(q)))) return 'secrets';
+    // (a shell line is screened: a word with `?` or `[` in it is as often a search text or a message as a wildcard, and is matched as it stands)
+    if (c.named.some(q => (WILDCARD.test(q) ? !c.namesOnly && secretGlob(q, true) : secret(q)))) return 'secrets';
     if (c.search?.roots.some(dir => secretUnder(dir, c.search!.all, c.search!.hidden, c.search!.filter))) return 'secrets';
     if (c.cls === 'read' && c.named.some(gitConfig)) return 'secrets';
     // a path put together from a variable: the name of a secret in what is written of it is enough

@@ -101,6 +101,8 @@ export interface Command {
   /** The here-document or here-string it is given. `fedVague`: the shell expands variables and substitutions in it. */
   fed?: string;
   fedVague?: true;
+  /** It is redirected from a file. */
+  fedFile?: true;
 }
 
 export interface Parsed {
@@ -289,6 +291,7 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
     c.namesOnly = NAMES_ONLY.has(name) || NOT_PATHS.has(name);
     if (s?.fed !== undefined) c.fed = s.fed;
     if (s?.fedVague) c.fedVague = true;
+    if (s?.redirects.some(r => !r.write)) c.fedFile = true;
     const git = name === 'git' ? gitCall(args) : null;
     if (git) c.vagueSub = av.slice(0, git.at + 1).some(Boolean);
     if (git?.dir != null) {

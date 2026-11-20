@@ -104,25 +104,36 @@ export function canMeet(a: string, b: string): boolean {
 }
 
 /**
- * A name filter from the grammar every matcher reads alike: letters, digits, `_ . - /`, `*` and
- * `**`, and brace lists of such text that are not nested. Returns the patterns it stands for, in
- * lower case; null for anything else (`[`, `?`, a back-slash, `!`, white space, more than four
- * `**`), which the caller takes as the widest thing it could be.
+ * A name filter from the grammar every matcher reads alike: letters, digits, `_ . - / @ + ( ) # =`,
+ * `*` and `**`, and brace lists of such text that are not nested (a space inside one is dropped).
+ * Returns the patterns it stands for, in lower case; null for anything else (`[`, `?`, a
+ * back-slash, a quote, `;`, `$`, `!`, white space outside braces, more than 16 parts, more than
+ * four parts that are only stars), which the caller takes as the widest thing it could be.
  */
 export function simplePattern(piece: string): string[] | null {
-  if (!/^[A-Za-z0-9_.\-/*{},]+$/.test(piece) || piece.split('**').length > 5) return null;
+  if (!/^[A-Za-z0-9_.\-/*{},@+()#= ]+$/.test(piece)) return null;
   let open = false;
+  let text = '';
   for (const c of piece) {
-    if ((c === '{' && open) || (c === '}' && !open) || (c === ',' && !open)) return null;
+    if ((c === '{' && open) || (c === '}' && !open) || ((c === ',' || c === ' ') && !open)) return null;
     if (c === '{' || c === '}') open = c === '{';
+    if (c !== ' ') text += c;
   }
-  return open ? null : braces(piece)?.map(p => p.toLowerCase()) ?? null;
+  const each = open ? null : braces(text);
+  if (!each || each.some(p => p.split('/').length > 16 || p.split('/').filter(part => /^\*+$/.test(part)).length > 4)) return null;
+  return each.map(p => p.toLowerCase());
 }
 
 /** One part of a simple pattern, made ready: the text between its stars; a part with no star is one piece of text and must be the whole name. */
 export type SimplePart = { chunks: string[]; star: boolean };
-/** A simple pattern (as `simplePattern` gives it) cut at `/`, empty parts left out, each part made ready for matching. */
-export const simpleParts = (pattern: string): SimplePart[] => pattern.split('/').filter(part => part !== '').map(part => ({ chunks: part.split(/\*+/), star: part.includes('*') }));
+const anyRun = (want: SimplePart): boolean => want.star && want.chunks.length === 2 && want.chunks[0] === '' && want.chunks[1] === '';
+/**
+ * A simple pattern (as `simplePattern` gives it) cut at `/`, empty parts left out, each part made
+ * ready for matching. A part that is only stars stands for any run of folders, and several of
+ * them side by side for the same: they are folded into one.
+ */
+export const simpleParts = (pattern: string): SimplePart[] => pattern.split('/').filter(part => part !== '').map(part => ({ chunks: part.split(/\*+/), star: part.includes('*') }))
+  .filter((part, k, all) => !(k > 0 && anyRun(part) && anyRun(all[k - 1]!)));
 
 /** Whether a name matches one part: no backtracking, the text between the stars is found from left to right. */
 export function partMatches(want: SimplePart, name: string): boolean {
@@ -138,19 +149,27 @@ export function partMatches(want: SimplePart, name: string): boolean {
   }
   return name.length - last.length >= at && name.endsWith(last);
 }
-const anyRun = (want: SimplePart): boolean => want.star && want.chunks.length === 2 && want.chunks[0] === '' && want.chunks[1] === '';
 
 /**
  * Whether a simple pattern of several parts takes in a file whose path, in lower case, has these
  * parts: by a folder above it, or by its path from any folder on the way. Wider than any one
- * matcher, on purpose. (A pattern of one part is a name at any depth: the caller tries it against
- * each name once.)
+ * matcher, on purpose. Each pair of a pattern part and a path part is tried once: the work is
+ * their product, whatever the pattern. (A pattern of one part is a name at any depth: the caller
+ * tries it against each name once.) `budget`: how many such tries the caller has left for all its
+ * patterns and files; once they are spent the answer is yes, the stricter one.
  */
-export function simpleMatches(want: SimplePart[], parts: string[]): boolean {
+export function simpleMatches(want: SimplePart[], parts: string[], budget: { left: number } = { left: Infinity }): boolean {
+  const width = parts.length + 1;
+  const failed = new Uint8Array((want.length + 1) * width);
   const go = (i: number, j: number): boolean => {
-    if (i === want.length) return true;
-    if (anyRun(want[i]!)) return go(i + 1, j) || (j < parts.length && go(i, j + 1));
-    return j < parts.length && partMatches(want[i]!, parts[j]!) && go(i + 1, j + 1);
+    if (i === want.length || budget.left <= 0) return true;
+    if (failed[i * width + j]) return false;
+    budget.left--;
+    const found = anyRun(want[i]!) ? go(i + 1, j) || (j < parts.length && go(i, j + 1)) : j < parts.length && partMatches(want[i]!, parts[j]!) && go(i + 1, j + 1);
+    if (!found) failed[i * width + j] = 1;
+    return found;
   };
-  return parts.some((_, start) => go(0, start));
+  // from any folder on the way: the failures found from one start hold for the next
+  for (let start = 0; start < parts.length; start++) if (go(0, start)) return true;
+  return false;
 }

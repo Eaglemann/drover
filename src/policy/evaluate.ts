@@ -62,6 +62,13 @@ export interface RunPolicy {
    * and `find -exec` read all. When the files are not known, every search of a folder asks.
    */
   secretFiles?: SecretFile[] | null;
+  /**
+   * A `.ignore` or `.rgignore` file lies somewhere in a worktree. ripgrep reads those besides git's
+   * own ignore files, and one line in them (`!.env`) makes it read a file git ignores: with this set,
+   * `ignored` in `secretFiles` counts for nothing in a search by `Grep` or `rg`. Left out or false:
+   * there is none. For the daemon to fill from its listing.
+   */
+  searchIgnores?: boolean;
 }
 
 export type Verdict =
@@ -133,7 +140,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
   // a call may name the folder it runs in (Codex `workdir`): that is then where its relative paths start, judged like a `cd` below
   const cwd = real(a.kind === 'shell' && a.cwd !== undefined ? a.cwd : p.cwd);
   const worktrees = p.worktrees.map(w => ({ repo: w.repo, path: real(w.path) }));
-  const never = { cwd, worktrees: worktrees.map(w => w.path), runDir: run, projectRoot: p.projectRoot, extra: p.neverAutoExtra, secretFiles: p.secretFiles, ticketDir: ticket };
+  const never = { cwd, worktrees: worktrees.map(w => w.path), runDir: run, projectRoot: p.projectRoot, extra: p.neverAutoExtra, secretFiles: p.secretFiles, searchIgnores: p.searchIgnores, ticketDir: ticket };
   const ownRun = dirname(run) === ticket ? /^(\d+)-/.exec(basename(run)) : null;
   // In the ticket's own folder the refusal says what may be read and where to write.
   const own = (path: string): Verdict => hard(inside(ticket, path)
@@ -204,6 +211,10 @@ function judge(p: RunPolicy, a: Action): Verdict {
     if (p.grants.includes(key)) return { decision: 'allow', uses: key };
     const subject = path.length > 80 ? `…${path.slice(-79)}` : path;
     const rule = neverAuto(judged, never);
+    // a filter drover does not read made the search the widest it could be: the ask says so, and what would not ask
+    if (rule === 'secrets' && file.kind === 'read' && file.wide) {
+      return { decision: 'deny', reason: 'never_auto', key, title: `secrets: ${subject}: the name pattern is not one drover reads, so any file there may be searched; use a simpler name pattern (letters, digits, \`. _ - / @ + ( ) # =\`, \`*\`, \`{a,b}\`), or narrow \`path\`` };
+    }
     if (rule) return { decision: 'deny', reason: 'never_auto', key, title: `${rule}: ${subject}` };
     if (file.kind === 'write') return judgeWrite(path, key, subject, false, file.remove === true);
     return p.can.includes('read_code') ? { decision: 'allow' } : { decision: 'deny', reason: 'power', key, title: `outside powers (read_code): ${subject}` };
@@ -299,7 +310,8 @@ function judge(p: RunPolicy, a: Action): Verdict {
     // one patch, in one place: with an argument and a here-document, or two arguments, which of them the program applies is its own business
     const bodies = [...(c.fed === undefined ? [] : [c.fed]), ...c.args];
     const body = bodies[0];
-    if (c.vague || c.fedVague || body === undefined || bodies.length !== 1) return hard('drover could not read that as a patch. Give apply_patch its patch as one literal here-document or argument.');
+    // (a file it is redirected from is a body too, and one drover does not read)
+    if (c.vague || c.fedVague || c.fedFile || body === undefined || bodies.length !== 1) return hard('drover could not read that as a patch. Give apply_patch its patch as one literal here-document or argument.');
     const denied = patchActions(body, c.bases[0] ?? cwd).map(w => judge(p, w)).find(v => v.decision === 'deny');
     if (denied) return denied;
   }

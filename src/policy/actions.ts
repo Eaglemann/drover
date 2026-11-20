@@ -12,10 +12,11 @@ import { braces, fold, simplePattern } from './glob';
  * A read that is a search of everything under `path`, as the Grep tool makes it, carries one or more
  * of: `search`, a glob of drover's own (`**` is all) where files git ignores are skipped; `names`, patterns of the simple grammar (see `simplePattern`) that let a
  * file in whether git ignores it or not; `wide`, a pattern drover does not read, so any file may
- * be let in. `list` on a read: names are listed, no content is read.
+ * be let in; `spaced`, a reading too long to write out in which a space or comma is part of a
+ * name, so a file with one in its path may be let in. `list` on a read: names are listed, no content is read.
  */
 export type Action =
-  | { kind: 'read'; path: string; search?: string; names?: string[]; wide?: true; list?: true }
+  | { kind: 'read'; path: string; search?: string; names?: string[]; wide?: true; spaced?: true; list?: true }
   | { kind: 'write'; path: string; remove?: boolean }
   | { kind: 'shell'; command: string; cwd?: string }   // `cwd`: the folder the call itself names (Codex `workdir`), in place of the policy's
   | { kind: 'tool'; name: string; why?: string };      // `why`: what to tell the agent, when the tool is known and its input is refused
@@ -273,49 +274,66 @@ interface Filters {
   wide: boolean;
   /** Some reading of the value lets every name in: no pattern but negations, or the whole of it one negation. */
   open: boolean;
+  /** A reading in which a space or a comma is part of a name was too long to write out: a file with one in its path may be let in. */
+  spaced: boolean;
 }
+const balanced = (text: string): boolean => {
+  let depth = 0;
+  for (const c of text) if ((c === '{' && ++depth > 1) || (c === '}' && --depth < 0)) return false;
+  return depth === 0;
+};
 /**
  * The name filters in `glob` of Grep or `pattern` of Glob. The tool may take the value as one
- * pattern or cut it at white space and at commas outside braces, a filter each: drover does not
- * guess which, it judges the whole and every piece. It does not guess what a matcher makes of a
- * clever pattern either: only `simplePattern` text is matched; anything else makes the search the
- * widest it could be. A negation (`!*.md`) narrows nothing. Refused, each with its own sentence:
- * no pattern at all, a format character, an open brace, a piece that is a path of its own (`/x`,
- * `~/x`, `..`), more than 64 patterns once brace lists are written out.
+ * pattern, cut it at white space, or cut those pieces at commas outside braces, a filter each:
+ * drover does not guess which, it judges every reading. It does not guess what a matcher makes of
+ * a clever pattern either: only `simplePattern` text is matched; anything else makes the search
+ * the widest it could be. A negation (`!*.md`) narrows nothing. Refused, each with its own
+ * sentence: no pattern at all, a format character, an open brace, a piece that is a path of its
+ * own (`/x`, `~/x`, `..`), more than 64 patterns once the brace lists of the pieces are written out.
  */
 function filters(v: unknown): Filters {
   const EMPTY = 'Give a name pattern such as `*.ts`, or leave the filter out to search every file.';
-  if (typeof v !== 'string' || v.trim() === '' || v.length > 4096) throw new Refused(EMPTY);
+  if (typeof v !== 'string' || v.trim() === '') throw new Refused(EMPTY);
+  if (v.length > 4096) throw new Refused('Give a shorter name pattern: at most 4096 characters.');
   if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(v)) throw new Refused('Take the invisible characters out of the name pattern.');
+  // The pieces: cut at white space and at commas, but not inside a brace list, where a space is only padding (`*.{ts, tsx}`).
   const pieces: string[] = [];
   let depth = 0;
   let piece = '';
   for (const c of `${v},`) {
     if (c === '{') depth++;
     if (c === '}') depth--;
-    if (/\s/u.test(c) || (c === ',' && depth <= 0)) {
+    if (depth < 0) break;
+    if ((/\s/u.test(c) || c === ',') && depth === 0) {
       if (piece !== '') pieces.push(piece);
       piece = '';
-    } else {
+    } else if (!/\s/u.test(c)) {
       piece += c;
     }
-    if (depth < 0) break;
   }
   if (depth !== 0) throw new Refused('Close every `{` in the name pattern, and open none that is not closed.');
   if (pieces.some(f => /^!*$/.test(f))) throw new Refused(EMPTY);
   if (pieces.some(f => /\p{Cc}/u.test(f))) throw new Refused('Take the invisible characters out of the name pattern.');
   if ([v, ...pieces].some(f => /^!*[~/]/.test(f) || f.replace(/^!+/, '').split(/[/{},]/).includes('..'))) throw new Refused(ONE);
   const positive = pieces.filter(f => !f.startsWith('!'));
-  const out: Filters = { names: [], paths: [], wide: false, open: positive.length === 0 || v.trimStart().startsWith('!') };
+  const out: Filters = { names: [], paths: [], wide: false, open: positive.length === 0 || v.trimStart().startsWith('!'), spaced: false };
   for (const f of positive) {
     const simple = simplePattern(f);
     if (!simple) out.wide = true;
     else out.names.push(...simple);
     out.paths.push(...(braces(f) ?? [f]));
   }
-  // the whole of it as one pattern: the separators are then part of a name
-  if (!out.wide && !out.open && pieces.length > 1) out.names.push(...(braces(v) ?? [v]).map(p => p.toLowerCase()));
   if (positive.some(f => !braces(f)) || out.names.length > 64 || out.paths.length > 64) throw new Refused('Give fewer name patterns: at most 64, counting each alternative of a brace list.');
+  // The other readings: the whole value as one pattern, and each piece between white space as one (the tool keeps such a piece whole when
+  // it has both braces). A space or a comma is then part of a name; written out when that is short, else kept as a fact about the search.
+  if (!out.wide) {
+    for (const joined of new Set([v, ...v.split(/\s+/u)])) {
+      if (joined === '' || joined.startsWith('!') || pieces.includes(joined) || !balanced(joined)) continue;
+      const each = braces(joined.replace(/\{[^{}]*\}/g, list => list.replace(/\s/gu, '')));
+      if (each && out.names.length + each.length <= 128) out.names.push(...each.map(p => p.toLowerCase()));
+      else out.spaced = true;
+    }
+  }
   return out;
 }
 
@@ -326,17 +344,22 @@ const PATCH_FILE = /^\*\*\* (Add File|Update File|Move to|Delete File): (.+)$/;
 const PLACES = ['file_path', 'notebook_path', 'path', 'filePath', 'file', 'dir', 'directory', 'cwd', 'workdir', 'root', 'target'];
 const OWN_PLACES: Record<string, string[]> = { Read: ['file_path'], Write: ['file_path'], Edit: ['file_path'], NotebookEdit: ['notebook_path'], Grep: ['path'], Glob: ['path'], LSP: ['path', 'filePath'] };
 const PATCH_FRAME = /^\*\*\* (Begin Patch|End Patch|End of File)$/;
+const PATCH_MARKERS = ['*** Begin Patch', '*** End Patch', '*** Add File: ', '*** Update File: ', '*** Delete File: ', '*** Move to: ', '*** End of File'];
+const NO_PATCH = 'drover could not read that as a patch: a file line reads `*** Add File: <path>`, `*** Update File: <path>`, `*** Delete File: <path>` or `*** Move to: <path>`, from the first column.';
 const MAX_PATCH = 1024 * 1024;
 const MAX_PATCH_FILES = 2000;
 
-/** The writes of a patch in Codex's format, paths taken from `cwd`; null when it is not one this reader knows. */
-function patchWrites(patch: string, cwd: string): Action[] | null {
+/** The writes of a patch in Codex's format, paths taken from `cwd`. Refused when it is not one this reader knows. */
+function patchWrites(patch: string, cwd: string): Action[] {
   const lines = patch.split('\n').map(raw => (raw.endsWith('\r') ? raw.slice(0, -1) : raw));
   if (patch.length > MAX_PATCH || lines.filter(line => line.startsWith('*** ') && PATCH_FILE.test(line)).length > MAX_PATCH_FILES) {
     throw new Refused('drover does not judge a patch of more than 1 MiB or 2000 files. Send it in parts.');
   }
-  // Whether the patch program takes padding off a line before it reads it is not drover's to guess: a line that would then be a patch line is refused.
-  if (lines.some(line => !line.startsWith('*** ') && line.trimStart().startsWith('***'))) throw new Refused('Patch lines must start at the first column: `*** Add File: <path>` with nothing before the stars.');
+  // Whether the patch program takes padding off a line before it reads it is not drover's to guess: a line that would then be one of the
+  // patch's own lines is refused. Padding is anything Unicode calls white space (U+0085 too, which `trimStart` leaves).
+  if (lines.some(line => !line.startsWith('***') && /^[\s\u0085]/.test(line) && PATCH_MARKERS.some(m => line.replace(/^[\s\u0085]+/, '').startsWith(m)))) {
+    throw new Refused('Patch lines must start at the first column: `*** Add File: <path>` with nothing before the stars.');
+  }
   const out: Action[] = [];
   let moved: Action[] = [];
   for (const raw of lines) {
@@ -349,10 +372,11 @@ function patchWrites(patch: string, cwd: string): Action[] | null {
       moved = file[1] === 'Update File' ? made : [];
       out.push(...made);
     } else if (raw.startsWith('***') && !PATCH_FRAME.test(raw)) {
-      return null; // a kind of line this parser does not know: not judged, so denied
+      throw new Refused(NO_PATCH); // a kind of line this reader does not know: not judged, so denied
     }
   }
-  return out.length ? out : null;
+  if (!out.length) throw new Refused(NO_PATCH);
+  return out;
 }
 
 /** The actions of one tool call, or null when the tool or the shape of its input is not known. */
@@ -387,7 +411,8 @@ function known(agent: string, tool: string, toolInput: unknown, hookCwd: string)
       // `pattern` is the glob of Glob and the search text of Grep, whose file filter is `glob`; LSP names its file `filePath`.
       const pattern = field('pattern');
       const type = tool === 'Grep' ? field('type') : undefined;
-      if ((tool !== 'LSP' && !text(pattern)) || (type !== undefined && !text(type))) return null;
+      if (tool !== 'LSP' && !text(pattern)) throw new Refused(tool === 'Grep' ? 'Give `pattern` the text to search for.' : 'Give `pattern` the names to list, such as `**/*.ts`.');
+      if (type !== undefined && !text(type)) throw new Refused('Give `type` a file type such as `ts`, or leave it out.');
       // a relative folder starts at the hook's folder, as the tool takes it
       const given = field('path') === undefined ? cwd : plainPath(field('path'), false);
       const dir = isAbsolute(given) ? given : `${cwd}/${given}`;
@@ -402,7 +427,7 @@ function known(agent: string, tool: string, toolInput: unknown, hookCwd: string)
       // One search of the folder: unfiltered where some reading of the filter lets every name in, by the simple patterns that let names
       // in, and as the widest search where a pattern is one drover does not read. `type` never narrows it: which names a type takes in
       // is ripgrep's own table, and no type is safe by its name (`.env.ts` is a `ts` file).
-      const search = { ...(!f || f.open ? { search: '**' } : {}), ...(f?.names.length ? { names: f.names } : {}), ...(f?.wide ? { wide: true as const } : {}) };
+      const search = { ...(!f || f.open ? { search: '**' } : {}), ...(f?.names.length ? { names: f.names } : {}), ...(f?.wide ? { wide: true as const } : {}), ...(f?.spaced ? { spaced: true as const } : {}) };
       return [...reads(dir).map(a => ({ ...a, ...search })), ...led];
     }
     return null;
@@ -428,9 +453,9 @@ export function actionsOf(agent: 'claude' | 'codex', toolName: string, toolInput
 /** The writes a patch typed as a shell command (`apply_patch <<'EOF'`) would make; a `tool` action when it cannot be read as one. */
 export function patchActions(patch: string, cwd: string): Action[] {
   try {
-    return lookups([cwd], () => patchWrites(patch, cwd)) ?? [{ kind: 'tool', name: 'apply_patch', why: 'drover could not read that as a patch.' }];
+    return lookups([cwd], () => patchWrites(patch, cwd));
   } catch (e) {
-    return [{ kind: 'tool', name: 'apply_patch', why: e instanceof Refused ? e.message : 'drover could not read that as a patch.' }];
+    return [{ kind: 'tool', name: 'apply_patch', why: e instanceof Refused ? e.message : NO_PATCH }];
   }
 }
 
