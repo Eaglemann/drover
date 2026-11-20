@@ -1089,9 +1089,10 @@ describe('smoke: real agents', () => {
     if (!chains.length) l.skip('no hook process was caught while it ran');
     const want = `ZDOTDIR=${noStartFiles(STATE)} BASH_ENV= ENV= SHELLOPTS= PS4=]`;
     const shells = chains.flatMap(c => c.filter(p => /\[ZDOTDIR=/.test(p) && /^\d+ -?\S*zsh /.test(p)));
-    const agents = [...new Set(chains.flatMap(c => c.filter(p => /\[ZDOTDIR=/.test(p) && /^\d+ \S*codex /.test(p))))];
+    // The agent is each chain's last entry (hookChain stops there by its full command line; the shown text is cut, run 7).
+    const agents = [...new Set(chains.map(c => c.at(-1)!).filter(p => /\[ZDOTDIR=/.test(p)))];
     const at = (c: string[]) => c.findIndex(p => /\/bin\/sh -c/.test(p));
-    const execd = chains.filter(c => at(c) >= 0 && at(c) + 1 < c.length && /^\d+ \S*codex /.test(c[at(c) + 1]!));
+    const execd = chains.filter(c => at(c) >= 0 && at(c) === c.length - 2);
     l.see(`hook shells alive in the chain: ${shells.length}; chains where drover's /bin/sh -c is the agent's own child (the hook shell exec'd drover's command at once): ${execd.length} of ${chains.length}`);
     l.see(`the agent's own environment, which its hook shell starts from (Codex clears nothing for a hook): ${agents.map(p => p.slice(p.indexOf('['))).join(' | ') || 'not read'}`);
     for (const p of shells) l.check(p.includes(want), `a hook shell with other start-file variables: ${p}`);
