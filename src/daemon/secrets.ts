@@ -7,10 +7,13 @@
  * only those whose `ctime` changed since they were read (the time of the last change to the folder,
  * which no program can set back, as it can `mtime`), so a `.env` an agent or one of its programs
  * creates mid-run is found by the next call. A tree of more than MAX_ENTRIES entries stays unknown
- * for as long as it is that large (looked at again once a minute): every recursive search in it asks. Runs in the judge's worker thread (judge-worker.ts),
- * never in the daemon's own: what it walks is the agent's to shape.
+ * for as long as it is that large (looked at again once a minute): every recursive search in it asks.
+ * A walk cut short by time keeps what it read, a folder it was in the middle of included (read on
+ * from there), and the next walk waits SLOW_MS: a slow tree costs one call in a while, not every one.
+ * Runs in the judge's worker thread (judge-worker.ts), never in the daemon's own: what it walks is
+ * the agent's to shape.
  */
-import { lstatSync, opendirSync } from 'node:fs';
+import { type Dir, lstatSync, opendirSync } from 'node:fs';
 import { join } from 'node:path';
 import { real } from '../policy/actions';
 import { neverAuto } from '../policy/never';
@@ -26,9 +29,12 @@ const MAX_MS = 300;
 const RACY_MS = 2000;
 /** After a walk found more than MAX_ENTRIES, the ticket's files stay unknown this long without another walk. */
 const TOO_LARGE_MS = 60_000;
+/** After a walk ran out of time, the next one waits this long; meanwhile the ticket's files are not known. */
+const SLOW_MS = 5000;
 
 interface Folder { changed: number; at: number; entries: number; secrets: string[]; ignores: string[]; folders: string[] }
-interface Kept { folders: Map<string, Folder>; tooLargeUntil: number }
+/** `partial`: the folder a walk ran out of time in, as far as it was read, and its listing, still open, to read on from. */
+interface Kept { folders: Map<string, Folder>; waitUntil: number; partial: { dir: string; f: Folder; open: Dir } | null }
 
 const kept = new Map<string, Kept>();
 /** Tickets remembered; the one asked about longest ago is forgotten first. */
@@ -49,12 +55,16 @@ export interface Found { groups: { root: string; real: string; files: string[] }
 export function secretsOf(
   owner: string, roots: Roots, now = Date.now, limits = { entries: MAX_ENTRIES, ms: MAX_MS }, also?: (path: string) => boolean,
 ): Found {
-  const state = kept.get(owner) ?? { folders: new Map<string, Folder>(), tooLargeUntil: 0 };
+  const state: Kept = kept.get(owner) ?? { folders: new Map<string, Folder>(), waitUntil: 0, partial: null };
   kept.delete(owner);
   kept.set(owner, state); // the latest asked about is last
-  if (kept.size > MAX_KEPT) kept.delete(kept.keys().next().value!);
+  if (kept.size > MAX_KEPT) {
+    const first = kept.keys().next().value!;
+    kept.get(first)!.partial?.open.closeSync();
+    kept.delete(first);
+  }
   const started = now();
-  if (started < state.tooLargeUntil) return { groups: null, version: '' };
+  if (started < state.waitUntil) return { groups: null, version: '' };
   const worktrees = roots.worktrees.map(w => ({ root: w.path, real: real(w.path) }));
   const ctx = { cwd: worktrees[0]?.real ?? '/', worktrees: worktrees.map(w => w.real), runDir: roots.runDir, projectRoot: roots.projectRoot, extra: [], secretFiles: null };
   const isSecret = (path: string): boolean => neverAuto({ kind: 'read', path }, ctx) === 'secrets' || also?.(path) === true;
@@ -77,33 +87,43 @@ export function secretsOf(
       }
       let f = state.folders.get(dir);
       if (!f || f.changed !== changed || f.at - changed < RACY_MS) {
-        f = { changed, at: now(), entries: 0, secrets: [], ignores: [], folders: [] };
-        let whole = true;
+        // A folder an earlier walk ran out of time in is read on from where it stopped, unless it changed since.
+        const partial = state.partial?.dir === dir ? state.partial : null;
+        if (partial) state.partial = null;
+        const resumed = partial?.f.changed === changed ? partial : null;
+        if (partial && !resumed) partial.open.closeSync();
+        f = resumed?.f ?? { changed, at: now(), entries: 0, secrets: [], ignores: [], folders: [] };
+        let cut: 'entries' | 'time' | null = null;
+        let open = resumed?.open;
         try {
-          const open = opendirSync(dir);
-          try {
-            // One flat folder may hold more than the limits allow: they are kept entry by entry.
-            for (let e = open.readSync(); e; e = open.readSync()) {
-              f.entries++;
-              if (entries + f.entries > limits.entries || (f.entries % 64 === 0 && now() - started > limits.ms)) {
-                whole = false;
-                break;
-              }
-              const path = join(dir, e.name);
-              if (e.isDirectory()) {
-                if (!SKIPPED.includes(e.name)) f.folders.push(path);
-              } else {
-                if (e.name === '.gitignore') f.ignores.push(path);
-                if (isSecret(path)) f.secrets.push(path);
-              }
+          open ??= opendirSync(dir);
+          // One flat folder may hold more than the limits allow: they are kept entry by entry.
+          for (let e = open.readSync(); e; e = open.readSync()) {
+            f.entries++;
+            if (entries + f.entries > limits.entries) {
+              cut = 'entries';
+              break;
             }
-          } finally {
-            open.closeSync();
+            const path = join(dir, e.name);
+            if (e.isDirectory()) {
+              if (!SKIPPED.includes(e.name)) f.folders.push(path);
+            } else {
+              if (e.name === '.gitignore') f.ignores.push(path);
+              if (isSecret(path)) f.secrets.push(path);
+            }
+            if (f.entries % 64 === 0 && now() - started > limits.ms) {
+              cut = 'time';
+              break;
+            }
           }
         } catch { /* cannot be read: nothing in it is known, and a search cannot read it either */ }
-        if (!whole) {
+        if (cut === 'time') {
+          state.partial?.open.closeSync(); // one folder read on per ticket
+          state.partial = { dir, f, open: open! };
+        } else open?.closeSync();
+        if (cut) {
           for (const [k, v] of next) state.folders.set(k, v); // what was read whole is kept
-          if (entries + f.entries > limits.entries) state.tooLargeUntil = now() + TOO_LARGE_MS;
+          state.waitUntil = now() + (cut === 'entries' ? TOO_LARGE_MS : SLOW_MS);
           return { groups: null, version: '' };
         }
       }
@@ -112,18 +132,20 @@ export function secretsOf(
       files.push(...f.secrets);
       for (const file of f.ignores) {
         const st = lstatSync(file, { throwIfNoEntry: false });
-        stamps.push(`${file}:${st?.mtimeMs}:${st?.size}`);
+        stamps.push(`${file}:${st?.ctimeMs}:${st?.size}`); // ctime: no program sets it back
       }
       todo.push(...f.folders);
       const tooLarge = entries > limits.entries;
       if (tooLarge || now() - started > limits.ms) {
         for (const [k, v] of next) state.folders.set(k, v); // what was read is kept
-        if (tooLarge) state.tooLargeUntil = now() + TOO_LARGE_MS;
+        state.waitUntil = now() + (tooLarge ? TOO_LARGE_MS : SLOW_MS);
         return { groups: null, version: '' };
       }
     }
     groups.push({ root: w.root, real: w.real, files: files.sort() });
   }
   state.folders = next;
+  state.partial?.open.closeSync(); // a folder that is gone from the tree
+  state.partial = null;
   return { groups, version: String(Bun.hash(JSON.stringify([groups, stamps.sort()]))) };
 }

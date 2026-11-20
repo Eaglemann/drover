@@ -104,8 +104,9 @@ test('ticket start, show, pause, resume, move, cancel', async () => {
   expect(repo.getTicket('SHOP-1')!.dry).toBe(true);
   const show = (await run('ticket', 'show', 'SHOP-1')).out.split('\n');
   expect(show[0]).toBe('SHOP-1  active  intake');
-  expect(show[1]).toBe('runs:');
-  expect(show[2]).toMatch(/^ {2}01 intake {2}\w+ {2}- {2}round 1$/);
+  expect(show[1]).toBe('tokens unknown'); // drover's fake agent keeps no session record
+  expect(show[2]).toBe('runs:');
+  expect(show[3]).toMatch(/^ {2}01 intake {2}\w+ {2}- {2}round 1$/);
   expect(show).toContain('worktrees:');
   expect((await run('ticket', 'pause', 'SHOP-1')).out).toBe('SHOP-1 paused\n');
   expect((await run('ticket', 'resume', 'SHOP-1')).out).toBe('SHOP-1 resumed\n');
@@ -301,7 +302,7 @@ test('ticket show prints a block ask whole: the screen\'s last line and the answ
     kind: 'block', subject: null, appliedAt: null, deliveredAt: null, deferredAt: null,
   } as const;
   const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'waiting_human', stageId: 'review', dry: false, queuedSeq: null, budgetGrants: 0 } as const;
-  const lines = showText({ ticket, runs: [], asks: [{ ...ask, options: [] }], worktrees: [] }).split('\n');
+  const lines = showText({ ticket, runs: [], asks: [{ ...ask, options: [] }], worktrees: [], tokens: null, cacheTokens: null, budget: null }).split('\n');
   expect(lines.slice(-3)).toEqual(['    | s39', '    ', `    ${hint}`]);
   expect(lines).toContain('    | s0');
   expect(lines.join('\n')).not.toContain('more lines');

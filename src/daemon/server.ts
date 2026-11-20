@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { ConfigError } from '../config/project';
+import { budgetView } from '../engine/budget';
 import { fakePersona } from '../engine/control';
 import { EngineError } from '../engine/errors';
 import type { Engine } from '../engine/engine';
@@ -28,6 +29,11 @@ function refuseRealAgents(config: ProjectConfig): void {
   const real = config.stages.some(s => s.owner !== undefined && s.owner !== 'human' && !fakePersona(config, s.owner));
   if (real) throw new EngineError('unsupported_flow', 'real agents need the policy layer, which is not built yet; start this ticket with --dry');
 }
+
+/** Personas whose agent keeps no session record drover can read: their stages run without a token cap (spec section 12). */
+const usageWarnings = (config: ProjectConfig): string[] => Object.values(config.personas)
+  .filter(p => p.agent === 'opencode' || p.agent === 'cursor')
+  .map(p => `persona ${p.name} (${p.agent}): token usage is unknown, so the token budget does not apply to its stages; its model and effort settings are not passed on`);
 
 /** The ticket without its config snapshot (large) unless the caller asked for it. */
 const view = (t: Ticket, p: Params): Partial<Ticket> => {
@@ -61,7 +67,7 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     ping: () => ({ type: 'pong' }),
     'project.add': async p => {
       const c = await engine.addProject(str(p, 'path'));
-      return { name: c.name, path: c.root };
+      return { name: c.name, path: c.root, warnings: usageWarnings(c) };
     },
     'project.list': () => repo.listProjects(),
     'ticket.add': async p => view(await engine.addTicket({
@@ -72,10 +78,11 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : refuseRealAgents });
       return ok;
     },
-    'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length })),
+    'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length, ...budgetView(repo, t) })),
     'ticket.show': p => {
       const ticket = ticketOrThrow(str(p, 'key'));
       return {
+        ...budgetView(repo, ticket),
         ticket: view(ticket, p),
         runs: repo.runsFor(ticket.key),
         asks: repo.openAsks().filter(a => a.ticket === ticket.key),

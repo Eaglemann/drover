@@ -4,9 +4,13 @@
  * (judge-worker.ts), and one call has one deadline for all of it: the search for secret files,
  * asking git which of them it ignores, and the judging. At the deadline the caller has its answer
  * (not judged: it denies) at once; the worker is terminated in the background and replaced. A worker
- * blocked in a system call may never end: such workers are counted, and past MAX_LEAKED nothing is
- * judged any more (every call is denied, said once in the daemon's log) until the daemon restarts.
- * The daemon's loop, the engine queue and other runs' calls go on meanwhile.
+ * blocked in a system call may never end: such workers are kept, with the run whose call they were
+ * judging, until they end. A run's call waits up to GRACE_MS for that run's terminated workers to
+ * end; while one is still there, the run's calls are not judged (`stuck`: denied), and other runs
+ * are served. Past MAX_LEAKED of them in all, as a last resort, no call is judged until some end;
+ * the daemon's log says so when that starts and when it ends. A `git check-ignore` that answers
+ * after the deadline is kept for the next call. The daemon's loop, the engine queue and other runs'
+ * calls go on meanwhile.
  */
 import { resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -19,32 +23,55 @@ export const JUDGE_DEADLINE_MS = 2000;
 export const JUDGE_WORKERS = 8;
 /** Workers that were terminated and have not ended; see above. */
 export const MAX_LEAKED = 16;
+/** How long a call waits for its run's terminated worker to end before the run counts as stuck: a terminated worker that is not blocked ends at once. */
+const GRACE_MS = 200;
 const SCRIPT = resolve(import.meta.dir, 'judge-worker.ts');
 
-type Failed = { failed: 'busy' | 'time' | 'error' };
-/** Not judged: every worker is taken (`busy`), the deadline passed (`time`) or the worker failed (`error`). Each is a denial. */
+type Failed = { failed: 'busy' | 'time' | 'error' | 'stuck' };
+/**
+ * Not judged: every worker is taken (`busy`), the deadline passed (`time`), the worker failed
+ * (`error`), or a worker of the run's (or too many of all) are stuck (`stuck`). Each is a denial.
+ */
 export type Judged = { verdict: Verdict; uses: string[]; transcript: string | null } | Failed;
 export interface Judge {
-  judge(job: Omit<Job, 'known'>): Promise<Judged>;
+  judge(runId: number, job: Omit<Job, 'known'>): Promise<Judged>;
   stop(): void;
 }
 
 export function startJudge(git: GitReader, script = SCRIPT, deadlineMs = JUDGE_DEADLINE_MS, size = JUDGE_WORKERS, maxLeaked = MAX_LEAKED): Judge {
   const idle: Worker[] = [];
   const working = new Set<Worker>();
-  const leaked = new Set<Worker>();
+  const leaked = new Map<Worker, { runId: number; gone: Promise<void> }>(); // terminated and not ended: the run whose call it was judging, and its end
   let saidLeaked = false;
   const known = new Map<string, { version: string; files: SecretFile[] }>(); // per ticket folder: its secret files with what git says
+  const remember = (owner: string, version: string, files: SecretFile[]) => {
+    known.delete(owner);
+    known.set(owner, { version, files });
+    if (known.size > 64) known.delete(known.keys().next().value!);
+  };
+  /** Says when judging stops for every run, and when it starts again. */
+  const sayLeaked = () => {
+    const over = leaked.size > maxLeaked;
+    if (over === saidLeaked) return;
+    saidLeaked = over;
+    console.error(over ? `drover: ${leaked.size} policy workers are stuck and could not be ended; every tool call is denied until some of them end`
+      : 'drover: stuck policy workers have ended; tool calls are judged again');
+  };
 
-  /** One message to one worker, and its reply within `ms`. */
-  function ask(job: Job, ms: number): Promise<Reply | Failed> {
-    if (leaked.size > maxLeaked) {
-      if (!saidLeaked) console.error(`drover: ${leaked.size} policy workers are stuck and could not be ended; every tool call is denied until the daemon is restarted`);
-      saidLeaked = true;
-      return Promise.resolve({ failed: 'error' });
+  const own = (runId: number) => [...leaked.values()].filter(l => l.runId === runId);
+
+  /** One message to one worker for the run `runId`, and its reply by `until`. */
+  async function ask(runId: number, job: Job, until: number): Promise<Reply | Failed> {
+    if (own(runId).length) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Promise.all(own(runId).map(l => l.gone)), new Promise(r => (timer = setTimeout(r, Math.min(GRACE_MS, until - Date.now()))))]);
+      clearTimeout(timer);
     }
-    if (ms <= 0) return Promise.resolve({ failed: 'time' });
-    if (!idle.length && working.size >= size) return Promise.resolve({ failed: 'busy' });
+    sayLeaked();
+    if (saidLeaked || own(runId).length) return { failed: 'stuck' };
+    const ms = until - Date.now();
+    if (ms <= 0) return { failed: 'time' };
+    if (!idle.length && working.size >= size) return { failed: 'busy' };
     const worker = idle.pop() ?? new Worker(script);
     worker.unref(); // a worker keeps no daemon, and no test, alive
     working.add(worker);
@@ -55,8 +82,12 @@ export function startJudge(git: GitReader, script = SCRIPT, deadlineMs = JUDGE_D
         working.delete(worker);
         if ('failed' in reply) {
           // The caller is not kept waiting for a thread that may be blocked for good; a fresh worker takes its place when next needed.
-          leaked.add(worker);
-          const ended = () => void leaked.delete(worker);
+          let ended!: () => void;
+          leaked.set(worker, { runId, gone: new Promise<void>(r => (ended = () => {
+            leaked.delete(worker);
+            sayLeaked();
+            r();
+          })) });
           worker.once('exit', ended);
           void worker.terminate().then(ended, ended);
         } else {
@@ -89,20 +120,22 @@ export function startJudge(git: GitReader, script = SCRIPT, deadlineMs = JUDGE_D
   }
 
   return {
-    async judge(job) {
+    async judge(runId, job) {
       const until = Date.now() + deadlineMs;
       const left = () => until - Date.now();
-      let reply = await ask({ ...job, known: known.get(job.owner) ?? null }, left());
+      let reply = await ask(runId, { ...job, known: known.get(job.owner) ?? null }, until);
       if ('need' in reply) {
         const { groups, version } = reply.need;
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const files = await Promise.race([flagged(groups!), new Promise<null>(r => (timer = setTimeout(() => r(null), Math.max(0, left()))))]);
+        // Kept whenever git answers, also after the deadline: the next call has it.
+        const flagging = flagged(groups!).then(files => {
+          remember(job.owner, version, files);
+          return files;
+        }, () => null);
+        const files = await Promise.race([flagging, new Promise<null>(r => (timer = setTimeout(() => r(null), Math.max(0, left()))))]);
         clearTimeout(timer);
-        if (files === null) return { failed: 'time' }; // git was too slow: asked again by the next call
-        known.delete(job.owner);
-        known.set(job.owner, { version, files });
-        if (known.size > 64) known.delete(known.keys().next().value!);
-        reply = await ask({ ...job, known: known.get(job.owner)! }, left());
+        if (files === null) return { failed: 'time' }; // git was too slow (or failed): this call is not judged
+        reply = await ask(runId, { ...job, known: { version, files } }, until);
       }
       return 'need' in reply ? { failed: 'time' } : reply; // changed again meanwhile: not judged, the next call is
     },

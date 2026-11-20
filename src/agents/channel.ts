@@ -74,8 +74,9 @@ export async function agentCall<T>(runDir: string, ctl: string, method: AgentMet
     if (text !== undefined || (over && bound)) rmSync(`${request}.json`, { force: true }); // the daemon removes nothing here
     if (text !== undefined) {
       const res = JSON.parse(text) as AgentResponse & { digest?: unknown };
-      if (bound && res.digest !== digestOf(sent)) throw new RpcError('unbound', 'the answer is not for the request that was sent');
+      // An error lets nothing happen, so it needs no digest (the daemon gives it none) and keeps its own reason.
       if ('error' in res) throw new RpcError(res.error.code, res.error.message);
+      if (bound && res.digest !== digestOf(sent)) throw new RpcError('unbound', 'the answer is not for the request that was sent');
       return res.result as T;
     }
     if (over) throw new RpcError('timeout', NO_ANSWER);

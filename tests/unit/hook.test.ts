@@ -65,10 +65,11 @@ async function hook(agent: string, stdin: string, answer: object | string | null
       seen.push({ id, request, digest });
       if (answer === null) continue;
       setTimeout(() => {
-        if (typeof answer !== 'string') return respond(p.ctl, id, answer as never, opts.digest === undefined ? digest : opts.digest);
+        // As the daemon answers: a result carries the digest of the request read, an error none.
+        if (typeof answer !== 'string') return respond(p.ctl, id, answer as never, opts.digest === undefined ? ('result' in answer ? digest : null) : opts.digest);
         mkdirSync(join(p.ctl, 'res'), { recursive: true });
         // A malformed answer still carries the request's digest where it can: what is wrong with it is its shape alone.
-        writeFileSync(responseFile(p.ctl, id), opts.raw ? answer : answer.replace(/^\{/, `{"digest":"${digest}",`));
+        writeFileSync(responseFile(p.ctl, id), opts.raw || answer.startsWith('{"error":{') ? answer : answer.replace(/^\{/, `{"digest":"${digest}",`));
       }, opts.after ?? 0);
     }
   }, 5);
@@ -153,6 +154,19 @@ test('an old allow replayed under a new id, an answer without a digest, and one 
   for (const wrong of ['{"result":{"decision":"allow"},"digest":7}', '{"result":{"decision":"allow"},"digest":["x"]}', '{"result":{"decision":"allow"},"digest":true}', '{"result":{"decision":"allow"},"digest":null}']) {
     expect((await hook('claude', pre('Bash', { command: 'ls' }), wrong, { raw: true })).out).toEqual(preDeny(UNBOUND));
   }
+});
+
+test('an error answer keeps its own reason, digest or none', async () => {
+  const error = { error: { code: 'internal', message: 'internal error (see daemon.log)' } };
+  for (const event of ['PreToolUse', 'PermissionRequest']) {
+    const want = FAILED('the drover daemon answered with an error: internal');
+    for (const digest of [undefined, 'x']) {
+      const r = await hook('claude', pre('Bash', { command: 'ls' }, event), error, { digest });
+      expect(r.out).toEqual(event === 'PreToolUse' ? preDeny(want) : permDeny(want));
+    }
+  }
+  expect((await hook('codex', pre('Bash', { command: 'ls' }), { error: { code: 'Not A Code!', message: 'x' } })).out)
+    .toEqual(preDeny(FAILED('the request to the drover daemon failed')));
 });
 
 // ---- nothing fails open ----

@@ -502,6 +502,54 @@ test('a stop on a run whose launch prompt waits leaves it starting; after a rest
   expect(liveRun(env.repo).id).toBe(again.id);
 });
 
+test('resuming a starting run restarts its stage with its waiting answers as feedback, and closes its pane', async () => {
+  const env = await atBuild([], {}, h => h.failNext('prompt', AGENT_BLOCKED()));
+  const run = liveRun(env.repo);
+  for (const ms of [1_000, 61_000, 301_000]) {
+    env.herdr.failNext('prompt', AGENT_BLOCKED());
+    await tick(env, ms);
+  }
+  const stop = openAsk(env.repo, 'S-1');
+  await answer(env.engine, env.repo, 'S-1', 'more rounds'); // queued behind the launch prompt, not deferred
+  expect(env.repo.getAsk(stop.id)).toMatchObject({ deliveredAt: null, deferredAt: null });
+  await env.engine.pauseTicket('S-1');
+  await env.engine.resumeTicket('S-1');
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(env.herdr.calls).toContainEqual({ method: 'closePane', args: [env.paneId] });
+  const again = liveRun(env.repo);
+  expect(again).toMatchObject({ stageId: 'build', n: run.n + 1 });
+  expect(readFileSync(feedbackPath(again), 'utf8')).toContain('You have 3 more rounds.');
+  expect(env.repo.getAsk(stop.id)!.deliveredAt).not.toBeNull();
+  expect(env.herdr.prompts(env.paneId)).toEqual([]); // nothing was typed into the old pane
+});
+
+test('a queued ticket with an older answer deferred is not parked again at each restart', async () => {
+  const env = await atReview({}, {});
+  await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-2'); // takes the only slot S-1 will have
+  const run = liveRun(env.repo);
+  const config = env.repo.getTicket('S-1')!.config!;
+  env.repo.updateTicket('S-1', { config: { ...config, limits: { ...config.limits, maxActiveTickets: 1 } } });
+  env.repo.setTicketState('S-1', 'waiting_human');
+  const asks = ['A', 'B'].map(t => env.repo.insertAsk({ ticket: 'S-1', runId: run.id, type: 'question', title: t, body: '', options: [], kind: 'agent', subject: null }));
+  for (const a of asks) env.repo.answerAsk(a.id, 'x', null); // both stored, neither delivered: the daemon died
+  const restart = async () => {
+    const engine = restartedEngine(env);
+    await engine.reconcile();
+    await engine.idle();
+  };
+  await restart();
+  expect(env.repo.getTicket('S-1')!.state).toBe('queued');
+  expect(env.repo.getAsk(asks[0]!.id)!.deferredAt).not.toBeNull(); // the older one found no slot
+  expect(env.repo.getAsk(asks[1]!.id)!.deferredAt).toBeNull();
+  const seq = env.repo.getTicket('S-1')!.queuedSeq;
+  await restart();
+  await restart();
+  expect(count(env.repo, 'ask.defer')).toBe(1);
+  expect(env.repo.getTicket('S-1')!.queuedSeq).toBe(seq);
+});
+
 test('after a restart every waiting answer of a run is delivered, in ask-id order, each once', async () => {
   const env = await atReview({ timeout: 1 });
   const run = liveRun(env.repo);

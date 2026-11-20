@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { quote } from '../agents/channel';
+import { budgetReader } from '../engine/budget';
 import { runCheck } from '../engine/check';
 import { Engine } from '../engine/engine';
 import { realGit } from '../engine/git';
@@ -79,7 +80,11 @@ async function main(): Promise<void> {
     // Queued before any request can arrive (none is read before this turn ends), so every request's
     // operation runs after it.
     const reconciled = engine.reconcile();
-    const timer = setInterval(() => engine.tick().catch(logError), TICK_MS);
+    const budget = budgetReader(repo, engine); // token totals are read here, outside the engine's queue and away from hook decisions
+    const timer = setInterval(() => {
+      engine.tick().catch(logError);
+      budget.refresh().catch(logError);
+    }, TICK_MS);
     await reconciled;
     // Agents' requests wait in their run directories until now: none is carried out before the first reconcile.
     const judge = startJudge(realGit);

@@ -7,6 +7,7 @@ import {
   answersAsFeedback, applyFailed, applyGateAnswer, applyRejectLimit, deliverAll, holdAtGate, insertAsk, isStopAsk, logApplied,
   restartLostScope, STOP_OPTIONS, startHumanStage, unapplied, undeliveredAnswers,
 } from './asks';
+import { applyBudget } from './budget';
 import { CHECK_PGID, killRecordedCheck } from './check';
 import { cancel, closeLeftPanes, closePane, openRun, pause, restartStage } from './control';
 import type { Core } from './core';
@@ -17,7 +18,7 @@ import { applyGrant, raiseUnraised } from './grants';
 import { present } from './ownership';
 import { sendPrompt } from './pending';
 import { answerDiff } from './stage-diff';
-import { discardPendingFeedback, park, pendingFeedback, slotFree, undelivered } from './schedule';
+import { discardPendingFeedback, park, pendingFeedback, slotFree } from './schedule';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, worktreeAsks } from './worktree-recovery';
 import { pruneWorktrees, removeWorktree } from './worktrees';
@@ -162,11 +163,12 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
       cancelled = true;
     }
   }
-  // A grant ask's answer: its store part, once; the agent is told by `settleLive` (or at resume).
+  // A grant or budget ask's answer: its store part, once (a budget's reject pauses); the agent is told by `settleLive` (or at resume).
   for (const ask of repo.asksForTicket(key)) {
-    if (ask.kind !== 'grant' || !unapplied(ask)) continue;
+    if ((ask.kind !== 'grant' && ask.kind !== 'budget') || !unapplied(ask)) continue;
     log(core, key, 'recover.apply', `ask ${ask.id}: ${ask.answer}`);
-    applyGrant(core, ask);
+    if (ask.kind === 'grant') applyGrant(core, ask);
+    else applyBudget(core, ask);
   }
   for (const ask of repo.asksForTicket(key)) {
     if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed' && ask.kind !== 'diff') || !unapplied(ask)) continue;
@@ -219,15 +221,16 @@ export async function settle(core: Core, ticket: Ticket, seen: Seen | null, sent
  * was neither delivered nor deferred. A run whose setup this engine is running is left to it.
  * Otherwise: a run whose pane is gone, or that was still starting, is interrupted; a stop whose ask
  * was never stored has it raised again; an answer never delivered is delivered (through the slot
- * check when the ticket is not active); else the ticket goes back to work through the slot check
- * and a working agent is nudged once, since whether its last prompt arrived is not known.
+ * check when the ticket is not active); else the ticket goes back to work through the slot check,
+ * an ask a stopped daemon had queued for a denied tool call is raised, and without one a working
+ * agent is nudged once, since whether its last prompt arrived is not known.
  */
 async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, first, cause }: Seen): Promise<void> {
   const { repo } = core.deps;
   const answers = undeliveredAnswers(repo, run); // every one, in order: several can wait (pending.ts)
   const recoverDeliver = () => log(core, ticket.key, 'recover.deliver', `ask ${answers.map(a => a.id).join(', ')}`);
   if (ticket.state === 'queued') {
-    if (!answers.length || undelivered(repo, run)) return; // nothing, or a deferred answer the scheduler delivers
+    if (!answers.length || answers.some(a => a.deferredAt !== null)) return; // nothing, or a deferred answer the scheduler delivers
     recoverDeliver();
     return deliverAll(core, ticket, run, answers);
   }
@@ -256,7 +259,9 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
     ticketTo(repo, ticket.key, 'active');
     log(core, ticket.key, 'recover.resume', `run ${run.id}`);
   }
-  if (run.state === 'working' && first) await nudge(core, ticket, run, panes);
+  // An ask a stopped daemon had queued for a denied tool call comes first: an agent told to wait for it is not nudged.
+  raiseUnraised(core, ticket.key);
+  if (run.state === 'working' && first && !hasOpenAsk(repo, ticket.key)) await nudge(core, ticket, run, panes);
 }
 
 /**
@@ -289,7 +294,8 @@ function raiseStop(core: Core, ticket: Ticket, run: StageRun, cause: string, bod
  */
 function gateAsk(repo: Repo, run: StageRun): Ask | undefined {
   const ask = repo.asksFor(run.id).at(-1);
-  if (!ask || ask.deliveredAt !== null || ask.kind === 'diff') return undefined; // a diff ask is of type approve too, and is carried out by `answerDiff`
+  // A diff or budget ask is of type approve too, and is carried out by `answerDiff` or `applyBudget`.
+  if (!ask || ask.deliveredAt !== null || ask.kind === 'diff' || ask.kind === 'budget') return undefined;
   if (run.persona === null) return ask.type === 'task' ? ask : undefined;
   return ask.type === 'approve' && run.gateAt !== null ? ask : undefined;
 }

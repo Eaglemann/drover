@@ -2,6 +2,8 @@ import { readdirSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, respond, runsDir } from '../agents/channel';
+import { HOOK_LIMIT_MS } from '../agents/hook';
+import { overBudget } from '../engine/budget';
 import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
 import { runPath } from '../engine/folder';
@@ -34,6 +36,7 @@ const PAUSED = 'this ticket is paused by a human; the action is denied. Do nothi
 const NOT_LIVE = 'this stage run is not at work; the action is denied. Do nothing until you are told.';
 const UNREADABLE = 'the tool call could not be read; the action is denied.';
 const NOT_JUDGED = 'the request could not be judged in time; write the command plainly. The action is denied.';
+const STUCK = 'the daemon could not judge this call: an earlier policy check of this run is still stuck. The action is denied.';
 const BUSY = 'the policy check is busy; the action is denied. Try the same call again.';
 const TOO_LONG = 'this needs a human\'s approval, and it is too long to show a human whole. Do it in shorter commands, each at most 60 lines and 4 KiB.';
 const BAD_NAME = 'this needs a human\'s approval, and drover cannot record an approval for a file name like this one (too long, a control character, or a space at either end). Use another name.';
@@ -64,7 +67,8 @@ function shown(tool: string, key: string): string | null {
  * spend one grant. Only `allow` lets the action run, and only the policy or a human's grant for
  * exactly that action gives it. A call that cannot be decided is denied: no such run at work, a
  * ticket that is neither active nor waiting on its human (paused included), an unreadable request,
- * a judge that is late, failed or busy.
+ * a judge that is late, failed, busy or stuck. A ticket at its token budget (budget.ts) is denied
+ * everything but its run's own drover command, from the stored total alone.
  *
  * A denial a human could lift records a pending grant: for a never-auto action, one outside the
  * persona's powers or outside the fence, the engine is asked to raise its approve ask (queued, not
@@ -97,18 +101,19 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     return denied(UNREADABLE, `run ${called.id}`, 'request');
   }
   const tool = typeof payload.tool_name === 'string' ? payload.tool_name : '';
-  const overBudget = repo.openAsks().some(a => a.ticket === at.ticket.key && a.kind === 'budget'); // Task 13: the token total
-  const base = policyFor(deps, at.ticket, at.run, overBudget);
+  // The stored token total (budget.ts), and an over-budget ask still open: only a human's answer lifts it.
+  const over = overBudget(repo, at.ticket) || repo.openAsks().some(a => a.ticket === at.ticket.key && a.kind === 'budget');
+  const base = policyFor(deps, at.ticket, at.run, over);
   // Nothing here follows a path the agent gave: its working directory and its transcript are looked at by the judge, off this thread.
   const transcript = at.run.transcript === null
     ? { path: payload.transcript_path, under: join(process.env.HOME || homedir(), agent === 'claude' ? '.claude/projects' : '.codex/sessions') } : undefined;
-  const judged = await deps.judge.judge({ agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: base, owner: ticketDir(at.ticket.key), transcript });
+  const judged = await deps.judge.judge(at.run.id, { agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: base, owner: ticketDir(at.ticket.key), transcript });
 
   // The store may have changed while the call was judged: everything below reads it again and writes in one step.
   const now = live();
   if (!now) return notLive();
   const { run, ticket } = now;
-  if ('failed' in judged) return denied(judged.failed === 'busy' ? BUSY : NOT_JUDGED, tool, judged.failed);
+  if ('failed' in judged) return denied(judged.failed === 'busy' ? BUSY : judged.failed === 'stuck' ? STUCK : NOT_JUDGED, tool, judged.failed);
   if (judged.transcript !== null && run.transcript === null) repo.updateRun(run.id, { transcript: judged.transcript }); // once per run
   const v = judged.verdict;
   if (v.decision === 'allow') {
@@ -137,15 +142,19 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   if (file && widenProblem(file)) return denied(BAD_NAME, v.key, v.reason);
   const tried = shown(tool, v.key);
   if (tried === null) return denied(TOO_LONG, v.key, v.reason);
-  const title = v.title.replace(UNPRINTABLE, ' ').slice(0, MAX_TITLE);
+  const title = [...v.title.replace(UNPRINTABLE, ' ')].slice(0, MAX_TITLE).join(''); // cut between code points
   const grants = file ? `Approve adds this to the ticket's scope fence, for the rest of the ticket: ${file.repo}:${file.path}`
     : 'Approve allows exactly this action once, in this stage run.';
   const body = `${run.persona} in ${run.stageId} tried this, and was denied. ${grants}\n${tried}`;
   const grant = insert(file ? 'file' : 'once', { title, body, ...file });
   void deps.engine.raiseGrantAsk(run.id, grant.id, title, body).catch(e => {
     // No ask will come: the grant must not stay on its way, or the run is told to wait for good.
-    repo.updateGrant(grant.id, { state: 'rejected' });
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'grant.drop', reason: `grant ${grant.id}: its ask could not be raised: ${message(e)}` });
+    try {
+      repo.updateGrant(grant.id, { state: 'rejected' });
+      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'grant.drop', reason: `grant ${grant.id}: its ask could not be raised: ${message(e)}` });
+    } catch (again) {
+      console.error(`drover: grant ${grant.id} could not be dropped after its ask failed: ${message(again)}`); // the store failed too
+    }
   });
   return denied(`this needs a human's approval, and an ask was raised: "${title}". Stop here and wait; you will be told the answer.`, v.key, v.reason);
 }
@@ -158,7 +167,13 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
     turns.set(run.id, turn);
     if (turn.queued >= MAX_QUEUED) return { decision: 'deny', message: `drover: ${BUSY}` };
     turn.queued++;
-    const decision = turn.last.then(() => decide({ repo, engine, judge: judge! }, run, p));
+    const taken = Date.now();
+    // A call whose hook has given up waiting is not decided: nobody reads its answer, and it must spend no grant and raise no ask.
+    const decision = turn.last.then((): Decision | Promise<Decision> => {
+      if (Date.now() - taken < HOOK_LIMIT_MS) return decide({ repo, engine, judge: judge! }, run, p);
+      repo.log({ ticket: run.ticket, actor: 'daemon', action: 'hook.drop', reason: `run ${run.id}: its hook gave up while the call waited its turn` });
+      return { decision: 'deny', message: `drover: ${BUSY}` };
+    });
     turn.last = decision.catch(() => {}).then(() => {
       if (--turn.queued === 0) turns.delete(run.id);
     });

@@ -4,7 +4,7 @@ import { ctlDir } from '../agents/channel';
 import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, TicketState } from '../types';
-import { applyGateAnswer, logApplied, unapplied } from './asks';
+import { answersAsFeedback, applyGateAnswer, logApplied, unapplied } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { realInside, resultFile, runPath, writeResult } from './folder';
@@ -205,7 +205,8 @@ export function pause(core: Core, ticket: Ticket, answered?: Ask): void {
  * so does a ticket stopped for its rejects (its open reject-limit ask is on an ended run); the
  * answer copes with a pane that is gone. Otherwise the agent works on in its pane with a fresh round
  * count (and any answer it was not given yet) once there is a slot, or, when the pane is gone or the
- * run never got an agent (paused during its setup), the stage starts again. A ticket paused without
+ * run never got its launch prompt (paused during its setup, or while its prompt waited), the stage
+ * starts again, with the answers it was never given as feedback and its pane closed. A ticket paused without
  * an open run was waiting for a slot and waits again.
  * An answer not delivered yet goes as it is: delivery copes with a gone pane by passing it on.
  */
@@ -229,7 +230,12 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
     return;
   }
   if (!undelivered(repo, run)) {
-    if (run.state === 'starting') return restartStage(core, ticket, run, 'paused before its agent started');
+    if (run.state === 'starting') {
+      // Its agent never had its instructions: its waiting answers go with the restart, and its pane is closed.
+      const feedback = answersAsFeedback(core, ticket, run);
+      if (run.paneId) await closePane(core, ticket.key, run.paneId);
+      return restartStage(core, ticket, run, 'paused before its agent started', feedback);
+    }
     const panes = await core.snapshot();
     if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone at resume');
     repo.updateRun(run.id, { round: 1, lastOutput: null });

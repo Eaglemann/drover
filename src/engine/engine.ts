@@ -5,6 +5,7 @@ import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import { answer, FAILED_OPTIONS, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHumanStage, stopRejects } from './asks';
+import { raiseBudget } from './budget';
 import type { CheckRunner } from './check';
 import { applySetup, InFlight, setupBefore } from './commands';
 import { cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, pause, recordResult, resume, vetReport } from './control';
@@ -188,6 +189,11 @@ export class Engine {
   /** The approve ask for a tool call the hook denied (grants.ts); the decision itself is made outside this queue. */
   raiseGrantAsk(runId: number, grantId: number, title: string, body: string): Promise<void> {
     return this.enqueue(() => raiseGrant(this.core, runId, grantId, title, body));
+  }
+
+  /** A ticket the budget reader found at its cap (budget.ts); the token totals are read outside this queue. */
+  checkBudget(key: string): Promise<void> {
+    return this.enqueue(() => raiseBudget(this.core, key));
   }
 
   answerAsk(askId: number, a: { answer: string; note?: string }): Promise<void> {

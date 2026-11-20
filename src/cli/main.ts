@@ -114,8 +114,8 @@ const commands: Record<string, Cmd> = {
   'project add': {
     usage: 'project add <path>', args: 1,
     run: async ([path]) => {
-      const p = await call<{ name: string }>('project.add', { path: resolve(path!) });
-      return { data: p, text: plain(`project ${p.name} added`) };
+      const p = await call<{ name: string; warnings: string[] }>('project.add', { path: resolve(path!) });
+      return { data: p, text: [`project ${p.name} added`, ...p.warnings].map(plain).join('\n') };
     },
   },
   'project list': {

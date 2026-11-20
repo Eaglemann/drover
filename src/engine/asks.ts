@@ -2,6 +2,7 @@ import { cliPath } from '../agents/channel';
 import { isKey, KEY_NAMES } from '../herdr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
+import { applyBudget } from './budget';
 import { cancel, closePane, fakeRun, findRun, move, pause, restartStage } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
@@ -254,7 +255,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const { kind } = ask;
   // A missing-worktree ask must never become unanswerable: any state but the ended ones will do.
   const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed']
-    : kind === 'failed' ? ['failed'] : kind === 'grant' ? ['waiting_human', 'paused'] : ['waiting_human'];
+    : kind === 'failed' ? ['failed'] : kind === 'grant' || kind === 'budget' ? ['waiting_human', 'paused'] : ['waiting_human'];
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not ${allowed[0]}`);
   const runless = kind === 'missing_worktree' || kind === 'failed';
   if (!runless && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);
@@ -289,6 +290,10 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
       return backToWork(core, ticket, run, answered);
     case 'diff':
       return answerDiff(core, ticket, run, stage, answered);
+    case 'budget':
+      applyBudget(core, answered); // a reject pauses the ticket
+      if (a.answer === 'reject' || ticket.state === 'paused') return; // an approval is told when the ticket is resumed
+      return backToWork(core, ticket, run, answered);
   }
 }
 
@@ -339,6 +344,7 @@ export async function backToWork(core: Core, ticket: Ticket, run: StageRun, ask:
  */
 export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask, typed = true): string {
   const noted = ask.note === null ? '' : `\nNote: ${ask.note}`;
+  if (ask.kind === 'budget') return 'The token budget was extended. Carry on.';
   if (ask.kind === 'grant') return `${ask.answer === 'approve' ? `Approved: your ask ${ask.id}. Retry what was denied.` : `Rejected: your ask ${ask.id}.`}${noted}`;
   if (ask.kind === 'diff') {
     // The list holds file names an agent chose, and the human's note stays with it: both go in a note, never into the pane.
@@ -352,15 +358,16 @@ export function deliveryText(core: Core, ticket: Ticket, run: StageRun, ask: Ask
 }
 
 /**
- * The run's answered asks whose answer is for the agent (its own ask, a grant or a rejected diff ask
- * once carried out, a block's keys, or `more rounds` on a stopped stage) and was never delivered: no `deliveredAt`, not
+ * The run's answered asks whose answer is for the agent (its own ask, a grant, an approved budget or a
+ * rejected diff ask once carried out, a block's keys, or `more rounds` on a stopped stage) and was never delivered: no `deliveredAt`, not
  * superseded, not dropped (`appliedAt`, see `dropKeys`). In ask-id order: several wait in a row when
  * herdr refused them while the agent was blocked (pending.ts) and the daemon stopped.
  */
 export function undeliveredAnswers(repo: Repo, run: StageRun): Ask[] {
-  const first = (a: Ask) => a.kind === 'grant' || (a.kind === 'diff' && a.answer === 'reject');
+  const first = (a: Ask) => a.kind === 'grant' || (a.kind === 'diff' && a.answer === 'reject') || (a.kind === 'budget' && a.answer === 'approve');
   const forAgent = (a: Ask) => a.kind === 'agent' || a.kind === 'block' || first(a) || (isStopAsk(a) && a.answer === 'more rounds');
-  // A grant's answer, and a diff ask's reject, is carried out first (`appliedAt`: grants.ts, stage-diff.ts) and then told to the agent.
+  // A grant's answer, a diff ask's reject and a budget's approval are carried out first (`appliedAt`: grants.ts, stage-diff.ts,
+  // budget.ts) and then told to the agent.
   return repo.asksFor(run.id).filter(a => a.state === 'answered' && forAgent(a) && a.deliveredAt === null
     && (first(a) ? a.appliedAt !== null : a.appliedAt === null) && a.answer !== 'superseded');
 }

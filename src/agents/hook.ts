@@ -14,11 +14,13 @@
  */
 import { writeSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { RpcError } from '../daemon/protocol';
 import { agentCall, channelOk } from './channel';
 
 const MAX_INPUT = 3 * 1024 * 1024; // the request stays under the channel's 4 MiB
 const INPUT_MS = 2000;
-const LIMIT_MS = 8000; // from start to the printed decision; the agents give a hook 15 s
+/** From start to the printed decision; the agents give a hook 15 s. The daemon decides no call that waited longer (daemon/agents.ts). */
+export const HOOK_LIMIT_MS = 8000;
 const MAX_MESSAGE = 4000;
 
 type Event = 'PreToolUse' | 'PermissionRequest';
@@ -55,7 +57,7 @@ async function main(): Promise<never> {
   const started = Date.now();
   const { DROVER_TEST, DROVER_HOOK_LIMIT_MS } = process.env;
   // A test may shorten the wait, never lengthen it.
-  const limit = DROVER_TEST === '1' && Number(DROVER_HOOK_LIMIT_MS) > 0 ? Math.min(LIMIT_MS, Number(DROVER_HOOK_LIMIT_MS)) : LIMIT_MS;
+  const limit = DROVER_TEST === '1' && Number(DROVER_HOOK_LIMIT_MS) > 0 ? Math.min(HOOK_LIMIT_MS, Number(DROVER_HOOK_LIMIT_MS)) : HOOK_LIMIT_MS;
   const [agent, runDir, ctl] = process.argv.slice(2);
   const end = (text: string, code: number, err = ''): never => {
     if (err) writeSync(2, `${err}\n`);
@@ -87,8 +89,11 @@ async function main(): Promise<never> {
     answer = await agentCall(runDir, ctl, 'hook', { agent, payload }, Math.max(0, limit - (Date.now() - started)), true);
   } catch (e) {
     const code = (e as { code?: unknown }).code;
+    // An error answer is the daemon's own (it allows nothing): its code is said, whatever digest it carries.
+    const daemon = typeof code === 'string' && /^[a-z_]{1,40}$/.test(code) && e instanceof RpcError;
     return deny(code === 'timeout' ? 'no answer from the drover daemon'
-      : code === 'unbound' ? 'the answer is not for the request that was sent' : 'the request to the drover daemon failed');
+      : code === 'unbound' ? 'the answer is not for the request that was sent'
+      : daemon ? `the drover daemon answered with an error: ${code}` : 'the request to the drover daemon failed');
   }
   const d = (typeof answer === 'object' && answer !== null ? answer : {}) as { decision?: unknown; message?: unknown };
   if (d.decision === 'allow') return end(output(agent, event, { decision: 'allow' }), 0);

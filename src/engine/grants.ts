@@ -64,12 +64,12 @@ export function raiseGrant(core: Core, runId: number, grantId: number, title: st
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'grant.drop', reason: `grant ${grant.id}: ${why}` });
     return;
   }
-  if (ticket.state === 'active') core.dropTimers(run.id);
   repo.atomically(() => {
     if (ticket.state === 'active') ticketTo(repo, ticket.key, 'waiting_human');
     const ask = insertAsk(core, { ticket: ticket.key, runId, type: 'approve', title, body, options: [], kind: 'grant', subject: String(grant.id) }, 'daemon');
     repo.updateGrant(grant.id, { askId: ask.id });
   });
+  if (ticket.state === 'active') core.dropTimers(run.id); // once the ask is there: a failed raise leaves the run at work with its timers
 }
 
 /** Recovery: the asks a stopped daemon had queued and not raised, for the ticket's live runs; a grant of an ended run is dropped. */
