@@ -291,7 +291,7 @@ export async function close(core: Core, ticket: Ticket): Promise<CloseReport> {
 /**
  * Ends the open run, closes its pane and starts `stageId`; also the way out of `failed`. A ticket
  * that never got a run first gets the worktrees its failed activation did not create. An open
- * failed or reject-limit ask is superseded. `answered` is the failed ask whose `retry` this carries
+ * failed or reject-limit ask is superseded, and so is the budget ask of a stage held before it started. `answered` is the failed ask whose `retry` this carries
  * out (see `logApplied`); when the worktrees cannot be created that answer is over too.
  */
 export async function move(core: Core, ticket: Ticket, stageId: string, answered?: Ask): Promise<void> {
@@ -315,7 +315,9 @@ export async function move(core: Core, ticket: Ticket, stageId: string, answered
   const run = openRun(repo, ticket.key);
   if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, `ticket moved to ${stageId}`);
-  supersede(core, ticket.key, a => a.kind === 'failed' || a.kind === 'reject_limit', `ticket moved to ${stageId}`);
+  // A budget ask that held a stage before it started is over with that hold; a target still held asks again (`holdForBudget`).
+  const over = (a: Ask) => a.kind === 'failed' || a.kind === 'reject_limit' || (a.kind === 'budget' && a.runId === null);
+  supersede(core, ticket.key, over, `ticket moved to ${stageId}`);
   ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });
   if (answered) logApplied(repo, answered);

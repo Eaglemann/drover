@@ -24,9 +24,9 @@
 import { type Usage, UsageReader } from '../agents/usage';
 import { tokenCount } from '../cli/format';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
-import type { Ask, Stage, Ticket } from '../types';
+import type { Ask, Stage, StageRun, Ticket } from '../types';
 import { insertAsk, logApplied } from './asks';
-import { fakeRun, pause } from './control';
+import { fakeRun, openRun, pause } from './control';
 import { keepFeedback, pendingFeedback } from './schedule';
 import type { Core } from './core';
 import type { Engine } from './engine';
@@ -166,9 +166,27 @@ export function holdForBudget(core: Core, ticket: Ticket, stage: Stage, feedback
 }
 
 /**
+ * Delivering an answer to a live run of a ticket at its cap would prompt its agent: the ticket waits
+ * on the human instead, with the budget ask raised on the run (unless one is open), and the answer
+ * stays undelivered until the budget ask is approved (its answer delivers every waiting one, asks.ts).
+ * Returns whether it was held. drover's fake agent is never held.
+ */
+export function holdAnswer(core: Core, ticket: Ticket, run: StageRun): boolean {
+  const { repo } = core.deps;
+  if (fakeRun(ticket, run.persona!) || !overBudget(repo, core.ticket(ticket.key))) return false;
+  repo.atomically(() => {
+    ticketTo(repo, ticket.key, 'waiting_human');
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'budget.hold', reason: `run ${run.id}: its answer waits for the budget` });
+    if (!repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'budget')) insertBudgetAsk(core, core.ticket(ticket.key), run.id);
+  });
+  core.dropTimers(run.id);
+  return true;
+}
+
+/**
  * Carries out the answer to a budget ask, from `answer` or from recovery, once. `approve`: one more
  * `tokens_per_ticket`, with the ask's `appliedAt`, in one transaction; on a paused ticket the answer is
- * marked deferred (told at resume). `reject`: the ticket is paused (already paused or ended: only
+ * marked deferred (told at resume), and a queued one keeps its place in line (told once it has a slot). `reject`: the ticket is paused (already paused or ended: only
  * marked applied). Telling the agent, or starting a held stage, is the caller's.
  */
 export function applyBudget(core: Core, ask: Ask): void {
@@ -187,13 +205,17 @@ export function applyBudget(core: Core, ask: Ask): void {
 
 /**
  * The answer to the budget ask of a stage held before it started (`holdForBudget`), from `answer`:
- * carried out (`applyBudget`); an approval on a ticket that is not paused starts the stage with its
- * kept feedback. (After a restart, recovery carries the answer out and `settle` starts the stage.)
+ * carried out (`applyBudget`); an approval starts the stage, with its kept feedback, only while the
+ * ticket still waits at it: waiting on the human, with no open run and no other open ask. A paused
+ * or queued ticket is started by the scheduler once it has a slot; any other ticket has moved on, and
+ * the approval only adds to its budget. (After a restart, recovery carries the answer out and
+ * `settle` starts the stage.)
  */
 export async function startHeld(core: Core, ask: Ask): Promise<void> {
   applyBudget(core, ask);
   const ticket = core.ticket(ask.ticket);
-  if (ask.answer !== 'approve' || ticket.state === 'paused') return; // resumed, it is parked and started by the scheduler
+  const waiting = ticket.state === 'waiting_human' && !openRun(core.deps.repo, ticket.key) && !hasOpenAsk(core.deps.repo, ticket.key);
+  if (ask.answer !== 'approve' || !waiting) return;
   const stage = core.stage(ticket, ticket.stageId!);
   const feedback = pendingFeedback(core.deps.repo, ticket.key, stage.id);
   ticketTo(core.deps.repo, ticket.key, 'active');

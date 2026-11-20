@@ -439,3 +439,134 @@ test('project add warns when Claude Code or Codex keep their session records els
     else process.env.CLAUDE_CONFIG_DIR = saved;
   }
 });
+
+// ---- fix round 2 ----
+
+const HELD_FLOW = {
+  stages: [
+    { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }, { id: 'review', owner: 'minimalist', prompt: 'prompts/review.md' },
+    { id: 'test', owner: 'human', instructions: 'prompts/manual-test.md' }, { id: 'fake', owner: 'skeptic', prompt: 'prompts/review.md' }, // the fixture's skeptic is drover's fake agent
+  ],
+};
+
+/** S-1 held at review: its build passed with the ticket at its cap, so review waits on a budget ask without a run. */
+async function heldAtReview(overrides: Record<string, unknown> = {}) {
+  const env = await atBuild('S-1', { ...HELD_FLOW, ...overrides });
+  env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 });
+  await env.engine.agentDone({ runId: env.run.id }, { status: 'pass', summary: 'ok' });
+  await env.engine.idle();
+  const held = openAsk(env.repo, 'S-1');
+  expect(held).toMatchObject({ kind: 'budget', runId: null });
+  return { ...env, held };
+}
+
+test.each(['test', 'fake'])('a move to a stage that is not held (%s) supersedes the held stage\'s budget ask', async target => {
+  const env = await heldAtReview();
+  await env.engine.moveTicket('S-1', target);
+  await env.engine.idle();
+  expect(env.repo.getAsk(env.held.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
+  await expect(env.engine.answerAsk(env.held.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'already_answered' });
+  await env.engine.idle();
+  expect(env.repo.runsFor('S-1').filter(r => r.stageId === target)).toHaveLength(1);
+  expect(env.repo.openAsks().filter(a => a.ticket === 'S-1')).toHaveLength(target === 'test' ? 1 : 0); // the human stage's own task
+  expect(env.repo.runsFor('S-1').filter(r => r.stageId === 'review')).toEqual([]);
+});
+
+test('a move to a stage that is still held raises a new budget ask there', async () => {
+  const env = await heldAtReview();
+  await env.engine.moveTicket('S-1', 'build');
+  await env.engine.idle();
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask).toMatchObject({ kind: 'budget', runId: null });
+  expect(ask.id).not.toBe(env.held.id);
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'waiting_human', stageId: 'build' });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.runsFor('S-1').filter(r => r.stageId === 'build')).toHaveLength(2);
+});
+
+test('a stale budget ask without a run starts nothing when the ticket has a run: its approval only adds budget', async () => {
+  const env = await atBuild();
+  env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 });
+  env.repo.setTicketState('S-1', 'waiting_human');
+  // As a store from before supersession on move could hold it: a run-less budget ask beside a live run.
+  env.repo.insertAsk({ ticket: 'S-1', runId: null, type: 'approve', title: 'S-1 is over its token budget', body: '', options: [], kind: 'budget', subject: null });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.getTicket('S-1')!.budgetGrants).toBe(1);
+  expect(env.repo.runsFor('S-1')).toHaveLength(1);
+});
+
+/** Ticks until the build run is stopped: its stage times out after a minute. */
+async function stopped(env: Awaited<ReturnType<typeof atBuild>>) {
+  for (let i = 0; i < 20 && !env.repo.openAsks().some(a => a.kind === 'stopped_stage'); i++) {
+    env.clock.t += 20_000;
+    await env.engine.tick();
+    await env.engine.idle();
+  }
+  return openAsk(env.repo, 'S-1');
+}
+
+test('more rounds answered while the ticket is at its cap waits for the budget ask, then is delivered once', async () => {
+  for (const word of ['approve', 'reject']) {
+    const env = await atBuild('S-1', { stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', timeout: 1 }] });
+    const stop = await stopped(env);
+    expect(stop.kind).toBe('stopped_stage');
+    const before = promptsTo(env, env.run).length;
+    env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 });
+    await answer(env.engine, env.repo, 'S-1', 'more rounds');
+    expect(promptsTo(env, env.run).slice(before)).toEqual([]); // the agent is not prompted
+    expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'budget', runId: env.run.id });
+    expect(env.repo.getAsk(stop.id)!.deliveredAt).toBeNull();
+    expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
+    await answer(env.engine, env.repo, 'S-1', word);
+    const after = promptsTo(env, env.run).slice(before);
+    if (word === 'reject') {
+      expect(env.repo.getTicket('S-1')!.state).toBe('paused');
+      expect(after).toEqual([]);
+      expect(env.repo.getAsk(stop.id)!.deliveredAt).toBeNull();
+    } else {
+      expect(after).toEqual([expect.stringMatching(/^You have 3 more rounds\./), 'The token budget was extended. Carry on.']);
+      expect(env.repo.getAsk(stop.id)!.deliveredAt).not.toBeNull();
+      expect(env.repo.getTicket('S-1')!.state).toBe('active');
+      await env.engine.tick();
+      await env.engine.idle();
+      expect(promptsTo(env, env.run).slice(before)).toHaveLength(2);
+    }
+    teardown();
+  }
+});
+
+test('a grant approved while the ticket is at its cap is told only after the budget ask is approved', async () => {
+  const env = await atBuild();
+  expect(message(await bash(env, 'git push origin HEAD'))).toContain('an ask was raised');
+  const grant = openAsk(env.repo, 'S-1');
+  env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.grantsForTicket('S-1').map(g => g.state)).toEqual(['granted']);
+  expect(promptsTo(env, env.run)).toEqual([]);
+  expect(openAsk(env.repo, 'S-1').kind).toBe('budget');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(promptsTo(env, env.run)).toEqual([`Approved: your ask ${grant.id}. Retry what was denied.`, 'The token budget was extended. Carry on.']);
+});
+
+test('a budget ask stays answerable while its ticket waits for a slot', async () => {
+  for (const word of ['approve', 'reject']) {
+    const env = await heldAtReview({ limits: { tokens_per_ticket: 1000, max_active_tickets: 1 } });
+    await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
+    await env.engine.startTicket('S-2'); // takes the only slot: S-1 is not active
+    await env.engine.pauseTicket('S-1');
+    await env.engine.resumeTicket('S-1');
+    await env.engine.idle();
+    expect(env.repo.getTicket('S-1')!.state).toBe('queued');
+    const seq = env.repo.getTicket('S-1')!.queuedSeq;
+    await answer(env.engine, env.repo, 'S-1', word);
+    if (word === 'reject') {
+      expect(env.repo.getTicket('S-1')!.state).toBe('paused');
+    } else {
+      expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'queued', queuedSeq: seq, budgetGrants: 1 });
+      await env.engine.cancelTicket('S-2');
+      await env.engine.idle();
+      expect(liveRun(env.repo)).toMatchObject({ ticket: 'S-1', stageId: 'review' });
+    }
+    teardown();
+  }
+});

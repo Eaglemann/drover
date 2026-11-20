@@ -62,7 +62,9 @@ export class UsageReader {
 
   /**
    * What `file` says so far, as far as read; null when it is missing or not a regular file. `behind`:
-   * this call stopped before the end of the file (the bytes left are more than a line cut short).
+   * this call stopped before the end of the file (the bytes left are more than a line cut short), so
+   * the count is of a first part of it. Informational: the budget stores the larger of this count and
+   * the stored one whether or not the reader is behind (budget.ts), and the tests check it.
    */
   read(agent: 'claude' | 'codex', file: string): (Usage & { behind: boolean }) | null {
     let fd: number;

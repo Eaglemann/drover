@@ -2,7 +2,7 @@ import { cliPath } from '../agents/channel';
 import { isKey, KEY_NAMES } from '../herdr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Actor, Ask, AskType, Proof, Stage, StageRun, Ticket } from '../types';
-import { applyBudget, startHeld } from './budget';
+import { applyBudget, holdAnswer, startHeld } from './budget';
 import { cancel, closePane, fakeRun, findRun, move, pause, restartStage } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
@@ -255,7 +255,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const { kind } = ask;
   // A missing-worktree ask must never become unanswerable: any state but the ended ones will do.
   const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed']
-    : kind === 'failed' ? ['failed'] : kind === 'grant' || kind === 'budget' ? ['waiting_human', 'paused'] : ['waiting_human'];
+    : kind === 'failed' ? ['failed'] : kind === 'grant' ? ['waiting_human', 'paused']
+    : kind === 'budget' ? ['waiting_human', 'paused', 'queued'] : ['waiting_human']; // a budget ask stays open while its ticket waits for a slot
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not ${allowed[0]}`);
   const runless = kind === 'missing_worktree' || kind === 'failed' || (kind === 'budget' && ask.runId === null); // a stage held before it started
   if (!runless && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);
@@ -293,8 +294,9 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
       return answerDiff(core, ticket, run, stage, answered);
     case 'budget':
       applyBudget(core, answered); // a reject pauses the ticket
-      if (a.answer === 'reject' || ticket.state === 'paused') return; // an approval is told when the ticket is resumed
-      return backToWork(core, ticket, run, answered);
+      // An approval is told when a paused ticket is resumed, or a queued one has its slot (the scheduler delivers it).
+      if (a.answer === 'reject' || ticket.state === 'paused' || ticket.state === 'queued') return;
+      return deliverAll(core, ticket, run, undeliveredAnswers(repo, run)); // with any answer held for the budget, in order
   }
 }
 
@@ -435,7 +437,8 @@ function staleKeys(repo: Repo, ask: Ask): void {
  *
  * While herdr cannot be read, or was never read by this engine, nothing is known about the pane and
  * nothing is typed: the answer is deferred (`ask.defer`), not spent, and the scheduler delivers it
- * once herdr is read.
+ * once herdr is read. While the ticket is at its token budget nothing is typed either: the budget ask
+ * is raised in its place and the answer waits for its approval (`holdAnswer`, budget.ts).
  */
 export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
   const { repo } = core.deps;
@@ -456,6 +459,7 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
     if (lost) await closePane(core, ticket.key, run.paneId!, panes);
     return restartStage(core, ticket, run, lost ? 'its launch prompt was never sent' : 'pane gone when the answer came', feedback);
   }
+  if (holdAnswer(core, ticket, run)) return; // at its token budget: the agent is not prompted, the budget ask comes first
   const text = ask.kind === 'block' ? '' : deliveryText(core, ticket, run, ask);
   if (stopped) repo.updateRun(run.id, { round: 1, lastOutput: null });
   ticketTo(repo, ticket.key, 'active');
