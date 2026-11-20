@@ -607,10 +607,12 @@ test('every file a patch names is judged, however the line is padded', () => {
   expect(paths('*** Begin Patch\n*** Update File: src/a.ts\n*** Move to: src/b.ts\n@@\n-x\n+y\n*** End of File\n*** End Patch')).toEqual(['-src/a.ts', 'src/b.ts']); // moved away: gone from there
   expect(paths('*** Begin Patch\n*** Update File: src/a.ts\n*** Update File: src/c.ts\n*** Move to: src/d.ts\n*** End Patch')).toEqual(['src/a.ts', '-src/c.ts', 'src/d.ts']);
   expect(call('codex', 'apply_patch', { command: '*** Begin Patch\n*** Update File: src/a.test.ts\n*** Move to: src/a.old.ts\n*** End Patch' })).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^tests: /) }); // B8
-  expect(paths('*** Begin Patch\r\n  *** Update File:   src/a.ts  \r\n\t*** Delete File: lib/x.ts\r\n*** End Patch\r\n')).toEqual(['src/a.ts', '-lib/x.ts']);
+  expect(paths('*** Begin Patch\r\n*** Update File: src/a.ts\r\n*** Delete File: lib/x.ts\r\n*** End Patch\r\n')).toEqual(['src/a.ts', '-lib/x.ts']);
+  // 9b fix: a padded patch line is refused, not read with its padding taken off
+  expect(paths('*** Begin Patch\r\n  *** Update File:   src/a.ts  \r\n\t*** Delete File: lib/x.ts\r\n*** End Patch\r\n')).toEqual(['tool']);
   expect(paths("apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: src/c.ts\n+x\n*** End Patch\nEOF")).toEqual(['src/c.ts']);
   expect(paths('*** Begin Patch\n*** Add File: src/doc.md\n+*** Delete File: tests/b.test.ts\n+*** Bogus: x\n*** End Patch')).toEqual(['src/doc.md']); // content, not a header
-  expect(paths('*** Begin Patch\n*** Update File: src/a.ts\n@@\n *** Delete File: lib/y.ts\n*** End Patch')).toEqual(['src/a.ts', '-lib/y.ts']);       // padded: judged
+  expect(paths('*** Begin Patch\n*** Update File: src/a.ts\n@@\n *** Delete File: lib/y.ts\n*** End Patch')).toEqual(['tool']);                       // padded: refused
   expect(paths('*** Begin Patch\n*** Add File: src/a b.ts\n+x\n*** End Patch')).toEqual(['src/a b.ts']);
   expect(paths('*** Begin Patch\n*** update file: src/a.ts\n*** End Patch')).toEqual(['tool']);
   expect(paths('*** Begin Patch\n***Add File: src/a.ts\n*** End Patch')).toEqual(['tool']);
@@ -634,7 +636,9 @@ test('the hook input of each claude tool becomes the actions the table names', (
   expect(actionsOf('claude', 'Bash', { command: 'ls', description: 'x', timeout: 5, run_in_background: true }, wt)).toEqual([{ kind: 'shell', command: 'ls' }]);
   expect(actionsOf('claude', 'Monitor', { command: 'tail -f log' }, wt)).toEqual([{ kind: 'shell', command: 'tail -f log' }]);
   expect(actionsOf('claude', 'Grep', { pattern: 'x' }, wt)).toEqual([{ kind: 'read', path: wt, search: '**' }]);
-  expect(actionsOf('claude', 'Grep', { pattern: 'x', path: `${wt}/src`, glob: '*.ts' }, wt)).toEqual([{ kind: 'read', path: `${wt}/src`, search: '*.ts' }, { kind: 'read', path: `${wt}/src/*.ts` }]);
+  expect(actionsOf('claude', 'Grep', { pattern: 'x', path: `${wt}/src`, glob: '*.ts' }, wt)).toEqual([{ kind: 'read', path: `${wt}/src`, names: ['*.ts'] }, { kind: 'read', path: `${wt}/src/*.ts`, list: true }]);
+  expect(actionsOf('claude', 'Grep', { pattern: 'x', glob: '!*.md' }, wt)).toEqual([{ kind: 'read', path: wt, search: '**' }]);
+  expect(actionsOf('claude', 'Grep', { pattern: 'x', glob: '*.[tj]s' }, wt)).toEqual([{ kind: 'read', path: wt, wide: true }, { kind: 'read', path: `${wt}/*.[tj]s`, list: true }]);
   // a brace list is several patterns (Minor 3)
   expect(actionsOf('claude', 'Glob', { pattern: '{src,lib}/**' }, wt).map(a => (a as { path: string }).path)).toEqual([wt, `${wt}/lib/**`, `${wt}/src/**`]);
   expect(actionsOf('claude', 'Glob', { pattern: '{src,../state}/**' }, wt)).toMatchObject([{ kind: 'tool', name: 'Glob' }]);   // 9b: `path` names the folder, a pattern does not climb
@@ -670,7 +674,7 @@ test('B1: a read-only persona cannot write through uniq', () => {
   expect(evaluate(reader, shell('echo evil | uniq - CLAUDE.md'))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^config: /) });
   expect(evaluate(reader, shell('echo x | uniq - .git'))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^config: /) });
   for (const p of [reader, policy()]) {
-    expect(evaluate(p, shell(`echo '{}' | uniq - ${ticketDir}/scope.json`))).toMatchObject({ reason: 'hard', message: `drover's own files are not yours to touch: ${ticketDir}/scope.json` });
+    expect(evaluate(p, shell(`echo '{}' | uniq - ${ticketDir}/scope.json`))).toMatchObject({ reason: 'hard', message: expect.stringContaining(`drover's own files are not yours to touch: ${ticketDir}/scope.json. Of this ticket's folder you may read ticket.md`) });
     expect(evaluate(p, shell(`sort -o ${ticketDir}/scope.json src/a.ts`))).toMatchObject({ reason: 'hard' });
     expect(evaluate(p, shell(`sort --output=${ticketDir}/notes/x src/a.ts`))).toMatchObject({ reason: 'hard' });
   }

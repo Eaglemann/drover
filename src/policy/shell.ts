@@ -130,6 +130,8 @@ export const MAX_WORDS = 256;
 const MAX_PARTS = 4000;
 /** Words with a wildcard in them, in one command line. */
 const MAX_WILD = 32;
+/** The patterns those words come to once their brace lists are written out. */
+const MAX_PATTERNS = 64;
 const MAX_CDS = 5;
 const MAX_SCRIPTS = 4;
 const ORDER: ShellClass[] = ['drover', 'read', 'commit', 'exec'];
@@ -525,7 +527,10 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
     if (simples.reduce((n, s) => n + s.words.length, 0) > MAX_WORDS) out.over ??= 'it is too long';
     // each wildcard is matched against folder listings and against the known secret files: bounded, and said before any of that work
     for (const s of simples) for (const w of s.words) if (WILDCARD.test(w) && w !== '[' && w !== '{}') wild.add(w);
-    if (wild.size > MAX_WILD) out.over ??= 'it has too many wildcard words: name the files, or use fewer patterns';
+    // the alternatives of a brace list are patterns each: counted before any is matched
+    let patterns = 0;
+    for (const w of wild) patterns += w.includes('{') ? braces(w)?.length ?? MAX_PATTERNS + 1 : 1;
+    if (wild.size > MAX_WILD || patterns > MAX_PATTERNS) out.over ??= 'it has too many wildcard words: name the files, or use fewer patterns';
     simples.forEach((s, k) => {
       if (out.over) return;
       if (s.words.includes(cli)) out.cliUsed = true;

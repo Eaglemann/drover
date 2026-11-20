@@ -6,15 +6,17 @@
 import { type Dirent, lstatSync, readdirSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
-import { braces, fold } from './glob';
+import { braces, fold, simplePattern } from './glob';
 
 /**
- * `search` on a read: the content of every file under `path` that the filter (a glob; `**` is all)
- * lets through is read, as the Grep tool reads it: files git ignores are skipped unless the filter
- * names them. `list` on a read: names are listed, no content is read.
+ * A read that is a search of everything under `path`, as the Grep tool makes it, carries one or more
+ * of: `search`, a glob of drover's own (`**` is all, or the files of a type) where files git
+ * ignores are skipped; `names`, patterns of the simple grammar (see `simplePattern`) that let a
+ * file in whether git ignores it or not; `wide`, a pattern drover does not read, so any file may
+ * be let in. `list` on a read: names are listed, no content is read.
  */
 export type Action =
-  | { kind: 'read'; path: string; search?: string; list?: true }
+  | { kind: 'read'; path: string; search?: string; names?: string[]; wide?: true; list?: true }
   | { kind: 'write'; path: string; remove?: boolean }
   | { kind: 'shell'; command: string; cwd?: string }   // `cwd`: the folder the call itself names (Codex `workdir`), in place of the policy's
   | { kind: 'tool'; name: string; why?: string };      // `why`: what to tell the agent, when the tool is known and its input is refused
@@ -250,82 +252,122 @@ const text = (v: unknown): v is string => typeof v === 'string' && v !== '' && !
 /** The tool call is refused, and this is what its caller is told. */
 class Refused extends Error {}
 const HOW = 'Give the path as an absolute path without `~`, quotes or surrounding spaces.';
+const WHERE = 'Give the folder as a path without `~`, quotes or surrounding spaces.';
 const ONE = 'Give name patterns that do not start with `/` or `~` and have no `..`: `path` names the folder.';
 /**
  * A path argument of a file tool as the tool will use it. The agent's program may trim it, expand
  * `~`, or drop a control character before it opens the file; drover imitates none of that, it
  * refuses the spellings that need it.
  */
-function plainPath(v: unknown, absolute: boolean): string {
-  if (typeof v !== 'string' || v === '' || v !== v.trim() || v.startsWith('~') || /^['"]|['"]$/.test(v) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(v) || (absolute && !isAbsolute(v))) throw new Refused(HOW);
+function plainPath(v: unknown, absolute: boolean, how = absolute ? HOW : WHERE): string {
+  if (typeof v !== 'string' || v === '' || v !== v.trim() || v.startsWith('~') || /^['"]|['"]$/.test(v) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(v) || (absolute && !isAbsolute(v))) throw new Refused(how);
   return v;
+}
+
+/** What the name filters of a call come to. */
+interface Filters {
+  /** Patterns from the small grammar that let names in, brace lists written out, in lower case. */
+  names: string[];
+  /** Every pattern that lets names in, as written, brace lists written out: each is also a path under the folder, judged as one. */
+  paths: string[];
+  /** Some pattern is outside the grammar: the search is taken as the widest it could be. */
+  wide: boolean;
+  /** Some reading of the value lets every name in: no pattern but negations, or the whole of it one negation. */
+  open: boolean;
 }
 /**
  * The name filters in `glob` of Grep or `pattern` of Glob. The tool may take the value as one
  * pattern or cut it at white space and at commas outside braces, a filter each: drover does not
- * guess which, it judges the whole and every piece. What only shuts names out (`!*.md`) names no
- * file and is left out. Refused: a piece that is a path of its own (`/x`, `~/x`, `..`), a format
- * character, more than 32 patterns in all.
+ * guess which, it judges the whole and every piece. It does not guess what a matcher makes of a
+ * clever pattern either: only `simplePattern` text is matched; anything else makes the search the
+ * widest it could be. A negation (`!*.md`) narrows nothing. Refused, each with its own sentence:
+ * no pattern at all, a format character, an open brace, a piece that is a path of its own (`/x`,
+ * `~/x`, `..`), more than 64 patterns once brace lists are written out.
  */
-function filters(v: unknown): string[] {
-  if (typeof v !== 'string' || v.trim() === '' || /[\p{Cf}\p{Zl}\p{Zp}]/u.test(v)) throw new Refused(ONE);
+function filters(v: unknown): Filters {
+  const EMPTY = 'Give a name pattern such as `*.ts`, or leave the filter out to search every file.';
+  if (typeof v !== 'string' || v.trim() === '' || v.length > 4096) throw new Refused(EMPTY);
+  if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(v)) throw new Refused('Take the invisible characters out of the name pattern.');
   const pieces: string[] = [];
   let depth = 0;
   let piece = '';
   for (const c of `${v},`) {
     if (c === '{') depth++;
-    if (c === '}') depth = Math.max(0, depth - 1);
-    if (/\s/u.test(c) || (c === ',' && depth === 0)) {
+    if (c === '}') depth--;
+    if (/\s/u.test(c) || (c === ',' && depth <= 0)) {
       if (piece !== '') pieces.push(piece);
       piece = '';
     } else {
       piece += c;
     }
+    if (depth < 0) break;
   }
-  const all = [...new Set([v, ...pieces])];
-  if (all.some(f => /^!?([~/]|$)/.test(f) || f.split('/').includes('..') || f.replace(/^!/, '').split(/[/{},]/).includes('..'))) throw new Refused(ONE);
-  const wanted = all.filter(f => !f.startsWith('!'));
-  // the whole and its pieces, brace lists expanded: 32 patterns for each reading
-  if (wanted.some(f => !braces(f)) || wanted.reduce((n, f) => n + braces(f)!.length, 0) > 64 || (braces(v)?.length ?? 0) > 32) throw new Refused(ONE);
-  return wanted;
+  if (depth !== 0) throw new Refused('Close every `{` in the name pattern, and open none that is not closed.');
+  if (pieces.some(f => /^!*$/.test(f))) throw new Refused(EMPTY);
+  if (pieces.some(f => /\p{Cc}/u.test(f))) throw new Refused('Take the invisible characters out of the name pattern.');
+  if ([v, ...pieces].some(f => /^!*[~/]/.test(f) || f.replace(/^!+/, '').split(/[/{},]/).includes('..'))) throw new Refused(ONE);
+  const positive = pieces.filter(f => !f.startsWith('!'));
+  const out: Filters = { names: [], paths: [], wide: false, open: positive.length === 0 || v.trimStart().startsWith('!') };
+  for (const f of positive) {
+    const simple = simplePattern(f);
+    if (!simple) out.wide = true;
+    else out.names.push(...simple);
+    out.paths.push(...(braces(f) ?? [f]));
+  }
+  // the whole of it as one pattern: the separators are then part of a name
+  if (!out.wide && !out.open && pieces.length > 1) out.names.push(...(braces(v) ?? [v]).map(p => p.toLowerCase()));
+  if (positive.some(f => !braces(f)) || out.names.length > 64 || out.paths.length > 64) throw new Refused('Give fewer name patterns: at most 64, counting each alternative of a brace list.');
+  return out;
 }
 
 // They act on the agent's own session only: its lists, its background commands, its plan.
 const CLAUDE_NONE = ['TodoWrite', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate', 'TaskStop', 'ToolSearch', 'TaskOutput', 'BashOutput', 'KillShell', 'ExitPlanMode'];
-/** ripgrep types that take in source code only: no name on the secrets list can be of one. */
-const CODE_TYPES = ('ts js py rust go java c cpp h css sass less html md markdown ruby php swift kotlin scala sql graphql protobuf vue svelte dart lua zig csharp'
-  + ' objc objcpp elixir erlang haskell ocaml clojure r julia perl make cmake').split(' ');
 /**
- * The files a ripgrep type takes in, as a glob. For a code type that is a glob no secret matches;
- * for `json`, `yaml`, `toml`, `config` the globs of the type; for any other type (`sh` takes in
- * `.env`, `tf` the Terraform login file, a type made up with `--type-add`) `**`: no narrowing.
+ * The files a ripgrep type takes in, for the types agents use: the globs `rg --type-list` of
+ * ripgrep 15.1.0 prints for each, copied as they are (a `[chH]` class written out; names are
+ * compared with case ignored anyway). A type narrows a search to these names, and the search is
+ * then judged against the secret files that are there, like any filter of drover's own: nothing
+ * is assumed about what a type cannot hold (`.env.ts` is a `ts` file). `java` is left out on
+ * purpose, and so is every type not listed (`sh` takes in `.env`, `tf` the Terraform login file,
+ * a type made up with `--type-add`): those are no filter.
  */
-export const typeGlob = (type: string): string => (CODE_TYPES.includes(type) ? `*.${type}` : type === 'json' ? '*.{json,sarif,lock}' : type === 'yaml' ? '*.{yaml,yml}'
-  : type === 'toml' ? '*.{toml,lock}' : type === 'config' ? '*.{cfg,conf,config,ini}' : '**');
+const TYPE_GLOBS: Record<string, string> = {
+  ts: '*.{cts,mts,ts,tsx}', js: '*.{cjs,js,jsx,mjs,vue}', py: '*.{py,pyi}', rust: '*.rs', go: '*.go', c: '*.{c,h,c.in,h.in,cats}',
+  cpp: '*.{c,h,c.in,h.in,cpp,hpp,cpp.in,hpp.in,cxx,hxx,cxx.in,hxx.in,cc,cc.in,hh,hh.in,inl}', h: '*.{h,hh,hpp}', css: '*.{css,scss}', html: '*.{ejs,htm,html}',
+  md: '*.{markdown,md,mdown,mdwn,mdx,mkd,mkdn}', markdown: '*.{markdown,md,mdown,mdwn,mdx,mkd,mkdn}', kotlin: '*.{kt,kts}', php: '*.{php,php3,php4,php5,php7,php8,pht,phtml}',
+  sql: '*.{psql,sql}', swift: '*.swift', vue: '*.vue', svelte: '*.{svelte,svelte.ts}', ruby: '{*.gemspec,*.rake,*.rb,*.rbw,.irbrc,Gemfile,Rakefile,config.ru}',
+  json: '{*.json,*.sarif,composer.lock}', yaml: '*.{yaml,yml}', toml: '{*.toml,Cargo.lock}', config: '*.{cfg,conf,config,ini}',
+};
+/** The glob of a ripgrep type drover knows; `**` (no narrowing) for any other. */
+export const typeGlob = (type: string): string => (Object.hasOwn(TYPE_GLOBS, type) ? TYPE_GLOBS[type]! : '**');
 const PATCH_FILE = /^\*\*\* (Add File|Update File|Move to|Delete File): (.+)$/;
+/** The argument names that say where: on a tool that does not define one, drover does not guess what the tool makes of it. */
+const PLACES = ['file_path', 'notebook_path', 'path', 'filePath', 'file', 'dir', 'directory', 'cwd', 'workdir', 'root', 'target'];
+const OWN_PLACES: Record<string, string[]> = { Read: ['file_path'], Write: ['file_path'], Edit: ['file_path'], NotebookEdit: ['notebook_path'], Grep: ['path'], Glob: ['path'], LSP: ['path', 'filePath'] };
 const PATCH_FRAME = /^\*\*\* (Begin Patch|End Patch|End of File)$/;
 const MAX_PATCH = 1024 * 1024;
 const MAX_PATCH_FILES = 2000;
 
 /** The writes of a patch in Codex's format, paths taken from `cwd`; null when it is not one this reader knows. */
 function patchWrites(patch: string, cwd: string): Action[] | null {
-  const lines = patch.split('\n');
-  if (patch.length > MAX_PATCH || lines.filter(raw => raw.includes('*** ') && PATCH_FILE.test(raw.trim())).length > MAX_PATCH_FILES) {
+  const lines = patch.split('\n').map(raw => (raw.endsWith('\r') ? raw.slice(0, -1) : raw));
+  if (patch.length > MAX_PATCH || lines.filter(line => line.startsWith('*** ') && PATCH_FILE.test(line)).length > MAX_PATCH_FILES) {
     throw new Refused('drover does not judge a patch of more than 1 MiB or 2000 files. Send it in parts.');
   }
+  // Whether the patch program takes padding off a line before it reads it is not drover's to guess: a line that would then be a patch line is refused.
+  if (lines.some(line => !line.startsWith('*** ') && line.trimStart().startsWith('***'))) throw new Refused('Patch lines must start at the first column: `*** Add File: <path>` with nothing before the stars.');
   const out: Action[] = [];
   let moved: Action[] = [];
   for (const raw of lines) {
-    // Codex reads these lines with the spaces and tabs around them ignored; any other padding is not drover's to take off.
-    const file = PATCH_FILE.exec(raw.replace(/^[ \t]+|[ \t\r]+$/g, ''));
+    const file = raw.startsWith('*** ') ? PATCH_FILE.exec(raw) : null;
     if (file) {
       const remove = file[1] === 'Delete File';
-      const made: Action[] = realPaths(cwd, plainPath(file[2]!.replace(/^[ \t]+/, ''), false)).map(path => (remove ? { kind: 'write', path, remove } : { kind: 'write', path }));
+      const made: Action[] = realPaths(cwd, plainPath(file[2]!, false, 'Give each path of the patch without `~`, quotes or spaces around it.')).map(path => (remove ? { kind: 'write', path, remove } : { kind: 'write', path }));
       // A move takes the file away from where the `Update File` line before it named it.
       if (file[1] === 'Move to') for (const a of moved) if (a.kind === 'write') a.remove = true;
       moved = file[1] === 'Update File' ? made : [];
       out.push(...made);
-    } else if (raw.startsWith('***') && !PATCH_FRAME.test(raw.trim())) {
+    } else if (raw.startsWith('***') && !PATCH_FRAME.test(raw)) {
       return null; // a kind of line this parser does not know: not judged, so denied
     }
   }
@@ -337,8 +379,15 @@ function known(agent: string, tool: string, toolInput: unknown, hookCwd: string)
   if (typeof toolInput !== 'object' || toolInput === null || Array.isArray(toolInput) || !text(hookCwd) || !isAbsolute(hookCwd)) return null;
   const input = toolInput as Record<string, unknown>;
   const field = (name: string): unknown => (Object.hasOwn(input, name) ? input[name] : undefined);
-  // Codex may name the folder a call runs in: that, then, is where its relative paths start
-  const workdir = field('workdir') === undefined ? undefined : plainPath(field('workdir'), true);
+  // an argument that says where, on a tool that has no such argument: refused, whatever the tool would make of it
+  const own = agent === 'codex' ? ['workdir'] : Object.hasOwn(OWN_PLACES, tool) ? OWN_PLACES[tool]! : [];
+  const stray = Object.keys(input).find(key => PLACES.includes(key) && !own.includes(key));
+  if (stray !== undefined && (agent === 'codex' ? ['Bash', 'apply_patch'] : [...Object.keys(OWN_PLACES), 'Bash', 'Monitor']).includes(tool)) {
+    throw new Refused(`drover does not know the argument \`${stray}\` of ${tool}. Leave it out.`);
+  }
+  // Codex may name the folder a call runs in: that, then, is where its relative paths start. `null` is no folder named.
+  const named = agent === 'codex' ? field('workdir') ?? undefined : undefined;
+  const workdir = named === undefined ? undefined : plainPath(named, true, 'Give `workdir` as an absolute path without `~`, quotes or surrounding spaces.');
   const cwd = workdir ?? hookCwd;
   const reads = (p: string, from = cwd): Action[] => realPaths(from, p).map(path => ({ kind: 'read', path }));
   const writes = (p: unknown): Action[] => realPaths(cwd, plainPath(p, true)).map(path => ({ kind: 'write', path }));
@@ -362,14 +411,17 @@ function known(agent: string, tool: string, toolInput: unknown, hookCwd: string)
       const given = field('path') === undefined ? cwd : plainPath(field('path'), false);
       const dir = isAbsolute(given) ? given : `${cwd}/${given}`;
       const within = field(tool === 'Glob' ? 'pattern' : tool === 'Grep' ? 'glob' : 'filePath');
-      const wanted = within === undefined ? [] : tool === 'LSP' ? [plainPath(within, false)] : filters(within);
-      // A brace list is several patterns, each judged: `{src,lib}/**` is not one folder named `{src,lib}`.
-      const inner = wanted.flatMap(f => (tool === 'LSP' ? [f] : braces(f) ?? [f])).flatMap(w => reads(w, dir));
+      if (tool === 'LSP') return [...reads(dir), ...(within === undefined ? [] : reads(plainPath(within, false), dir))];
+      const f = within === undefined ? null : filters(within);
+      // each pattern is also a path under the folder: where it leads is judged (a link out of the worktree), and a plain name is that file
+      const inner = (f?.paths ?? []).flatMap(w => reads(w, dir));
       if (tool === 'Glob') return [...reads(dir), ...inner].map(a => ({ ...a, list: true as const }));
-      if (tool === 'LSP') return [...reads(dir), ...inner];
-      // each filter is a search of its own; with none that lets names in, the type narrows, or nothing does
-      const searches = wanted.length ? wanted : [type === undefined ? '**' : typeGlob(type)];
-      return [...searches.flatMap(search => reads(dir).map(a => ({ ...a, search }))), ...inner];
+      // (a pattern with a wildcard is judged for where it leads only: what it lets in is the search's to say, in one pass)
+      const led = inner.map(a => (a.kind === 'read' && /[*?[{]/.test(a.path) ? { ...a, list: true as const } : a));
+      // One search of the folder: unfiltered (or narrowed by the type) where some reading of the filter lets every name in, by the simple
+      // patterns that let names in, and as the widest search where a pattern is one drover does not read.
+      const search = { ...(!f || f.open ? { search: type === undefined ? '**' : typeGlob(type) } : {}), ...(f?.names.length ? { names: f.names } : {}), ...(f?.wide ? { wide: true as const } : {}) };
+      return [...reads(dir).map(a => ({ ...a, ...search })), ...led];
     }
     return null;
   }

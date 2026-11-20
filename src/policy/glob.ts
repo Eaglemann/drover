@@ -102,3 +102,55 @@ export function canMeet(a: string, b: string): boolean {
   const part = (x: string, y: string): boolean => meet(units(x), units(y), u => u === '*', same);
   return as.some(x => bs.some(y => meet(x.split('/'), y.split('/'), p => p === '**', part)));
 }
+
+/**
+ * A name filter from the grammar every matcher reads alike: letters, digits, `_ . - /`, `*` and
+ * `**`, and brace lists of such text that are not nested. Returns the patterns it stands for, in
+ * lower case; null for anything else (`[`, `?`, a back-slash, `!`, white space, more than four
+ * `**`), which the caller takes as the widest thing it could be.
+ */
+export function simplePattern(piece: string): string[] | null {
+  if (!/^[A-Za-z0-9_.\-/*{},]+$/.test(piece) || piece.split('**').length > 5) return null;
+  let open = false;
+  for (const c of piece) {
+    if ((c === '{' && open) || (c === '}' && !open) || (c === ',' && !open)) return null;
+    if (c === '{' || c === '}') open = c === '{';
+  }
+  return open ? null : braces(piece)?.map(p => p.toLowerCase()) ?? null;
+}
+
+/** One part of a simple pattern, made ready: the text between its stars; a part with no star is one piece of text and must be the whole name. */
+export type SimplePart = { chunks: string[]; star: boolean };
+/** A simple pattern (as `simplePattern` gives it) cut at `/`, empty parts left out, each part made ready for matching. */
+export const simpleParts = (pattern: string): SimplePart[] => pattern.split('/').filter(part => part !== '').map(part => ({ chunks: part.split(/\*+/), star: part.includes('*') }));
+
+/** Whether a name matches one part: no backtracking, the text between the stars is found from left to right. */
+export function partMatches(want: SimplePart, name: string): boolean {
+  const { chunks } = want;
+  if (!want.star) return chunks[0] === name;
+  const last = chunks[chunks.length - 1]!;
+  if (!name.startsWith(chunks[0]!)) return false;
+  let at = chunks[0]!.length;
+  for (let k = 1; k < chunks.length - 1; k++) {
+    const found = name.indexOf(chunks[k]!, at);
+    if (found < 0) return false;
+    at = found + chunks[k]!.length;
+  }
+  return name.length - last.length >= at && name.endsWith(last);
+}
+const anyRun = (want: SimplePart): boolean => want.star && want.chunks.length === 2 && want.chunks[0] === '' && want.chunks[1] === '';
+
+/**
+ * Whether a simple pattern of several parts takes in a file whose path, in lower case, has these
+ * parts: by a folder above it, or by its path from any folder on the way. Wider than any one
+ * matcher, on purpose. (A pattern of one part is a name at any depth: the caller tries it against
+ * each name once.)
+ */
+export function simpleMatches(want: SimplePart[], parts: string[]): boolean {
+  const go = (i: number, j: number): boolean => {
+    if (i === want.length) return true;
+    if (anyRun(want[i]!)) return go(i + 1, j) || (j < parts.length && go(i, j + 1));
+    return j < parts.length && partMatches(want[i]!, parts[j]!) && go(i + 1, j + 1);
+  };
+  return parts.some((_, start) => go(0, start));
+}

@@ -22,13 +22,18 @@
  * `Edit`, `NotebookEdit`, `Grep`, `Glob` and `apply_patch` are not held by the shell's sandbox
  * under Claude Code. Their arguments are judged as the tool will use them, or refused: a path is
  * taken by its real path, and a spelling the agent's program would first have to tidy (a `~`,
- * spaces around it, a control character, a list in a name filter) is refused, not imitated. A
- * path that starts where drover does not look (another volume, `/proc`, a second name for the
- * disk) is refused too.
+ * spaces around it, a control character, a padded patch line) is refused, not imitated; so is an
+ * argument that says where on a tool that has no such argument. A name filter is trusted only as
+ * far as every matcher reads it alike: patterns of letters, digits, `_ . - /`, `*` and plain
+ * brace lists are matched here, against the secret files that are there; a filter with anything
+ * else in it is taken as the widest search it could be, a negation narrows nothing, and a list is
+ * judged whole and piece by piece. A path that starts where drover does not look (another volume,
+ * `/proc`, a second name for the disk) is refused too.
  *
  * One call asks the file system at most `MAX_LOOKUPS` times (see `lookups` in actions.ts); a call
  * over that, a path with more than 64 parts, a command naming more than 4000 path parts or 32
- * wildcard words, or a patch of more than 1 MiB or 2000 files, is denied before the work is done.
+ * wildcard words (64 patterns once brace lists are written out), or a patch of more than 1 MiB or
+ * 2000 files, is denied before the work is done.
  */
 import { basename, dirname, join } from 'node:path';
 import type { AgentKind, Power } from '../types';
@@ -66,7 +71,7 @@ export type Verdict =
   | { decision: 'deny'; reason: 'ask_first'; key: string; category: string; repo: string; path: string };
 
 const hard = (message: string): Verdict => ({ decision: 'deny', reason: 'hard', message });
-const own = (path: string): Verdict => hard(`drover's own files are not yours to touch: ${path}`);
+const OWN = "drover's own files are not yours to touch: ";
 const tidy = (entry: string): string => entry.replace(/^\.\/+/, '').replace(/\/+$/, '');
 /** `entry` of a fence is `path` or a folder containing it. */
 const covers = (entry: string, path: string): boolean => inside(tidy(entry), path);
@@ -129,6 +134,10 @@ function judge(p: RunPolicy, a: Action): Verdict {
   const worktrees = p.worktrees.map(w => ({ repo: w.repo, path: real(w.path) }));
   const never = { cwd, worktrees: worktrees.map(w => w.path), runDir: run, projectRoot: p.projectRoot, extra: p.neverAutoExtra, secretFiles: p.secretFiles, ticketDir: ticket };
   const ownRun = dirname(run) === ticket ? /^(\d+)-/.exec(basename(run)) : null;
+  // In the ticket's own folder the refusal says what may be read and where to write.
+  const own = (path: string): Verdict => hard(inside(ticket, path)
+    ? `${OWN}${path}. Of this ticket's folder you may read ${TICKET_FILES.join(', ')}, ${TICKET_FOLDERS.map(f => `${f}/`).join(', ')} and the run directories so far; write only inside ${run}.`
+    : `${OWN}${path}`);
 
   /**
    * What a path may do in drover's own folder; null when it has nothing to do with it. Readable: the
@@ -185,7 +194,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
     if (!looksInto(path)) return hard(UNPLACED(path, worktrees[0]?.path ?? cwd));
     // git runs what a `.git` folder's config names, wherever the folder lies: a file tool makes or changes none, the run directory included
     if (file.kind === 'write' && fold(path).split('/').includes('.git')) return hard(`drover does not let a file tool write inside a .git folder: ${path.slice(0, 80)}`);
-    const mine = ownFiles(path, file.kind === 'write', file.kind === 'read' && (file.search !== undefined || file.list === true));
+    const mine = ownFiles(path, file.kind === 'write', file.kind === 'read' && (file.search !== undefined || file.names !== undefined || file.wide === true || file.list === true));
     const judged = { ...file, path };
     // The run directory is the agent's to write, but not as a place for files an agent program reads its orders from.
     if (mine === 'allow' && file.kind === 'write' && neverAuto(judged, never) === 'config') return hard(`drover does not let a file tool write an agent or project config file in the run directory: ${path.slice(0, 80)}`);
@@ -286,8 +295,10 @@ function judge(p: RunPolicy, a: Action): Verdict {
   // be, and then the line as the shell command it is.
   for (const c of parsed.commands) {
     if (c.name !== 'apply_patch' && c.name !== 'applypatch') continue;
-    const body = c.fed ?? c.args.find(w => w.includes('*** '));
-    if (c.vague || c.fedVague || body === undefined) return hard('drover could not read that as a patch. Give apply_patch its patch as one literal here-document or argument.');
+    // one patch, in one place: with an argument and a here-document, or two arguments, which of them the program applies is its own business
+    const bodies = [...(c.fed === undefined ? [] : [c.fed]), ...c.args];
+    const body = bodies[0];
+    if (c.vague || c.fedVague || body === undefined || bodies.length !== 1) return hard('drover could not read that as a patch. Give apply_patch its patch as one literal here-document or argument.');
     const denied = patchActions(body, c.bases[0] ?? cwd).map(w => judge(p, w)).find(v => v.decision === 'deny');
     if (denied) return denied;
   }

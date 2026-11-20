@@ -5,7 +5,7 @@
  */
 import { basename } from 'node:path';
 import { type Action, findUnder, inside, kindOf, lookups, real } from './actions';
-import { braces, canMeet, fold, globBase, matches, shellMatches, WILDCARD } from './glob';
+import { braces, canMeet, fold, globBase, matches, partMatches, shellMatches, simpleMatches, simpleParts, WILDCARD } from './glob';
 import { type Command, gitCall, parse, type Parsed, type Target } from './shell';
 
 /** A file in a worktree that matches the secrets list. `ignored`: git ignores it, so ripgrep and `git grep` do not read it. */
@@ -31,7 +31,8 @@ const SECRET_FILES = ['**/.env', '**/.env.*', '**/.envrc', '**/*.pem', '**/*.key
   '**/.terraform.d/credentials.tfrc.json', '**/terraform.tfstate*', '**/.cargo/credentials*', '**/.gem/credentials', '**/.pgpass', '**/.vault-token', '**/.my.cnf',
   '**/.*_history', '**/fish_history', '**/.zsh_sessions/**', '**/.aws/config', '**/.aws/sso/**', '**/.boto', '**/.s3cfg', '**/.config/rclone/**', '**/.config/op/**',
   '**/.yarnrc.yml', '**/pip.conf', '**/.gitconfig', '**/library/keychains/**', '**/.config/git/credentials', '**/.dockercfg', '**/.composer/auth.json', '**/.huggingface/**',
-  '**/*.tfvars', '**/.dev.vars', '**/service-account*.json', '**/.htpasswd', '**/*.jks',
+  '**/*.tfvars', '**/.dev.vars', '**/service-account*.json', '**/.htpasswd', '**/*.jks', '**/.netlify/**', '**/.railway/**', '**/.config/stripe/**', '**/.m2/settings.xml',
+  '**/.gradle/gradle.properties', '**/*.kdbx',
   // the environment of a process, as Linux shows it
   'proc/*/environ', 'proc/*/task/*/environ'];
 const NOT_SECRET = ['.env.example', '.env.sample', '.env.template'];
@@ -92,10 +93,10 @@ const listed = (list: ReturnType<typeof compile>, at: string, skip?: string): bo
 };
 
 /** The known secret files with their names folded, worked out once for a list however many words and actions are judged against it. */
-const foldedOnce = new WeakMap<SecretFile[], { path: string; folded: string; ignored: boolean }[]>();
+const foldedOnce = new WeakMap<SecretFile[], { path: string; folded: string; lower: string; ignored: boolean }[]>();
 const foldedFiles = (files: SecretFile[]) => {
   let made = foldedOnce.get(files);
-  if (!made) foldedOnce.set(files, made = files.map(f => ({ path: f.path, folded: fold(f.path.slice(1)), ignored: f.ignored })));
+  if (!made) foldedOnce.set(files, made = files.map(f => ({ path: f.path, folded: fold(f.path.slice(1)), lower: f.path.toLowerCase(), ignored: f.ignored })));
   return made;
 };
 
@@ -189,6 +190,36 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
       return deepGlobs.some(g => g === '**' || matches(g, rel));
     });
   };
+  /**
+   * Whether one of the simple name patterns of a search under `dir` lets a secret file in: the file's path from `dir`, or from the
+   * folder the call runs in, has the pattern in it. A pattern that lets a name in overrides what git ignores. One pass over the files.
+   */
+  const namedUnder = (dir: string, names: string[]): boolean => {
+    if (!known) return true;
+    if (![...worktrees, runDir, ...(ticket === null ? [] : [ticket])].some(w => inside(w, dir))) return kindOf(dir) !== 'file';
+    const here = real(ctx.cwd);
+    const wants = names.map(simpleParts);
+    // A pattern of one part is a name at any depth: tried once against each name that occurs. Only a pattern with a `/` in it needs the
+    // path, from the folder searched and from the folder the call runs in.
+    const single = wants.filter(w => w.length === 1).map(w => w[0]!);
+    const pathed = wants.filter(w => w.length > 1);
+    const seen = new Set<string>();
+    for (const file of known) {
+      if (file.path === dir || !inside(dir, file.path)) continue;
+      const fromDir = file.lower.slice(dir.length + 1).split('/');
+      for (const part of fromDir) seen.add(part);
+      if (pathed.length === 0) continue;
+      const fromHere = here !== dir && inside(here, file.path) ? file.lower.slice(here.length + 1).split('/') : null;
+      if (pathed.some(w => simpleMatches(w, fromDir) || (fromHere !== null && simpleMatches(w, fromHere)))) return true;
+    }
+    for (const part of seen) if (single.some(w => partMatches(w, part))) return true;
+    return false;
+  };
+  /**
+   * A wildcard word of a shell command: whether drover matches it itself. Not when it holds `?`, a `[...]` class or a back-slash: matchers
+   * differ on those (a class with a range, an escaped letter), so such a word is taken to match any file under its folder.
+   */
+  const readable = (path: string): boolean => !/[\[\]?\\]/.test(path.slice((globBase(path) ?? path).length));
   const config = (path: string): boolean => {
     const whole = fold(path);
     return listed(AGENTS, place(path)) || whole === `${root}/drover.yaml`
@@ -202,7 +233,12 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
     if (a.list) return null; // names are listed, nothing is read
     if (secret(a.path) || gitConfig(a.path)) return 'secrets';
     // The Grep tool is ripgrep: it leaves out what git ignores, unless a filter is given, which may name such a file.
-    if (a.search !== undefined) return secretUnder(a.path, a.search !== '**', true, [a.search]) ? 'secrets' : null;
+    if (a.search !== undefined || a.names !== undefined || a.wide) {
+      // a pattern drover does not read may let any file in, ignored or not
+      if (a.wide && secretUnder(a.path, true, true)) return 'secrets';
+      if (a.names !== undefined && namedUnder(a.path, a.names)) return 'secrets';
+      return a.search !== undefined && secretUnder(a.path, a.search !== '**', true, [a.search]) ? 'secrets' : null;
+    }
     return WILDCARD.test(a.path) && secretGlob(a.path) ? 'secrets' : null;
   }
   if (a.kind === 'write') {
@@ -252,7 +288,8 @@ function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: 
   // the agent's environment is the user's shell environment
   if (cmds.some(c => c.dumpsEnv || c.secretVar)) return 'secrets';
   for (const c of cmds) {
-    if (c.named.some(q => (WILDCARD.test(q) ? !c.namesOnly && secretGlob(q, true) : secret(q)))) return 'secrets';
+    // a wildcard with `?`, `[...]` or a back-slash in it is not matched here: it may take in any file under its folder
+    if (c.named.some(q => (WILDCARD.test(q) ? !c.namesOnly && (readable(q) ? secretGlob(q, true) : secretUnder(globBase(q)!, true, true)) : secret(q)))) return 'secrets';
     if (c.search?.roots.some(dir => secretUnder(dir, c.search!.all, c.search!.hidden, c.search!.filter))) return 'secrets';
     if (c.cls === 'read' && c.named.some(gitConfig)) return 'secrets';
     // a path put together from a variable: the name of a secret in what is written of it is enough

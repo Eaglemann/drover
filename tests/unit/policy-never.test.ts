@@ -239,7 +239,10 @@ test('with the secret files known, a wildcard asks only when it matches one of t
   const there = { ...ctx, secretFiles: [...l.secretFiles, { path: join(wt, '.env.production'), ignored: true }] };
   for (const c of ['cat .e?v.production', 'cat .en[v].production', 'cat config/*.p?m', 'cat .e*', 'cat .*', 'head -3 config/*', 'cat {.env,x}', 'cat .e{n,}v']) expect(neverAuto({ kind: 'shell', command: c }, there)).toBe('secrets');
   // round 3: a shell's `*` does not take in a name that starts with a dot
-  for (const c of ['cat *', 'grep -n foo *', 'cat src/*', 'cat src/*.ts', 'wc -l docs/decisions/*', 'head tests/*.ts', 'cat sec*.json', 'cat ?env']) expect(neverAuto({ kind: 'shell', command: c }, there)).toBeNull();
+  for (const c of ['cat *', 'grep -n foo *', 'cat src/*', 'cat src/*.ts', 'wc -l docs/decisions/*', 'head tests/*.ts', 'cat sec*.json']) expect(neverAuto({ kind: 'shell', command: c }, there)).toBeNull();
+  // 9b fix: `?` and `[...]` are not matched here; such a word may take in any file under its folder
+  for (const c of ['cat ?env', 'cat .e[!A-Z]v', 'cat [a-z]*']) expect(neverAuto({ kind: 'shell', command: c }, there)).toBe('secrets');
+  expect(neverAuto({ kind: 'shell', command: 'cat src/?.ts' }, there)).toBeNull();
   // outside the worktrees the daemon has not looked: there it is again "can it match"
   expect(neverAuto({ kind: 'shell', command: 'cat ~/.config/g?/hosts.yml' }, there)).toBe('secrets');
   expect(neverAuto({ kind: 'shell', command: `cat ${outsideDir}/*` }, there)).toBe('secrets');
