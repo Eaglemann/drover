@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, rmdirSync, rmSync, unlinkSync } from 'node:fs';
+import { lstatSync, mkdirSync, rmdirSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { ticketDir } from '../paths';
 import { agentFile } from '../policy/never';
@@ -6,7 +6,7 @@ import { policyFor } from '../policy/run-policy';
 import type { StageRun, Ticket } from '../types';
 import type { Core } from './core';
 import { ownDir, runPath } from './folder';
-import { CC_WRITES, type GitReader } from './git';
+import { CC_WRITES, ccWritesHere, type GitReader } from './git';
 import { watchedFiles } from './watched';
 import { orderedWorktrees } from './worktrees';
 
@@ -29,23 +29,24 @@ export { CC_WRITES }; // Claude Code's own record of what it wrote, which its pr
 /**
  * Removes `CC_WRITES` from the worktree at `path` (of the repository whose main checkout is `main`)
  * when no agent's pane is open there: before a launch's first file check, and after the stage's pane
- * is gone, before its commit. (While a pane may be open, every snapshot leaves the file out instead:
- * git.ts.) Only a regular file in a `.claude` folder of the worktree's own, and only when none of
- * `trees` holds that path (a human committed it, or it was there when the stage started): anything
- * else stays, and the diff check and the launch's file check judge it as before. Never committed.
- * A `.claude` folder that holds nothing more after it is removed with it.
+ * is gone, before its commit. (While a pane may be open, every snapshot leaves it out instead:
+ * git.ts.) Only a regular file, or a folder of its own with all it holds (a link in it is removed as a
+ * link, never followed), in a `.claude` folder of the worktree's own (`ccWritesHere`), and only when
+ * none of `trees` holds that path (a human committed it, or it was there when the stage started):
+ * anything else stays, and the diff check and the launch's file check judge it as before. Never
+ * committed. A `.claude` folder that holds nothing more after it is removed with it.
  */
 export async function dropCcWrites(git: GitReader, main: string, path: string, trees: (string | null | undefined)[], ctl: { signal?: AbortSignal; until?: number } = {}): Promise<void> {
-  const file = join(path, CC_WRITES);
-  if (!ownDir(path) || !ownDir(dirname(file)) || !lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+  const at = join(path, CC_WRITES);
+  if (!ownDir(path) || !ccWritesHere(path)) return;
   const gitDir = await git.gitDir(main, path);
   if (gitDir === null) return;
   for (const tree of trees) if (!tree || (await git.holds({ path, gitDir, ...ctl }, tree, [CC_WRITES]))?.length !== 0) return;
   try {
     // Again, right before the removal: the folders may have been swapped for links while git was asked.
-    if (!ownDir(path) || !ownDir(dirname(file)) || !lstatSync(file).isFile()) return;
-    unlinkSync(file);
-    rmdirSync(dirname(file)); // and `.claude` when that left it empty: an empty folder git ignores is still listed as new
+    if (!ownDir(path) || !ccWritesHere(path)) return;
+    rmSync(at, { recursive: true });
+    rmdirSync(dirname(at)); // and `.claude` when that left it empty: an empty folder git ignores is still listed as new
   } catch { /* gone meanwhile, or `.claude` holds more */ }
 }
 

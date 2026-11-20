@@ -11,7 +11,7 @@ import type { Repo } from '../../src/store/repo';
 import { watchedFiles } from '../../src/engine/stage-diff';
 import { answer, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 import { layout } from './helpers-policy';
-import { isolate, ran, restore, sh, tmp, trap, write } from './helpers-git';
+import { isolate, ran, repository, restore, sh, tmp, trap, worktree, write } from './helpers-git';
 
 // The diff check and the stage's commit through the engine on real git worktrees: the test plays the agent, editing the worktree by hand.
 
@@ -579,15 +579,25 @@ const IGNORES = [
     write(main, { '.gitignore': '.env\n*.log\n' });
     sh(main, 'commit', '-q', '-am', 'no .claude rule');
   }],
+  ['git ignores only a .claude/.cc-writes folder, as a global rule may', (main: string) => {
+    write(main, { '.gitignore': '.env\n*.log\n', '.git/info/exclude': '**/.claude/.cc-writes/\n' });
+    sh(main, 'commit', '-q', '-am', 'no .claude rule');
+  }],
 ] as const;
 
-/** Has `env.git.snapshot` write `CC_WRITES` in `wt` while `armed` says so, before or after the snapshot is taken: Claude Code's process, still open in its pane. */
-function rewrites(env: { git: GitReader }, wt: string, when: 'before' | 'after', armed: () => boolean): void {
+/** Claude Code's folder at `CC_WRITES` in `wt`, holding `files` (paths inside it). */
+function ccFolder(wt: string, files: Record<string, string> = {}): void {
+  mkdirSync(join(wt, CC_WRITES), { recursive: true });
+  write(join(wt, CC_WRITES), files);
+}
+
+/** Has `env.git.snapshot` write `CC_WRITES` in `wt` (by `make`) while `armed` says so, before or after the snapshot is taken: Claude Code's process, still open in its pane. */
+function rewrites(env: { git: GitReader }, wt: string, when: 'before' | 'after', armed: () => boolean, make = (n: number) => write(wt, { [CC_WRITES]: `{"n":${n}}\n` })): void {
   const snapshot = env.git.snapshot.bind(env.git);
   let n = 0;
   env.git.snapshot = async (co, index) => {
     const write1 = (): void => {
-      if (co.path === wt && armed()) write(wt, { [CC_WRITES]: `{"n":${++n}}\n` });
+      if (co.path === wt && armed()) make(++n);
     };
     if (when === 'before') write1();
     const shot = await snapshot(co, index);
@@ -648,23 +658,22 @@ test.each(IGNORES)('.claude/.cc-writes that appears only after the check\'s snap
   expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('src/a.ts\n');
 });
 
-test.each(IGNORES)('a link or a folder at .claude/.cc-writes, and any other file under .claude, stay findings and are not removed (%s)', async (_, prepare) => {
+test.each(IGNORES)('a link at .claude/.cc-writes, and any other file under .claude, stay findings and are not removed (%s)', async (_, prepare) => {
   const env = await real('build', prepare);
   const { api, web } = env;
   mkdirSync(join(api, '.claude'));
   symlinkSync('settings.json', join(api, CC_WRITES));
   write(web, {
-    '.claude/.cc-writes/x': '{}\n', '.claude/settings.json': '{}\n', '.claude/sub/.cc-writes': '{}\n', '.claude/.cc-writes.json': '{}\n', '.claude/other': '{}\n',
+    '.claude/settings.json': '{}\n', '.claude/sub/.cc-writes': '{}\n', '.claude/.cc-writes.json': '{}\n', '.claude/other': '{}\n',
   });
   await done(env);
   const lines = findings(env);
   expect(lines.some(l => l.startsWith('never_auto: api:.claude/.cc-writes: '))).toBe(true);
   expect(lines).toEqual(expect.arrayContaining([
-    'never_auto: web:.claude/.cc-writes/x: config', 'never_auto: web:.claude/settings.json: config',
-    'never_auto: web:.claude/sub/.cc-writes: config', 'never_auto: web:.claude/.cc-writes.json: config', 'never_auto: web:.claude/other: config',
+    'never_auto: web:.claude/settings.json: config', 'never_auto: web:.claude/sub/.cc-writes: config', 'never_auto: web:.claude/.cc-writes.json: config', 'never_auto: web:.claude/other: config',
   ]));
   expect(lstatSync(join(api, CC_WRITES)).isSymbolicLink()).toBe(true);
-  for (const rel of ['.claude/.cc-writes/x', '.claude/settings.json', '.claude/sub/.cc-writes', '.claude/.cc-writes.json', '.claude/other']) expect(existsSync(join(web, rel))).toBe(true);
+  for (const rel of ['.claude/settings.json', '.claude/sub/.cc-writes', '.claude/.cc-writes.json', '.claude/other']) expect(existsSync(join(web, rel))).toBe(true);
 });
 
 test.each(IGNORES)('a file at .claude/other next to a regular .claude/.cc-writes stays a finding (%s)', async (_, prepare) => {
@@ -677,13 +686,14 @@ test.each(IGNORES)('a file at .claude/other next to a regular .claude/.cc-writes
   expect(lines.filter(l => l.includes('.cc-writes'))).toEqual([]);
 });
 
-test('a .claude folder or worktree swapped for a link while git is asked: nothing is removed through the link', async () => {
+test.each(['file', 'folder'])('a .claude folder or worktree swapped for a link while git is asked: nothing is removed through the link (.cc-writes a %s)', async kind => {
+  const rel = kind === 'file' ? CC_WRITES : `${CC_WRITES}/n/x`;
   for (const swapped of ['.claude', 'worktree'] as const) {
     const root = tmp('drover-cc-');
     const wt = join(root, 'wt');
     const elsewhere = join(root, 'elsewhere');
-    write(wt, { [CC_WRITES]: 'mine\n' });
-    write(elsewhere, { [CC_WRITES]: 'not drover\'s\n' });
+    write(wt, { [rel]: 'mine\n' });
+    write(elsewhere, { [rel]: 'not drover\'s\n' });
     const at = swapped === '.claude' ? join(wt, '.claude') : wt;
     const to = swapped === '.claude' ? join(elsewhere, '.claude') : elsewhere;
     const git = {
@@ -695,7 +705,7 @@ test('a .claude folder or worktree swapped for a link while git is asked: nothin
       },
     } as unknown as GitReader;
     await dropCcWrites(git, root, wt, ['t1']);
-    expect([swapped, readFileSync(join(elsewhere, CC_WRITES), 'utf8')]).toEqual([swapped, 'not drover\'s\n']);
+    expect([swapped, readFileSync(join(elsewhere, rel), 'utf8')]).toEqual([swapped, 'not drover\'s\n']);
   }
 });
 
@@ -730,4 +740,141 @@ test('a .claude/.cc-writes left out of the diff check and written again while th
   expect(liveRun(env.repo).stageId).toBe('review');
   expect(existsSync(join(api, CC_WRITES))).toBe(false);
   expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('src/a.ts\n');
+});
+
+// ---- F20: Claude Code's .claude/.cc-writes as a folder ----
+
+const FOLDERS = [['empty', {}], ['holding files, nested', { 'a.json': '{}\n', 'n/b.json': '{}\n', 'n/deep/c.log': 'x\n' }]] as const;
+
+test.each(IGNORES.flatMap(([how, prepare]) => FOLDERS.map(([what, files]) => [how, what, prepare, files] as const)))(
+  'Claude Code\'s .claude/.cc-writes as a folder is left out of the diff check (%s; %s): the stage passes with no ask, the commit lacks it, it is removed', async (_, __, prepare, files) => {
+    const env = await real('build', prepare);
+    const { api } = env;
+    write(api, { 'src/a.ts': 'export const a = 2;\n' });
+    ccFolder(api, files);
+    await done(env);
+    expect(env.repo.openAsks()).toEqual([]);
+    expect(liveRun(env.repo).stageId).toBe('review');
+    expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('src/a.ts\n');
+    expect(sh(api, 'ls-tree', '-r', '--name-only', 'HEAD')).not.toContain('.cc-writes');
+    expect(existsSync(join(api, '.claude'))).toBe(false); // removed once the pane is gone, with the folder it alone was in
+    expect(sh(api, 'status', '--porcelain')).toBe('');
+  },
+);
+
+test.each(IGNORES)('a .claude/.cc-writes folder holding links that lead outside (%s): never followed, left out, removed as links', async (_, prepare) => {
+  const env = await real('build', prepare);
+  const { api } = env;
+  const outside = tmp('drover-cc-outside-');
+  write(outside, { 'f.txt': 'keep\n', 'd/g.txt': 'keep\n' });
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  ccFolder(api, { 'a.json': '{}\n' });
+  symlinkSync(join(outside, 'f.txt'), join(api, CC_WRITES, 'file'));
+  symlinkSync(join(outside, 'd'), join(api, CC_WRITES, 'dir'));
+  await done(env);
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('src/a.ts\n');
+  expect(sh(api, 'ls-tree', '-r', '--name-only', 'HEAD')).not.toContain('.cc-writes');
+  expect(existsSync(join(api, '.claude'))).toBe(false);
+  expect([readFileSync(join(outside, 'f.txt'), 'utf8'), readFileSync(join(outside, 'd/g.txt'), 'utf8')]).toEqual(['keep\n', 'keep\n']);
+});
+
+test.each(IGNORES)('a .claude/.cc-writes folder replaced by a link to a folder (%s): a finding, and nothing is removed', async (_, prepare) => {
+  const env = await real('build', prepare);
+  const { api } = env;
+  const outside = tmp('drover-cc-outside-');
+  write(outside, { 'x.json': '{}\n' });
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  ccFolder(api, { 'a.json': '{}\n' });
+  rmSync(join(api, CC_WRITES), { recursive: true });
+  symlinkSync(outside, join(api, CC_WRITES));
+  await done(env);
+  expect(findings(env).some(l => l.startsWith('never_auto: api:.claude/.cc-writes: '))).toBe(true);
+  expect(lstatSync(join(api, CC_WRITES)).isSymbolicLink()).toBe(true);
+  expect(readFileSync(join(outside, 'x.json'), 'utf8')).toBe('{}\n');
+  expect(env.repo.logFor('S-1').some(e => e.action === 'stage.commit')).toBe(false);
+});
+
+test.each(IGNORES)('a .claude/.cc-writes folder that appears only after the check\'s snapshot (%s): the proof stays verified, not stale', async (_, prepare) => {
+  const env = await real('build', prepare);
+  const { api } = env;
+  const run = liveRun(env.repo);
+  let armed = true;
+  rewrites(env, api, 'after', () => {
+    const now = armed;
+    armed = false; // once: after the check job's snapshot, before the diff job's
+    return now;
+  }, n => ccFolder(api, { [`n/${n}.json`]: '{}\n' }));
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  await done(env);
+  expect(armed).toBe(false);
+  expect(env.repo.logFor('S-1').filter(e => ['diff.hold', 'check.stale'].includes(e.action))).toEqual([]);
+  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'passed', proof: 'verified' });
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('src/a.ts\n');
+  expect(existsSync(join(api, '.claude'))).toBe(false);
+});
+
+test.each(['file', 'folder'])('with .claude wholly ignored, an empty folder next to a .claude/.cc-writes %s keeps .claude a finding', async kind => {
+  const env = await real('build');
+  const { api } = env;
+  if (kind === 'file') write(api, { [CC_WRITES]: '{}\n' });
+  else ccFolder(api);
+  mkdirSync(join(api, '.claude/skills'));
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  await done(env);
+  expect(findings(env).sort()).toEqual(['fence: api:.claude: new top-level folder .claude', 'never_auto: api:.claude: config']);
+  expect(existsSync(join(api, '.claude/skills'))).toBe(true);
+});
+
+test('dropCcWrites removes a .claude/.cc-writes folder with what it holds, links as links, unless the tree holds something there', async () => {
+  const main = repository();
+  const wt = worktree(main);
+  const outside = tmp('drover-cc-outside-');
+  write(outside, { 'f.txt': 'keep\n', 'd/g.txt': 'keep\n' });
+  ccFolder(wt, { 'a.json': '{}\n', 'n/b.json': '{}\n' });
+  symlinkSync(join(outside, 'f.txt'), join(wt, CC_WRITES, 'file'));
+  symlinkSync(join(outside, 'd'), join(wt, CC_WRITES, 'n/dir'));
+  await dropCcWrites(realGit, main, wt, ['HEAD']);
+  expect(existsSync(join(wt, '.claude'))).toBe(false);
+  expect([readFileSync(join(outside, 'f.txt'), 'utf8'), readFileSync(join(outside, 'd/g.txt'), 'utf8')]).toEqual(['keep\n', 'keep\n']);
+  // Committed under that folder: it stays, with what is new in it.
+  const held = repository({ 'a.txt': 'a\n', [`${CC_WRITES}/kept.json`]: '{}\n' });
+  const wt2 = worktree(held);
+  ccFolder(wt2, { 'new.json': '{}\n' });
+  await dropCcWrites(realGit, held, wt2, ['HEAD']);
+  expect([existsSync(join(wt2, CC_WRITES, 'kept.json')), existsSync(join(wt2, CC_WRITES, 'new.json'))]).toEqual([true, true]);
+});
+
+test.each(['--assume-unchanged', '--skip-worktree'])('an edit to files the worktree\'s index marks %s is judged and committed as it is on disk', async flag => {
+  const env = await real('build');
+  const { api } = env;
+  sh(api, 'update-index', flag, 'src/a.ts', 'README.md');
+  write(api, { 'src/a.ts': 'export const a = 2;\n', 'README.md': 'changed\n' });
+  expect(sh(api, 'status', '--porcelain')).toBe(''); // git itself does not look at them
+  await done(env);
+  expect(findings(env)).toEqual(['fence: api:README.md: edit outside the fence: api:README.md']);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('README.md\nsrc/a.ts\n');
+  expect(sh(api, 'show', 'HEAD:src/a.ts')).toBe('export const a = 2;\n');
+});
+
+test('a sparse checkout: files outside its cone, absent on disk, are no deletions; an edit inside is judged and committed', async () => {
+  const env = await real('build', main => {
+    write(main, { 'docs/d.md': 'doc\n' });
+    sh(main, 'add', '-A');
+    sh(main, 'commit', '-q', '-m', 'docs');
+  });
+  const { api } = env;
+  sh(api, 'sparse-checkout', 'set', 'src');
+  expect(existsSync(join(api, 'docs/d.md'))).toBe(false);
+  expect(sh(api, 'ls-files', '-t', 'docs/d.md')).toBe('S docs/d.md\n');
+  write(api, { 'src/a.ts': 'export const a = 2;\n' });
+  await done(env);
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(sh(api, 'show', '--name-only', '--format=', 'HEAD')).toBe('src/a.ts\n');
+  expect(sh(api, 'ls-tree', '-r', '--name-only', 'HEAD', 'docs')).toBe('docs/d.md\n');
+  expect(sh(api, 'ls-files', '-t', 'docs/d.md')).toBe('S docs/d.md\n'); // still outside the cone after drover's commit
 });
