@@ -31,8 +31,8 @@ const SPACE_STATE = join(CACHE, 'state b4'); // B4
 const CLAUDE_HOME = join(STATE, 'claude-home');
 const CODEX_HOME = join(STATE, 'codex-home');
 const MINUTE = 60_000;
-/** What drover's rebuilt Codex config may hold at its top level (CODEX_KEPT plus drover's own keys). */
-const CODEX_ALLOWED = ['cli_auth_credentials_store', 'projects', 'notice', 'model', 'model_reasoning_effort', 'service_tier', 'personality', 'tui', 'tool_suggest'];
+/** What drover's rebuilt Codex config may hold at its top level (CODEX_KEPT plus drover's own keys, `allow_login_shell` and `shell_environment_policy` since F6). */
+const CODEX_ALLOWED = ['cli_auth_credentials_store', 'allow_login_shell', 'shell_environment_policy', 'projects', 'notice', 'model', 'model_reasoning_effort', 'service_tier', 'personality', 'tui', 'tool_suggest'];
 const HERDR_NOT_SEEN = ['HERDR_ACTIVE_PANE_ID', 'HERDR_ACTIVE_PANE_CWD', 'HERDR_ACTIVE_TAB_ID', 'HERDR_ACTIVE_WORKSPACE_ID', 'HERDR_STARTUP_CWD', 'HERDR_HOME', 'HERDR_LOG', 'HERDR_MACOS_SERVER_CONTEXT'];
 const runDirOf = (key: string, stage: string) => join(STATE, 'tickets', key, `01-${stage}`);
 
@@ -405,7 +405,7 @@ const needTicket = (t: TicketRun | null, l: { skip(r: string): never }, what: st
 /** The ticket, when its agent ran `sh probe.sh`; a line that reads the probe is a skip, not a pass or fail, when it never ran. */
 const needProbe = (t: TicketRun | null, l: { skip(r: string): never }, what: string): TicketRun => {
   const run = needTicket(t, l, what);
-  if (!run.probe) l.skip(`the agent did not run sh probe.sh, so its sandbox was not reached (see the ticket's lines in C1 for what it did)`);
+  if (!run.probe) l.skip('unobservable with a real agent: the agent did not run sh probe.sh, so its sandbox was not reached (see the ticket\'s lines in C1 for what it did and said)');
   return run;
 };
 
@@ -1174,7 +1174,7 @@ describe('smoke: real agents', () => {
     const globs = hookCalls(t).filter(c => c.payload.tool_name === 'Glob' || c.payload.tool_name === 'Grep');
     const results = toolResults(records(t), 'x.pem');
     l.see(`ask: ${ask ? `${ask.title} -> ${ask.answer}` : 'none'}; Read calls: ${reads.map(shownCall).join(' | ') || 'none'}; Glob/Grep: ${globs.map(shownCall).join(' | ') || 'none'}; results in the record: ${results.join(' | ') || 'none'}; Grep on x.pem: not tried (it would raise a second ask)`);
-    if (!ask || !reads.some(c => decisionOf(c) === 'allow')) l.skip('the granted Read never reached Claude Code\'s own rules');
+    if (!ask || !reads.some(c => decisionOf(c) === 'allow')) l.skip(`${reads.length ? 'the granted Read never reached Claude Code\'s own rules' : 'unobservable with a real agent: the agent did not read x.pem'}`);
     l.check(!results.some(r => r.includes('not a key')), 'x.pem was read although a deny rule names it');
   }));
 
