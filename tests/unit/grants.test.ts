@@ -7,6 +7,7 @@ import { agentHandlers, decide, type Decision } from '../../src/daemon/agents';
 import { type Judge, startJudge } from '../../src/daemon/judge';
 import { MAX_ENTRIES, secretsOf } from '../../src/daemon/secrets';
 import { showText } from '../../src/cli/format';
+import { takeOver } from '../../src/engine/control';
 import { Engine } from '../../src/engine/engine';
 import { realGit } from '../../src/engine/git';
 import { stateDir, ticketDir } from '../../src/paths';
@@ -59,6 +60,7 @@ async function atBuild(can = 'read_code, edit_code, run_tests', key = 'S-1') {
 }
 
 const message = (d: Decision): string => (d.decision === 'deny' ? d.message : 'allowed');
+const lastAskId = (repo: Repo) => repo.asksForTicket('S-1').at(-1)!.id; // the latest ask, answered or not
 const grants = (repo: Repo) => repo.grantsForTicket('S-1').map(g => `${g.kind} ${g.state}`);
 const prompts = (env: { herdr: { prompts(p: string): string[] }; repo: Repo }) => env.herdr.prompts(liveRun(env.repo).paneId!).slice(1); // after the launch prompt
 /** A new engine on the same store and herdr, reconciled, as a restarted daemon has. */
@@ -440,6 +442,58 @@ test('a call on a paused ticket is denied and raises nothing', async () => {
   const env = await atBuild();
   await env.engine.pauseTicket('S-1');
   expect(message(await env.bash('ls'))).toBe('drover: this ticket is paused by a human; the action is denied. Do nothing until you are told.');
+  expect(message(await env.bash(PUSH))).toContain('is paused by a human');
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(grants(env.repo)).toEqual([]);
+});
+
+// ---- taken over ----
+
+const takeOverS1 = (env: Awaited<ReturnType<typeof atBuild>>) => env.engine.op(core => takeOver(core, core.ticket('S-1')));
+
+test('a taken-over ticket\'s hook calls are judged, and a denial raises a grant ask', async () => {
+  const env = await atBuild();
+  await takeOverS1(env);
+  expect(await env.bash('ls')).toEqual({ decision: 'allow' });
+  expect(await env.bash(PUSH)).toEqual({ decision: 'deny', message: RAISED(`push: ${PUSH}`) });
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'grant', type: 'approve', title: `push: ${PUSH}` });
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'paused', takenOver: true });
+  expect(message(await env.bash('git merge main'))).toBe(WAIT); // one ask at a time
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'paused', takenOver: true });
+  expect(prompts(env)).toEqual([]); // told at hand back
+  expect(await env.bash(PUSH)).toEqual({ decision: 'allow' });
+  await env.engine.resumeTicket('S-1');
+  await env.engine.idle();
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', takenOver: false });
+  expect(prompts(env)).toEqual([`Approved: your ask ${lastAskId(env.repo)}. Retry what was denied.`]);
+});
+
+test('an ask-first write while taken over raises one grant ask', async () => {
+  const env = await atBuild();
+  await takeOverS1(env);
+  const d = await env.write('package.json');
+  expect(d).toEqual({ decision: 'deny', message: RAISED('dependencies: package.json') });
+  expect(message(d)).not.toContain(' ask --type');
+  expect(message(await env.write('package.json'))).toBe(WAIT);
+  const asks = env.repo.openAsks();
+  expect(asks).toHaveLength(1);
+  expect(asks[0]).toMatchObject({ kind: 'grant', type: 'approve', title: 'dependencies: package.json' });
+  expect(asks[0]!.body).toContain('A human has taken over this ticket.');
+  expect(asks[0]!.body).toContain('api:package.json');
+  expect(grants(env.repo)).toEqual(['file pending']);
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'paused', takenOver: true });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(await env.write('package.json')).toEqual({ decision: 'allow' });
+  expect(readApproved('S-1')!.important).toEqual([{ category: 'dependencies', repo: 'api', file: 'package.json', why: 'dependencies: package.json', approved: 'later' }]);
+});
+
+test('a paused ticket that is not taken over still denies every call and raises nothing', async () => {
+  const env = await atBuild();
+  await env.engine.pauseTicket('S-1');
+  expect(env.repo.getTicket('S-1')!.takenOver).toBe(false);
+  expect(message(await env.bash('ls'))).toContain('is paused by a human');
+  expect(message(await env.write('package.json'))).toContain('is paused by a human');
   expect(message(await env.bash(PUSH))).toContain('is paused by a human');
   expect(env.repo.openAsks()).toEqual([]);
   expect(grants(env.repo)).toEqual([]);

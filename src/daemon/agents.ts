@@ -75,15 +75,18 @@ function shown(tool: string, key: string): string | null {
  * one synchronous step. One call of a run is decided at a time (`agentHandlers`), so no two calls
  * spend one grant. Only `allow` lets the action run, and only the policy or a human's grant for
  * exactly that action gives it. A call that cannot be decided is denied: no such run at work, a
- * ticket that is neither active nor waiting on its human (paused included), an unreadable request,
- * a judge that is late, failed, busy or stuck. A ticket at its token budget (budget.ts) is denied
- * everything but its run's own drover command, from the stored total alone.
+ * ticket that is neither active nor waiting on its human (paused included, unless a human has taken
+ * it over: then the calls are judged as on an active ticket, the human driving the agent), an
+ * unreadable request, a judge that is late, failed, busy or stuck. A ticket at its token budget
+ * (budget.ts) is denied everything but its run's own drover command, from the stored total alone.
  *
  * A denial a human could lift records a pending grant: for a never-auto action, one outside the
  * persona's powers or outside the fence, the engine is asked to raise its approve ask (queued, not
  * awaited) and the agent is told to wait; for an important change (`ask_first`) the agent is told to
- * raise the ask itself, saying why. While the ticket has an open ask, or one is on its way, nothing
- * more is recorded and the agent is told to wait. Messages to the agent are fixed sentences with
+ * raise the ask itself, saying why, except while the ticket is taken over: its `ask` is refused then
+ * (control.ts), so the daemon raises that ask too. An ask raised on a paused ticket leaves it paused,
+ * and its answer is told at the hand back. While the ticket has an open ask, or one is on its way,
+ * nothing more is recorded and the agent is told to wait. Messages to the agent are fixed sentences with
  * values the daemon built, and may quote the agent's own command or path back.
  */
 export async function decide(deps: HookDeps, called: StageRun, params: Params): Promise<Decision> {
@@ -92,8 +95,8 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     const run = repo.getRun(called.id);
     const ticket = run && repo.getTicket(run.ticket);
     const persona = ticket?.config?.personas[run!.persona ?? ''];
-    return run && ticket && persona && LIVE_RUN_STATES.includes(run.state) && (ticket.state === 'active' || ticket.state === 'waiting_human')
-      ? { run, ticket, persona } : null;
+    const atWork = ticket?.state === 'active' || ticket?.state === 'waiting_human' || (ticket?.state === 'paused' && ticket.takenOver);
+    return run && ticket && persona && LIVE_RUN_STATES.includes(run.state) && atWork ? { run, ticket, persona } : null;
   };
   const denied = (text: string, reason: string, source: string): Decision => {
     repo.log({ ticket: called.ticket, actor: `persona:${called.persona}`, action: 'hook.deny', reason: reason.slice(0, 300), source });
@@ -161,11 +164,11 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     return { decision: 'allow' };
   }
   if (v.reason === 'hard') return denied(v.message, tool, 'hard');
-  if (ticket.state !== 'active' || repo.openAsks().some(a => a.ticket === ticket.key) || unraised(repo, run.id).length) return denied(WAIT, v.key, v.reason);
+  if ((ticket.state !== 'active' && !ticket.takenOver) || repo.openAsks().some(a => a.ticket === ticket.key) || unraised(repo, run.id).length) return denied(WAIT, v.key, v.reason);
   const insert = (kind: 'once' | 'file', detail: GrantDetail) =>
     repo.insertGrant({ ticket: ticket.key, runId: run.id, kind, key: v.key, detail: JSON.stringify(detail), state: 'pending', askId: null });
 
-  if (v.reason === 'ask_first') {
+  if (v.reason === 'ask_first' && !ticket.takenOver) {
     if (widenProblem({ path: v.path })) return denied(BAD_NAME, v.key, v.reason);
     const waiting = unasked(repo, run.id);
     if (!waiting.some(g => g.key === v.key)) {
@@ -175,17 +178,20 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     return denied(`${v.repo}:${v.path} is an important change (${v.category}) that the approved spec did not declare. Raise the ask yourself and say why: `
       + `${base.cli} ask --type approve --title "${v.category}: ${v.path}" --body-file <a file holding your reason>. Then stop and wait.`, v.key, v.reason);
   }
-  const file = v.reason === 'fence' && v.repo !== null ? { repo: v.repo, path: v.path } : null;
+  // An important change while a human has taken over: the agent's own ask is refused (control.ts), so the daemon raises it, as for a fence.
+  const important = v.reason === 'ask_first' ? v.category : undefined;
+  const file = (v.reason === 'fence' || v.reason === 'ask_first') && v.repo !== null ? { repo: v.repo, path: v.path } : null;
   if (file && widenProblem(file)) return denied(BAD_NAME, v.key, v.reason);
   const tried = shown(tool, v.key);
   if (tried === null) return denied(TOO_LONG, v.key, v.reason);
-  const title = [...v.title.replace(UNPRINTABLE, ' ')].slice(0, MAX_TITLE).join(''); // cut between code points
+  const title = [...(v.reason === 'ask_first' ? `${v.category}: ${v.path}` : v.title).replace(UNPRINTABLE, ' ')].slice(0, MAX_TITLE).join(''); // cut between code points
   // A command's grant is the command itself: what else it writes is not judged when it runs on that grant (the diff check still is).
-  const grants = file ? `Approve adds this to the ticket's scope fence, for the rest of the ticket: ${file.repo}:${file.path}`
+  const grants = file ? `Approve adds this to the ticket's scope fence${important ? ` as an important change (${important})` : ''}, for the rest of the ticket: ${file.repo}:${file.path}`
     + (v.key.startsWith('shell:') ? ', and allows exactly this command once, in this stage run.' : '')
     : 'Approve allows exactly this action once, in this stage run.';
-  const body = `${run.persona} in ${run.stageId} tried this, and was denied. ${grants}\n${tried}`;
-  const grant = insert(file ? 'file' : 'once', { title, body, ...file });
+  const taken = important ? ' A human has taken over this ticket.' : '';
+  const body = `${run.persona} in ${run.stageId} tried this, and was denied.${taken} ${grants}\n${tried}`;
+  const grant = insert(file ? 'file' : 'once', { title, body, ...file, category: important });
   void deps.engine.raiseGrantAsk(run.id, grant.id, title, body).catch(e => {
     // No ask will come: the grant must not stay on its way, or the run is told to wait for good.
     try {

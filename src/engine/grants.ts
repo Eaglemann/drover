@@ -26,10 +26,12 @@ export function detailOf(g: Grant): GrantDetail {
 }
 
 const waiting = (repo: Repo, runId: number): Grant[] => repo.grantsForRun(runId).filter(g => g.state === 'pending' && g.askId === null);
+/** An important change the agent was told to ask about itself: no ask title of the daemon's (one taken over has it, daemon/agents.ts). */
+const agentAsks = (g: Grant): boolean => detailOf(g).category !== undefined && detailOf(g).title === undefined;
 /** The run's requests for important changes that no ask carries yet: its agent is to ask, saying why (`raise` in asks.ts). */
-export const unasked = (repo: Repo, runId: number): Grant[] => waiting(repo, runId).filter(g => detailOf(g).category !== undefined);
+export const unasked = (repo: Repo, runId: number): Grant[] => waiting(repo, runId).filter(agentAsks);
 /** The run's pending grants whose ask the daemon has still to raise (`raiseGrant` is queued, or was when a daemon stopped). */
-export const unraised = (repo: Repo, runId: number): Grant[] => waiting(repo, runId).filter(g => detailOf(g).category === undefined);
+export const unraised = (repo: Repo, runId: number): Grant[] => waiting(repo, runId).filter(g => !agentAsks(g));
 
 /**
  * Text that is not drover's own, as an ask shows it: every line marked `| `. A line ends wherever the

@@ -7,7 +7,7 @@ import { answer, FAILED_OPTIONS, insertAsk, logApplied, raise, raiseBlock, rejec
 import { holdForBudget, raiseBudget } from './budget';
 import type { CheckRunner } from './check';
 import { applySetup, InFlight, rootGone, setupBefore } from './commands';
-import { cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, pause, recordResult, resume, vetReport } from './control';
+import { cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, pause, recordResult, requireAtWork, resume, vetReport } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { createTicketFolder, feedbackFile, keepFile, ownDir, readRepos, runDir, runPath, validKey, writeRepos } from './folder';
@@ -115,6 +115,11 @@ export class Engine {
 
   // ---- public operations ----
 
+  /** Runs `fn` on the queue, as every public operation; the operations added since are functions of `core` (control.ts). */
+  op<T>(fn: (core: Core) => T | Promise<T>): Promise<T> {
+    return this.enqueue(() => fn(this.core));
+  }
+
   addProject(root: string): Promise<ProjectConfig> {
     return this.enqueue(() => {
       const config = loadProject(root);
@@ -171,7 +176,7 @@ export class Engine {
       const run = findRun(this.deps.repo, ref);
       if (run?.state !== 'working') throw new EngineError('no_active_run', 'no working stage run matches this done');
       const ticket = this.ticket(run.ticket);
-      if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
+      requireAtWork(ticket);
       const stage = this.stage(ticket, run.stageId);
       const scope = r.status === 'pass' && stage.id === 'spec' ? readSpecScope(this.deps.repo, ticket, run) : null; // refused before anything changes
       if (r.status === 'pass' && stage.id === 'intake' && !stage.check) readRepos(runPath(ticket.key, run.n, stage.id)); // so is a bad repo list

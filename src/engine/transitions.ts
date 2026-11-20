@@ -32,12 +32,13 @@ export const TURN_TRANSITIONS: Record<TurnState, readonly TurnState[]> = {
 
 /**
  * Moves the ticket to `to`, writing `patch` in the same statement. A move to the state it already
- * has only applies the patch; a move not in the table throws and writes nothing.
+ * has only applies the patch; a move not in the table throws and writes nothing. Only a paused
+ * ticket is taken over (control.ts): any move to another state ends a take over.
  */
 export function ticketTo(repo: Repo, key: string, to: TicketState, patch: Omit<Partial<Ticket>, 'key' | 'state'> = {}): void {
   const from = repo.getTicket(key)!.state;
   if (from !== to && !TICKET_TRANSITIONS[from].includes(to)) throw new EngineError('illegal_transition', `ticket ${key}: ${from} -> ${to}`);
-  repo.setTicketState(key, to, patch);
+  repo.setTicketState(key, to, to === 'paused' ? patch : { ...patch, takenOver: false });
 }
 
 /**

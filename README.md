@@ -172,7 +172,7 @@ $ drover inbox
 **A stopped stage.** A stage stops when its check has failed `max_attempts` times, when a failing check gives the same output twice in a row, when a round runs past twice its `timeout`, or when its agent sits idle after being nudged. The ask is a choice with three answers:
 
 - `more rounds`: the same agent gets `max_attempts` more rounds.
-- `take over`: the ticket is paused and its pane stays open for you. `drover ticket resume <key>` hands it back to the agent. With a Claude Code or Codex agent in that pane, every tool call it makes while the ticket is paused is denied: typing to it there gets you an agent that can read nothing and change nothing. Work in the worktree yourself, then resume.
+- `take over`: the ticket is taken over: its timers stop and the agent's pane is yours, to type to the agent or work beside it. Its tool calls are still judged by the policy, and what the policy denies is asked about as usual (the answer is told to the agent when you hand back); its `done` and `ask` are refused while you have it. The supervisor stays away from a taken-over ticket. `drover ticket hand-back <key>` (or `drover ticket resume <key>`) gives it back to the agent with a fresh round count. You can also take over a ticket whose agent is at work with `drover ticket take-over <key>`. A plain `drover ticket pause` is not a take over: while a ticket is paused, every tool call of its agent is denied.
 - `cancel`: the ticket is cancelled.
 
 ```
@@ -205,6 +205,8 @@ $ drover answer 4 "more rounds"
 | `drover ticket show <key>` | Show runs, asks (with the body of each open ask) and worktrees. |
 | `drover ticket pause <key>` | Pause a ticket. |
 | `drover ticket resume <key>` | Resume a paused ticket. |
+| `drover ticket take-over <key>` | Take over a ticket's agent pane: timers stop, its tool calls are still judged. |
+| `drover ticket hand-back <key>` | Give a taken-over ticket back to its agent (as `resume`). |
 | `drover ticket cancel <key>` | Cancel a ticket and remove its clean worktrees. Not for a ticket that is done. |
 | `drover ticket move <key> <stage>` | Move a ticket to a stage, on a fresh run. Also the way out of `failed`. |
 | `drover ticket close <key>` | For a done or cancelled ticket: remove its clean worktrees, keep and name the dirty ones. Branches and the ticket's state stay. |

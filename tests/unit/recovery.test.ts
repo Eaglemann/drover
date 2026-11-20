@@ -1507,7 +1507,7 @@ test('probe S1: a take over carried out, then moved, is not applied again when a
   await answer(env.engine, env.repo, 'SHOP-1', 'approve');
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('queued'); // parked at build again, not paused
   expect(applyEntries(env.repo)).toEqual([]);
-  expect(actions(env.repo).filter(a => a === 'ticket.pause')).toHaveLength(1);
+  expect(actions(env.repo).filter(a => a === 'ticket.takeover' || a === 'ticket.pause')).toHaveLength(1); // the take over, never again
   await secondChangesNothing(env, env.engine);
 });
 
@@ -1518,7 +1518,7 @@ test('probe S1b: the same, the approve cut short and carried out by recovery', a
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('queued');
   expect(applyEntries(env.repo)).toEqual([`ask ${ask.id}: approve`]);
-  expect(actions(env.repo).filter(a => a === 'ticket.pause')).toHaveLength(1);
+  expect(actions(env.repo).filter(a => a === 'ticket.takeover' || a === 'ticket.pause')).toHaveLength(1); // the take over, never again
   await secondChangesNothing(env, engine);
 });
 

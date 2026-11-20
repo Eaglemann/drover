@@ -116,6 +116,19 @@ test('ticket start, show, pause, resume, move, cancel', async () => {
   expect((await run('log', 'SHOP-1')).out).toMatch(/^\d{4}-\d\d-\d\dT[\d:.]+Z {2}human {2}ticket\.add {2}\n/);
 });
 
+test('ticket take-over and hand-back print their lines', async () => {
+  const { repo } = await withStartedTicket();
+  expect(await run('ticket', 'take-over', 'SHOP-1')).toEqual({
+    code: 0, out: 'SHOP-1 taken over: its agent\'s pane is yours; run drover ticket hand-back SHOP-1 when you are done\n', err: '',
+  });
+  expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'paused', takenOver: true });
+  expect(await run('ticket', 'hand-back', 'SHOP-1')).toEqual({ code: 0, out: 'SHOP-1 handed back\n', err: '' });
+  expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', takenOver: false });
+  const again = await run('ticket', 'hand-back', 'SHOP-1');
+  expect(again.code).not.toBe(0);
+  expect(again.err).toContain('cannot resume ticket SHOP-1: it is active');
+});
+
 test('done without the run variables is a usage error and opens no socket', async () => {
   const dir = mkdtempSync('/tmp/drv-'); // no daemon here: a socket client would start one and write daemon.log
   const savedState = process.env.DROVER_STATE_DIR;

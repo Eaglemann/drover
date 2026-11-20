@@ -175,6 +175,13 @@ const commands: Record<string, Cmd> = {
   },
   'ticket pause': ticketCmd('ticket pause <key>', 'ticket.pause', 'paused'),
   'ticket resume': ticketCmd('ticket resume <key>', 'ticket.resume', 'resumed'),
+  'ticket take-over': {
+    usage: 'ticket take-over <key>', args: 1,
+    run: async ([key]) => (await call('ticket.takeover', { key }), {
+      data: { ok: true }, text: `${key} taken over: its agent's pane is yours; run drover ticket hand-back ${key} when you are done`,
+    }),
+  },
+  'ticket hand-back': ticketCmd('ticket hand-back <key>', 'ticket.handback', 'handed back'),
   'ticket cancel': ticketCmd('ticket cancel <key>', 'ticket.cancel', 'cancelled'),
   'ticket move': {
     usage: 'ticket move <key> <stage>', args: 2,

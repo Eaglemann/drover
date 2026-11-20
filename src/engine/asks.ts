@@ -3,7 +3,7 @@ import { isKey, KEY_NAMES } from '../herdr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Actor, Ask, AskKind, AskType, Proof, Stage, StageRun, Ticket } from '../types';
 import { applyBudget, budgetGate, startHeld } from './budget';
-import { cancel, closePane, fakeRun, findRun, move, pause, restartStage } from './control';
+import { cancel, closePane, fakeRun, findRun, move, paneToTake, pause, requireAtWork, restartStage, takeOver } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { note } from './folder';
@@ -103,7 +103,7 @@ export function raise(
   // Its pane was closed for the stage's commit: its agent is gone, and nothing can wait on the answer.
   if (run.state === 'checking' && run.paneId === null) throw new EngineError('no_active_run', 'this stage run\'s agent was closed for its commit');
   const ticket = core.ticket(run.ticket);
-  if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
+  requireAtWork(ticket);
   // The stop options are the daemon's: an agent's ask may not look like a stopped stage's.
   if (a.options?.some(o => (STOP_OPTIONS as readonly string[]).includes(o.trim().toLowerCase()))) {
     throw new EngineError('bad_ask', `options ${STOP_OPTIONS.join(', ')} are reserved for stopped stages`);
@@ -216,8 +216,9 @@ export function stopRejects(core: Core, ticket: Ticket, run: StageRun, stage: St
 
 /**
  * The answer to a reject-limit ask, from `answer` or from recovery: `more rounds` starts the reject
- * target (the ticket's stage) with its pending feedback, `take over` pauses (resume starts it), and
- * `cancel` cancels. Each marks the ask applied with its first state write.
+ * target (the ticket's stage) with its pending feedback, `take over` pauses (its run has ended: there
+ * is no pane to take; resume starts the target), and `cancel` cancels. Each marks the ask applied
+ * with its first state write.
  */
 export async function applyRejectLimit(core: Core, ticket: Ticket, ask: Ask): Promise<void> {
   if (ask.answer === 'take over') return pause(core, ticket, ask);
@@ -274,6 +275,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
     throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   }
   const stage = run && core.stage(ticket, run.stageId);
+  if (kind === 'stopped_stage' && a.answer === 'take over') await paneToTake(core, ticket); // a refused take over records nothing
   const note = a.note ?? null;
   repo.answerAsk(ask.id, a.answer, note);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ask.answer', reason: a.answer, source: note ?? undefined });
@@ -289,7 +291,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
     case 'human_stage':
       return applyGateAnswer(core, ticket, run, stage, answered);
     case 'stopped_stage':
-      if (a.answer === 'take over') return pause(core, ticket, answered);
+      if (a.answer === 'take over') return takeOver(core, ticket, answered);
       if (a.answer === 'cancel') return cancel(core, ticket, answered);
       return backToWork(core, ticket, run, answered);
     case 'agent':

@@ -5,6 +5,7 @@ import { dirname } from 'node:path';
 import { kindsOf, otherWorktrees, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
 import { ConfigError, loadProject, unsupportedFields } from '../config/project';
 import { budgetView } from '../engine/budget';
+import { takeOver } from '../engine/control';
 import { EngineError } from '../engine/errors';
 import type { Engine } from '../engine/engine';
 import { HerdrError } from '../herdr/driver';
@@ -122,6 +123,8 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     },
     'ticket.pause': async p => (await engine.pauseTicket(str(p, 'key')), ok),
     'ticket.resume': async p => (await engine.resumeTicket(str(p, 'key')), ok),
+    'ticket.takeover': async p => (await engine.op(core => takeOver(core, core.ticket(str(p, 'key')))), ok),
+    'ticket.handback': async p => (await engine.resumeTicket(str(p, 'key')), ok),
     'ticket.cancel': async p => (await engine.cancelTicket(str(p, 'key')), ok),
     'ticket.move': async p => (await engine.moveTicket(str(p, 'key'), str(p, 'stage')), ok),
     'ticket.close': p => engine.closeTicket(str(p, 'key')),

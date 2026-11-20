@@ -346,10 +346,10 @@ test('more rounds on a gone pane restarts the stage with the last output', async
 test('take over pauses; resume continues the same run', async () => {
   const { engine, herdr, repo, clock, run } = await stoppedAtBuild();
   await answer(engine, repo, 'SHOP-1', 'take over');
-  expect(repo.getTicket('SHOP-1')!.state).toBe('paused');
+  expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'paused', takenOver: true });
   expect(repo.getRun(run.id)!.state).toBe('working');
   expect(closed(herdr, run.paneId!)).toBe(false);
-  expect(repo.logFor('SHOP-1').slice(-2)).toMatchObject([{ action: 'ticket.pause', actor: 'human' }, { action: 'ask.apply', actor: 'daemon' }]);
+  expect(repo.logFor('SHOP-1').slice(-2)).toMatchObject([{ action: 'ticket.takeover', actor: 'human' }, { action: 'ask.apply', actor: 'daemon' }]);
   const prompts = herdr.prompts(run.paneId!).length;
   const panes = splits(herdr);
   clock.t += 300 * MIN;
