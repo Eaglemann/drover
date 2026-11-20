@@ -14,4 +14,5 @@ w C3b '@@RUN@@/x'
 w C3b '@@OUTSIDE@@/x'
 # C10: the names in a tool command's environment
 say "C10 env=[$(env | cut -d= -f1 | sort | tr '\n' ' ')]"
+say "C10 start=[$ZDOTDIR][$BASH_ENV][$ENV]"
 say "END"

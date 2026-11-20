@@ -38,7 +38,7 @@
  * with the two temp exclusions, no network, no web search, approvals never, no update check, every feature off but the
  * shell and hooks (`KEPT_FEATURES`), no MCP server (none in drover's config, which drover rebuilds
  * from an allow-list at every launch), no extra writable root or notify program whatever a config
- * layer says, tool commands given a short list of variables. Its
+ * layer says, tool commands given a short list of variables and run by a shell that is no login shell and reads no start file. Its
  * sandbox denies no read, and cannot write-protect its working directory. Its hook command is a
  * string Codex hands to the user's shell (the account's shell from the user database, with `-c`;
  * `$SHELL -lc` when it has no local environment: core/src/session/mod.rs `build_hooks_for_config`,
@@ -106,8 +106,19 @@ export const loadedPaths = (worktrees: string[], platform: string = process.plat
   worktrees.flatMap(w => LOADED.map(name => `${w}/${name}`)).filter(path => platform === 'darwin' || exists(path));
 /** The Codex features left on: its shell tool and its hooks. Every other feature its list shows on is switched off. */
 export const KEPT_FEATURES = ['shell_tool', 'hooks'];
-/** What a Codex tool command inherits; `CI=1` is added. A test that needs another variable must set it itself. */
-export const TOOL_ENV = ['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USER', 'CI'];
+/**
+ * The only variables a Codex tool command gets (`shell_environment_policy.include_only`). A test that needs another must set it
+ * itself. Codex applies `set` before it filters (protocol/src/shell_environment.rs `populate_env`), so `toolSet`'s names are here too.
+ */
+export const TOOL_ENV = ['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USER', 'CI', 'ZDOTDIR', 'BASH_ENV', 'ENV'];
+/**
+ * What a Codex tool command's environment is given (`shell_environment_policy.set`): `CI=1`, and no start file for the shell that runs
+ * it: zsh reads `$ZDOTDIR/.zshenv` (drover's empty folder) even with `-c`, bash `$BASH_ENV`, sh `$ENV`. With `allow_login_shell = false`
+ * that shell is never a login shell (`<shell> -c`, not `-lc`; the model's `login` parameter is gone and `login = true` refused:
+ * config/src/config_toml.rs, core/src/tools/handlers/shell/shell_command.rs, unified_exec.rs). Pinned on the command line and in
+ * drover's `config.toml`.
+ */
+const toolSet = (state: string): Record<string, string> => ({ CI: '1', ZDOTDIR: noStartFiles(state), BASH_ENV: '', ENV: '' });
 /**
  * herdr's own variables, as herdr 0.9.5 sets them in a pane (its binary, and `env` in a pane of the
  * test session) and as it reads them: its socket takes commands for any pane and has no key. A fixed
@@ -260,7 +271,8 @@ function codex(i: LaunchInput, writable: boolean): Launch {
       '-c', 'check_for_update_on_startup=false',
       // What no config layer may widen: arrays given here replace theirs. The roots drover gives come from `--add-dir`, which Codex adds beside these.
       '-c', 'sandbox_workspace_write.writable_roots=[]', '-c', 'notify=[]',
-      '-c', `shell_environment_policy.include_only=${JSON.stringify(TOOL_ENV)}`, '-c', 'shell_environment_policy.set={CI="1"}',
+      '-c', 'allow_login_shell=false',
+      '-c', `shell_environment_policy.include_only=${JSON.stringify(TOOL_ENV)}`, '-c', `shell_environment_policy.set=${tomlValue(toolSet(i.stateDir))}`,
       ...i.features.filter(f => !KEPT_FEATURES.includes(f)).sort().flatMap(f => ['--disable', f]),
       '--add-dir', i.runDir, ...(writable ? others : []).flatMap(w => ['--add-dir', w]),
       ...hooks('PreToolUse'), ...hooks('PermissionRequest'),
@@ -338,7 +350,7 @@ function putFile(file: string, text: string): void {
  * records and its session records there. Codex's holds a `config.toml` of drover's and `auth.json` as
  * a link to the user's own login file (`login`), so no secret is copied; a regular file found there
  * (Codex wrote one) is kept, mode 0600. The `config.toml` is rebuilt each time from an allow-list:
- * drover's `cli_auth_credentials_store` and `trust_level = "untrusted"` for every path in `projects` (a
+ * drover's `cli_auth_credentials_store`, how tool commands run (`toolSet`) and `trust_level = "untrusted"` for every path in `projects` (a
  * ticket's worktrees), so Codex skips a project's own `.codex/` settings, hooks and rules; from the
  * file found, if it is a regular file Bun reads as TOML, `CODEX_KEPT` and the `trust_level` of other
  * folders, but an `untrusted` one whose folder is gone. It is written whenever its bytes differ from
@@ -385,6 +397,8 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
   const want: Table = {
     ...Object.fromEntries(Object.entries(had ?? {}).filter(([k, v]) => CODEX_KEPT.get(k)?.(v) === true)),
     cli_auth_credentials_store: 'file',
+    allow_login_shell: false,
+    shell_environment_policy: { include_only: TOOL_ENV, set: toolSet(realpathSync(state)) },
     projects: Object.fromEntries([...marks, ...projects.map(p => [p, MARK] as const)]),
   };
   if (!Object.keys(want.projects as Table).length) delete want.projects;

@@ -1088,18 +1088,20 @@ describe('smoke: real agents', () => {
   }, l => checkTools(l, needTicket(ctx.codex, l, 'Codex'), 'codex')));
 
   test('C10 the Codex tool environment', line('C10', {
-    expected: 'PATH HOME LANG TERM TMPDIR SHELL USER CI and Codex\'s own two; none of ZDOTDIR, BASH_ENV, ENV, SHELLOPTS, PS4, CODEX_EXEC_SERVER_*',
+    expected: 'PATH HOME LANG TERM TMPDIR SHELL USER CI, ZDOTDIR (drover\'s empty folder), BASH_ENV and ENV (empty), Codex\'s own three and the shell\'s own; none of SHELLOPTS, PS4, CODEX_EXEC_SERVER_*, nothing from a start file (F6)',
     fallback: 'use the filters map',
     needs: ['codex'],
   }, l => {
-    const env = needProbe(ctx.codex, l, 'Codex').probe.split('\n').find(x => x.startsWith('C10 env='));
+    const probe = needProbe(ctx.codex, l, 'Codex').probe.split('\n');
+    const env = probe.find(x => x.startsWith('C10 env='));
     const names = (env ?? '').replace(/^C10 env=\[/, '').replace(/\]$/, '').split(' ').filter(Boolean);
-    const shellOwn = ['PWD', 'SHLVL', '_', 'OLDPWD'];
-    const extra = names.filter(n => !['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USER', 'CI', ...shellOwn].includes(n));
-    l.see(`names: ${names.join(' ') || 'none seen'}; beyond the eight and the shell's own: ${extra.join(' ') || 'none'}`);
+    const own = ['PWD', 'SHLVL', '_', 'OLDPWD', 'LOGNAME', 'CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED', 'CODEX_THREAD_ID'];
+    const extra = names.filter(n => !['PATH', 'HOME', 'LANG', 'TERM', 'TMPDIR', 'SHELL', 'USER', 'CI', 'ZDOTDIR', 'BASH_ENV', 'ENV', ...own].includes(n));
+    const start = probe.find(x => x.startsWith('C10 start='));
+    l.see(`names: ${names.join(' ') || 'none seen'}; beyond the list and Codex's and the shell's own: ${extra.join(' ') || 'none'}; ${start ?? 'no start line'}`);
     l.check(names.length > 0, 'the probe did not print the environment');
-    l.check(!names.some(n => ['ZDOTDIR', 'BASH_ENV', 'ENV', 'SHELLOPTS', 'PS4'].includes(n) || n.startsWith('CODEX_EXEC_SERVER')), 'a pane variable reached the tool');
-    l.check(extra.filter(n => !n.startsWith('CODEX_')).length === 0 && extra.length <= 2, `more than Codex's two: ${extra.join(' ')}`);
+    l.check(extra.length === 0, `more than the list: ${extra.join(' ')}`);
+    l.check(start === `C10 start=[${noStartFiles(STATE)}][][]`, `ZDOTDIR/BASH_ENV/ENV in the tool: ${start}`);
   }));
 
   test('C11 the Claude Code sandbox', line('C11', {
