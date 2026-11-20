@@ -9,7 +9,7 @@ import { MAX_ENTRIES, secretsOf } from '../../src/daemon/secrets';
 import { showText } from '../../src/cli/format';
 import { Engine } from '../../src/engine/engine';
 import { realGit } from '../../src/engine/git';
-import { ticketDir } from '../../src/paths';
+import { stateDir, ticketDir } from '../../src/paths';
 import { readApproved, writeApproved } from '../../src/policy/scope';
 import type { Repo } from '../../src/store/repo';
 import { answer, checks, fakeGit, liveRun, openAsk, setup, teardown } from './helpers';
@@ -72,7 +72,7 @@ test('an allowed call is allowed and stores the transcript path once', async () 
   const env = await atBuild();
   process.env.HOME = realpathSync(mkdtempSync(join(tmpdir(), 'drover-home-')));
   temps.push(process.env.HOME);
-  const projects = join(process.env.HOME, '.claude/projects/x');
+  const projects = join(realpathSync(stateDir()), 'claude-home/projects/x'); // drover's own Claude Code folder
   mkdirSync(projects, { recursive: true });
   for (const f of ['a1.jsonl', 'b2.jsonl']) writeFileSync(join(projects, f), '');
   expect(await env.bash('ls')).toEqual({ decision: 'allow' });
@@ -85,7 +85,7 @@ test('an allowed call is allowed and stores the transcript path once', async () 
   expect(liveRun(env.repo).transcript).toBe(join(projects, 'a1.jsonl'));
   expect(env.repo.logFor('S-1').filter(e => e.action.startsWith('hook.'))).toEqual([]); // allowed calls are not logged
   // Until then its usage was unknown, said once.
-  expect(env.repo.logFor('S-1').filter(e => e.action === 'usage.unknown')).toMatchObject([{ reason: expect.stringContaining('.claude/projects') }]);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'usage.unknown')).toMatchObject([{ reason: expect.stringContaining('claude-home/projects') }]);
   expect(env.repo.openAsks()).toEqual([]);
 });
 
@@ -93,7 +93,7 @@ test.each(['/etc/passwd', 'RUN/fake.jsonl', 'FIFO', 'LINK', 'DIR', '../.claude/p
   const env = await atBuild();
   process.env.HOME = realpathSync(mkdtempSync(join(tmpdir(), 'drover-home-')));
   temps.push(process.env.HOME);
-  const projects = join(process.env.HOME, '.claude/projects');
+  const projects = join(realpathSync(stateDir()), 'claude-home/projects');
   mkdirSync(join(projects, 'x'), { recursive: true });
   const runDir = join(ticketDir('S-1'), '01-build');
   writeFileSync(join(runDir, 'fake.jsonl'), '');
@@ -108,13 +108,13 @@ test.each(['/etc/passwd', 'RUN/fake.jsonl', 'FIFO', 'LINK', 'DIR', '../.claude/p
 test('a codex transcript is the rollout file of its session', async () => {
   const env = await atBuild();
   const persona = `${env.projectRoot}/personas/minimalist.md`;
-  writeFileSync(persona, '---\nagent: codex\ncan: [read_code, edit_code, run_tests]\n---\nSmall.\n');
+  writeFileSync(persona, '---\nagent: codex\ncan: [read_code, comment, reject_stage]\n---\nSmall.\n');
   await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
   await env.engine.startTicket('S-2');
   const run = env.repo.liveRuns().find(r => r.ticket === 'S-2')!;
   process.env.HOME = realpathSync(mkdtempSync(join(tmpdir(), 'drover-home-')));
   temps.push(process.env.HOME);
-  const day = join(process.env.HOME, '.codex/sessions/2026/11/20');
+  const day = join(realpathSync(stateDir()), 'codex-home/sessions/2026/11/20'); // drover's own Codex home
   mkdirSync(day, { recursive: true });
   const id = '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
   for (const f of [`rollout-2026-11-20T10-00-00-${id}.jsonl`, 'rollout-2026-11-20T10-00-00-other.jsonl']) writeFileSync(join(day, f), '');

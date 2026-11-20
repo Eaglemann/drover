@@ -5,7 +5,7 @@ import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from '.
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
-import { agentFileDrift } from './agent-files';
+import { assertAgentFiles } from './agent-files';
 import { answer, FAILED_OPTIONS, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHumanStage, stopRejects } from './asks';
 import { holdForBudget, raiseBudget } from './budget';
 import type { CheckRunner } from './check';
@@ -32,6 +32,7 @@ import { keptRepos, orderedWorktrees, pruneWorktrees, writeWorktreeList } from '
 export interface Clock { now(): number }
 export interface EngineDeps {
   repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runDir: string, ctl: string) => string; git: GitReader;
+  codexFeatures?: (home: string) => Promise<string[] | null>; // the Codex features that are on (launch.ts); the installed codex is asked when left out
 }
 
 export { EngineError };
@@ -84,6 +85,7 @@ export class Engine {
   private herdrDown = false; // whether the last snapshot failed
   private changed?: Promise<void>; // the review queued for herdr events, until it starts
   private foreign = new Set<string>(); // `<ticket> <paneId>` already logged as `pane.foreign` (ownership.ts)
+  private unwired = new Set<number>(); // runs whose agent reported with no hook call judged (`hookMissing`)
   private core: Core;
 
   constructor(private deps: EngineDeps) {
@@ -146,8 +148,8 @@ export class Engine {
   }
 
   /** `vet` may refuse the project's config, by throwing, before anything changes. */
-  startTicket(key: string, opts: { dry?: boolean; vet?: (config: ProjectConfig) => void } = {}): Promise<void> {
-    return this.enqueue(() => {
+  startTicket(key: string, opts: { dry?: boolean; vet?: (config: ProjectConfig) => void | Promise<void> } = {}): Promise<void> {
+    return this.enqueue(async () => {
       this.requireStarted();
       const { repo } = this.deps;
       const ticket = this.ticket(key);
@@ -159,7 +161,7 @@ export class Engine {
       if (unsupported.length) {
         throw new EngineError('unsupported_flow', `ticket ${key} uses what this version cannot run: ${unsupported.join(', ')}`);
       }
-      opts.vet?.(config);
+      await opts.vet?.(config);
       repo.updateTicket(key, { config, dry: opts.dry ?? false });
       repo.log({ ticket: key, actor: 'human', action: 'ticket.start' });
       park(repo, key);
@@ -190,6 +192,12 @@ export class Engine {
   /** The approve ask for a tool call the hook denied (grants.ts); the decision itself is made outside this queue. */
   raiseGrantAsk(runId: number, grantId: number, title: string, body: string): Promise<void> {
     return this.enqueue(() => raiseGrant(this.core, runId, grantId, title, body));
+  }
+
+  /** A real agent's `done` or `ask` came with no hook call of its run judged (daemon/agents.ts): said once; the stage's stop then names it. */
+  hookMissing(run: StageRun): void {
+    if (!this.unwired.has(run.id)) this.deps.repo.log({ ticket: run.ticket, actor: 'daemon', action: 'hook.missing', reason: `run ${run.id}: done or ask before any hook call` });
+    this.unwired.add(run.id);
   }
 
   /** A ticket the budget reader found at its cap (budget.ts); the token totals are read outside this queue. */
@@ -392,13 +400,12 @@ export class Engine {
     }
     await recordBase(this.core, ticket, run); // the base of the stage's diff: after any setup, right before the agent starts
     const worktreesFile = writeWorktreeList(repo, ticket);
-    const drift = fake ? [] : await agentFileDrift(this.core, ticket, run);
-    if (drift.length) {
-      throw new Error(`agent or config files differ from the last commit of the ticket's branch, and an agent started now would load them: ${drift.slice(0, 20).join(', ')}`
-        + `${drift.length > 20 ? `, and ${drift.length - 20} more` : ''}. Revert them, or commit them on that branch yourself, then retry`);
-    }
-    const plan = fake ? null : prepareLaunch(persona, run.id, dir, ticketDir(ticket.key), worktrees);
-    const paneId = plan ? await herdr.splitPane(root, { cwd: plan.cwd }) : await herdr.splitPane(root);
+    if (!fake) await assertAgentFiles(this.core, ticket, run);
+    const others = fake ? [] : repo.listTickets().filter(t => t.key !== ticket.key).flatMap(t => repo.worktreesFor(t.key).map(w => w.path));
+    const plan = fake ? null : await prepareLaunch({
+      persona, runId: run.id, runDir: dir, ticketDir: ticketDir(ticket.key), worktrees, mains: config.repos, others, git: this.deps.git, codexFeatures: this.deps.codexFeatures,
+    });
+    const paneId = plan ? await herdr.splitPane(root, { cwd: plan.cwd, env: plan.env }) : await herdr.splitPane(root);
     repo.updateRun(run.id, { paneId });
     // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
     const split = await this.snapshot();
@@ -408,6 +415,11 @@ export class Engine {
     } else {
       await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, plan!.args).catch(e => {
         throw persona.agent === 'claude' ? new Error(`${message(e)}; if Claude Code is waiting on a dialog in the pane, answer it there and retry the ticket`) : e;
+      });
+      // Again, now that the agent's program is up and before it is given anything to do: a file put there since the first look closes the pane.
+      await assertAgentFiles(this.core, ticket, run).catch(async e => {
+        await closePane(this.core, ticket.key, paneId);
+        throw e;
       });
       const stagePrompt = stage.prompt === undefined ? '' : config.prompts[stage.prompt]!;
       const fed = feedback === undefined ? undefined : feedbackFile(ticket.key, run.n, stage.id); // written by `startStage`
@@ -534,7 +546,7 @@ export class Engine {
           if (pane!.status !== 'blocked') await sendWaiting(this.core, ticket, run, panes);
           const verdict = this.timers.observe(run.id, pane!.status, clock.now(), stage.timeoutMin * 60_000);
           if (verdict === 'nudge') await nudge(this.core, ticket, run, this.timers.minutes(run.id, clock.now()), panes);
-          if (verdict === 'stop') stopStage(this.core, ticket, run, stage, 'timed out', this.timers.feedback(run.id) ?? run.lastOutput ?? '');
+          if (verdict === 'stop') stopStage(this.core, ticket, run, stage, this.unwired.has(run.id) ? 'the agent\'s hook is not wired' : 'timed out', this.timers.feedback(run.id) ?? run.lastOutput ?? '');
         }
       } catch (e) {
         // One broken ticket must not stop the timers and checks of the others, nor fail again on

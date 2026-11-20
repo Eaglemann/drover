@@ -56,7 +56,7 @@ export function judge(job: Job): Reply {
   const found = secretsOf(job.owner, job.policy);
   if (found.groups !== null && job.known?.version !== found.version) return { need: found };
   const cwd = typeof job.cwd === 'string' && isAbsolute(job.cwd) ? real(job.cwd) : job.policy.cwd;
-  const policy: RunPolicy = { ...job.policy, cwd, secretFiles: found.groups === null ? null : job.known!.files };
+  const policy: RunPolicy = { ...job.policy, cwd, secretFiles: found.groups === null ? null : job.known!.files, searchIgnores: found.searchIgnores === true };
   const actions: Action[] = actionsOf(job.agent, job.tool, job.input, job.cwd as string);
   const verdict = evaluateAll(policy, actions);
   // Every grant the call used, not only the first: each is spent.

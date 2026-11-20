@@ -45,7 +45,9 @@ const AGENT_FILES = ['**/claude.md', '**/claude.local.md', '**/agents.md', '**/.
   // read by Codex before `AGENTS.md`
   '**/agents.override.md',
   // read by ripgrep, and so by the Grep tool: one line in it makes a search read a file git ignores
-  '**/.ignore', '**/.rgignore'];
+  '**/.ignore', '**/.rgignore',
+  // read by the shell of a new pane, or by a tool it starts (direnv, mise, asdf, nvm and the like), before the agent itself runs
+  '**/.envrc', '**/.mise.toml', '**/mise.toml', '**/.tool-versions', '**/.nvmrc', '**/.node-version', '**/.python-version', '**/.ruby-version', '**/.rvmrc'];
 /**
  * Files that make git, or a hook manager, run a program when the daemon commits a stage, outside every
  * sandbox: attributes choose a configured filter per file, `.gitmodules` configures submodules, and
@@ -110,6 +112,9 @@ const foldedFiles = (files: SecretFile[]) => {
  * it holds then, not for the path.
  */
 export const readAtCommit = (rel: string): boolean => listed(AT_COMMIT, fold(rel));
+
+/** Whether `rel`, a path from the top of its worktree, is on the agent and config list: a file an agent's program, the pane's shell or a commit loads. */
+export const agentFile = (rel: string): boolean => listed(AGENTS, fold(rel));
 
 /** Whether every pattern is found in `text`, in this order, between two separators. */
 const inOrder = (text: string, patterns: RegExp[]): boolean => text.split(/[|;&\n]/).some(part => {

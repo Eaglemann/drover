@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname } from 'node:path';
-import { preflight, realProbe } from '../agents/launch';
+import { preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
 import { ConfigError } from '../config/project';
 import { budgetView } from '../engine/budget';
 import { EngineError } from '../engine/errors';
@@ -13,7 +13,8 @@ import type { Repo } from '../store/repo';
 import type { ProjectConfig, Ticket } from '../types';
 import { MAX_LINE, type Request, type Response } from './protocol';
 
-export interface ServerDeps { engine: Engine; repo: Repo; key: string; onStop?: () => void }
+/** `probe`: what the preflight asks of this machine; the installed programs when left out. */
+export interface ServerDeps { engine: Engine; repo: Repo; key: string; onStop?: () => void; probe?: Probe }
 
 const SOCKET_PATH_LIMIT = 100; // bytes; macOS allows 104, Linux 108
 
@@ -25,27 +26,24 @@ export const str = (p: Params, name: string): string => (typeof p[name] === 'str
 export const optStr = (p: Params, name: string): string | undefined => (p[name] === undefined ? undefined : str(p, name));
 const int = (p: Params, name: string): number => (Number.isInteger(p[name]) ? p[name] as number : bad(name, 'an integer'));
 
-/** A ticket that will run real agents starts only where they can be contained (`preflight`); every problem is said at once. */
-function vetRealAgents(config: ProjectConfig): void {
-  const problems = preflight(config, realProbe, stateDir());
+/**
+ * A ticket that will run real agents starts only where they can be contained (`preflight`); every
+ * problem is said at once. The agents' homes are made first, so that what a refusal tells the human to
+ * run (a login for drover's Claude Code folder) has its folder.
+ */
+const vetRealAgents = (probe: Probe) => async (config: ProjectConfig): Promise<void> => {
+  const problems = await preflight(config, probe, stateDir(), prepareHomes());
   if (problems.length) throw new EngineError('preflight_failed', problems.join('; '));
-}
+};
 
 /**
  * Personas whose token usage drover cannot read, so their stages run without a token cap (spec
- * section 12): `opencode` and `cursor` keep no session record drover reads, and Claude Code or Codex
- * told to keep theirs elsewhere than `~/.claude/projects` or `~/.codex/sessions` (as this daemon's
- * environment says) are not found there. A run whose record is never found is logged as `usage.unknown`.
+ * section 12): `opencode` and `cursor` keep no session record drover reads. A run whose record is
+ * never found is logged as `usage.unknown`.
  */
 function usageWarnings(config: ProjectConfig): string[] {
-  const moved = { claude: process.env.CLAUDE_CONFIG_DIR ? 'CLAUDE_CONFIG_DIR' : null, codex: process.env.CODEX_HOME ? 'CODEX_HOME' : null };
-  return Object.values(config.personas).flatMap(p => {
-    if (p.agent === 'opencode' || p.agent === 'cursor') {
-      return [`persona ${p.name} (${p.agent}): token usage is unknown, so the token budget does not apply to its stages; its model and effort settings are not passed on`];
-    }
-    const by = p.agent === 'claude' || p.agent === 'codex' ? moved[p.agent] : null;
-    return by ? [`persona ${p.name} (${p.agent}): ${by} is set, so its session records are not where drover reads token usage; it is unknown, and the token budget does not apply to its stages`] : [];
-  });
+  return Object.values(config.personas).flatMap(p => (p.agent === 'opencode' || p.agent === 'cursor'
+    ? [`persona ${p.name} (${p.agent}): token usage is unknown, so the token budget does not apply to its stages; its model and effort settings are not passed on`] : []));
 }
 
 /** The ticket without its config snapshot (large) unless the caller asked for it. */
@@ -88,7 +86,7 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     }), p),
     'ticket.start': async p => {
       const dry = p.dry === true;
-      await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : vetRealAgents });
+      await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : vetRealAgents(deps.probe ?? realProbe) });
       return ok;
     },
     'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length, ...budgetView(repo, t) })),

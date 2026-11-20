@@ -33,7 +33,7 @@ const RG_VALUES = /^(-[gtTABCmefjdMEr]|--(glob|iglob|type|type-not|type-add|rege
 const GREP_VALUES = /^(-[efABCmd]|--(regexp|file|after-context|before-context|context|max-count|max-depth|include|exclude|exclude-dir|exclude-from))$/;
 const RUNS_TEXT = /^(-[a-zA-Z]*[ce]|--eval|--command|-p|--print|-E)$/;
 /** A variable by whose name a secret is kept. */
-const SECRET_NAME = /SECRET|TOKEN|KEY|PASSWORD|PASSWD|CREDENTIAL|AUTH|^DATABASE_URL$|(_URL|_DSN|_SK|_PK)$/i;
+export const SECRET_NAME = /SECRET|TOKEN|KEY|PASSWORD|PASSWD|CREDENTIAL|AUTH|^DATABASE_URL$|(_URL|_DSN|_SK|_PK)$/i;
 
 export interface Target {
   path: string; remove: boolean;

@@ -84,7 +84,7 @@ export class MockHerdr implements HerdrDriver {
     if (path && this.dirs.includes(path)) rmSync(path, { recursive: true, force: true }); // the checkout goes with it
   }
 
-  async splitPane(paneId: string, opts?: { cwd?: string }): Promise<string> {
+  async splitPane(paneId: string, opts?: { cwd?: string; env?: Record<string, string> }): Promise<string> {
     this.record('splitPane', opts ? [paneId, opts] : [paneId]);
     return this.addPane(this.pane(paneId).workspaceId);
   }

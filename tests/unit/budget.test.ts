@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
+import { stateDir } from '../../src/paths';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -131,7 +132,7 @@ test('the transcript the hook stored is what is read', async () => {
   env.repo.updateRun(env.run.id, { transcript: null });
   process.env.HOME = realpathSync(mkdtempSync(join(tmpdir(), 'drover-home-')));
   temps.push(process.env.HOME);
-  const file = join(process.env.HOME, '.claude/projects/x/s.jsonl');
+  const file = join(realpathSync(stateDir()), 'claude-home/projects/x/s.jsonl'); // drover's own Claude Code folder, where its agents keep their records
   mkdirSync(join(file, '..'), { recursive: true });
   writeFileSync(file, asst('m1', 1200));
   expect(await bash(env, 'ls', { transcript_path: file, session_id: 's' })).toEqual({ decision: 'allow' });
@@ -424,20 +425,6 @@ test('a held stage: reject pauses; a restart after a stored approval starts the 
   }
   expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', budgetGrants: 1 });
   expect(env.repo.runsFor('S-1').filter(r => r.stageId === 'review')).toHaveLength(1);
-});
-
-test('project add warns when Claude Code or Codex keep their session records elsewhere', async () => {
-  const env = await serve();
-  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE());
-  const saved = process.env.CLAUDE_CONFIG_DIR;
-  process.env.CLAUDE_CONFIG_DIR = '/elsewhere';
-  try {
-    const added = await call<{ warnings: string[] }>('project.add', { path: env.projectRoot });
-    expect(added.warnings).toContain('persona minimalist (claude): CLAUDE_CONFIG_DIR is set, so its session records are not where drover reads token usage; it is unknown, and the token budget does not apply to its stages');
-  } finally {
-    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-    else process.env.CLAUDE_CONFIG_DIR = saved;
-  }
 });
 
 // ---- fix round 2 ----

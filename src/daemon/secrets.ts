@@ -32,7 +32,7 @@ const TOO_LARGE_MS = 60_000;
 /** After a walk ran out of time, the next one waits this long; meanwhile the ticket's files are not known. */
 const SLOW_MS = 5000;
 
-interface Folder { changed: number; at: number; entries: number; secrets: string[]; ignores: string[]; folders: string[] }
+interface Folder { changed: number; at: number; entries: number; secrets: string[]; ignores: string[]; folders: string[]; search?: true }
 /** `partial`: the folder a walk ran out of time in, as far as it was read, and its listing, still open, to read on from. */
 interface Kept { folders: Map<string, Folder>; waitUntil: number; partial: { dir: string; f: Folder; open: Dir } | null }
 
@@ -42,7 +42,8 @@ const MAX_KEPT = 32;
 
 export interface Roots { runDir: string; projectRoot: string; worktrees: { repo: string; path: string }[] }
 /** `groups`: per worktree (its path as given, and real), the real paths of its secret files; null when not known. */
-export interface Found { groups: { root: string; real: string; files: string[] }[] | null; version: string }
+/** `searchIgnores`: a `.ignore` or `.rgignore` file lies somewhere in a worktree, so a search may read what git ignores (`RunPolicy.searchIgnores`). */
+export interface Found { groups: { root: string; real: string; files: string[] }[] | null; version: string; searchIgnores?: boolean }
 
 /**
  * The secret files in the worktrees of the ticket `owner` (any key that is the ticket's own), or
@@ -107,6 +108,7 @@ export function secretsOf(
               if (!SKIPPED.includes(e.name)) f.folders.push(path);
             } else {
               if (e.name === '.gitignore') f.ignores.push(path);
+              if (e.name === '.ignore' || e.name === '.rgignore') f.search = true;
               if (isSecret(path)) f.secrets.push(path);
             }
             if (f.entries % 64 === 0 && now() - started > limits.ms) {
@@ -145,5 +147,5 @@ export function secretsOf(
   state.folders = next;
   state.partial?.open.closeSync(); // a folder that is gone from the tree
   state.partial = null;
-  return { groups, version: String(Bun.hash(JSON.stringify([groups, stamps.sort()]))) };
+  return { groups, version: String(Bun.hash(JSON.stringify([groups, stamps.sort()]))), searchIgnores: [...next.values()].some(f => f.search) };
 }

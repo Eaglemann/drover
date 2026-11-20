@@ -13,6 +13,13 @@ const POWERS: Power[] = ['read_code', 'edit_code', 'edit_docs', 'write_vault', '
   'commit', 'comment', 'reject_stage', 'nudge_agent', 'restart_agent', 'pause_ticket'];
 const READ_ONLY: Power[] = ['read_code', 'comment', 'reject_stage'];
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']; // `claude --effort`
+/**
+ * Codex runs a hook command through the user's shell (`$SHELL -lc`, by its source; its documentation
+ * does not say), in an environment no real session has shown yet. Until the smoke suite shows that
+ * drover's hook is reached there with nothing of the worktree read first, a Codex persona may hold
+ * read-only powers only. Set to true once shown (task-15-report.md, smoke checklist).
+ */
+const CODEX_MAY_WRITE = false;
 
 export function parsePersona(name: string, text: string): Persona {
   const m = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n([\s\S]*))?$/.exec(text);
@@ -27,7 +34,7 @@ export function parsePersona(name: string, text: string): Persona {
   if (!Array.isArray(can)) throw new ConfigError(`persona ${name}: can must be a list`);
   const unknown = can.filter(p => !POWERS.includes(p));
   if (unknown.length) throw new ConfigError(`persona ${name}: unknown power ${unknown.join(', ')}`);
-  if ((agent === 'opencode' || agent === 'cursor') && can.some(p => !READ_ONLY.includes(p))) {
+  if ((agent === 'opencode' || agent === 'cursor' || (agent === 'codex' && !CODEX_MAY_WRITE)) && can.some(p => !READ_ONLY.includes(p))) {
     throw new ConfigError(`persona ${name}: ${agent} may only hold read_code, comment, reject_stage`);
   }
   if (agent === 'claude' && fm.effort !== undefined && !EFFORTS.includes(String(fm.effort))) {

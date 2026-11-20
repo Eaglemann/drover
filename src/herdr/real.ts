@@ -220,8 +220,9 @@ export class RealHerdr implements HerdrDriver {
     }
   }
 
-  async splitPane(paneId: string, opts: { cwd?: string } = {}): Promise<string> {
-    const result = await this.herdr(['pane', 'split', paneId, '--direction', 'right', '--no-focus', ...(opts.cwd === undefined ? [] : ['--cwd', opts.cwd])], 'result');
+  async splitPane(paneId: string, opts: { cwd?: string; env?: Record<string, string> } = {}): Promise<string> {
+    const env = Object.entries(opts.env ?? {}).flatMap(([name, value]) => ['--env', `${name}=${value}`]);
+    const result = await this.herdr(['pane', 'split', paneId, '--direction', 'right', '--no-focus', ...(opts.cwd === undefined ? [] : ['--cwd', opts.cwd]), ...env], 'result');
     return text(result.pane?.pane_id, 'herdr pane split');
   }
 

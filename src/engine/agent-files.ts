@@ -1,13 +1,12 @@
-import { mkdirSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { ticketDir } from '../paths';
-import { real } from '../policy/actions';
-import { neverAuto } from '../policy/never';
+import { agentFile } from '../policy/never';
 import { policyFor } from '../policy/run-policy';
 import type { StageRun, Ticket } from '../types';
 import type { Core } from './core';
 import { runPath } from './folder';
-import { neverCtx, watchedFiles } from './watched';
+import { watchedFiles } from './watched';
 import { orderedWorktrees } from './worktrees';
 
 const LOOK_MS = 30_000;
@@ -15,8 +14,10 @@ const LOOK_MS = 30_000;
 /**
  * Why no real agent may start in the ticket's worktrees as they are: the agent and config files (the
  * policy's list: `CLAUDE.md`, `AGENTS.md`, `.claude/**`, `.codex/**`, `.mcp.json`, hook managers'
- * files and the rest) that differ from the last commit of the worktree's branch, as `<repo>:<path>`,
- * or that a worktree could not be read. Empty when every such file is as committed.
+ * files, the files a new pane's shell reads, and the rest) that differ from the last commit of the
+ * worktree's branch, as `<repo>:<path>`, or that a worktree could not be read. For a Codex agent also
+ * any `.codex` or `.agents` folder, committed or not: Codex loads from it settings, hooks and command
+ * rules that run outside its sandbox. Empty when nothing stands in the way.
  *
  * An agent's program loads these files when it starts, some as instructions and some as settings or
  * as commands it runs outside its sandbox. A committed one is the repository's own, or went through a
@@ -28,8 +29,6 @@ const LOOK_MS = 30_000;
 export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun): Promise<string[]> {
   const { repo, git } = core.deps;
   const policy = policyFor(core.deps, ticket, run, false);
-  const ctx = neverCtx(policy);
-  const config = (wt: string, rel: string): boolean => neverAuto({ kind: 'write', path: join(real(wt), rel) }, ctx) === 'config';
   const seen = await watchedFiles(policy, [], { until: Date.now() + LOOK_MS });
   const watched = 'files' in seen ? seen.files : null;
   const found: string[] = [];
@@ -49,14 +48,27 @@ export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun):
     rmSync(index, { force: true });
     const changes = shot && await git.changes(co, head, shot.tree);
     // What git ignores is in no tree: of the agent and config files found on disk, those it ignores.
-    const kept = Object.keys(watched[wt.path] ?? {}).filter(rel => config(wt.path, rel));
+    const kept = Object.keys(watched[wt.path] ?? {}).filter(agentFile);
     const ignored = kept.length ? await git.ignored(wt.path, kept, main) : [];
     if (!changes || !ignored) {
       unread();
       continue;
     }
-    const names = [...changes.flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])]).filter(rel => config(wt.path, rel)), ...ignored];
+    const names = [...changes.flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])]).filter(agentFile), ...ignored];
+    if (policy.agent === 'codex') {
+      const folders = new Set(kept.flatMap(rel => rel.split('/').flatMap((part, k, all) => (part === '.codex' || part === '.agents' ? [all.slice(0, k + 1).join('/')] : []))));
+      for (const top of ['.codex', '.agents']) if (lstatSync(join(wt.path, top), { throwIfNoEntry: false })) folders.add(top);
+      names.push(...[...folders].map(f => `${f}/ (Codex would load this folder)`));
+    }
     found.push(...[...new Set(names)].map(rel => `${wt.repo}:${rel}`));
   }
   return found;
+}
+
+/** `agentFileDrift`, as the error a launch fails with; the human reads it in the ticket's `failed` ask. */
+export async function assertAgentFiles(core: Core, ticket: Ticket, run: StageRun): Promise<void> {
+  const drift = await agentFileDrift(core, ticket, run);
+  if (!drift.length) return;
+  throw new Error(`agent or config files differ from the last commit of the ticket's branch, and an agent started now would load them: ${drift.slice(0, 20).join(', ')}`
+    + `${drift.length > 20 ? `, and ${drift.length - 20} more` : ''}. Revert them, or commit them on that branch yourself, then retry`);
 }

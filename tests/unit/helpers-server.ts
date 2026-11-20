@@ -1,5 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import type { Probe } from '../../src/agents/launch';
 import { ensureKey } from '../../src/daemon/key';
 import { startServer } from '../../src/daemon/server';
 import { setup } from './helpers';
@@ -15,7 +16,12 @@ export async function serve(overrides: Record<string, unknown> = {}, onStop?: ()
   process.env.DROVER_STATE_DIR = dir; // restored by teardown
   const socket = join(dir, 'drover.sock');
   const key = ensureKey(dir); // the client reads it from the state dir, as for a real daemon
-  const server = await startServer({ engine: env.engine, repo: env.repo, key, onStop }, socket);
+  // The preflight asks this stand-in, never the installed programs: both agents present, current and logged in, nothing trusted.
+  const probe: Probe = {
+    which: bin => `/x/${bin}`, version: async bin => (bin === 'claude' ? '2.1.328' : '0.145.0'), loggedIn: async () => true, topLevel: repo => repo, claudeTrusted: () => false,
+    exists: () => false, codexFeatures: async () => ['hooks', 'shell_tool'], tempRoots: () => [realpathSync('/tmp')],
+  };
+  const server = await startServer({ engine: env.engine, repo: env.repo, key, onStop, probe }, socket);
   servers.push(server);
   return { ...env, dir, socket, server, key };
 }

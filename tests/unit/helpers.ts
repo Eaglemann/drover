@@ -115,7 +115,8 @@ export async function setup(overrides: Record<string, unknown> = {}, runCheck: C
   const repo = new Repo(openDb(':memory:'));
   const clock = clockAt();
   const git = fakeGit(repo); // a test may replace its methods
-  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git });
+  // `codexFeatures`: what the installed codex would list; no unit test starts it.
+  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git, codexFeatures: async () => ['hooks', 'shell_tool', 'apps'] });
   settleReports(engine, repo);
   await engine.addProject(projectRoot);
   return { engine, herdr, repo, projectRoot, clock, git };

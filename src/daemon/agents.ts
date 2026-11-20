@@ -1,8 +1,9 @@
 import { readdirSync, rmSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, pendingHooks, respond, runsDir } from '../agents/channel';
 import { HOOK_LIMIT_MS } from '../agents/hook';
+import { agentHomes } from '../agents/launch';
+import { fakeRun } from '../engine/control';
 import { overBudget } from '../engine/budget';
 import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
@@ -43,6 +44,7 @@ const TOO_LONG = 'this needs a human\'s approval, and it is too long to show a h
 const BAD_NAME = 'this needs a human\'s approval, and drover cannot record an approval for a file name like this one (too long, a control character, or a space at either end). Use another name.';
 const TOO_MANY = 'too many important changes are waiting for an ask. Raise the ask for them first, as you were told, then stop and wait.';
 const SPENT = 'the approval for this action was used by another call. Try it again; it will be asked about.';
+const UNWIRED = 'no tool call of this stage run has reached drover\'s check, so its hook is not wired and nothing is taken from it. Stop and wait for the human.';
 const MAX_SHOWN = 4096;
 const MAX_SHOWN_LINES = 60;
 const MAX_TITLE = 200;
@@ -109,7 +111,7 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   // Nothing here follows a path the agent gave: its working directory and its transcript are looked at by the judge, off this thread.
   const mains = Object.fromEntries(repo.worktreesFor(at.ticket.key).map(w => [w.path, at.ticket.config!.repos[w.repo]!]));
   const transcript = at.run.transcript === null
-    ? { path: payload.transcript_path, session: payload.session_id, under: join(process.env.HOME || homedir(), agent === 'claude' ? '.claude/projects' : '.codex/sessions') }
+    ? { path: payload.transcript_path, session: payload.session_id, under: agent === 'claude' ? join(agentHomes().claude, 'projects') : join(agentHomes().codex, 'sessions') } // drover's homes for the agents (launch.ts)
     : undefined;
   const judged = await deps.judge.judge(at.run.id, { agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: base, owner: ticketDir(at.ticket.key), transcript, mains });
 
@@ -182,7 +184,7 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
     // A call whose hook has given up waiting is not decided: nobody reads its answer, and it must spend no grant and raise no ask.
     const decision = turn.last.then((): Decision | Promise<Decision> => {
       // Decided only when its answer can still be read: judging may take its whole deadline.
-      if (Date.now() - taken + JUDGE_DEADLINE_MS < HOOK_LIMIT_MS) return decide({ repo, engine, judge: judge! }, run, p);
+      if (Date.now() - taken + JUDGE_DEADLINE_MS < HOOK_LIMIT_MS) return decide({ repo, engine, judge: judge! }, run, p).finally(() => judged.add(run.id));
       repo.log({ ticket: run.ticket, actor: 'daemon', action: 'hook.drop', reason: `run ${run.id}: its hook gave up while the call waited its turn` });
       return { decision: 'deny', message: `drover: ${BUSY}` };
     });
@@ -191,18 +193,42 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
     });
     return decision;
   };
+  /**
+   * A Claude Code or Codex run is heard only once a hook call of it was judged: its own `drover` call
+   * is a shell command and passes the hook first, so a wired agent always has one. One without was
+   * started with its hook lost (an argument mangled on the way, hooks switched off by a setting
+   * drover cannot override), and every tool call of it ran unjudged: its `done` and `ask` are refused,
+   * said once (`hook.missing`), and the stage stops for the human when its timer runs out (engine.ts).
+   *
+   * What counts as judged: a call this daemon decided (kept in memory), or the run's stored
+   * `transcript`, which only a judged hook call sets. So a `done` that waited through a daemon restart
+   * is carried out when the run has its transcript; one of a run without (its hook named no session
+   * record) is refused once, and taken when the agent runs it again, its hook call first.
+   */
+  const judged = new Set<number>();
+  const wired = (run: StageRun): void => {
+    const ticket = repo.getTicket(run.ticket);
+    const kind = ticket?.config?.personas[run.persona ?? '']?.agent;
+    if (!judge || !ticket || (kind !== 'claude' && kind !== 'codex') || fakeRun(ticket, run.persona!) || judged.has(run.id) || run.transcript !== null) return;
+    engine.hookMissing(run);
+    throw new EngineError('hook_missing', UNWIRED);
+  };
   return {
     ...(judge ? { hook } : {}), // without a judge no hook call is decided: each gets an error, which the hook prints as a denial
     done: async (run, p) => {
+      wired(run);
       await engine.agentDone({ runId: run.id }, {
         status: oneOf(p, 'status', ['pass', 'reject']), summary: str(p, 'summary'), artifact: optStr(p, 'artifact'),
       });
       return { ok: true };
     },
-    ask: (run, p) => engine.raiseAsk({ runId: run.id }, {
-      type: oneOf(p, 'type', ['approve', 'question', 'task', 'choice']), title: str(p, 'title'),
-      body: optStr(p, 'body'), options: optStrings(p, 'options'),
-    }),
+    ask: (run, p) => {
+      wired(run);
+      return engine.raiseAsk({ runId: run.id }, {
+        type: oneOf(p, 'type', ['approve', 'question', 'task', 'choice']), title: str(p, 'title'),
+        body: optStr(p, 'body'), options: optStrings(p, 'options'),
+      });
+    },
     context: run => ({
       ticket: run.ticket, stageId: run.stageId, runDir: runPath(run.ticket, run.n, run.stageId), ticketDir: ticketDir(run.ticket),
       worktrees: orderedWorktrees(repo, repo.getTicket(run.ticket)!).map(w => ({ repo: w.repo, path: w.path })),

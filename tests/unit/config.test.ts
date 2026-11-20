@@ -13,8 +13,8 @@ const problemsOf = (root: string): string[] => {
 };
 
 test('persona front matter and body', () => {
-  const p = parsePersona('minimalist', '---\nagent: codex\nmodel: gpt-5.4\ncan: [edit_code, run_tests, commit]\n---\nSmallest change.\n');
-  expect(p).toEqual({ name: 'minimalist', agent: 'codex', model: 'gpt-5.4', effort: undefined, can: ['edit_code', 'run_tests', 'commit'], prompt: 'Smallest change.' });
+  const p = parsePersona('minimalist', '---\nagent: claude\nmodel: opus\ncan: [edit_code, run_tests, commit]\n---\nSmallest change.\n');
+  expect(p).toEqual({ name: 'minimalist', agent: 'claude', model: 'opus', effort: undefined, can: ['edit_code', 'run_tests', 'commit'], prompt: 'Smallest change.' });
 });
 
 test('persona with unknown power or agent is refused', () => {

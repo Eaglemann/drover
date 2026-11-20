@@ -228,10 +228,15 @@ test('ticket start without --dry runs the preflight and reports every problem; -
   const { repo, projectRoot } = await serve();
   writeFileSync(`${projectRoot}/personas/skeptic.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou review.\n');
   await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' }, noAuto);
-  // On any machine at least this holds: the test's state directory is under the temp directory. What else is said depends on the machine.
+  // The server's probe is a stand-in (helpers-server.ts): no installed agent is asked. It trusts no repository, and the state directory is under /tmp.
   const err = await call('ticket.start', { key: 'SHOP-1' }, noAuto).catch((e: Error) => e) as Error;
   expect(err).toMatchObject({ code: 'preflight_failed' });
-  expect(err.message).toContain(`the drover state directory ${stateDir()} is inside a temporary directory an agent sandbox can write; set DROVER_STATE_DIR elsewhere`);
+  const home = join(stateDir(), 'claude-home');
+  expect(err.message).toBe([
+    ...['api', 'web'].map(r => `Claude Code has not been trusted in ${projectRoot}/repos/${r} for drover: run CLAUDE_CONFIG_DIR='${home}' claude there once and accept the dialog`),
+    `the drover state directory ${stateDir()} is inside a temporary directory an agent sandbox can write; set DROVER_STATE_DIR elsewhere`,
+  ].join('; '));
+  expect(existsSync(home)).toBe(true); // made before the refusal, so the command it names has its folder
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'new', dry: false, config: null });
   await call('ticket.start', { key: 'SHOP-1', dry: true }, noAuto);
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', dry: true });

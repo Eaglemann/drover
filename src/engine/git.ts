@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants, copyFileSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { KEEP_ENV, runGroup } from './check';
 import { ownDir } from './folder';
 
@@ -284,7 +284,10 @@ export const realGit: GitReader = {
       // Each worktree's directory there names, in `gitdir`, the `.git` file of its working tree.
       for (const name of readdirSync(join(common, 'worktrees'))) {
         const dir = join(common, 'worktrees', name);
-        if (real(dirname(readFileSync(join(dir, 'gitdir'), 'utf8').trim())) === wanted) return dir;
+        if (real(dirname(readFileSync(join(dir, 'gitdir'), 'utf8').trim())) !== wanted) continue;
+        // Under Claude Code a sandboxed command can write here: a `commondir` that leads elsewhere would hand git another config and other hooks.
+        const plain = ['gitdir', 'HEAD', 'commondir'].every(f => lstatSync(join(dir, f), { throwIfNoEntry: false })?.isFile() === true);
+        return plain && real(resolve(dir, readFileSync(join(dir, 'commondir'), 'utf8').trim())) === real(common) ? dir : null;
       }
     } catch { /* no worktrees */ }
     return null;
