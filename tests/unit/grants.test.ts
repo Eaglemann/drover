@@ -294,10 +294,13 @@ test('what cannot be shown whole, or recorded, is denied without an ask', async 
   expect(message(await env.bash(long))).toContain('too long to show a human whole');
   expect(message(await env.bash(`git push${'\n'.repeat(70)}`.trimEnd() + '\ntrue'.repeat(70)))).toContain('too long to show a human whole');
   writeApproved('S-1', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
-  for (const name of ['lib/a\nb.ts', 'lib/ a.ts ', `lib/${'n'.repeat(250)}/${'m'.repeat(60)}`, 'lib/x‮y.ts']) {
-    expect(message(await env.write(name))).toContain('cannot record an approval for a file name like this one');
+  // a line break, a space at the end, a direction mark: the policy refuses the path before any approval is thought of
+  for (const name of ['lib/a\nb.ts', 'lib/ a.ts ', 'lib/x‮y.ts']) {
+    expect(message(await env.write(name))).toContain('Give the path as an absolute path without `~`, quotes or surrounding spaces.');
   }
-  expect(message(await env.write('infra/a\nb.tf'))).toContain('cannot record an approval'); // an important change too
+  // a name the policy takes and the approved scope cannot hold
+  expect(message(await env.write(`lib/${'n'.repeat(250)}/${'m'.repeat(60)}`))).toContain('cannot record an approval for a file name like this one');
+  expect(message(await env.write('infra/a\nb.tf'))).toContain('Give the path as an absolute path'); // an important change too: refused the same way
   expect(message(await env.call('Teleport', {}))).toBe('drover: drover does not allow the Teleport tool.');
   expect(message(await env.call('AskUserQuestion', {}))).toContain('Ask through drover instead');
   expect(env.repo.openAsks()).toEqual([]);

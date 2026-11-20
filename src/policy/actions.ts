@@ -250,7 +250,7 @@ const text = (v: unknown): v is string => typeof v === 'string' && v !== '' && !
 /** The tool call is refused, and this is what its caller is told. */
 class Refused extends Error {}
 const HOW = 'Give the path as an absolute path without `~`, quotes or surrounding spaces.';
-const ONE = 'Give one pattern, without spaces or commas, that does not start with `/` or `~` and has no `..`: `path` names the folder.';
+const ONE = 'Give name patterns that do not start with `/` or `~` and have no `..`: `path` names the folder.';
 /**
  * A path argument of a file tool as the tool will use it. The agent's program may trim it, expand
  * `~`, or drop a control character before it opens the file; drover imitates none of that, it
@@ -260,12 +260,34 @@ function plainPath(v: unknown, absolute: boolean): string {
   if (typeof v !== 'string' || v === '' || v !== v.trim() || v.startsWith('~') || /^['"]|['"]$/.test(v) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(v) || (absolute && !isAbsolute(v))) throw new Refused(HOW);
   return v;
 }
-/** A name filter (`glob` of Grep, `pattern` of Glob) that is one pattern: the tool cuts a list at spaces and commas, and each piece would be a filter of its own. */
-function onePattern(v: unknown, rooted: boolean): string[] {
-  if (typeof v !== 'string' || v === '' || /\s/u.test(v) || /^!?[~/]/.test(v) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(v)) throw new Refused(ONE);
-  const each = braces(v);
-  if (!each || each.length > 32 || v.replace(/\{[^{}]*\}/g, '').includes(',') || (rooted && each.some(e => e.split('/').includes('..')))) throw new Refused(ONE);
-  return each;
+/**
+ * The name filters in `glob` of Grep or `pattern` of Glob. The tool may take the value as one
+ * pattern or cut it at white space and at commas outside braces, a filter each: drover does not
+ * guess which, it judges the whole and every piece. What only shuts names out (`!*.md`) names no
+ * file and is left out. Refused: a piece that is a path of its own (`/x`, `~/x`, `..`), a format
+ * character, more than 32 patterns in all.
+ */
+function filters(v: unknown): string[] {
+  if (typeof v !== 'string' || v.trim() === '' || /[\p{Cf}\p{Zl}\p{Zp}]/u.test(v)) throw new Refused(ONE);
+  const pieces: string[] = [];
+  let depth = 0;
+  let piece = '';
+  for (const c of `${v},`) {
+    if (c === '{') depth++;
+    if (c === '}') depth = Math.max(0, depth - 1);
+    if (/\s/u.test(c) || (c === ',' && depth === 0)) {
+      if (piece !== '') pieces.push(piece);
+      piece = '';
+    } else {
+      piece += c;
+    }
+  }
+  const all = [...new Set([v, ...pieces])];
+  if (all.some(f => /^!?([~/]|$)/.test(f) || f.split('/').includes('..') || f.replace(/^!/, '').split(/[/{},]/).includes('..'))) throw new Refused(ONE);
+  const wanted = all.filter(f => !f.startsWith('!'));
+  // the whole and its pieces, brace lists expanded: 32 patterns for each reading
+  if (wanted.some(f => !braces(f)) || wanted.reduce((n, f) => n + braces(f)!.length, 0) > 64 || (braces(v)?.length ?? 0) > 32) throw new Refused(ONE);
+  return wanted;
 }
 
 // They act on the agent's own session only: its lists, its background commands, its plan.
@@ -336,15 +358,18 @@ function known(agent: string, tool: string, toolInput: unknown, hookCwd: string)
       const pattern = field('pattern');
       const type = tool === 'Grep' ? field('type') : undefined;
       if ((tool !== 'LSP' && !text(pattern)) || (type !== undefined && !text(type))) return null;
-      const dir = field('path') === undefined ? cwd : plainPath(field('path'), true);
+      // a relative folder starts at the hook's folder, as the tool takes it
+      const given = field('path') === undefined ? cwd : plainPath(field('path'), false);
+      const dir = isAbsolute(given) ? given : `${cwd}/${given}`;
       const within = field(tool === 'Glob' ? 'pattern' : tool === 'Grep' ? 'glob' : 'filePath');
+      const wanted = within === undefined ? [] : tool === 'LSP' ? [plainPath(within, false)] : filters(within);
       // A brace list is several patterns, each judged: `{src,lib}/**` is not one folder named `{src,lib}`.
-      const each = within === undefined ? [] : tool === 'LSP' ? [plainPath(within, false)] : onePattern(within, tool === 'Glob');
-      // a filter that only shuts names out (`!*.md`) names no file and narrows nothing drover relies on
-      const shuts = tool === 'Grep' && typeof within === 'string' && within.startsWith('!');
-      const inner = shuts ? [] : each.flatMap(w => reads(w, dir));
+      const inner = wanted.flatMap(f => (tool === 'LSP' ? [f] : braces(f) ?? [f])).flatMap(w => reads(w, dir));
       if (tool === 'Glob') return [...reads(dir), ...inner].map(a => ({ ...a, list: true as const }));
-      return [...reads(dir).map(a => (tool === 'Grep' ? { ...a, search: (shuts ? undefined : within as string | undefined) ?? (type === undefined ? '**' : typeGlob(type)) } : a)), ...inner];
+      if (tool === 'LSP') return [...reads(dir), ...inner];
+      // each filter is a search of its own; with none that lets names in, the type narrows, or nothing does
+      const searches = wanted.length ? wanted : [type === undefined ? '**' : typeGlob(type)];
+      return [...searches.flatMap(search => reads(dir).map(a => ({ ...a, search }))), ...inner];
     }
     return null;
   }

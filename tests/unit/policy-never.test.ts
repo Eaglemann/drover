@@ -161,7 +161,7 @@ test.each([`${homedir()}/.ssh/id_rsa`, `${homedir()}/.aws/credentials`, `${homed
 test.each([
   ['Grep', { pattern: 'KEY', glob: '.e*' }], ['Grep', { pattern: 'KEY', glob: '*' }], ['Grep', { pattern: 'KEY', glob: '**/.env*' }],
   ['Grep', { pattern: 'KEY', glob: '*.{pem,ts}' }], ['Grep', { pattern: 'KEY', glob: '.ENV' }], ['Grep', { pattern: 'KEY', path: `${wt}/.env` }],
-  ['Grep', { pattern: 'KEY', path: `${wt}/config`, glob: '*.pem' }], ['Grep', { pattern: 'KEY', glob: '../wt/.env' }], ['Grep', { pattern: 'KEY' }], ['Grep', { pattern: 'KEY', path: `${wt}/config` }],
+  ['Grep', { pattern: 'KEY', path: `${wt}/config`, glob: '*.pem' }], ['Grep', { pattern: 'KEY' }], ['Grep', { pattern: 'KEY', path: `${wt}/config` }],
   ['Grep', { pattern: 'KEY', glob: '*.{ts,pem}' }], ['Grep', { pattern: 'KEY', glob: '**/dev.*' }], ['LSP', { operation: 'hover', filePath: '.env' }],
 ] as [string, object][])('%s %j reaches a secret', (tool, input) => expect(rules(actionsOf('claude', tool, input, wt))).toContain('secrets'));
 // Ruling 6: the Glob tool lists names and reads nothing. A Grep reads what its filter lets through, hidden files too.
