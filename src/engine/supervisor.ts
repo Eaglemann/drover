@@ -224,7 +224,7 @@ async function startReal(core: Core, ticket: Ticket, ask: Ask, turn: SupervisorR
   // The ticket's agent may still be at work in the worktrees: Claude Code's record there is its own, and is left (`dropCcWrites` is not run);
   // every snapshot leaves it out (git.ts `CC_WRITES`). The turn's agent keeps its record in its own directory, where it starts.
   const drift = await agentFileDrift(core, ticket, turn);
-  if (drift.length) throw driftError(drift);
+  if (drift.length) throw driftError(drift, false);
   const features = kind === 'codex' ? await codexFeatures(core) : [];
   if (features === null) throw new Error('codex features list could not be read, so drover cannot switch off the Codex tools that run outside the sandbox');
   const dir = ticketDir(ticket.key);

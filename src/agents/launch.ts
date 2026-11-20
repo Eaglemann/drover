@@ -54,7 +54,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { readRegular, writeAtomic } from '../engine/folder';
 import type { GitReader } from '../engine/git';
-import { stateDir } from '../paths';
+import { stateDir, turnCtl, turnIdOf } from '../paths';
 import { braces } from '../policy/glob';
 import { NOT_SECRET, SECRET_FILES } from '../policy/never';
 import { SECRET_NAME } from '../policy/shell';
@@ -413,8 +413,8 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
   // once the turn is gone: its control directory removed (the agent channel does, shortly after the turn ends).
   const tickets = join(realpathSync(state), 'tickets');
   const turnGone = (p: string): boolean => {
-    const n = /^sup-(\d+)$/.exec(basename(p))?.[1];
-    return n !== undefined && dirname(dirname(p)) === tickets && !existsSync(join(state, 'supervisor', n));
+    const n = turnIdOf(p);
+    return n !== null && dirname(dirname(p)) === tickets && !existsSync(turnCtl(n, state));
   };
   // In the order found, so that a launch that changes nothing writes the same bytes.
   const marks = Object.entries(isTable(had?.projects) ? had.projects : {}).flatMap(([p, v]) => {

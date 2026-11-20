@@ -9,7 +9,9 @@ import { call } from '../../src/daemon/client';
 import { askFile } from '../../src/engine/folder';
 import { propose } from '../../src/engine/proposals';
 import { HerdrError } from '../../src/herdr/driver';
-import { stateDir, ticketDir } from '../../src/paths';
+import { stateDir, ticketDir, turnIdOf } from '../../src/paths';
+import { evaluate } from '../../src/policy/evaluate';
+import { supervisorPolicy } from '../../src/policy/run-policy';
 import type { AgentKind } from '../../src/types';
 import { liveRun, realSupervisor as atBuild, setup, teardown, withSupervisor } from './helpers';
 import { serve, stopServers } from './helpers-server';
@@ -175,7 +177,7 @@ test('an agent or config file not as committed in a worktree ends a real turn fa
   const ask = await env.raise();
   expect(env.repo.turnsForAsk(ask.id)).toMatchObject([{ state: 'ended', outcome: 'failed', paneId: null }]);
   expect(env.repo.logFor('S-1').find(e => e.action === 'supervisor.end')!.reason).toBe('failed: agent or config files differ from the last commit of the ticket\'s branch, '
-    + 'and an agent started now would load them: api:CLAUDE.md. Revert them, or commit them on that branch yourself, then retry');
+    + 'and an agent started now would load them: api:CLAUDE.md. Revert them, or commit them on that branch yourself'); // a failed turn is not retried
   expect(env.herdr.calls.slice(env.before).map(c => c.method).filter(m => PANE_CALLS.includes(m))).toEqual([]);
   expect(env.repo.getAsk(ask.id)!.state).toBe('open');
 });
@@ -231,4 +233,24 @@ test('drover\'s Codex config keeps a turn directory\'s untrusted mark only while
   prepareHomes(['codex']);
   expect(config()).not.toContain(mark);
   expect(config()).toContain('"untrusted"'); // the worktrees' marks stay
+});
+
+test('the read rule and the Codex mark pruning know a turn\'s directory by one shape', async () => {
+  const env = await realSupervisor('codex');
+  const ask = await env.raise();
+  const turn = env.repo.turnsForAsk(ask.id)[0]!;
+  const policy = supervisorPolicy(env.repo, env.repo.getTicket('S-1')!, turn);
+  const config = () => readFileSync(join(stateDir(), 'codex-home', 'config.toml'), 'utf8');
+  for (const [name, id] of [['sup-7', 7], ['sup-07', null], ['sup-x', null], ['xsup-7', null]] as const) {
+    expect(turnIdOf(name)).toBe(id);
+    const dir = join(ticketDir('S-1'), name);
+    mkdirSync(dir, { recursive: true });
+    // Read: a turn's directory may read the ticket's stage run directories; any other name is no turn's.
+    const read = evaluate({ ...policy, runDir: dir }, { kind: 'read', path: join(ticketDir('S-1'), '01-build', 'x') });
+    expect([name, read.decision]).toEqual([name, id === null ? 'deny' : 'allow']);
+    // Pruning: marked, then a rebuild with no control directory 7: dropped only when it is a turn's.
+    prepareHomes(['codex'], [realpathSync(dir)]);
+    prepareHomes(['codex']);
+    expect([name, config().includes(JSON.stringify(realpathSync(dir)))]).toEqual([name, id === null]);
+  }
 });

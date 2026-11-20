@@ -114,6 +114,19 @@ test('a mis-shaped propose is told to run propose alone', async () => {
     .toContain(`Run ${turnCli(env.turn.id)} propose alone, with its arguments in plain single or double quotes`);
 });
 
+test('once the project\'s supervisor is at its cap, every call of the turn is denied and its ask stays open', async () => {
+  const env = await turnAt();
+  env.repo.setSupervisorTokens('shop', 100);
+  env.repo.updateTurn(env.turn.id, { tokens: 100 }); // what the budget reader stores, between two ticks
+  const read = { file_path: `${ticketDir('S-1')}/ticket.md` };
+  expect(message(await env.decideOn('Read', read))).toBe('drover: the supervisor\'s token budget for this project is spent; the action is denied. Stop here.');
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny')).toMatchObject([{ actor: 'supervisor', source: 'budget' }]);
+  expect(env.repo.getAsk(env.ask.id)!.state).toBe('open');
+  await env.engine.tick();
+  expect(env.repo.getTurn(env.turn.id)).toMatchObject({ state: 'ended', outcome: 'over_budget' });
+  expect(env.repo.getAsk(env.ask.id)!.state).toBe('open');
+});
+
 test('a call that cannot be read is denied', async () => {
   const env = await turnAt();
   expect(message(await decideTurn(env.deps, env.turn, { agent: 'codex', payload: { tool_name: 'Read' } }))).toBe('drover: the tool call could not be read; the action is denied.');

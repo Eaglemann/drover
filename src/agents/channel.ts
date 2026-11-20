@@ -21,13 +21,11 @@ import { existsSync, mkdirSync, opendirSync, readFileSync, realpathSync, renameS
 import { join, resolve } from 'node:path';
 import { RpcError } from '../daemon/protocol';
 import { ownDir, readRegular } from '../engine/folder';
-import { stateDir, ticketDir } from '../paths';
+import { stateDir, turnCtl } from '../paths';
 
 export const runsDir = (): string => resolve(stateDir(), 'runs'); // daemon-only: one control directory per run
 export const ctlDir = (runId: number): string => join(runsDir(), String(runId));
-export const turnsDir = (): string => resolve(stateDir(), 'supervisor'); // daemon-only: one control directory per supervisor turn
-export const turnCtl = (turnId: number): string => join(turnsDir(), String(turnId));
-export const turnDir = (ticketKey: string, turnId: number): string => join(ticketDir(ticketKey), `sup-${turnId}`); // the turn's to write, as a run directory
+export { turnCtl, turnDir, turnsDir } from '../paths'; // a supervisor turn's control directory (daemon-only) and its own, the turn's to write
 export const turnCli = (turnId: number): string => join(turnCtl(turnId), 'drover');
 export const requestDir = (runDir: string): string => join(runDir, '.rpc'); // the agent writes here
 export const hookRequestDir = (ctl: string): string => join(ctl, 'req'); // the hook writes here; daemon-only, in no sandbox write list

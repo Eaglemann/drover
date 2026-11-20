@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { turnDir } from '../agents/channel';
 import { fakeRun } from '../engine/control';
 import type { Engine } from '../engine/engine';
+import { supervisorOver } from '../engine/budget';
 import { EngineError, message } from '../engine/errors';
 import { askFile } from '../engine/folder';
 import { propose } from '../engine/proposals';
@@ -18,6 +19,7 @@ import { bad, optStr, type Params } from './server';
 export type TurnHandler = (turn: SupervisorRun, params: Params) => unknown | Promise<unknown>;
 
 const ENDED = 'this supervisor run has ended';
+const SPENT = 'the supervisor\'s token budget for this project is spent; the action is denied. Stop here.';
 /** A turn's agent whose working directory is not its own directory, the only one its sandbox may write: it started elsewhere. */
 export const ASTRAY = 'the agent did not start in its supervisor directory: check your shell start files for a cd';
 const UNWIRED = 'no tool call of this supervisor run has reached drover\'s check yet, so nothing is taken from it. Run the same command again.';
@@ -28,7 +30,8 @@ const UNWIRED = 'no tool call of this supervisor run has reached drover\'s check
  * turn's own directory, where it was started and may alone write), then
  * the call judged under the turn's policy (`supervisorPolicy`: read, and its own command). Only `allow`
  * lets it run; any denial says what a supervisor may do, and nothing a human could lift is recorded:
- * no grant, no ask. A turn not at work is denied. An agent that is not what drover started ends its
+ * no grant, no ask. A turn not at work is denied, and so is every call once its project's supervisor
+ * is at its token cap. An agent that is not what drover started ends its
  * turn `failed` (its pane is closed). The session record the call names is stored on the turn once, as
  * for a stage run (its tokens count for the project's supervisor: budget.ts).
  */
@@ -46,6 +49,8 @@ export async function decideTurn(deps: HookDeps, called: SupervisorRun, params: 
   const label = `supervisor run ${called.id}`;
   const at = live();
   if (!at) return denied(ENDED, label, 'state');
+  // The stored tokens only (budget.ts): the turn is ended by the next `supervise`, its ask left open; meanwhile nothing of it runs.
+  if (supervisorOver(repo, at.turn.project)) return denied(SPENT, label, 'budget');
   const s = screen(at.ticket.config!.personas[at.turn.persona]!.agent, [turnDir(at.ticket.key, at.turn.id)], params, ASTRAY);
   if ('unreadable' in s) return denied(UNREADABLE, label, 'request');
   if ('misfit' in s) {

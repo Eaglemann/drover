@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, rmdirSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { ticketDir } from '../paths';
+import { ticketDir, turnDir } from '../paths';
 import { agentFile } from '../policy/never';
 import { policyFor, supervisorPolicy } from '../policy/run-policy';
 import type { StageRun, SupervisorRun, Ticket } from '../types';
@@ -83,7 +83,7 @@ export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun |
       unread();
       continue;
     }
-    const index = join(ticketDir(ticket.key), 'diffs', `${stage ? basename(runPath(ticket.key, run.n, run.stageId)) : `sup-${run.id}`}.${wt.repo}.launch.index`);
+    const index = join(ticketDir(ticket.key), 'diffs', `${stage ? basename(runPath(ticket.key, run.n, run.stageId)) : basename(turnDir(ticket.key, run.id))}.${wt.repo}.launch.index`);
     mkdirSync(dirname(index), { recursive: true });
     const shot = await git.snapshot(co, index);
     rmSync(index, { force: true });
@@ -106,8 +106,8 @@ export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun |
   return found;
 }
 
-/** What `agentFileDrift` found, as the error a launch fails with; the human reads it in the ticket's `failed` ask. */
-export function driftError(drift: string[]): Error {
+/** What `agentFileDrift` found, as the error a launch fails with; the human reads it in the ticket's `failed` ask. `retry`: false for a supervisor turn, which is not retried. */
+export function driftError(drift: string[], retry = true): Error {
   return new Error(`agent or config files differ from the last commit of the ticket's branch, and an agent started now would load them: ${drift.slice(0, 20).join(', ')}`
-    + `${drift.length > 20 ? `, and ${drift.length - 20} more` : ''}. Revert them, or commit them on that branch yourself, then retry`);
+    + `${drift.length > 20 ? `, and ${drift.length - 20} more` : ''}. Revert them, or commit them on that branch yourself${retry ? ', then retry' : ''}`);
 }

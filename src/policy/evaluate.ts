@@ -37,6 +37,7 @@
  * 2000 files, is denied before the work is done.
  */
 import { basename, dirname, join } from 'node:path';
+import { turnIdOf } from '../paths';
 import type { AgentKind, Power } from '../types';
 import { type Action, actionKey, findUnder, inside, kindOf, looksInto, lookups, MAX_COMMAND, Over, patchActions, real, realNearest, realPaths } from './actions';
 import { fold, globBase, matches } from './glob';
@@ -146,7 +147,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
   const never = { cwd, worktrees: worktrees.map(w => w.path), runDir: run, projectRoot: p.projectRoot, extra: p.neverAutoExtra, secretFiles: p.secretFiles, searchIgnores: p.searchIgnores, ticketDir: ticket };
   const ownRun = dirname(run) === ticket ? /^(\d+)-/.exec(basename(run)) : null;
   // A supervisor turn's directory (`sup-<n>`): the turn may read every stage run directory of its ticket.
-  const turn = dirname(run) === ticket && /^sup-\d+$/.test(basename(run));
+  const turn = dirname(run) === ticket && turnIdOf(run) !== null;
   // In the ticket's own folder the refusal says what may be read and where to write.
   const own = (path: string): Verdict => hard(inside(ticket, path)
     ? `${OWN}${path}. Of this ticket's folder you may read ${TICKET_FILES.join(', ')}, ${TICKET_FOLDERS.map(f => `${f}/`).join(', ')} and the run directories so far; write only inside ${run}.`

@@ -21,10 +21,11 @@
  * `none`. The ask it proposes for is the one its `context` names.
  */
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { type AgentMethod, agentCall } from './channel';
+import { turnIdOf } from '../paths';
 import { realNearest } from '../policy/actions';
 import type { AskType } from '../types';
 
@@ -180,6 +181,6 @@ if (import.meta.main) {
     call: (method, params) => agentCall(runDir, ctl, method, params, CALL_TIMEOUT_MS),
     lines: createInterface({ input: process.stdin }),
     print: line => console.log(`drover fake agent: ${line}`),
-    supervisor: basename(runDir).startsWith('sup-'),
+    supervisor: turnIdOf(runDir) !== null,
   });
 }
