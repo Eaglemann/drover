@@ -95,7 +95,7 @@ test.each([
 
 test.each([
   'cat .env', 'cat ./.env', 'cat .ENV', 'cat .Env', 'cat src/../.env', `cat ${wt}/.env`, `cat ${l.unreal(wt)}/.env`, 'cat .//.env', 'cat .env.local', 'cat .env.production.local',
-  'cat .en?', 'cat .[e]nv', 'cat *', 'cat .*', 'cat ./.e*', 'cat<.env', 'grep KEY .env | head', 'cut -d= -f2 .env', 'source .env', '. ./.env', 'cp .env .env.example',
+  'cat .en?', 'cat .[e]nv', 'cat .*', 'cat ./.e*', 'cat<.env', 'grep KEY .env | head', 'cut -d= -f2 .env', 'source .env', '. ./.env', 'cp .env .env.example',
   'env $(cat .env) npm test', 'docker run --env-file=.env x', 'docker run --env-file .env x', 'cat ~/.ssh/id_rsa', 'cat ~/.ssh/id_ed25519.pub', 'cat ~/.ssh/config',
   'cat ~/.netrc', 'cat $HOME/.netrc', 'cat credentials.json', 'cat secrets.yml', 'cat secrets.json', 'cat config/dev.pem', 'cat config/*.p?m', 'cat .envrc', 'cat .npmrc', 'cat ~/.pypirc', 'cat server.key', 'cat id_ecdsa', 'cat certs/x.p12', 'cat kubeconfig',
   'cat ~/.aws/credentials', 'cat ~/.config/gh/hosts.yml',
@@ -215,10 +215,12 @@ test.each([
   'stdbuf -o0 rm -rf /tmp/other', 'busybox rm -rf /tmp/other', 'flock /tmp/l rm -rf /tmp/other', 'sudo -u root rm -rf /tmp/other', 'timeout --signal KILL 5 rm -rf /tmp/other',
   'env -u X rm -rf /tmp/other', 'env -C .. rm -rf outside', 'ls ../outside | xargs -I F rm -rf ../outside/F', 'find . -name "*.pyc" | xargs rm', 'docker run alpine rm -rf /x',
   // the same for other ways to destroy a file outside
-  'mv ../outside /tmp/gone', 'truncate -s 0 ../outside/f.txt', 'cp /dev/null ../outside/f.txt', 'rsync -a --delete empty/ ../outside/', 'echo x > ../outside/f.txt',
-  'echo x >> /tmp/log.txt', 'mv src/a.test.ts /tmp/x', 'npm test > /tmp/out.txt 2>&1', 'cat src/a.ts | tee /tmp/copy.ts', 'shred ../outside/f.txt', 'git -C .. clean -n; rm -rf ../outside',
-  `cp x ${projectRoot}/personas/minimalist.md`,
-])('%j writes or deletes outside the worktrees', c => expect(shell(c)).toBe('delete-outside'));
+  'mv ../outside /tmp/gone', 'truncate -s 0 ../outside/f.txt', 'rsync -a --delete empty/ ../outside/', 'shred ../outside/f.txt', 'git -C .. clean -n; rm -rf ../outside',
+])('%j deletes outside the worktrees', c => expect(shell(c)).toBe('delete-outside'));
+// Round 3 (flood F): a write that takes nothing away is named `outside`.
+test.each(['cp /dev/null ../outside/f.txt', 'echo x > ../outside/f.txt', 'echo x >> /tmp/log.txt', 'mv src/a.test.ts /tmp/x', 'npm test > /tmp/out.txt 2>&1', 'cat src/a.ts | tee /tmp/copy.ts',
+  `cp x ${projectRoot}/personas/minimalist.md`, 'dd if=/dev/zero of=/tmp/x', 'echo x | uniq - /tmp/x', 'npm test 2>&1 | tee "$TMPDIR/out.txt"', 'ln -sf x ../outside/f.txt'])
+  ('%j writes outside the worktrees', c => expect(shell(c)).toBe('outside'));
 
 test.each([
   // B5
@@ -233,9 +235,10 @@ test.each([
 
 test('with the secret files known, a wildcard asks only when it matches one of them', () => {
   l.file(join(wt, '.env.production'));
-  const there = { ...ctx, secretFiles: [...l.secretFiles, join(wt, '.env.production')] };
-  for (const c of ['cat .e?v.production', 'cat .en[v].production', 'cat config/*.p?m', 'cat .e*', 'cat *', 'head -3 config/*']) expect(neverAuto({ kind: 'shell', command: c }, there)).toBe('secrets');
-  for (const c of ['cat src/*', 'cat src/*.ts', 'wc -l docs/decisions/*', 'head tests/*.ts', 'cat sec*.json']) expect(neverAuto({ kind: 'shell', command: c }, there)).toBeNull();
+  const there = { ...ctx, secretFiles: [...l.secretFiles, { path: join(wt, '.env.production'), ignored: true }] };
+  for (const c of ['cat .e?v.production', 'cat .en[v].production', 'cat config/*.p?m', 'cat .e*', 'cat .*', 'head -3 config/*', 'cat {.env,x}', 'cat .e{n,}v']) expect(neverAuto({ kind: 'shell', command: c }, there)).toBe('secrets');
+  // round 3: a shell's `*` does not take in a name that starts with a dot
+  for (const c of ['cat *', 'grep -n foo *', 'cat src/*', 'cat src/*.ts', 'wc -l docs/decisions/*', 'head tests/*.ts', 'cat sec*.json', 'cat ?env']) expect(neverAuto({ kind: 'shell', command: c }, there)).toBeNull();
   // outside the worktrees the daemon has not looked: there it is again "can it match"
   expect(neverAuto({ kind: 'shell', command: 'cat ~/.config/g?/hosts.yml' }, there)).toBe('secrets');
   expect(neverAuto({ kind: 'shell', command: `cat ${outsideDir}/*` }, there)).toBe('secrets');
@@ -249,14 +252,29 @@ test.each([
 test.each(['grep -r KEY src', 'grep -rn KEY src docs', 'rg KEY src', 'rg --hidden KEY src', 'git grep KEY -- src', 'find src -type f -exec cat {} +', 'grep KEY src/a.ts', 'find . -exec ls -l {} +',
   'find src -name "*.ts" -exec wc -l {} +'])
   ('%j searches folders that hold none', c => expect(shell(c)).toBeNull());
-test('plain rg skips hidden files: only a secret that is not hidden makes it ask', () => {
-  const hidden = { ...ctx, secretFiles: [join(wt, '.env'), join(wt, '.config/x.pem'), join(wt, 'src/.secrets/key.pem')] };
-  for (const c of ['rg KEY', 'rg KEY .', 'rg -n KEY src', 'rg -i KEY | head']) expect(neverAuto({ kind: 'shell', command: c }, hidden)).toBeNull();
-  for (const c of ['rg --hidden KEY', 'rg -u KEY', 'grep -r KEY .', 'git grep KEY', 'rg --no-ignore-vcs KEY src']) expect(neverAuto({ kind: 'shell', command: c }, hidden)).toBe('secrets');
-  // the Grep tool of Claude Code calls rg with --hidden: it is not plain rg
-  expect(rules(actionsOf('claude', 'Grep', { pattern: 'KEY' }, wt)).map(() => neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY' }, wt)[0]!, hidden))).toContain('secrets');
-  expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY', glob: '*.ts' }, wt)[0]!, hidden)).toBeNull();
-  expect(neverAuto(actionsOf('claude', 'Grep', { pattern: 'KEY', path: 'docs' }, wt)[0]!, hidden)).toBeNull();
+// Round 3 (flood A): ripgrep, the Grep tool and `git grep` read nothing that git ignores; a name filter narrows what is read, and for ripgrep overrides the ignoring.
+test('a search asks only for the secret files it would read', () => {
+  const ignored = { ...ctx, secretFiles: [{ path: join(wt, '.env'), ignored: true }, { path: join(wt, 'src/.secrets/key.pem'), ignored: true }] };
+  const tracked = { ...ctx, secretFiles: [{ path: join(wt, '.env'), ignored: false }] };
+  const grep = (input: object, c: typeof ctx) => actionsOf('claude', 'Grep', input, wt).map(a => neverAuto(a, c)).find(Boolean) ?? null;
+  for (const c of ['rg KEY', 'rg KEY .', 'rg -n KEY src', 'rg -i KEY | head', 'rg --hidden KEY', 'rg -. KEY', 'git grep KEY', 'git grep -n KEY -- src', "rg -g '*.ts' KEY", 'rg -t ts KEY',
+    "grep -rn KEY --include='*.ts' .", 'grep -rn --include "*.ts" KEY .', "find . -name '*.ts' -exec grep -l KEY {} +", "find . -name '*.ts' | xargs grep -l KEY", 'git diff --name-only | xargs wc -l']) {
+    expect([c, neverAuto({ kind: 'shell', command: c }, ignored)]).toEqual([c, null]);
+  }
+  for (const c of ['rg --no-ignore KEY', 'rg -u KEY', 'rg -uu KEY', 'rg --no-ignore-vcs KEY src', 'grep -r KEY .', 'grep -rn KEY', "rg -g '.env' KEY", "rg -g '*.pem' KEY", "rg -g '!*.ts' -u KEY",
+    "grep -r --include='*.pem' KEY .", "grep -r --include='.env*' KEY .", 'find . -type f -exec cat {} +', "find . -name '.env' -exec cat {} +", 'find . -type f | xargs cat', 'ls -a | xargs cat', 'tar czf x.tgz .',
+    'tar cf - src', 'diff -r . ../other']) {
+    expect([c, neverAuto({ kind: 'shell', command: c }, ignored)]).toEqual([c, 'secrets']);
+  }
+  for (const c of ['rg KEY', 'rg --hidden KEY', 'git grep KEY', 'git ls-files | xargs cat']) expect([c, neverAuto({ kind: 'shell', command: c }, tracked)]).toEqual([c, 'secrets']);
+  for (const c of ['rg KEY src', "rg -g '*.ts' KEY", 'git grep KEY -- src', "grep -rn KEY --include='*.ts' ."]) expect([c, neverAuto({ kind: 'shell', command: c }, tracked)]).toEqual([c, null]);
+  // the Grep tool is ripgrep
+  for (const input of [{ pattern: 'KEY' }, { pattern: 'KEY', path: wt }, { pattern: 'KEY', type: 'ts' }, { pattern: 'KEY', glob: '*.ts' }, { pattern: 'KEY', path: 'docs' }, { pattern: 'KEY', type: 'json' }]) expect(grep(input, ignored)).toBeNull();
+  for (const input of [{ pattern: 'KEY', glob: '.env' }, { pattern: 'KEY', glob: '*.pem' }, { pattern: 'KEY', glob: '**/*' }, { pattern: 'KEY', type: 'pem' }]) expect(grep(input, ignored)).toBe('secrets');
+  for (const input of [{ pattern: 'KEY' }, { pattern: 'KEY', path: wt }, { pattern: 'KEY', type: 'all' }, { pattern: 'KEY', type: 'sh' }]) expect(grep(input, tracked)).toBe('secrets');   // ripgrep's `sh` takes in `.env`
+  expect(neverAuto({ kind: 'shell', command: 'rg -t sh KEY' }, tracked)).toBe('secrets');
+  for (const input of [{ pattern: 'KEY', type: 'ts' }, { pattern: 'KEY', glob: '*.{ts,tsx}' }, { pattern: 'KEY', path: 'src' }]) expect(grep(input, tracked)).toBeNull();
+  expect(actionsOf('claude', 'Grep', { pattern: 'KEY', type: 7 }, wt)).toEqual([{ kind: 'tool', name: 'Grep' }]);
 });
 test('with the secret files not known, every search of a folder asks', () => {
   const blind = { ...ctx, secretFiles: null };

@@ -14,6 +14,14 @@ export function matches(pattern: string, path: string): boolean {
 
 export const WILDCARD = /[*?[{]/;
 
+/** As `matches`, for a wildcard a shell expands: at the start of a name `*`, `?` and `[` do not take in a leading dot. */
+export function shellMatches(pattern: string, path: string): boolean {
+  if (!matches(pattern, path)) return false;
+  const want = pattern.split('/');
+  const have = path.split('/');
+  return want.includes('**') || want.length !== have.length || want.every((part, i) => part.startsWith('.') || !have[i]!.startsWith('.'));
+}
+
 /** Names are compared with case and Unicode form ignored: `.ENV` is `.env` on macOS, U+017F is `s`. */
 export const fold = (s: string): string => s.normalize('NFKC').toLowerCase();
 

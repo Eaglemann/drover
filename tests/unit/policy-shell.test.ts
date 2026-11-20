@@ -27,7 +27,7 @@ test.each([
 
 // The read class neither writes a file nor runs a program.
 test.each([
-  'sed -i s/a/b/ f', 'sed -n 1p f', `awk 'BEGIN{system("id")}'`, 'awk 1 f', 'tee f', 'cat a | tee b', 'less f', 'less +!id f', 'more f', 'vim f', 'man ls',
+  'sed -i s/a/b/ f', 'sed -n 1p f extra -i', `awk 'BEGIN{system("id")}'`, 'awk 1 f', 'tee f', 'cat a | tee b', 'less f', 'less +!id f', 'more f', 'vim f', 'man ls',
   'find . -exec rm x +', 'find . -execdir id +', 'find . -ok id +', 'find . -okdir id +', 'find . -fprint out', 'find . -fprintf out %p', 'find . -fprint0 out',
   'find . -fls out', 'find . -delete', 'rg --pre=./x.sh foo', 'rg --pre-glob "*.pdf" foo', 'rg --hostname-bin ./x foo', 'rg --pr ./x.sh foo',
   'git grep --open-files-in-pager=./x.sh foo', 'git grep --open-files-in-pager foo', 'git grep --open ./x.sh foo', 'git grep -nO./x.sh foo', 'git grep -O foo',
@@ -35,10 +35,10 @@ test.each([
   'git diff --outp f', 'git diff --o=f', 'sort --output=f in', 'sort --output f in', 'sort --o f in', 'sort -uo f in', 'sort -ro f', 'sort --compress-program=sh in',
   'sort --comp sh in', 'tree -o f', 'tree -ao f', 'tree -R -L 1', 'file -C -m x', 'file --compile -m x', 'uniq in out', 'uniq -c in out',
   `jq -n env`, `jq -n '$ENV.HOME'`, `jq '.a | env.TOKEN' f`, 'cat --pager ./x.sh f', 'cat --pager=./x.sh f', 'cat --pag ./x.sh f',
-  'echo hi > f', 'echo hi >> f', 'cat a > b', 'ls 2> f', 'cat f | sh', 'cat f | bash -s', 'echo ls | zsh', 'ls | xargs cat', 'ls; npm test', 'ls\nnpm test',
+  'echo hi > f', 'echo hi >> f', 'cat a > b', 'ls 2> f', 'cat f | sh', 'cat f | bash -s', 'echo ls | zsh', 'ls | xargs sort', 'ls; npm test', 'ls\nnpm test',
   // git, before the sub-command, takes options that run programs
-  'git -c core.pager=./x.sh log', 'git -c core.fsmonitor=./x.sh status', 'git -C . status', 'git --no-pager log', 'git --git-dir=.git status', 'git',
-  'git config user.name', 'git stash', 'git fetch', 'git remote -v', 'git worktree list',
+  'git -c core.pager=./x.sh log', 'git -c core.fsmonitor=./x.sh status', 'git -C . -c a=b status', 'git --no-pager --paginate log', 'git --git-dir=.git status', 'git',
+  'git config user.name', 'git stash', 'git fetch', 'git remote -v show origin', 'git worktree list',
   // not the command it looks like
   '/bin/cat f', './ls', '../ls', 'LS', 'ls\\', 'cat\0f', '"ls -la"', "'cat' f | 'sh'",
   // wrappers and interpreters cannot be judged
@@ -49,7 +49,7 @@ test.each([
   './push.sh', 'sh push.sh', 'bash ./push.sh', 'source push.sh', '. push.sh', '. ./push.sh', 'chmod +x push.sh && ./push.sh',
   'echo "$(ls)"', 'echo `ls`', '(ls)', '{ ls; }', 'ls $HOME', 'cat <<EOF\nx\nEOF', 'cat <<< x', 'ls "open', '', '   ', '\n',
   'popd', 'cd src && npm test', 'export A=1', 'A=1', 'touch f', 'mkdir d', 'cp a b', 'mv a b', 'ln -s a b', 'rm f', 'chmod +x f', 'kill 1', 'curl x', 'wget x',
-  'printenv', 'printenv HOME', 'env -i', 'set', 'export -p', 'declare -p', 'env', 'set', 'dd if=a of=b', 'install a b', 'patch -p1', 'open f', 'osascript -e x', 'tar xf a', 'unzip a', 'git apply x', 'git am x',
+  'printenv', 'printenv HOME PATH', 'env -i', 'set', 'export -p', 'declare -p', 'env', 'set', 'dd if=a of=b', 'install a b', 'patch -p1', 'open f', 'osascript -e x', 'tar xf a', 'unzip a', 'git apply x', 'git am x',
 ])('%j needs run_tests', cmd => expect(classify(cmd, CLI)).toBe('exec'));
 
 test.each([
@@ -138,7 +138,8 @@ test('a script given as one word is read too; what cannot be read is marked', ()
 test('relative paths are taken from the working directory and from wherever a cd leads', () => {
   const last = (c: string) => parse(c, CLI, '/w').commands.at(-1)!;
   expect(last('cd a && cd ../b && rm x').bases).toEqual(['/w/a/../b']);            // only `&&` is sure of the folder
-  expect(last('cd /tmp; rm x').bases).toEqual(['/w', '/tmp']);                     // `cd` may have failed
+  expect(last('cd /tmp; rm x').bases).toEqual(['/tmp']);                           // round 3: the folder is there, so the `cd` works
+  expect(last('cd nope; rm x').bases).toEqual(['/w', '/w/nope']);                  // it may yet be made, or the `cd` fails
   expect(last('cd a || rm x').bases).toEqual(['/w', '/w/a']);
   expect(last('true || cd a && rm x').bases).toEqual(['/w', '/w/a']);              // the `cd` may be skipped
   expect(last('cd a | cat; rm x').bases).toEqual(['/w']);                          // a `cd` in a pipe changes nothing after it

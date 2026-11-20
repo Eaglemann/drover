@@ -48,7 +48,7 @@ test('edit_docs reaches only the two places', () => {
 
 test('a grant allows the exact action once named', () => {
   const p = policy({ grants: ['shell:git push origin HEAD'] });
-  expect(evaluate(p, { kind: 'shell', command: 'git  push origin HEAD' })).toEqual({ decision: 'allow', uses: 'shell:git push origin HEAD' });
+  expect(evaluate(p, { kind: 'shell', command: 'git push origin HEAD' })).toEqual({ decision: 'allow', uses: 'shell:git push origin HEAD' });
   expect(evaluate(p, { kind: 'shell', command: 'git push origin main' })).toMatchObject({ reason: 'never_auto' });
 });
 
@@ -56,8 +56,12 @@ test('a grant is for one spelling of one action and never for drover\'s own file
   const p = policy({ grants: ['shell:git push origin HEAD', `write:${wt}/lib/a.ts`, `read:${wt}/.env`, `read:${stateDir}/human.key`, `shell:cat ${stateDir}/human.key`,
     'tool:WebFetch', 'shell:echo deploying git push'] });
   for (const c of ['git push origin HEAD --force', 'git push origin HEAD; rm -rf /', 'git push origin HEAD\nrm -rf /', 'git push\norigin HEAD', 'git push origin head',
-    'echo deploying\ngit push', 'echo deploying; git push']) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'deny' });
-  expect(evaluate(p, shell(' git\tpush   origin HEAD '))).toMatchObject({ decision: 'allow', uses: 'shell:git push origin HEAD' });
+    'echo deploying\ngit push', 'echo deploying; git push',
+    // Task 11 review: a grant is for the exact text; white space can change what a command does
+    'git  push origin HEAD', 'git\tpush origin HEAD', ' git push origin HEAD', 'git push origin HEAD ', 'git push origin HEAD\n\n', 'git push origin\tHEAD']) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'deny' });
+  expect(evaluate(p, shell('git push origin HEAD\n'))).toMatchObject({ decision: 'allow', uses: 'shell:git push origin HEAD' });   // one new line at the end is dropped
+  const doc = 'cat <<-EOF > src/x.txt\n\tEOF\ngit push\nEOF';   // a tab before the delimiter ends the here-document, and `git push` runs
+  expect(evaluate(policy({ grants: [`shell:${doc.replace('\t', ' ')}`] }), shell(doc))).toMatchObject({ decision: 'deny' });
   expect(evaluate(p, write('lib/a.ts'))).toEqual({ decision: 'allow', uses: `write:${wt}/lib/a.ts` });
   expect(evaluate(p, write('lib/b.ts'))).toMatchObject({ reason: 'fence' });
   // leave to write a file is not leave to delete it
@@ -71,8 +75,9 @@ test('a grant is for one spelling of one action and never for drover\'s own file
   expect(evaluate(policy({ grants: ['shell:git push'], overBudget: true }), shell('git push'))).toMatchObject({ reason: 'hard' });
   // the key of a denial is the key a grant for it carries
   const denied = evaluate(policy(), shell('git  push   origin HEAD')) as { key: string };
-  expect(denied.key).toBe('shell:git push origin HEAD');
-  expect(evaluate(policy({ grants: [denied.key] }), shell('git push origin HEAD')).decision).toBe('allow');
+  expect(denied.key).toBe('shell:git  push   origin HEAD');
+  expect(evaluate(policy({ grants: [denied.key] }), shell('git  push   origin HEAD')).decision).toBe('allow');
+  expect(evaluate(policy({ grants: [denied.key] }), shell('git push origin HEAD')).decision).toBe('deny');
   const fenced = evaluate(policy(), write('lib/a.ts')) as { key: string };
   expect(evaluate(policy({ grants: [fenced.key] }), write('lib/a.ts')).decision).toBe('allow');
 });
@@ -207,11 +212,12 @@ test('of the ticket folder a run reads its text, notes and runs so far, writes i
     }
   }
   // a search of the ticket folder as a whole would go down into scopes/
-  for (const c of [`grep -r fence ${ticketDir}`, `grep -R fence ${ticketDir}/`, `rg fence ${ticketDir}`, `find ${ticketDir} -name "*.json"`, `ls -R ${ticketDir}`, `ls ${ticketDir}`,
+  for (const c of [`grep -r fence ${ticketDir}`, `grep -R fence ${ticketDir}/`, `rg fence ${ticketDir}`, `find ${ticketDir} -name "*.json"`, `ls -R ${ticketDir}`, `ls ${ticketDir}/*`,
     `cat ${ticketDir}/*`, `cat ${ticketDir}/*/01-spec.json`, `cat ${ticketDir}/s*/01-spec.json`, `cd ${ticketDir} && cat scopes/01-spec.json`, `cd ${ticketDir}/notes && cat ../scopes/01-spec.json`,
     `cat ${runDir}/frozen`, `cat ${runDir}/all/01-spec.json`, `grep -r fence ${runDir}/all`, `tar czf ${runDir}/t.tgz ${ticketDir}`, `cp -r ${ticketDir} ${runDir}/copy`]) {
     expect(evaluate(policy(), shell(c))).toMatchObject({ reason: 'hard' });
   }
+  for (const c of [`ls ${ticketDir}`, `ls -la ${ticketDir}/`]) expect(evaluate(policy({ can: ['read_code'] }), shell(c))).toEqual({ decision: 'allow' });   // round 3: its names are no secret
   expect(call('claude', 'Grep', { pattern: 'fence', path: ticketDir })).toMatchObject({ reason: 'hard' });
   expect(call('claude', 'Glob', { pattern: '**/*.json', path: ticketDir })).toMatchObject({ reason: 'hard' });
   expect(call('claude', 'Glob', { pattern: `${ticketDir}/*/*.json` })).toMatchObject({ reason: 'hard' });
@@ -258,7 +264,7 @@ test('a state directory under the home folder is reached by ~ too', () => {
 test('unknown tools are hard denied; AskUserQuestion points to drover ask', () => {
   expect(call('claude', 'AskUserQuestion', { questions: [] })).toEqual({ decision: 'deny', reason: 'hard', message: `Ask through drover instead: ${cli} ask --type question|choice --title "<short>".` });
   for (const name of ['WebFetch', 'WebSearch', 'Agent', 'Skill', 'MultiEdit', 'mcp__github__create_pull_request', 'mcp__fs__write_file', 'mcp__x__Bash', 'bash', 'BASH', 'Bash ',
-    'Write\n', 'read', '', 'constructor', '__proto__', 'toString', 'hasOwnProperty', 'apply_patch', 'update_plan', 'shell', 'exec_command', 'ExitPlanMode', 'KillShell', 'BashOutput']) {
+    'Write\n', 'read', '', 'constructor', '__proto__', 'toString', 'hasOwnProperty', 'apply_patch', 'update_plan', 'shell', 'exec_command', 'Task', 'NotebookRead']) {
     expect(call('claude', name, { command: 'ls', file_path: `${wt}/src/a.ts`, path: wt })).toEqual({ decision: 'deny', reason: 'hard', message: `drover does not allow the ${name} tool.` });
   }
   for (const name of ['Read', 'Write', 'Edit', 'Glob', 'Grep', 'TodoWrite', 'web_search', 'mcp__github__merge', 'shell', 'local_shell', 'view_image', ''])
@@ -272,7 +278,10 @@ test('unknown tools are hard denied; AskUserQuestion points to drover ask', () =
 });
 
 test('the tools that change nothing are allowed, also for a persona with no power', () => {
-  for (const name of ['TodoWrite', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate', 'TaskStop', 'ToolSearch']) expect(actionsOf('claude', name, {}, wt)).toEqual([]);
+  for (const name of ['TodoWrite', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate', 'TaskStop', 'ToolSearch', 'TaskOutput', 'BashOutput', 'KillShell', 'ExitPlanMode']) {
+    expect(actionsOf('claude', name, {}, wt)).toEqual([]);
+    expect(call('claude', name, {}, policy({ can: [] }))).toEqual({ decision: 'allow' });
+  }
   expect(actionsOf('codex', 'update_plan', { plan: [] }, wt)).toEqual([]);
   expect(call('claude', 'TodoWrite', { todos: [] }, policy({ can: [] })).decision).toBe('allow');
   expect(actionsOf('claude', 'TodoWrite', null, wt)).toEqual([{ kind: 'tool', name: 'TodoWrite' }]);
@@ -463,7 +472,7 @@ test('no spelling of a path leaves the worktree unseen', () => {
   outside(`${wt}/src/link/../x.ts`, `${root}/x.ts`);                         // the kernel: `..` of the link's target
   outside(`${wt}/src/deep/out/../x`, `${root}/x`);
   outside(`${unreal(wt)}/src/link/x.ts`, `${outsideDir}/x.ts`);
-  outside('/etc/hosts', realpathSync('/etc/hosts'));
+  outside('/etc/hosts', '/etc/hosts');                                        // not a place drover looks into: it is what it is spelled
   expect(call('claude', 'Write', { file_path: `${wt}/..`, content: '' }, p)).toMatchObject({ decision: 'deny' }); // the folder above: drover's files are in it
   outside(wt, wt);                                                           // the worktree itself is not a file in it
   outside(`${wt}/`, wt);
@@ -578,7 +587,7 @@ test('the scope fence', () => {
   expect(evaluate(policy({ fence: { web: ['.'] } }), write('src/a.ts'))).toMatchObject({ reason: 'fence', repo: 'api' });
   // outside every worktree: the absolute path, no repo
   for (const path of [`${outsideDir}/x.ts`, `${root}/x.ts`, `${wt}x/src/a.ts`, wt, '/etc/hosts', `${projectRoot}/README.md`]) {
-    const real = realNearest(path);
+    const real = path === '/etc/hosts' ? path : realNearest(path);
     expect(evaluate(policy({ fence: { api: ['.'] } }), { kind: 'write', path })).toEqual({ decision: 'deny', reason: 'fence', key: `write:${real}`, title: `edit outside the worktrees: ${real}`, repo: null, path: real });
   }
 });
@@ -641,7 +650,9 @@ test('action keys', () => {
   expect(actionKey({ kind: 'write', path: '/a/b' })).toBe('write:/a/b');
   expect(actionKey({ kind: 'write', path: '/a/b', remove: true })).toBe('delete:/a/b');
   expect(actionKey({ kind: 'tool', name: 'WebFetch' })).toBe('tool:WebFetch');
-  expect(actionKey(shell('  git \t push   origin  '))).toBe('shell:git push origin');
+  expect(actionKey(shell('  git \t push   origin  '))).toBe('shell:  git \t push   origin  ');
+  expect(actionKey(shell('git push\n'))).toBe('shell:git push');
+  expect(actionKey(shell('git push\n\n'))).toBe('shell:git push\n');
   expect(actionKey(shell('echo a\ngit push'))).toBe('shell:echo a\ngit push');
   expect(actionKey(shell('echo a\ngit push'))).not.toBe(actionKey(shell('echo a git push')));
 });
@@ -658,7 +669,7 @@ test('B1: a read-only persona cannot write through uniq', () => {
     expect(evaluate(p, shell(`sort -o ${ticketDir}/scope.json src/a.ts`))).toMatchObject({ reason: 'hard' });
     expect(evaluate(p, shell(`sort --output=${ticketDir}/notes/x src/a.ts`))).toMatchObject({ reason: 'hard' });
   }
-  expect(evaluate(policy({ fence: { api: ['.'] } }), shell(`cat src/a.ts | uniq - ${outsideDir}/new.txt`))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^delete-outside: /) });
+  expect(evaluate(policy({ fence: { api: ['.'] } }), shell(`cat src/a.ts | uniq - ${outsideDir}/new.txt`))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^outside: /) });
   expect(evaluate(reader, shell(`echo '{}' > ${ticketDir}/scope.json`))).toMatchObject({ reason: 'hard' });
   expect(evaluate(reader, shell(`cat src/a.ts | uniq - ${outsideDir}/new.txt`)).decision).toBe('deny');
   expect(evaluate(reader, shell('echo x | uniq -c - out.txt'))).toMatchObject({ reason: 'power' });
@@ -704,10 +715,11 @@ test('B4 to B8 at the hook: the verdict for a builder with the whole repo fenced
   expect(call('claude', 'Read', { file_path: `${wt}/${long}` })).toMatchObject({ reason: 'hard' });
   // B8
   for (const c of ['rm src/a.te*', 'rm src/a.tes?.ts', 'rm -rf src']) expect([c, rule(c)]).toEqual([c, 'tests']);
-  expect(rule('mv src/a.test.ts /tmp/x')).toBe('delete-outside');   // named for where it goes; never-auto either way
+  expect(rule('mv src/a.test.ts /tmp/x')).toBe('outside');   // named for where it goes; never-auto either way
   expect(rule('mv src/a.test.ts src/a.old.ts')).toBe('tests');
   expect(rule('rm -rf node_modules')).toBe('allow');
-  expect(rule('rm -rf docs')).toBe('allow');                         // a folder with no test in it
+  expect(rule('rm -rf docs')).toBe('ask_first');                     // round 3: no test in it, but docs/decisions is ask-first
+  expect(rule('rm -rf config/empty')).toBe('allow');                 // nothing there to ask about
 });
 
 test('a word that cannot be resolved, or too many of them, is a command drover does not judge', () => {   // Important 5 and 7
@@ -734,7 +746,7 @@ test('a command that cannot be read: refused to a persona without run_tests, jud
   const reader = policy({ can: ['read_code'] });
   const refused = { reason: 'hard', message: expect.stringContaining('drover cannot judge this command: part of it cannot be read. Write it plainly') };
   for (const c of ['echo $HOME', 'ls $(pwd)', 'ls `pwd`', '(cd src && ls)', 'for f in a b; do echo $f; done', 'echo {a,b}', 'cat <<EOF\nx\nEOF', 'npm test "$@"',
-    'x=$(npm test)', "sh -c 'ls $1' x", 'A=$B npm test', 'for f in src/*.ts; do wc -l "$f"; done', 'x=$(git rev-parse HEAD); echo $x', 'npm test 2>&1 | tee "$TMPDIR/out.txt"',
+    'x=$(npm test)', 'A=$B npm test', 'for f in src/*.ts; do wc -l "$f"; done', 'x=$(git rev-parse HEAD); echo $x', 'npm test 2>&1 | tee "$LOGS/out.txt"',
     'if [ -n "$CI" ]; then npm run build; fi', 'while read -r l; do echo "$l"; done < src/a.ts', 'cd "$(git rev-parse --show-toplevel)" && npm test']) {
     expect([c, evaluate(all, shell(c))]).toEqual([c, { decision: 'allow' }]);
     expect([c, evaluate(builder, shell(c))]).toEqual([c, { decision: 'allow' }]);
@@ -742,16 +754,21 @@ test('a command that cannot be read: refused to a persona without run_tests, jud
     expect(evaluate(policy({ can: [] }), shell(c))).toMatchObject(refused);
     expect(evaluate(policy({ can: ['read_code', 'edit_code', 'commit'] }), shell(c))).toMatchObject(refused);
   }
+  // round 3: the line itself is plain words; the script in it is read, and `sh` needs run_tests like any program
+  expect(evaluate(builder, shell("sh -c 'ls $1' x"))).toEqual({ decision: 'allow' });
+  expect(evaluate(reader, shell("sh -c 'ls $1' x"))).toMatchObject({ reason: 'power' });
+  // round 3: `$TMPDIR` is known, so this is a write outside the worktrees
+  expect(evaluate(builder, shell('npm test 2>&1 | tee "$TMPDIR/out.txt"'))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^outside: /) });
   expect(evaluate(builder, shell('FOO=1 npm test'))).toEqual({ decision: 'allow' });   // readable: an assignment is read
   expect(evaluate(reader, shell('FOO=1 npm test'))).toMatchObject({ reason: 'power' });
   expect(evaluate(all, shell('ls "open'))).toEqual({ decision: 'allow' });
   // what a variable or a substitution holds is run: it may be anything, so the human is asked
   for (const c of ['eval "$CMD"', 'eval $CMD', 'eval "ls $X"', 'source "$F"', '. "$F"', 'exec "$@"', 'sh -c "$VAR"', 'bash -lc "$CMD"', 'bash -c "echo $X"', 'echo x | sh -c "cat > $OUT"',
-    'if true; then eval "$X"; fi', 'x=1; eval "$Y"', 'echo $A && . ./env.sh']) {
+    'if true; then eval "$X"; fi', 'x=1; eval "$Y"']) {
     expect([c, evaluate(builder, shell(c))]).toEqual([c, { decision: 'deny', reason: 'never_auto', key: `shell:${c}`, title: `delete-outside: ${c}` }]);
     expect(evaluate(reader, shell(c))).toMatchObject(refused);
   }
-  for (const c of ['source ./env.sh', 'eval ls src', 'cp a . && echo $X']) expect(evaluate(builder, shell(c))).toEqual({ decision: 'allow' });   // literal, or no such program at all
+  for (const c of ['source ./env.sh', 'eval ls src', 'cp a src && echo $X', 'echo $A && . ./env.sh']) expect(evaluate(builder, shell(c))).toEqual({ decision: 'allow' });   // literal, or no such program at all
   // the names of drover's own files are enough where a path may be put together
   for (const c of ['cat "$D/human.key"', 'cat $D/HUMAN.KEY', 'sqlite3 "$S/drover.db" .dump', 'ls $S/runs/', 'cat "$T/scopes/01-spec.json"', 'x=human.key; cat $D/$x', 'for f in human.key; do cat "$D/$f"; done']) {
     for (const p of [builder, reader, policy({ grants: [`shell:${c}`] })]) expect(evaluate(p, shell(c))).toMatchObject({ reason: 'hard', message: expect.stringContaining("drover's own files are not yours to touch") });
@@ -807,7 +824,9 @@ test('what a command says it writes in a worktree is judged as that write', () =
     ['rm -rf dist', 'dist'], ['rm -rf dist 2>/dev/null', 'dist'], ['find . -name "*.pyc" -delete', '.'], ['mv src/a.ts docs/a.ts', 'docs/a.ts'], ['cp src/a.ts README.md', 'README.md'],
     ['npm test > out.log 2>&1', 'out.log'], ['cd docs && rm x.md', 'docs/x.md']]) {
     expect(evaluate(fenced, shell(c!))).toEqual({ decision: 'deny', reason: 'fence', key: `shell:${c}`, title: `edit outside the fence: api:${rel}`, repo: 'api', path: rel! });
-    expect(evaluate(whole, shell(c!))).toEqual({ decision: 'allow' });
+    // round 3: putting the whole worktree back puts its ask-first files back too
+    if (rel === '.' && c!.startsWith('git')) expect(evaluate(whole, shell(c!))).toMatchObject({ reason: 'ask_first', path: 'package.json' });
+    else expect(evaluate(whole, shell(c!))).toEqual({ decision: 'allow' });
     expect(evaluate(policy({ fence: { api: ['src'] }, grants: [`shell:${c}`] }), shell(c!))).toEqual({ decision: 'allow', uses: `shell:${c}` });
   }
   // ask-first, and the power to edit, hold for a shell command as for the Write tool
@@ -820,8 +839,8 @@ test('what a command says it writes in a worktree is judged as that write', () =
   expect(evaluate(tester, shell(`npm test > ${runDir}/out.log`))).toEqual({ decision: 'allow' });
   // still never-auto, whatever the fence
   for (const [c, rule] of [['git reset --hard', 'reset'], ['git clean -fd', 'reset'], ['git checkout -f main', 'reset'], ['git stash drop', 'reset'], ['rm -rf .', 'delete-outside'],
-    ['git checkout -- CLAUDE.md', 'config'], ['git restore .env', 'secrets'], ['rm src/a.test.ts', 'tests'], ['git checkout -- ../outside/f.txt', 'delete-outside']]) {
-    expect(evaluate(whole, shell(c!))).toMatchObject({ reason: 'never_auto', title: `${rule}: ${c}` });
+    ['git checkout -- CLAUDE.md', 'config'], ['git restore .env', 'secrets'], ['rm src/a.test.ts', 'tests'], ['git checkout -- ../outside/f.txt', 'outside']]) {
+    expect(evaluate(whole, shell(c!))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(new RegExp(`^${rule}: `)) });
   }
 });
 
@@ -830,11 +849,11 @@ test('the read class as widened, for a persona that only reads', () => {   // ru
   for (const c of ['git diff 2>&1 | head -50', 'cat src/a.ts 2>/dev/null', 'cd src && ls', 'cd src; git status', `cd ${ticketDir}/notes && ls`, 'git log --pretty=oneline', 'git log --format=%H -n 3 --stat',
     'git branch', 'git branch -a', 'git tag -l', 'find . -executable', 'ls -lO', 'echo 6 / 2', 'expr 4 / 2', 'printf "%s" a', 'test -f src/a.ts', '[ -d src ]',
     'git diff -- src/push.ts', 'cat vercel.json', 'ls infra/terraform', 'rg aws src', 'cat src/hub/x.ts', 'ls *', 'find . -name "*.json"', 'ls ~', `cat ${ticketDir}/ticket.md 2>/dev/null`,
-    'git show HEAD~1:src/a.ts', 'grep -rn TODO src | head', 'rg TODO', 'git grep TODO']) {
+    'git show HEAD~1:src/a.ts', 'git merge-base main HEAD', 'grep -rn TODO src | head', 'rg TODO', 'git grep TODO']) {
     expect([c, evaluate(reader, shell(c))]).toEqual([c, { decision: 'allow' }]);
   }
   for (const c of ['cut -d, -f1 --output-delimiter=x a.csv', 'git branch new', 'git tag v1', 'cd .. && ls', 'cd /tmp && ls', 'git cat-file -p abc1234', 'git show abc1234', 'git ls-files -s',
-    'cat x 2>err.log', 'ls > out', 'git merge-base main HEAD', 'npm test -- aws', 'bun test tests/aws.test.ts', `wc -l ${ticketDir}/ticket.md && npm test`]) {
+    'cat x 2>err.log', 'ls > out', 'npm test -- aws', 'bun test tests/aws.test.ts', `wc -l ${ticketDir}/ticket.md && npm test`]) {
     expect(evaluate(reader, shell(c))).toMatchObject({ reason: 'power', title: `outside powers (run_tests): ${c.slice(0, 80)}` });
   }
   for (const c of ['env', 'printenv', 'jq -n env']) expect(evaluate(reader, shell(c))).toMatchObject({ reason: 'never_auto', title: `secrets: ${c}` });
@@ -872,16 +891,16 @@ test('spellings a shell has that drover must read the same way', () => {
     ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.xx GIT_CONFIG_VALUE_0=push git xx', 'push'], ['env GIT_EXEC_PATH=/tmp/x git status', 'push'], ['env GIT_CONFIG_GLOBAL=/tmp/c git xx', 'push'],
     [`cd /tmp && pushd ${wt} && popd && rm -rf x`, 'delete-outside'], [`cd /tmp && cd ${wt} && cd - && rm -rf x`, 'delete-outside'], [`cd /tmp && cd ${wt} && cd ~- && rm -rf x`, 'delete-outside'],
     ['chdir /tmp && rm -rf x', 'delete-outside'], ['/tmp && rm -rf x', 'delete-outside'], ['src && rm -rf gen', 'allow'], ['find -L /tmp/x -delete', 'delete-outside'], ['find -H -L ../outside -type f -delete', 'delete-outside'],
-    ['find -L . -name "*.tmp" -delete', 'allow'], ['dd if=/dev/zero of=/tmp/x', 'delete-outside'], ['dd if=/dev/zero of=src/x bs=1 count=1', 'allow'], ['trap "git push" EXIT', 'push'],
+    ['find -L . -name "*.tmp" -delete', 'allow'], ['dd if=/dev/zero of=/tmp/x', 'outside'], ['dd if=/dev/zero of=src/x bs=1 count=1', 'allow'], ['trap "git push" EXIT', 'push'],
     ['watch -n1 git push', 'push'], ['< .env', 'secrets'], ['cat < .env', 'secrets'], ['\\rm -rf /tmp/x', 'delete-outside'], ['"rm" -rf /tmp/x', 'delete-outside'], ['r\\m -rf /tmp/x', 'delete-outside'],
     ['git st\\ash drop', 'reset'], ['builtin cd /tmp && rm -rf x', 'delete-outside'], ['cd /tmp; rm -rf x', 'delete-outside'], ['cd /tmp || rm -rf x', 'delete-outside'], ['true || cd /tmp && rm -rf x', 'delete-outside'],
     ['cd /tmp | cat; rm -rf dist', 'allow'], ['rm -rf dist && cd /tmp', 'allow']] as [string, string][]) expect([c, rule(c)]).toEqual([c, want]);
   // a search is of the folders it names, not of an option's value
   const reader = policy({ can: ['read_code'] });
-  for (const c of ['rg -n "export" src -g "*.ts"', 'rg -g "*.ts" export src', 'rg -t ts -A 3 export src', 'grep -rn -A 2 -e export src', 'grep -r --include "*.ts" export src', 'rg -e export -e import src docs']) {
+  for (const c of ['rg -n "export" src -g "*.ts"', 'rg -g "*.ts" export src', 'rg -t ts -A 3 export src', 'grep -rn -A 2 -e export src', 'grep -r --include "*.ts" export src', 'rg -e export -e import src docs', 'rg -n export -g "*.ts"']) {
     expect([c, evaluate(reader, shell(c))]).toEqual([c, { decision: 'allow' }]);
   }
-  for (const c of ['rg -n export -g "*.ts"', 'rg -g "*.pem" KEY', 'rg -e export', 'grep -rn export . -A 2', 'rg export src config']) {
+  for (const c of ['rg -g "*.pem" KEY', 'rg -e export', 'grep -rn export . -A 2', 'rg export src config']) {
     expect(evaluate(reader, shell(c))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^secrets: /) });
   }
 });

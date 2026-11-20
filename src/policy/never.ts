@@ -3,16 +3,18 @@
  * itself. Only a human's grant for the exact action lets one through. The names are what the
  * human sees in the ask.
  */
-import { lstatSync, readdirSync } from 'node:fs';
-import { basename, join } from 'node:path';
-import { type Action, inside, real } from './actions';
-import { braces, canMeet, fold, globBase, matches, WILDCARD } from './glob';
+import { basename } from 'node:path';
+import { type Action, findUnder, inside, kindOf, lookups, real } from './actions';
+import { braces, canMeet, fold, globBase, matches, shellMatches, WILDCARD } from './glob';
 import { type Command, gitCall, parse, type Parsed, type Target } from './shell';
+
+/** A file in a worktree that matches the secrets list. `ignored`: git ignores it, so ripgrep and `git grep` do not read it. */
+export interface SecretFile { path: string; ignored: boolean }
 
 export interface NeverContext {
   cwd: string; worktrees: string[]; runDir: string; projectRoot: string; extra: string[];
   /** As `RunPolicy.secretFiles`. Left out or null: not known. */
-  secretFiles?: string[] | null;
+  secretFiles?: SecretFile[] | null;
   /** The ticket folder: what a run may read there is drover's own text, which a wildcard may sweep up freely. */
   ticketDir?: string;
 }
@@ -23,7 +25,13 @@ const SECRET_FILES = ['**/.env', '**/.env.*', '**/.envrc', '**/*.pem', '**/*.key
   '**/secrets.{json,yaml,yml,toml,env,txt,ini,properties}', '**/kubeconfig',
   // where the tools an agent could push or publish with keep their logins
   '**/.ssh/**', '**/.gnupg/**', '**/.git-credentials', '**/.config/gh/**', '**/.docker/config.json', '**/.kube/config',
-  '**/.claude.json', '**/.claude/.credentials.json', '**/.codex/auth.json'];
+  '**/.claude.json', '**/.claude/.credentials.json', '**/.codex/auth.json',
+  // the logins of the tools on the pr and deploy lists, and other places a password is kept
+  '**/.config/hub', '**/.config/glab-cli/**', '**/.config/gcloud/**', '**/.azure/**', '**/.fly/**', '**/.config/vercel/**', '**/.wrangler/**',
+  '**/.terraform.d/credentials.tfrc.json', '**/terraform.tfstate*', '**/.cargo/credentials*', '**/.gem/credentials', '**/.pgpass', '**/.vault-token', '**/.my.cnf',
+  '**/.bash_history', '**/.zsh_history', '**/.python_history', '**/.node_repl_history',
+  // the environment of a process, as Linux shows it
+  'proc/*/environ', 'proc/*/task/*/environ'];
 const NOT_SECRET = ['.env.example', '.env.sample', '.env.template'];
 const SECRET_TEXT = /(^|[^\w.-])(\.env(\.[\w.-]*)?|[\w.-]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa|dsa)|\.netrc|\.npmrc|credentials\.json)\b/gi;
 // `.git`: its hooks and config run outside every sandbox.
@@ -42,10 +50,9 @@ const DEPLOY = new RegExp(`\\b(${DEPLOY_TOOLS.join('|')})\\b`);
 const PUBLISH = /\b(npm|pnpm|yarn|bun|cargo)\s+(-\S+(\s+[^-\s]\S*)?\s+)*publish\b/;
 const HARD = /^--ha?r?d?$/; // git takes any shortening of --hard
 const FORCE = /^(-[a-zA-Z]*f[a-zA-Z]*|--force)$/;
-/** In a line that cannot be read: a program that runs what a variable or a substitution holds, which may be anything. */
-const RUNS_UNKNOWN = /(^|[;&|(\n]|\b(then|do|else)\s)\s*(eval|source|exec|\.)\s|\b(sh|bash|zsh|dash|ksh|fish)\s+(-\S+\s+)*-[a-zA-Z]*c\b/;
-/** In text that cannot be read: `env`, `set`, `export -p`, `declare -p` standing alone as a command, or `printenv` anywhere. */
-const DUMPS_ENV = /\bprintenv\b|(^|[;&|(\n]|\b(then|do|else)\s)\s*(env|set|export|declare|typeset|export\s+-p|declare\s+-p)\s*($|[;&|)\n])/;
+/** A web address on this machine: a test server, not somewhere to deploy to. */
+const LOOPBACK = /^(https?:\/\/)?(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i;
+const ADDRESS = /:\/\/|^(localhost|127\.|\[::1\])|^[\w-]+(\.[\w-]+)+(:\d+)?(\/|$)/i;
 const REMOTE = /^[^/.~-][^/]*:/; // `host:path`
 
 /** Whether every pattern is found in `text`, in this order, between two separators. */
@@ -71,34 +78,17 @@ function names(text: string, phrase: string): boolean {
 function gitRule(c: Command): 'push' | 'merge' | 'reset' | null {
   if (c.name !== 'git' || c.unknown) return c.heads.includes('git') ? 'push' : null; // behind xargs or an unknown wrapper: any sub-command
   const g = gitCall(c.args);
-  // settings handed over in the environment can make an alias, or name another folder of git programs
-  if (g.alias || c.env.some(v => /^GIT_(CONFIG|EXEC_PATH)/.test(v)) || /[*?[]/.test(g.sub) || g.sub === 'push' || g.sub === 'send-pack') return 'push';
+  // A sub-command that is a variable, a substitution or a wildcard may be any; with a literal one, the arguments may be what they like.
+  // Settings handed over in the environment can make an alias, or name another folder of git programs.
+  if (c.vagueSub || g.alias || c.env.some(v => /^GIT_(CONFIG|EXEC_PATH)/.test(v)) || /[*?[]/.test(g.sub) || ['push', 'send-pack', 'send-email'].includes(g.sub)
+    || ((g.sub === 'subtree' || g.sub === 'lfs') && g.rest.includes('push')) || (g.sub === 'svn' && g.rest.includes('dcommit'))) return 'push';
   if (g.sub === 'merge' || g.sub === 'pull') return 'merge';
+  if (g.sub === 'filter-branch') return 'reset';
   const before = g.rest.slice(0, g.rest.includes('--') ? g.rest.indexOf('--') : g.rest.length);
   if (g.sub === 'reset' && before.some(w => HARD.test(w))) return 'reset';
   if (g.sub === 'clean' && (before.some(w => FORCE.test(w)) || g.settings.some(s => /requireforce/i.test(s)))) return 'reset';
   if (g.sub === 'checkout' && before.some(w => FORCE.test(w))) return 'reset';
   return g.sub === 'stash' && g.rest.some(w => w === 'drop' || w === 'clear') ? 'reset' : null;
-}
-
-/** Whether a folder holds a file `isTest` accepts, `node_modules` and `.git` aside. A folder too large to look through is taken to. */
-function holdsTests(dir: string, isTest: (path: string) => boolean): boolean {
-  const todo = [dir];
-  for (let seen = 0; todo.length;) {
-    const at = todo.pop()!;
-    let entries;
-    try {
-      entries = readdirSync(at, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const e of entries) {
-      if (e.name === 'node_modules' || e.name === '.git') continue;
-      if (++seen > 5000 || isTest(join(at, e.name))) return true;
-      if (e.isDirectory()) todo.push(join(at, e.name));
-    }
-  }
-  return false;
 }
 
 /**
@@ -107,6 +97,10 @@ function holdsTests(dir: string, isTest: (path: string) => boolean): boolean {
  */
 export function neverAuto(a: Action, ctx: NeverContext, parsed?: Parsed): string | null {
   if (a.kind === 'tool') return null;
+  return lookups([ctx.cwd, ...ctx.worktrees, ctx.runDir, ctx.projectRoot, ...(ctx.ticketDir === undefined ? [] : [ctx.ticketDir])], () => rule(a, ctx, parsed));
+}
+
+function rule(a: Exclude<Action, { kind: 'tool' }>, ctx: NeverContext, parsed?: Parsed): string | null {
   const worktrees = ctx.worktrees.map(real);
   const runDir = real(ctx.runDir);
   const root = fold(real(ctx.projectRoot));
@@ -127,16 +121,21 @@ export function neverAuto(a: Action, ctx: NeverContext, parsed?: Parsed): string
   const secret = (path: string): boolean => listed(SECRET_FILES, place(path), NOT_SECRET.includes(basename(place(path))) ? '**/.env.*' : undefined);
   /** A wildcard path: whether it matches a secret file that is there, or, where the files are not known, whether it can match one at all. */
   const ticket = ctx.ticketDir === undefined ? null : real(ctx.ticketDir);
-  const secretGlob = (path: string): boolean => !(ticket !== null && inside(ticket, path)) && (known && worktrees.some(w => inside(w, path))
-    ? known.some(file => matches(fold(path.slice(1)), fold(file.slice(1))))
+  // `shell`: the wildcard is one a shell expands, which leaves names that start with a dot out unless the pattern starts with one.
+  const secretGlob = (path: string, shell = false): boolean => !(ticket !== null && inside(ticket, path)) && (known && worktrees.some(w => inside(w, path))
+    ? known.some(file => (shell ? shellMatches : matches)(fold(path.slice(1)), fold(file.path.slice(1))))
     : SECRET_FILES.some(p => canMeet(place(path), p)));
-  /** Whether a search of everything under `dir` reads a secret file. `hidden`: hidden files are searched too. */
-  const secretUnder = (dir: string, hidden: boolean, filter = '**'): boolean => {
-    const passes = braces(filter) ?? ['**'];
-    if (!known) return true;
+  /**
+   * Whether a search of everything under `dir` reads a secret file. `all`: files git ignores are read too.
+   * `filter`: only names one of these globs lets through are read. With the files not known, every search may.
+   */
+  const secretUnder = (dir: string, all: boolean, filter?: string[]): boolean => {
+    const passes = (filter ?? ['**']).flatMap(f => braces(f) ?? ['**']);
+    // the daemon looked in the worktrees only: what a folder anywhere else holds is not known either
+    if (!known || ![...worktrees, runDir, ...(ticket === null ? [] : [ticket])].some(w => inside(w, dir))) return true;
     return known.some(file => {
-      const rel = file.slice(dir.length + 1);
-      if (file === dir || !inside(dir, file) || (!hidden && rel.split('/').some(part => part.startsWith('.')))) return false;
+      const rel = file.path.slice(dir.length + 1);
+      if (file.path === dir || !inside(dir, file.path) || (file.ignored && !all)) return false;
       return passes.some(g => g === '**' || matches(fold(g), fold(rel)) || matches(`**/${fold(g)}`, fold(rel)));
     });
   };
@@ -150,7 +149,8 @@ export function neverAuto(a: Action, ctx: NeverContext, parsed?: Parsed): string
   if (a.kind === 'read') {
     if (a.list) return null; // names are listed, nothing is read
     if (secret(a.path)) return 'secrets';
-    if (a.search !== undefined) return secretUnder(a.path, true, a.search) ? 'secrets' : null;
+    // The Grep tool is ripgrep: it leaves out what git ignores, unless a filter is given, which may name such a file.
+    if (a.search !== undefined) return secretUnder(a.path, a.search !== '**', [a.search]) ? 'secrets' : null;
     return WILDCARD.test(a.path) && secretGlob(a.path) ? 'secrets' : null;
   }
   if (a.kind === 'write') {
@@ -159,19 +159,22 @@ export function neverAuto(a: Action, ctx: NeverContext, parsed?: Parsed): string
     return a.remove && test(a.path) ? 'tests' : null;
   }
 
-  const p = parsed ?? parse(a.command, '', real(ctx.cwd));
+  const p = parsed ?? parse(a.command, '', real(ctx.cwd), runDir);
   const cmds = p.commands;
-  // What could not be read is matched as text: the command as written and with its quoting taken off (`g"i"t`), the words anywhere in it.
+  // Where a command runs what a variable or a substitution holds, that may be anything: the whole line is then matched as text, as written and
+  // with its quoting taken off (`g"i"t`), the words anywhere in it. So is text handed to a program that may run it (`python3 -c "..."`).
+  const anything = cmds.some(c => c.runsUnknown);
   const bare = (t: string): string => t.replace(/\\\n/g, '').replace(/['"\\{}]/g, '');
   const texts = [a.command, bare(a.command)];
-  const has = (...patterns: RegExp[]): boolean => (p.opaque && texts.some(t => patterns.every(re => re.test(t))))
+  const has = (...patterns: RegExp[]): boolean => (anything && texts.some(t => patterns.every(re => re.test(t))))
     || p.loose.some(t => inOrder(t, patterns) || inOrder(bare(t), patterns));
   const git = cmds.map(gitRule);
   const runs = (tools: string[]): boolean => cmds.some(c => c.heads.some(h => tools.includes(h)));
-  const fetches = (re: RegExp): boolean => cmds.some(c => (c.name === 'curl' || c.name === 'wget') && re.test(` ${c.args.join(' ')}`));
+  // a write to a server on this machine is a test call
+  const local = (c: Command): boolean => c.args.some(w => LOOPBACK.test(w)) && c.args.every(w => !ADDRESS.test(w) || LOOPBACK.test(w));
+  const fetches = (re: RegExp, evenLocal = true): boolean => cmds.some(c => (c.name === 'curl' || c.name === 'wget') && re.test(` ${c.args.join(' ')}`) && (evenLocal || !local(c)));
 
-  // `git pu$x`: a variable or a substitution right after git may be any sub-command
-  if (git.includes('push') || has(GIT, /\b(push|send-pack)\b/) || (p.opaque && texts.some(t => inOrder(t, [GIT, /[$`]/])))) return 'push';
+  if (git.includes('push') || has(GIT, /\b(push|send-pack)\b/)) return 'push';
   if (git.includes('merge') || has(GIT, /\b(merge|pull)\b/)) return 'merge';
   if (runs(PR_TOOLS) || fetches(GIT_HOST) || has(/\b(gh|hub|glab)\b/) || (has(FETCHER) && has(GIT_HOST))) return 'pr';
   const publishes = (c: Command): boolean => {
@@ -182,40 +185,34 @@ export function neverAuto(a: Action, ctx: NeverContext, parsed?: Parsed): string
     return at >= 0 && before.every((w, i) => w.startsWith('-') || w === 'npm' || (i > 0 && before[i - 1]!.startsWith('-') && !before[i - 1]!.includes('=')));
   };
   if (runs(DEPLOY_TOOLS) || cmds.some(c => (c.name === 'docker' && c.args.some(w => w === 'push' || w === '--push')) || publishes(c)
-    || ((c.name === 'rsync' || c.name === 'scp') && c.args.some(w => REMOTE.test(w)))) || fetches(HTTP_WRITE)
+    || ((c.name === 'rsync' || c.name === 'scp') && c.args.some(w => REMOTE.test(w)))) || fetches(HTTP_WRITE, false)
     || has(DEPLOY) || has(/\bdocker\b/, /\bpush\b/) || has(PUBLISH) || (has(FETCHER) && has(HTTP_WRITE))) return 'deploy';
   if (git.includes('reset') || has(GIT, /\breset\b/, /--ha?r?d?(?![\w-])/) || has(GIT, /\bclean\b/, /\s--?[a-zA-Z]*f|requireForce/i)
     || has(GIT, /\bcheckout\b/, /\s(-f|--force)\b/) || has(GIT, /\bstash\b/, /\b(drop|clear)\b/)) return 'reset';
 
-  // Writing or deleting outside the worktrees and the run directory; `/dev/null` and its like are not targets at all.
+  // Deleting outside the worktrees and the run directory: `delete-outside`. Writing there: `outside`.
   const targets: Target[] = cmds.flatMap(c => c.writes);
   const kept = (t: Target): boolean => [...worktrees, runDir].some(dir => inside(dir, t.path) && (t.within || t.path !== dir));
-  if (cmds.some(c => c.unknownTargets) || targets.some(t => !kept(t)) || has(/\b(rm|rmdir|unlink|shred|truncate)\b/)
-    || (p.unread && RUNS_UNKNOWN.test(a.command))) return 'delete-outside';
+  if (cmds.some(c => c.unknownTargets) || targets.some(t => t.remove && !kept(t)) || has(/\b(rm|rmdir|unlink|shred|truncate)\b/)) return 'delete-outside';
+  if (cmds.some(c => c.lostWrites) || targets.some(t => !kept(t))) return 'outside';
 
   // the agent's environment is the user's shell environment
-  if (cmds.some(c => c.dumpsEnv) || (p.opaque && texts.some(t => DUMPS_ENV.test(t)))) return 'secrets';
+  if (cmds.some(c => c.dumpsEnv || c.secretVar)) return 'secrets';
   for (const c of cmds) {
-    if (c.named.some(q => (WILDCARD.test(q) ? !c.namesOnly && secretGlob(q) : secret(q)))) return 'secrets';
-    if (c.search?.roots.some(dir => secretUnder(dir, c.search!.hidden))) return 'secrets';
+    if (c.named.some(q => (WILDCARD.test(q) ? !c.namesOnly && secretGlob(q, true) : secret(q)))) return 'secrets';
+    if (c.search?.roots.some(dir => secretUnder(dir, c.search!.all, c.search!.filter))) return 'secrets';
+    // a path put together from a variable: the name of a secret in what is written of it is enough
+    if ([...c.vagueText.matchAll(SECRET_TEXT)].some(m => !NOT_SECRET.includes(m[2]!.toLowerCase()))) return 'secrets';
   }
-  if (p.opaque && texts.some(t => [...t.matchAll(SECRET_TEXT)].some(m => !NOT_SECRET.includes(m[2]!.toLowerCase())))) return 'secrets';
   if (p.cls !== 'read' && cmds.some(c => c.named.some(config))) return 'config';
 
-  const isFolder = (path: string): boolean => {
-    try {
-      return lstatSync(path).isDirectory();
-    } catch {
-      return false;
-    }
-  };
   // A folder, a wildcard, `find -name`: the test files that are there and would go with it.
   const removesTests = (t: Target): boolean => {
     if (!t.remove || /(^|\/)node_modules(\/|$)/.test(place(t.path))) return false;
     if (test(t.path)) return true;
     const wild = globBase(t.path);
-    if (wild !== null) return holdsTests(wild, file => test(file) && matches(fold(t.path.slice(1)), fold(file.slice(1))));
-    return isFolder(t.path) && holdsTests(t.path, file => test(file) && (t.only === undefined || matches(fold(t.only), fold(basename(file)))));
+    if (wild !== null) return findUnder(wild, file => test(file) && matches(fold(t.path.slice(1)), fold(file.slice(1)))) !== null;
+    return kindOf(t.path) === 'dir' && findUnder(t.path, file => test(file) && (t.only === undefined || matches(fold(t.only), fold(basename(file))))) !== null;
   };
   if (targets.some(removesTests)) return 'tests';
 
@@ -223,5 +220,6 @@ export function neverAuto(a: Action, ctx: NeverContext, parsed?: Parsed): string
     const phrase = entry.trim().split(/\s+/).join(' ');
     if (phrase && [...texts, ...cmds.map(c => c.text)].some(t => names(t.replace(/\s+/g, ' '), phrase))) return `config:${phrase}`;
   }
-  return null;
+  // No rule names it, and still it runs nobody knows what.
+  return anything ? 'delete-outside' : null;
 }
