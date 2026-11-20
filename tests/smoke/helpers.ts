@@ -28,7 +28,7 @@ export const HERDR_DIR = join(TMP, 'herdr');
 export const HERDR_CONFIG = join(HERDR_DIR, 'config.toml');
 /** A variable whose name reads as a secret, set for herdr's server (so every pane has it) and for the daemon. */
 export const TOKEN_VAR = 'SMOKE_PROBE_TOKEN';
-/** Prompts one run may send. Run 9 is the 13th and last prompt of the owner's cap: one, for `-t 'P claude'` alone (a full run needs 5: agents.test.ts `RESERVED`). */
+/** Prompts one run may send: one, for `-t 'P claude'` alone (runs 9 and 10 used the owner's 13th and 14th, the last). A full run needs 5: agents.test.ts `RESERVED`. */
 export const MAX_PROMPTS = 1;
 export const herdrApi = new RealHerdr({ session: SESSION });
 
