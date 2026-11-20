@@ -1,6 +1,8 @@
 import { readdirSync, rmSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, pendingHooks, respond, runsDir } from '../agents/channel';
+import {
+  type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, pendingHooks, respond, runsDir, turnCtl, turnDir, turnsDir,
+} from '../agents/channel';
 import { HOOK_LIMIT_MS } from '../agents/hook';
 import { agentHomes, MISPLACED } from '../agents/launch';
 import { fakeRun } from '../engine/control';
@@ -15,9 +17,10 @@ import { realNearest } from '../policy/actions';
 import { policyFor } from '../policy/run-policy';
 import { widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
-import type { StageRun } from '../types';
+import type { StageRun, SupervisorRun } from '../types';
 import { type Judge, JUDGE_DEADLINE_MS } from './judge';
 import { bad, BadParams, optStr, type Params, str } from './server';
+import type { TurnHandler } from './turns';
 
 const oneOf = <T extends string>(p: Params, name: string, values: readonly T[]): T =>
   (values as readonly unknown[]).includes(p[name]) ? p[name] as T : bad(name, `one of ${values.join(', ')}`);
@@ -273,13 +276,18 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
 
 const KEEP_MS = 5000;
 
+/** One live caller of the channel: a stage run or a supervisor turn, with its directory, its control directory and its handlers. */
+interface Caller { key: string; ticket: string; label: string; dir: string; ctl: string; handler(method: string): ((params: Params) => unknown) | undefined }
+
 /**
  * The daemon side of the agent channel. Every `intervalMs` a pass takes each live run that has a
- * persona, lists the requests in its run directory and answers each once: a request being handled
- * (kept here, by run and request id, so no run's requests stand in another's way) or already answered
+ * persona, and each live supervisor turn (its `turnDir` and `turnCtl`, with `turns` for handlers),
+ * lists the requests in its directory and answers each once: a request being handled
+ * (kept here, by caller and request id, so no run's requests stand in another's way) or already answered
  * is skipped, and nothing in the run directory is changed. A pass never waits for the handlers of an
  * earlier one, so a slow request delays no other. A run whose directory or `.rpc` is not its own real
- * directory is answered nothing from there, and that is logged once (`channel.refused`).
+ * directory is answered nothing from there, and that is logged once (`channel.refused`). A method
+ * the caller has no handler for (`done` from a turn, `propose` from a run) is `unknown_method`.
  *
  * Hook calls come another way, from `req` in the run's control directory, which only the hook (outside
  * the sandbox) can write: `hook` is taken only from there, and nothing else is. A `hook` request found
@@ -287,37 +295,37 @@ const KEEP_MS = 5000;
  * While the run directory is not a directory of its own at its place (a link, moved away, gone), every
  * hook call is refused, which the hook prints as a denial: the policy would judge paths against it.
  *
- * A pass also removes the control directory of every run that ended, whichever way, `keepMs` after it
+ * A pass also removes the control directory of every run and turn that ended, whichever way, `keepMs` after it
  * was first seen ended (its command reads its last answer meanwhile) and never while a request of
  * it is being handled. A run waiting at a gate keeps its own: its artifact is still to be recorded.
  *
  * `stop()` ends the polling and resolves once the handlers in flight have answered.
  */
 export function startAgentChannel(
-  repo: Repo, handlers: Partial<Record<AgentMethod, Handler>>, intervalMs = 100, keepMs = KEEP_MS,
+  repo: Repo, handlers: Partial<Record<AgentMethod, Handler>>, intervalMs = 100, keepMs = KEEP_MS, turns: Partial<Record<AgentMethod, TurnHandler>> = {},
 ): { stop(): Promise<void>; pass(): Promise<void> } {
-  const refused = new Set<number>(); // runs already logged as `channel.refused`
-  const busy = new Map<string, Promise<void>>(); // `<run id>/<request id>` being handled
-  const ended = new Map<number, number>(); // run id -> when its control directory was first seen without a live run
-  const unremoved = new Set<number>(); // control directories whose removal failed, logged once
+  const refused = new Set<string>(); // callers already logged as `channel.refused`
+  const busy = new Map<string, Promise<void>>(); // `<caller key>/<request id>` being handled
+  const ended = new Map<string, number>(); // caller key -> when its control directory was first seen without a live run or turn
+  const unremoved = new Set<string>(); // control directories whose removal failed, logged once
 
-  const planted = new Set<number>(); // runs already logged as `channel.planted`
+  const planted = new Set<string>(); // callers already logged as `channel.planted`
 
   /** `hooked`: the request lay in the control directory's `req`; `whole`: the run directory is its own real directory. */
-  async function answer(run: StageRun, id: string, request: AgentRequest | null, digest: string | null, hooked: boolean, whole = true): Promise<void> {
+  async function answer(who: Caller, id: string, request: AgentRequest | null, digest: string | null, hooked: boolean, whole = true): Promise<void> {
     const fail = (code: string, text: string): AgentResponse => ({ error: { code, message: text } });
-    const handler = request && Object.hasOwn(handlers, request.method) ? handlers[request.method as AgentMethod] : undefined;
+    const handler = request ? who.handler(request.method) : undefined;
     let response: AgentResponse;
     if (!request) response = fail('bad_request', 'a request must be a JSON object {method, params}');
     else if ((request.method === 'hook') !== hooked) {
       response = fail('forbidden', hooked ? 'only hook calls are taken from here' : 'a hook call is not taken from the run directory');
-      if (!hooked && !planted.has(run.id)) repo.log({ ticket: run.ticket, actor: 'daemon', action: 'channel.planted', reason: `run ${run.id}: a hook request lay in its run directory; refused` });
-      if (!hooked) planted.add(run.id);
+      if (!hooked && !planted.has(who.key)) repo.log({ ticket: who.ticket, actor: 'daemon', action: 'channel.planted', reason: `${who.label}: a hook request lay in its run directory; refused` });
+      if (!hooked) planted.add(who.key);
     } else if (!whole) response = fail('run_directory', 'the run directory is not a directory of its own');
     else if (!handler) response = fail('unknown_method', 'unknown method');
     else {
       try {
-        response = { result: await handler(run, request.params) };
+        response = { result: await handler(request.params) };
       } catch (e) {
         if (e instanceof BadParams) response = fail('bad_params', e.message);
         else if (e instanceof EngineError) response = fail(e.code, e.message);
@@ -328,66 +336,91 @@ export function startAgentChannel(
       }
     }
     // A hook's answer carries the digest of the text that was read and judged (`agentCall`, bound); `done` and `ask` answers are as they were.
-    respond(ctlDir(run.id), id, response, request?.method === 'hook' && 'result' in response ? digest : null);
+    respond(who.ctl, id, response, request?.method === 'hook' && 'result' in response ? digest : null);
   }
 
-  /** Removes what ended runs left in `<state>/runs`; see above. */
-  function tidy(live: Set<number>): void {
+  /** Removes what ended runs (or turns: `prefix` t) left in `root`; see above. `keep`: the id is live, or must keep its directory. */
+  function tidy(root: string, prefix: string, keep: (id: number) => boolean): void {
     const now = Date.now();
-    for (const name of readdirSync(runsDir())) {
+    for (const name of readdirSync(root)) {
       if (!/^\d+$/.test(name)) continue;
       const id = Number(name);
-      const inFlight = [...busy.keys()].some(k => k.startsWith(`${id}/`));
-      if (live.has(id) || inFlight || repo.getRun(id)?.state === 'waiting_gate') {
-        ended.delete(id);
+      const key = `${prefix}${id}`;
+      const inFlight = [...busy.keys()].some(k => k.startsWith(`${key}/`));
+      if (keep(id) || inFlight) {
+        ended.delete(key);
         continue;
       }
-      const since = ended.get(id) ?? now;
-      ended.set(id, since);
+      const since = ended.get(key) ?? now;
+      ended.set(key, since);
       if (now - since < keepMs) continue;
       try {
-        rmSync(ctlDir(id), { recursive: true, force: true });
-        ended.delete(id);
+        rmSync(join(root, name), { recursive: true, force: true });
+        ended.delete(key);
       } catch (e) {
         // One that cannot be removed holds up none of the others, and is said once.
-        if (!unremoved.has(id)) console.error(`drover: removing ${ctlDir(id)} failed: ${message(e)}`);
-        unremoved.add(id);
+        if (!unremoved.has(key)) console.error(`drover: removing ${join(root, name)} failed: ${message(e)}`);
+        unremoved.add(key);
       }
     }
   }
+
+  const of = <T>(table: Partial<Record<AgentMethod, T>>, method: string): T | undefined => (Object.hasOwn(table, method) ? table[method as AgentMethod] : undefined);
+  const runCaller = (run: StageRun): Caller => ({
+    key: `r${run.id}`, ticket: run.ticket, label: `run ${run.id}`, ctl: ctlDir(run.id),
+    dir: runPath(run.ticket, run.n, run.stageId), // never created here: a directory replaced by a file is refused, not an error
+    handler: method => {
+      const h = of(handlers, method);
+      return h && (params => h(run, params));
+    },
+  });
+  const turnCaller = (turn: SupervisorRun): Caller => ({
+    key: `t${turn.id}`, ticket: turn.ticket, label: `supervisor run ${turn.id}`, ctl: turnCtl(turn.id), dir: turnDir(turn.ticket, turn.id),
+    handler: method => {
+      const h = of(turns, method);
+      return h && (params => h(turn, params));
+    },
+  });
 
   async function pass(): Promise<void> {
     const jobs: Promise<void>[] = [];
     const runs = repo.liveRuns();
-    for (const run of runs) {
-      if (run.persona === null) continue;
+    const live = repo.liveTurns();
+    const callers = [...runs.filter(r => r.persona !== null).map(runCaller), ...live.map(turnCaller)];
+    for (const who of callers) {
       try {
-        const dir = runPath(run.ticket, run.n, run.stageId); // never created here: a directory replaced by a file is refused, not an error
-        const ctl = ctlDir(run.id);
+        const { dir, ctl } = who;
         const take = (id: string, request: AgentRequest | null, digest: string | null, hooked: boolean): void => {
-          const key = `${run.id}/${id}`;
+          const key = `${who.key}/${id}`;
           // An answer that could not be written leaves its request marked: it was carried out, and is not again.
-          const job = answer(run, id, request, digest, hooked, ownDir(dir))
-            .then(() => void busy.delete(key), e => console.error(`drover: answering a request of run ${run.id} failed: ${message(e)}`));
+          const job = answer(who, id, request, digest, hooked, ownDir(dir))
+            .then(() => void busy.delete(key), e => console.error(`drover: answering a request of ${who.label} failed: ${message(e)}`));
           busy.set(key, job);
           jobs.push(job);
         };
-        const skip = (id: string): boolean => busy.has(`${run.id}/${id}`) || answered(ctl, id);
+        const skip = (id: string): boolean => busy.has(`${who.key}/${id}`) || answered(ctl, id);
         for (const { id, request, digest } of pendingHooks(ctl, skip)) take(id, request, digest, true);
         if (!channelOk(dir)) {
-          if (!refused.has(run.id)) repo.log({ ticket: run.ticket, actor: 'daemon', action: 'channel.refused', reason: `run ${run.id}: ${dir} or its .rpc is not a directory of its own` });
-          refused.add(run.id);
+          if (!refused.has(who.key)) repo.log({ ticket: who.ticket, actor: 'daemon', action: 'channel.refused', reason: `${who.label}: ${dir} or its .rpc is not a directory of its own` });
+          refused.add(who.key);
           continue;
         }
         for (const { id, request, digest } of pending(dir, skip)) take(id, request, digest, false);
       } catch (e) {
-        console.error(`drover: the agent channel of run ${run.id} failed: ${message(e)}`); // one run's trouble stops no other's
+        console.error(`drover: the agent channel of ${who.label} failed: ${message(e)}`); // one run's trouble stops no other's
       }
     }
-    try {
-      tidy(new Set(runs.map(r => r.id)));
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.error(`drover: tidying control directories failed: ${message(e)}`); // ENOENT: no run yet
+    const liveRuns = new Set(runs.map(r => r.id));
+    const liveTurns = new Set(live.map(t => t.id));
+    for (const [root, prefix, keep] of [
+      [runsDir(), 'r', (id: number) => liveRuns.has(id) || repo.getRun(id)?.state === 'waiting_gate'],
+      [turnsDir(), 't', (id: number) => liveTurns.has(id)],
+    ] as const) {
+      try {
+        tidy(root, prefix, keep);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.error(`drover: tidying control directories failed: ${message(e)}`); // ENOENT: none yet
+      }
     }
     await Promise.all(jobs);
   }

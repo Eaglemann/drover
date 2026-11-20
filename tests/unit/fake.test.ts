@@ -3,8 +3,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { type FakeContext, peekStep, runFake, type Step, takeStep } from '../../src/agents/fake';
-import { ctlDir } from '../../src/agents/channel';
+import { ctlDir, turnCtl, turnDir } from '../../src/agents/channel';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
+import { turnHandlers } from '../../src/daemon/turns';
 import { call } from '../../src/daemon/client';
 import { fakeAgentCommand } from '../../src/daemon/main';
 import { RpcError } from '../../src/daemon/protocol';
@@ -12,7 +13,7 @@ import { loadProject } from '../../src/config/project';
 import { Engine } from '../../src/engine/engine';
 import { runDir } from '../../src/engine/folder';
 import { stateDir, ticketDir } from '../../src/paths';
-import { answer, checks, clockAt, fakeGit, liveRun, setup, teardown } from './helpers';
+import { answer, checks, clockAt, fakeGit, liveRun, setup, teardown, withSupervisor } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const FAKE = resolve(import.meta.dir, '../../src/agents/fake.ts');
@@ -298,3 +299,55 @@ test('before a pass of stage spec it writes the scope of every worktree, unless 
   await drive(build, []);
   expect(existsSync(join(build.runDir, 'scope.json'))).toBe(false);
 });
+
+// ---- supervisor turns ----
+
+/** Runs the fake agent as a supervisor turn against a scripted daemon whose `context` names ask 7 and `ticket`. */
+async function driveTurn(ticket: string, lines: string[] = []) {
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const printed: string[] = [];
+  await runFake({
+    supervisor: true, lines, print: s => printed.push(s),
+    call: async (method, params) => {
+      calls.push({ method, params: params as Record<string, unknown> });
+      return method === 'context' ? { askId: 7, ticket: 'SHOP-1', ticketDir: ticket, askFile: join(ticket, 'asks', '7.md'), worktreesFile: join(ticket, 'worktrees.txt') } : null;
+    },
+  });
+  return { calls: calls.filter(c => c.method !== 'context'), printed };
+}
+
+test('a supervisor turn takes its steps from @supervisor, carried across turns; an exhausted list means none', async () => {
+  const dir = temp();
+  writeFileSync(join(dir, 'fake.json'), JSON.stringify({ build: ['reject'], '@supervisor': [{ propose: { answer: 'the job queue', source: 'ticket.md' } }, 'hang', 'none'] }));
+  expect(await driveTurn(dir)).toEqual({ calls: [{ method: 'propose', params: { askId: 7, answer: 'the job queue', source: 'ticket.md' } }], printed: ['started', 'proposed: the job queue'] });
+  expect(await driveTurn(dir)).toEqual({ calls: [], printed: ['started', 'hanging'] });
+  expect(await driveTurn(dir)).toEqual({ calls: [{ method: 'propose', params: { askId: 7, none: true } }], printed: ['started', 'no proposal'] });
+  expect(await driveTurn(dir)).toEqual({ calls: [{ method: 'propose', params: { askId: 7, none: true } }], printed: ['started', 'no proposal'] });
+  expect(peekStep(dir, 'build')).toBe('reject'); // the stages' steps are their own
+});
+
+test('a sup- run directory takes @supervisor steps and proposes through the channel', async () => {
+  const { engine, repo } = await setup(withSupervisor());
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  writeFileSync(join(ticketDir('SHOP-1'), 'fake.json'), JSON.stringify({ '@supervisor': [{ propose: { answer: 'the job queue', source: 'ticket.md' } }] }));
+  await engine.startTicket('SHOP-1');
+  const ask = await engine.raiseAsk({ runId: liveRun(repo).id }, { type: 'question', title: 'Which queue?' });
+  const turn = repo.liveTurns()[0]!;
+  const channel = startAgentChannel(repo, agentHandlers(engine, repo), 5, undefined, turnHandlers(engine, repo));
+  const agent = Bun.spawn(['/bin/sh', '-c', fakeAgentCommand(turnDir('SHOP-1', turn.id), turnCtl(turn.id))], {
+    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH ?? '' }, cwd: temp(),
+  });
+  try {
+    for (let i = 0; i < 400 && repo.getTurn(turn.id)!.state !== 'ended'; i++) await Bun.sleep(25);
+    agent.stdin.end();
+    await Promise.race([agent.exited, Bun.sleep(5000)]);
+  } finally {
+    await channel.stop();
+    agent.kill();
+    await agent.exited;
+  }
+  expect(repo.getTurn(turn.id)).toMatchObject({ state: 'ended', outcome: 'proposed' });
+  expect(repo.proposalFor(ask.id)).toMatchObject({ answer: 'the job queue', source: 'ticket.md', sourceOk: true });
+  expect(await new Response(agent.stdout).text()).toBe('drover fake agent: started\ndrover fake agent: proposed: the job queue\n');
+  expect(await new Response(agent.stderr).text()).toBe('');
+}, 20_000);

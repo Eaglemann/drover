@@ -251,6 +251,18 @@ const commands: Record<string, Cmd> = {
       return { data: a, text: `ask ${a.id} raised. Stop here and wait; the answer will arrive as a prompt.` };
     },
   },
+  propose: {
+    usage: 'propose <ask-id> (--answer <text> --source <path> | --none)', args: 1, agent: true,
+    options: { answer: { type: 'string' }, source: { type: 'string' }, none: { type: 'boolean' } },
+    run: async ([id], v) => {
+      const askId = num(id!, 'ask-id');
+      const none = v.none === true;
+      if (none ? v.answer !== undefined || v.source !== undefined : v.answer === undefined || v.source === undefined) throw new Usage('give --answer and --source, or --none');
+      // The source goes as written: the daemon looks it up from the ticket folder (proposals.ts).
+      await fromAgent('propose', none ? { askId, none } : { askId, answer: v.answer, source: v.source });
+      return { data: { ok: true }, text: none ? `no proposal for ask ${askId}` : `proposal for ask ${askId} recorded` };
+    },
+  },
 };
 
 const defaultIO: IO = { out: s => process.stdout.write(s), err: s => process.stderr.write(s) };
@@ -265,7 +277,7 @@ export async function main(argv: string[], io: IO = defaultIO): Promise<number> 
     return code;
   };
   try {
-    // An agent's `drover` command sets DROVER_RUN_DIR: from there only `done` and `ask` are served.
+    // An agent's `drover` command sets DROVER_RUN_DIR: from there only the agent commands (`done`, `ask`, `propose`) are served.
     if (process.env.DROVER_RUN_DIR && !cmd?.agent) throw new Usage('this command is not for agents');
     if (!cmd) throw new Usage(`unknown command${argv.length ? `: ${argv.slice(0, 2).join(' ')}` : ''}; commands: ${Object.values(commands).map(c => c.usage).join(' | ')}`);
     let parsed;

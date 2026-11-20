@@ -431,6 +431,32 @@ test('paused while the commit is being made and parked at resume: the commit goe
   expect(env.commits().filter(c => c.startsWith('api'))).toEqual(['api S-1: build t1']); // the commit the pause did not kill is found, not made again
 });
 
+test('resumed after a pause during its commit, a run whose pane was closed for the commit keeps its round', async () => {
+  const env = await at('build', {}, checks(['fail:api says no'])); // its first check fails: the run is in round 2
+  await done(env);
+  expect(liveRun(env.repo)).toMatchObject({ id: env.run.id, state: 'working', round: 2 });
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  const commit = env.git.commit;
+  let release!: () => void;
+  const held = new Promise<void>(r => (release = r));
+  env.git.commit = async (...a) => {
+    await held;
+    return commit(...a);
+  };
+  await env.engine.agentDone({ runId: env.run.id }, pass);
+  for (let i = 0; i < 200 && liveRun(env.repo).paneId !== null; i++) await Bun.sleep(1);
+  await env.engine.pauseTicket('S-1');
+  release();
+  await env.engine.idle();
+  env.git.commit = commit;
+  await env.engine.resumeTicket('S-1');
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'checking', paneId: null, round: 2 }); // not a fresh round count: its commit goes on
+  await tick(env);
+  await tick(env);
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', round: 2 });
+  expect(actions(env.repo)).not.toContain('stage.restart');
+});
+
 test('an ask raised while the stage\'s commit is in flight is not raised: the commit goes on and the stage passes once', async () => {
   const env = await at('build');
   env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);

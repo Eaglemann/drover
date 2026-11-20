@@ -3,8 +3,9 @@ import { type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Ticket, Worktree } from '../types';
+import type { Core } from './core';
 import { branchName, writeAtomic } from './folder';
-import { present } from './ownership';
+import { ours, panesOf, present } from './ownership';
 
 interface Deps { repo: Repo; herdr: HerdrDriver }
 
@@ -28,6 +29,24 @@ export async function createWorktrees({ repo, herdr }: Deps, ticket: Ticket): Pr
 export function orderedWorktrees(repo: Repo, ticket: Ticket): Worktree[] {
   const order = Object.keys(ticket.config!.repos);
   return repo.worktreesFor(ticket.key).sort((a, b) => order.indexOf(a.repo) - order.indexOf(b.repo));
+}
+
+/**
+ * The pane to split for an agent of the ticket: the first worktree's root pane, as `panes` shows it
+ * (the caller made sure that worktree is there). When the recorded root pane is gone, or its id now
+ * names something else, another pane of that workspace is recorded as root and returned.
+ */
+export function rootPane(core: Core, ticket: Ticket, panes: PaneInfo[]): string {
+  const { repo } = core.deps;
+  const first = orderedWorktrees(repo, ticket)[0]!;
+  const own = panesOf(first, panes);
+  const root = (own.find(p => p.paneId === first.rootPaneId) ?? own[0]!).paneId;
+  if (root !== first.rootPaneId) {
+    ours(repo, core.foreign, ticket.key, first.rootPaneId, panes); // says so once when the id now names something else
+    repo.upsertWorktree({ ...first, rootPaneId: root });
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.root', reason: `${first.repo}: its root pane was gone, ${root} is the root now` });
+  }
+  return root;
 }
 
 /**

@@ -215,6 +215,9 @@ export async function atStage(key: string, stageId: string, runCheck?: CheckRunn
   return env;
 }
 
+/** The drover.yaml override that names the fixture's `dispatcher` (a fake agent) as the supervisor: `atStage(key, stage, undefined, withSupervisor())`. */
+export const withSupervisor = (): Record<string, unknown> => ({ supervisor: 'dispatcher' });
+
 export function openAsk(repo: Repo, ticket: string): Ask {
   const ask = repo.openAsks().find(a => a.ticket === ticket);
   if (!ask) throw new Error(`no open ask for ${ticket}`);

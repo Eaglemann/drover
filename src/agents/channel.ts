@@ -21,16 +21,20 @@ import { existsSync, mkdirSync, opendirSync, readFileSync, realpathSync, renameS
 import { join, resolve } from 'node:path';
 import { RpcError } from '../daemon/protocol';
 import { ownDir, readRegular } from '../engine/folder';
-import { stateDir } from '../paths';
+import { stateDir, ticketDir } from '../paths';
 
 export const runsDir = (): string => resolve(stateDir(), 'runs'); // daemon-only: one control directory per run
 export const ctlDir = (runId: number): string => join(runsDir(), String(runId));
+export const turnsDir = (): string => resolve(stateDir(), 'supervisor'); // daemon-only: one control directory per supervisor turn
+export const turnCtl = (turnId: number): string => join(turnsDir(), String(turnId));
+export const turnDir = (ticketKey: string, turnId: number): string => join(ticketDir(ticketKey), `sup-${turnId}`); // the turn's to write, as a run directory
+export const turnCli = (turnId: number): string => join(turnCtl(turnId), 'drover');
 export const requestDir = (runDir: string): string => join(runDir, '.rpc'); // the agent writes here
 export const hookRequestDir = (ctl: string): string => join(ctl, 'req'); // the hook writes here; daemon-only, in no sandbox write list
 export const cliPath = (runId: number): string => join(ctlDir(runId), 'drover');
 export const responseFile = (ctl: string, id: string): string => join(ctl, 'res', `${id}.json`);
 
-export type AgentMethod = 'done' | 'ask' | 'context' | 'hook';
+export type AgentMethod = 'done' | 'ask' | 'context' | 'hook' | 'propose' | 'pause' | 'restart';
 export type AgentResponse = { result: unknown } | { error: { code: string; message: string } };
 /** The SHA-256 of a request's text: what binds an answer to the request it answers. */
 export const digestOf = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
@@ -230,10 +234,18 @@ export const codexHookCommand = (ctl: string): string => `/usr/bin/env -i /bin/s
  * in the run directory, and the `drover` command the agent runs, which names both directories.
  */
 export function prepareRun(runId: number, runDir: string, paths = { bun: process.execPath, cli: CLI }): void {
-  const ctl = ctlDir(runId);
+  prepare(ctlDir(runId), cliPath(runId), runDir, paths);
+}
+
+/** `prepareRun` for a supervisor turn: its control directory is `turnCtl`, its directory `turnDir`. */
+export function prepareTurn(turnId: number, runDir: string, paths = { bun: process.execPath, cli: CLI }): void {
+  prepare(turnCtl(turnId), turnCli(turnId), runDir, paths);
+}
+
+function prepare(ctl: string, cli: string, runDir: string, paths: { bun: string; cli: string }): void {
   mkdirSync(join(ctl, 'res'), { recursive: true, mode: 0o700 });
   mkdirSync(hookRequestDir(ctl), { recursive: true, mode: 0o700 });
   mkdirSync(requestDir(runDir), { recursive: true });
-  writeFileSync(cliPath(runId),
+  writeFileSync(cli,
     `#!/bin/sh\nDROVER_RUN_DIR=${quote(runDir)} DROVER_CTL_DIR=${quote(ctl)} exec ${quote(paths.bun)} ${BUN_OPTIONS} ${quote(paths.cli)} "$@"\n`, { mode: 0o755 });
 }

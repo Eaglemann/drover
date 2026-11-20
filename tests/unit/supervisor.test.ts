@@ -1,0 +1,232 @@
+import { afterEach, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { turnDir } from '../../src/agents/channel';
+import { takeOver } from '../../src/engine/control';
+import { Engine } from '../../src/engine/engine';
+import { askFile } from '../../src/engine/folder';
+import { propose } from '../../src/engine/proposals';
+import { MAX_TURNS_PER_ASK, TURN_TIMEOUT_MS } from '../../src/engine/supervisor';
+import type { Repo } from '../../src/store/repo';
+import type { SupervisorRun } from '../../src/types';
+import { atStage, checks, fakeGit, liveRun, started, teardown, tempProject, withSupervisor } from './helpers';
+
+afterEach(teardown);
+
+type Env = Awaited<ReturnType<typeof started>>;
+
+const turnOf = (repo: Repo, askId: number): SupervisorRun[] => repo.turnsForAsk(askId);
+const paneThere = async (env: Env, paneId: string | null): Promise<boolean> => (await env.herdr.snapshot()).some(p => p.paneId === paneId);
+
+/** S-1 at build with a supervisor, its agent asking a question. */
+async function asked(overrides: Record<string, unknown> = {}) {
+  const env = await atStage('S-1', 'build', undefined, { ...withSupervisor(), ...overrides });
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  return { ...env, ask, turn: env.repo.liveTurns()[0]! };
+}
+
+/** S-1 and S-2 of one project with a supervisor, each with a live intake run. */
+async function twoTickets(overrides: Record<string, unknown> = {}) {
+  const env = await started('S-1', { ...withSupervisor(), ...overrides });
+  await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'Other', body: 'B' });
+  await env.engine.startTicket('S-2');
+  const run = (key: string) => env.repo.liveRuns().find(r => r.ticket === key)!;
+  return { ...env, one: run('S-1'), two: run('S-2') };
+}
+
+test('a question ask starts one turn in the ticket\'s workspace', async () => {
+  const { engine, repo, herdr } = await atStage('S-1', 'build', undefined, withSupervisor());
+  const ask = await engine.raiseAsk({ runId: liveRun(repo).id }, { type: 'question', title: 'Which queue?' });
+  const [turn, ...more] = repo.liveTurns();
+  expect(more).toEqual([]);
+  expect(turn).toMatchObject({ askId: ask.id, ticket: 'S-1', project: 'shop', persona: 'dispatcher', state: 'working' });
+  expect(turn!.terminalId).toBe((await herdr.snapshot()).find(p => p.paneId === turn!.paneId)!.terminalId!);
+  expect(herdr.calls.filter(c => c.method === 'splitPane').at(-1)!.args[0]).toBe(repo.worktreesFor('S-1')[0]!.rootPaneId);
+  expect(herdr.commands(turn!.paneId!)).toEqual([`fake --run-dir ${turnDir('S-1', turn!.id)}`]);
+  expect(readFileSync(askFile('S-1', ask.id), 'utf8')).toBe(`Ask ${ask.id} (question, agent)\nTitle: Which queue?\nBody:\n\n`);
+  expect(repo.logFor('S-1').find(e => e.action === 'supervisor.start')).toMatchObject({ actor: 'daemon', reason: `ask ${ask.id}` });
+});
+
+test('a choice ask file lists its options', async () => {
+  const { engine, repo } = await atStage('S-1', 'build', undefined, withSupervisor());
+  const ask = await engine.raiseAsk({ runId: liveRun(repo).id }, { type: 'choice', title: 'Which store?', body: 'We need one.', options: ['redis', 'in-process'] });
+  expect(readFileSync(askFile('S-1', ask.id), 'utf8')).toBe(`Ask ${ask.id} (choice, agent)\nTitle: Which store?\nOptions:\nredis\nin-process\nBody:\nWe need one.\n`);
+});
+
+test.each([['approve'], ['task']] as const)('a %s ask gets no turn', async type => {
+  const { engine, repo } = await atStage('S-1', 'build', undefined, withSupervisor());
+  await engine.raiseAsk({ runId: liveRun(repo).id }, { type, title: 'Can I?' });
+  expect(repo.liveTurns()).toEqual([]);
+  expect(repo.turnsForProject('shop')).toEqual([]);
+});
+
+test('a block ask gets no turn', async () => {
+  const { engine, repo } = await atStage('S-1', 'build', undefined, withSupervisor());
+  const run = liveRun(repo);
+  // As raiseBlock records one (a real agent stopped on its own dialog): a question of kind block.
+  repo.atomically(() => {
+    repo.setTicketState('S-1', 'waiting_human');
+    repo.insertAsk({ ticket: 'S-1', runId: run.id, type: 'question', title: 'blocked', body: 'screen', options: [], kind: 'block', subject: null });
+  });
+  await engine.tick();
+  expect(repo.turnsForProject('shop')).toEqual([]);
+});
+
+test('a stopped stage\'s choice gets a turn', async () => {
+  const { engine, repo, clock } = await atStage('S-1', 'build', undefined, withSupervisor());
+  clock.t += 61 * 60_000; // past the stage's timeout: nudged
+  await engine.tick();
+  clock.t += 61 * 60_000; // past twice that: it stops for the human
+  await engine.tick();
+  const stop = repo.openAsks()[0]!;
+  expect(stop).toMatchObject({ kind: 'stopped_stage', type: 'choice' });
+  expect(repo.liveTurns()).toMatchObject([{ askId: stop.id }]);
+});
+
+test('no supervisor configured: no turn', async () => {
+  const { engine, repo, herdr } = await atStage('S-1', 'build');
+  const before = herdr.calls.length;
+  await engine.raiseAsk({ runId: liveRun(repo).id }, { type: 'question', title: 'Which queue?' });
+  expect(repo.turnsForProject('shop')).toEqual([]);
+  expect(herdr.calls.slice(before).map(c => c.method)).not.toContain('splitPane');
+});
+
+test('one turn per project at a time, asks in id order', async () => {
+  const env = await twoTickets();
+  const first = await env.engine.raiseAsk({ runId: env.two.id }, { type: 'question', title: 'S-2 first' });
+  const second = await env.engine.raiseAsk({ runId: env.one.id }, { type: 'question', title: 'S-1 second' });
+  expect(env.repo.liveTurns()).toMatchObject([{ askId: first.id, ticket: 'S-2' }]);
+  await env.engine.op(core => propose(core, env.repo.liveTurns()[0]!.id, { askId: first.id, answer: 'yes', source: 'ticket.md' }));
+  expect(env.repo.liveTurns()).toMatchObject([{ askId: second.id, ticket: 'S-1' }]);
+});
+
+test('turns of two projects run side by side', async () => {
+  const env = await atStage('S-1', 'build', undefined, withSupervisor());
+  const other = tempProject({ ...withSupervisor(), name: 'mall' });
+  await env.engine.addProject(other);
+  await env.engine.addTicket({ project: 'mall', key: 'M-1', title: 'M', body: 'B' });
+  await env.engine.startTicket('M-1');
+  const a = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'one' });
+  const b = await env.engine.raiseAsk({ runId: env.repo.liveRuns().find(r => r.ticket === 'M-1')!.id }, { type: 'question', title: 'two' });
+  expect(env.repo.liveTurns().map(t => [t.project, t.askId])).toEqual([['shop', a.id], ['mall', b.id]]);
+});
+
+test('a turn does not count against max_agents', async () => {
+  const env = await started('S-1', { ...withSupervisor(), limits: { max_agents: 1 } });
+  await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  expect(env.repo.liveTurns()).toHaveLength(1);
+  expect(env.repo.liveTurns()[0]!.state).toBe('working');
+});
+
+test('a turn that never proposes ends after 10 minutes and the ask stays open', async () => {
+  const { engine, repo, clock, ask, turn, herdr } = await asked();
+  clock.t += TURN_TIMEOUT_MS - 1;
+  await engine.tick();
+  expect(repo.getTurn(turn.id)!.state).toBe('working');
+  clock.t += 2;
+  await engine.tick();
+  expect(repo.getTurn(turn.id)).toMatchObject({ state: 'ended', outcome: 'timed_out', endedAt: clock.t });
+  expect(herdr.calls.filter(c => c.method === 'closePane').map(c => c.args[0])).toContain(turn.paneId);
+  expect(await paneThere({ herdr } as Env, turn.paneId)).toBe(false);
+  expect(repo.getAsk(ask.id)!.state).toBe('open');
+  expect(repo.proposalFor(ask.id)).toBeNull();
+  expect(repo.liveTurns()).toEqual([]); // and no second turn for it
+  expect(repo.logFor('S-1').find(e => e.action === 'supervisor.end')).toMatchObject({ actor: 'daemon', reason: expect.stringMatching(/^timed_out: /) });
+});
+
+test('a turn whose pane disappears ends interrupted; the ask gets one more turn, never a third', async () => {
+  const { engine, repo, herdr, ask, turn } = await asked();
+  herdr.killPane(turn.paneId!);
+  await engine.tick();
+  expect(repo.getTurn(turn.id)).toMatchObject({ state: 'ended', outcome: 'interrupted' });
+  const [again] = repo.liveTurns();
+  expect(again).toMatchObject({ askId: ask.id, state: 'working' });
+  expect(again!.id).not.toBe(turn.id);
+  herdr.killPane(again!.paneId!);
+  await engine.tick();
+  expect(repo.getTurn(again!.id)).toMatchObject({ state: 'ended', outcome: 'interrupted' });
+  await engine.tick();
+  expect(turnOf(repo, ask.id)).toHaveLength(MAX_TURNS_PER_ASK);
+  expect(repo.liveTurns()).toEqual([]);
+  expect(repo.getAsk(ask.id)!.state).toBe('open');
+});
+
+test('a pane that comes back on another terminal is gone: the turn ends interrupted and its pane is not closed', async () => {
+  const { engine, repo, herdr, turn } = await asked();
+  herdr.restart();
+  const before = herdr.calls.length;
+  await engine.tick();
+  expect(repo.getTurn(turn.id)).toMatchObject({ state: 'ended', outcome: 'interrupted' });
+  expect(herdr.calls.slice(before).filter(c => c.method === 'closePane').map(c => c.args[0])).not.toContain(turn.paneId);
+});
+
+test('a declined ask, and a timed-out one, get no second turn', async () => {
+  const env = await twoTickets();
+  const one = await env.engine.raiseAsk({ runId: env.one.id }, { type: 'question', title: 'one' });
+  const two = await env.engine.raiseAsk({ runId: env.two.id }, { type: 'question', title: 'two' });
+  const t1 = env.repo.liveTurns()[0]!;
+  expect(await env.engine.op(core => propose(core, t1.id, { askId: one.id, none: true }))).toBeNull();
+  expect(env.repo.getTurn(t1.id)).toMatchObject({ state: 'ended', outcome: 'declined' });
+  const t2 = env.repo.liveTurns()[0]!;
+  expect(t2.askId).toBe(two.id);
+  env.clock.t += TURN_TIMEOUT_MS + 1;
+  await env.engine.tick();
+  expect(env.repo.getTurn(t2.id)!.outcome).toBe('timed_out');
+  await env.engine.tick();
+  expect(env.repo.liveTurns()).toEqual([]);
+  expect(turnOf(env.repo, one.id)).toHaveLength(1);
+  expect(turnOf(env.repo, two.id)).toHaveLength(1);
+  expect(env.repo.openAsks().map(a => a.id)).toEqual([one.id, two.id]);
+});
+
+test('a turn ends when the human answers its ask first', async () => {
+  const { engine, repo, herdr, ask, turn } = await asked();
+  await engine.answerAsk(ask.id, { answer: 'the job queue' });
+  expect(repo.getTurn(turn.id)).toMatchObject({ state: 'ended', outcome: 'superseded' });
+  expect(await paneThere({ herdr } as Env, turn.paneId)).toBe(false);
+  expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'the job queue' });
+});
+
+test('take over ends the ticket\'s turn and starts no new one', async () => {
+  const { engine, repo, herdr, turn } = await asked();
+  await engine.op(core => takeOver(core, core.ticket('S-1')));
+  expect(repo.getTurn(turn.id)).toMatchObject({ state: 'ended', outcome: 'superseded' });
+  expect(await paneThere({ herdr } as Env, turn.paneId)).toBe(false);
+  await engine.tick();
+  expect(repo.liveTurns()).toEqual([]);
+});
+
+test('cancel ends the ticket\'s turn and closes its pane before the worktrees go', async () => {
+  const { engine, repo, herdr, turn } = await asked();
+  await engine.cancelTicket('S-1');
+  expect(repo.getTurn(turn.id)).toMatchObject({ state: 'ended', outcome: 'superseded' });
+  const closes = herdr.calls.findIndex(c => c.method === 'closePane' && c.args[0] === turn.paneId);
+  expect(closes).toBeGreaterThan(-1);
+  expect(closes).toBeLessThan(herdr.calls.findIndex(c => c.method === 'removeWorktree'));
+});
+
+test('a supervisor of a real kind ends its turn failed until Task 5 and leaves the ask open', async () => {
+  const env = await atStage('S-1', 'build', undefined, withSupervisor());
+  env.repo.updateTicket('S-1', { config: { ...env.repo.getTicket('S-1')!.config!, personas: { ...env.repo.getTicket('S-1')!.config!.personas, dispatcher: { ...env.repo.getTicket('S-1')!.config!.personas.dispatcher!, agent: 'claude' } } } });
+  const before = env.herdr.calls.length;
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  expect(turnOf(env.repo, ask.id)).toMatchObject([{ state: 'ended', outcome: 'failed' }]);
+  expect(env.repo.logFor('S-1').find(e => e.action === 'supervisor.end')!.reason).toBe('failed: real supervisor agents arrive with Task 5');
+  expect(env.herdr.calls.slice(before).map(c => c.method)).not.toContain('splitPane');
+  expect(env.repo.getAsk(ask.id)!.state).toBe('open');
+});
+
+test('a daemon restart ends live turns and keeps proposals', async () => {
+  const env = await twoTickets();
+  const one = await env.engine.raiseAsk({ runId: env.one.id }, { type: 'question', title: 'one' });
+  const two = await env.engine.raiseAsk({ runId: env.two.id }, { type: 'question', title: 'two' });
+  const proposal = await env.engine.op(core => propose(core, env.repo.liveTurns()[0]!.id, { askId: one.id, answer: 'yes', source: 'ticket.md' }));
+  const live = env.repo.liveTurns()[0]!;
+  expect(live.askId).toBe(two.id);
+  const next = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+  await next.reconcile();
+  expect(env.repo.getTurn(live.id)).toMatchObject({ state: 'ended', outcome: 'interrupted' });
+  expect(await paneThere(env, live.paneId)).toBe(false);
+  expect(env.repo.proposalFor(one.id)).toEqual(proposal);
+  // Interrupted once: its ask gets its second turn from the new daemon.
+  expect(env.repo.liveTurns()).toMatchObject([{ askId: two.id, state: 'working' }]);
+});

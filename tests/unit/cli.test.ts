@@ -1,14 +1,15 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { ctlDir, prepareRun } from '../../src/agents/channel';
+import { ctlDir, prepareRun, turnCtl, turnDir } from '../../src/agents/channel';
 import { main } from '../../src/cli/main';
 import { ticketDir } from '../../src/paths';
 import { plain, showText, ticketLine } from '../../src/cli/format';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
+import { turnHandlers } from '../../src/daemon/turns';
 import { acquireLock } from '../../src/daemon/lock';
 import type { Repo } from '../../src/store/repo';
-import { liveRun, openAsk, runDirOf, teardown, writeDefaultScope } from './helpers';
+import { liveRun, openAsk, runDirOf, teardown, withSupervisor, writeDefaultScope } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const AGENT_ENV = ['DROVER_RUN_DIR', 'DROVER_CTL_DIR', 'DROVER_TEST', 'DROVER_AGENT_TIMEOUT_MS'] as const;
@@ -490,4 +491,31 @@ test('ticket close removes the clean worktrees of a finished ticket, keeps dirty
   expect(JSON.parse((await run('ticket', 'close', 'SHOP-1', '--json')).out)).toEqual({ worktrees: [{ repo: 'web', path: web!.path, outcome: 'removed' }] });
   expect((await run('ticket', 'close', 'SHOP-1')).out).toBe('SHOP-1 closed\n  no worktrees left\n');
   expect(repo.logFor('SHOP-1').filter(e => e.action === 'ticket.close')).toHaveLength(3);
+});
+
+test('propose, as a supervisor turn runs it: one answer with its source, or none', async () => {
+  const env = await serve(withSupervisor());
+  expect((await run('ticket', 'add', 'SHOP-1', '--project', 'shop', '--title', 'Fix')).code).toBe(0);
+  expect((await run('ticket', 'start', 'SHOP-1')).code).toBe(0);
+  channels.push(startAgentChannel(env.repo, agentHandlers(env.engine, env.repo), 5, undefined, turnHandlers(env.engine, env.repo)));
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  const turn = env.repo.liveTurns()[0]!;
+  Object.assign(process.env, { DROVER_RUN_DIR: turnDir('SHOP-1', turn.id), DROVER_CTL_DIR: turnCtl(turn.id) });
+  expect(await run('propose', String(ask.id), '--none', '--answer', 'x')).toMatchObject({ code: 2, err: 'error: give --answer and --source, or --none\n' });
+  expect(await run('propose', String(ask.id), '--answer', 'x')).toMatchObject({ code: 2, err: 'error: give --answer and --source, or --none\n' });
+  expect(await run('ticket', 'list')).toMatchObject({ code: 2, err: 'error: this command is not for agents\n' });
+  expect(await run('propose', String(ask.id), '--answer', 'the job queue', '--source', 'ticket.md')).toEqual({ code: 0, out: `proposal for ask ${ask.id} recorded\n`, err: '' });
+  expect(env.repo.proposalFor(ask.id)).toMatchObject({ answer: 'the job queue', source: 'ticket.md', sourceOk: true });
+});
+
+test('propose --none prints that there is no proposal', async () => {
+  const env = await serve(withSupervisor());
+  expect((await run('ticket', 'add', 'SHOP-1', '--project', 'shop', '--title', 'Fix')).code).toBe(0);
+  expect((await run('ticket', 'start', 'SHOP-1')).code).toBe(0);
+  channels.push(startAgentChannel(env.repo, agentHandlers(env.engine, env.repo), 5, undefined, turnHandlers(env.engine, env.repo)));
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  const turn = env.repo.liveTurns()[0]!;
+  Object.assign(process.env, { DROVER_RUN_DIR: turnDir('SHOP-1', turn.id), DROVER_CTL_DIR: turnCtl(turn.id) });
+  expect(await run('propose', String(ask.id), '--none')).toEqual({ code: 0, out: `no proposal for ask ${ask.id}\n`, err: '' });
+  expect(env.repo.getTurn(turn.id)!.outcome).toBe('declined');
 });

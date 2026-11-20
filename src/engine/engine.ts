@@ -15,16 +15,17 @@ import { approveSpec, holdSpec, readSpecScope } from './gates';
 import type { GitReader } from './git';
 import { raiseGrant } from './grants';
 import { type CheckOutcome, checkSteps, RoundTimers } from './loop';
-import { ours, panesOf, present } from './ownership';
+import { ours, present } from './ownership';
 import { nudge, PendingPrompts, sendWaiting } from './pending';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { failedRound, stopStage } from './rounds';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
+import { supervise } from './supervisor';
 import { carried, checkedTrees, closeAwaited, closeWaitOver, diffCheck, forgetClose, forgetStale, recordBase, resumeCommit } from './stage-diff';
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
-import { keptRepos, orderedWorktrees, pruneWorktrees, writeWorktreeList } from './worktrees';
+import { keptRepos, orderedWorktrees, pruneWorktrees, rootPane, writeWorktreeList } from './worktrees';
 
 export interface Clock { now(): number }
 export interface EngineDeps {
@@ -47,7 +48,7 @@ const CHECK_WAIT_MS = 60_000;
 
 /**
  * The ticket state machine. Every public method is one operation on a single promise queue, so no
- * two state changes interleave; each operation ends with `schedule()`, even when it threw.
+ * two state changes interleave; each ends with `schedule()`, then `supervise()` (supervisor.ts), even when it threw.
  *
  * Ticket: new -> queued -> active -> done | failed; active <-> waiting_human while an ask is open
  * (a stopped stage, an agent's ask, a gate, a human-owned stage); paused and cancelled by the human.
@@ -312,8 +313,11 @@ export class Engine {
       try {
         return await op();
       } finally {
-        // Nothing is continued while a reconcile is still due: that would start agents.
-        if (!reconcilePending(this.core)) await schedule(this.core).catch(e => console.error('drover: scheduling failed:', e));
+        // Nothing is continued while a reconcile is still due: that would start agents. Supervisor turns are looked at after the scheduler.
+        if (!reconcilePending(this.core)) {
+          await schedule(this.core).catch(e => console.error('drover: scheduling failed:', e));
+          await supervise(this.core).catch(e => console.error('drover: supervising failed:', e));
+        }
       }
     });
     this.queue = result.catch(() => {});
@@ -402,14 +406,7 @@ export class Engine {
     if (!first) throw new Error(`ticket ${ticket.key} has no worktree`);
     const missing = worktrees.filter(w => !present(w, panes) || !ownDir(w.path)); // also one that is no longer a folder of its own: nothing starts there
     if (missing.length) throw new WorktreesMissing(missing);
-    const own = panesOf(first, panes);
-    const root = (own.find(p => p.paneId === first.rootPaneId) ?? own[0]!).paneId;
-    if (root !== first.rootPaneId) {
-      ours(repo, this.foreign, ticket.key, first.rootPaneId, panes); // says so once when the id now names something else
-      repo.upsertWorktree({ ...first, rootPaneId: root });
-      first.rootPaneId = root;
-      repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.root', reason: `${first.repo}: its root pane was gone, ${root} is the root now` });
-    }
+    const root = rootPane(this.core, ticket, panes);
     const steps = setupBefore(repo, ticket, stage, persona);
     if (steps.length) {
       const launch = (t: Ticket, r: StageRun) => this.launchAgent(t, r, stage, dir, feedback);

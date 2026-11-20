@@ -19,6 +19,7 @@ import { present } from './ownership';
 import { sendPrompt } from './pending';
 import { answerDiff, closeAwaited, resumeCommit } from './stage-diff';
 import { discardPendingFeedback, park, pendingFeedback, slotFree } from './schedule';
+import { reconcileTurns } from './supervisor';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, worktreeAsks } from './worktree-recovery';
 import { pruneWorktrees, removeWorktree } from './worktrees';
@@ -100,6 +101,7 @@ export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'star
       repo.log({ ticket: key, actor: 'daemon', action: 'recover.error', reason: message(e) });
     }
   }
+  await reconcileTurns(core, snapshot); // open proposals stay as stored (spec section 14)
 }
 
 async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<void> {

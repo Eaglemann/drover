@@ -15,6 +15,7 @@ import { startJudge } from './judge';
 import { ensureKey } from './key';
 import { acquireLock, LockHeldError } from './lock';
 import { startServer } from './server';
+import { turnHandlers } from './turns';
 
 const TICK_MS = 5000;
 const FAKE_AGENT = resolve(import.meta.dir, '../agents/fake.ts');
@@ -92,9 +93,9 @@ async function main(): Promise<void> {
       budget.refresh().catch(logError);
     }, TICK_MS);
     await reconciled;
-    // Agents' requests wait in their run directories until now: none is carried out before the first reconcile.
+    // Agents' and supervisor turns' requests wait in their directories until now: none is carried out before the first reconcile.
     const judge = startJudge(realGit);
-    if (!stopping) channel = startAgentChannel(repo, agentHandlers(engine, repo, judge));
+    if (!stopping) channel = startAgentChannel(repo, agentHandlers(engine, repo, judge), undefined, undefined, turnHandlers(engine, repo));
     async function shutdown() {
       if (stopping) return;
       stopping = true;

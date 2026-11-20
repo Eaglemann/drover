@@ -109,9 +109,9 @@ test('claude, builder: every flag, the environment and every settings key', () =
     'WebFetch', 'WebSearch', 'mcp__*',
     'Read(//s/human.key)', 'Read(//s/drover.db*)', 'Read(//s/daemon.log)', 'Read(//s/claude-home/**)', 'Read(//s/codex-home/**)', 'Read(//s/tickets/S-1/scopes/**)', 'Read(//s/tickets/S-1/diffs/**)', 'Read(//h/.claude/**)', 'Read(//h/.codex/**)',
     ...fs.denyRead.slice(own.length).map((p: string) => `Read(/${p})`), // the same paths, in the same order
-    'Edit(//s/human.key)', 'Edit(//s/drover.db*)', 'Edit(//s/runs/**)',
+    'Edit(//s/human.key)', 'Edit(//s/drover.db*)', 'Edit(//s/runs/**)', 'Edit(//s/supervisor/**)',
     'Edit(//s/tickets/*/scope.json)', 'Edit(//s/tickets/*/repos.json)', 'Edit(//s/tickets/*/worktrees.txt)', 'Edit(//s/tickets/*/setup.sh)', 'Edit(//s/tickets/*/notes/**)',
-    'Edit(//s/tickets/*/scopes/**)', 'Edit(//s/tickets/*/results/**)', 'Edit(//s/tickets/*/feedback/**)', 'Edit(//s/tickets/*/diffs/**)',
+    'Edit(//s/tickets/*/scopes/**)', 'Edit(//s/tickets/*/results/**)', 'Edit(//s/tickets/*/feedback/**)', 'Edit(//s/tickets/*/diffs/**)', 'Edit(//s/tickets/*/asks/**)',
   ]);
   // No Read rule covers the run's own control directory: its `drover` command lies there.
   expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(//s/runs'))).toEqual([]);

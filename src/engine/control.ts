@@ -12,6 +12,7 @@ import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
 import { closeAwaited, forgetCarried } from './stage-diff';
+import { endTurn } from './supervisor';
 import { runTo, ticketTo } from './transitions';
 import { createWorktrees, type Removal, removeWorktree } from './worktrees';
 
@@ -305,9 +306,9 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
 
 /**
  * State first, cleanup after: the open run ends, open asks are superseded and the ticket is cancelled
- * with nothing awaited in between; only then are its panes closed and the worktrees herdr reports
- * clean removed, best-effort. A daemon that dies during the cleanup leaves a cancelled ticket, whose
- * leftovers recovery tidies (recovery.ts). `answered` is the ask whose answer this carries out (a
+ * with nothing awaited in between; only then are its live supervisor turn ended, its panes closed and
+ * the worktrees herdr reports clean removed, best-effort. A daemon that dies during the cleanup leaves
+ * a cancelled ticket, whose leftovers recovery tidies (recovery.ts). `answered` is the ask whose answer this carries out (a
  * stop's `cancel`, a missing worktree's `reject`; see `logApplied`).
  */
 export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promise<void> {
@@ -320,6 +321,7 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   ticketTo(repo, ticket.key, 'cancelled');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
   if (answered) logApplied(repo, answered);
+  for (const turn of repo.liveTurns().filter(t => t.ticket === ticket.key)) await endTurn(core, turn, 'superseded', 'ticket cancelled');
   await closeLeftPanes(core, ticket.key);
   const panes = await core.snapshot(); // after the panes were closed: a workspace may have closed with its last pane
   for (const wt of repo.worktreesFor(ticket.key)) await removeWorktree(core.deps, wt, 'ticket cancelled', panes);
