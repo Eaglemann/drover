@@ -824,13 +824,24 @@ test('what a command says it writes in a worktree is judged as that write', () =
     ['rm -rf dist', 'dist'], ['rm -rf dist 2>/dev/null', 'dist'], ['find . -name "*.pyc" -delete', '.'], ['mv src/a.ts docs/a.ts', 'docs/a.ts'], ['cp src/a.ts README.md', 'README.md'],
     ['npm test > out.log 2>&1', 'out.log'], ['cd docs && rm x.md', 'docs/x.md']]) {
     expect(evaluate(fenced, shell(c!))).toEqual({ decision: 'deny', reason: 'fence', key: `shell:${c}`, title: `edit outside the fence: api:${rel}`, repo: 'api', path: rel! });
-    // round 3: putting the whole worktree back puts its ask-first files back too
-    if (rel === '.' && c!.startsWith('git')) expect(evaluate(whole, shell(c!))).toMatchObject({ reason: 'ask_first', path: 'package.json' });
-    else expect(evaluate(whole, shell(c!))).toEqual({ decision: 'allow' });
+    expect(evaluate(whole, shell(c!))).toEqual({ decision: 'allow' });
     expect(evaluate(policy({ fence: { api: ['src'] }, grants: [`shell:${c}`] }), shell(c!))).toEqual({ decision: 'allow', uses: `shell:${c}` });
   }
   // ask-first, and the power to edit, hold for a shell command as for the Write tool
-  expect(evaluate(whole, shell('git checkout -- package.json'))).toMatchObject({ reason: 'ask_first', category: 'dependencies', key: 'shell:git checkout -- package.json', path: 'package.json' });
+  // round 4: what was committed is put back, so nothing unapproved can come of it: the power to edit and the fence only
+  for (const c of ['git checkout -- package.json', 'git checkout package.json', 'git checkout HEAD -- package.json', 'git restore package.json', 'git restore --source=HEAD package.json', 'git restore -s HEAD .',
+    'git restore .', 'git checkout .', 'git checkout -- .', 'git checkout -- docs', 'git restore docs/decisions', 'git restore --staged --worktree package.json']) {
+    expect([c, evaluate(whole, shell(c))]).toEqual([c, { decision: 'allow' }]);
+    expect(evaluate(policy({ can: ['read_code', 'run_tests'], fence: { api: ['.'] } }), shell(c))).toMatchObject({ reason: 'power', title: `outside powers (edit_code): ${c}` });
+  }
+  expect(evaluate(fenced, shell('git restore src/a.ts docs/a.md'))).toMatchObject({ reason: 'fence', path: 'docs/a.md' });
+  // from another revision it is other content: a write of each path, and of the ask-first files a folder holds
+  for (const [c, path] of [['git checkout main -- package.json', 'package.json'], ['git checkout HEAD~1 -- package.json', 'package.json'], ['git checkout main package.json', 'package.json'],
+    ['git restore --source=main package.json', 'package.json'], ['git restore -s HEAD~2 package.json', 'package.json'], ['git restore -sv1 package.json', 'package.json'], ['git restore --source main .', 'package.json'],
+    ['git checkout main -- .', 'package.json'], ['git checkout "$REV" -- package.json', 'package.json'], ['git restore --source=main docs', 'docs/decisions/0001.md'], ['git checkout v1 -- docs/decisions', 'docs/decisions/0001.md']]) {
+    expect([c, evaluate(whole, shell(c!))]).toEqual([c, { decision: 'deny', reason: 'ask_first', key: `shell:${c}`, category: path === 'package.json' ? 'dependencies' : 'architecture', repo: 'api', path: path! }]);
+  }
+  for (const c of ['rm -rf docs', 'git rm -r docs', 'mv docs old', 'find docs -delete']) expect(evaluate(whole, shell(c))).toMatchObject({ reason: 'ask_first' });   // folders taken away keep asking
   expect(evaluate(whole, shell('echo "{}" > package.json'))).toMatchObject({ reason: 'ask_first' });
   expect(evaluate(policy({ fence: { api: ['.'] }, approved: [{ repo: 'api', path: 'package.json' }] }), shell('git checkout -- package.json'))).toEqual({ decision: 'allow' });
   const tester = policy({ can: ['read_code', 'run_tests'], fence: { api: ['.'] } });

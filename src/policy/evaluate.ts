@@ -144,7 +144,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
   };
 
   /** Steps 6 to 9 for a write of the real path `path`, under the grant key `key`; `subject` is what a title shows. `remove`: it takes the path away. */
-  const judgeWrite = (path: string, key: string, subject: string, whole = false, remove = false): Verdict => {
+  const judgeWrite = (path: string, key: string, subject: string, whole = false, remove = false, restores = false): Verdict => {
     const worktree = worktreeOf(path, whole);
     if (!worktree) return { decision: 'deny', reason: 'fence', key, title: `edit outside the worktrees: ${path}`, repo: null, path };
     const rel = path.slice(worktree.path.length + 1) || '.';
@@ -153,7 +153,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
       const power: Power = rel === 'ARCHITECTURE.md' || rel.startsWith('docs/decisions/') ? 'edit_docs' : 'edit_code';
       if (!p.can.includes(power)) return { decision: 'deny', reason: 'power', key, title: `outside powers (${power}): ${subject}` };
     }
-    const category = important(repo, rel);
+    const category = restores ? undefined : important(repo, rel);
     if (category !== undefined) return { decision: 'deny', reason: 'ask_first', key, category, repo, path: rel };
     const fence = Object.hasOwn(p.fence, repo) ? p.fence[repo]! : [];
     const top = rel.split('/')[0]!;
@@ -267,8 +267,11 @@ function judge(p: RunPolicy, a: Action): Verdict {
   // What the command itself says it writes or deletes in a worktree is judged as that write.
   for (const t of parsed.commands.flatMap(c => c.writes)) {
     if (inside(run, t.path)) continue;
-    const v = judgeWrite(t.path, key, subject, t.within, t.remove);
-    if (v.decision === 'deny') return v;
+    const v = judgeWrite(t.path, key, subject, t.within, t.remove, t.restores);
+    if (v.decision === 'deny' || t.restores) {
+      if (v.decision === 'deny') return v;
+      continue; // committed content put back: nothing in the folder to ask about
+    }
     // A folder or a wildcard taken away or put back: the ask-first files that are there go with it.
     const base = globBase(t.path);
     const dir = base ?? (t.remove || t.within ? t.path : null);

@@ -162,7 +162,9 @@ const ROWS: [string, string, string][] = [
   ["builder", "ask_first", "rm -rf db"],
   ["builder", "ask_first", "mv db/migrations db/m"],
   ["builder", "ask_first", "git rm -r db/migrations"],
-  ["builder", "ask_first", "git checkout -- db"],
+  ["builder", "allow", "git checkout -- db"],   // round 4: committed content put back
+  ["builder", "ask_first", "git checkout main -- db"],
+  ["builder", "ask_first", "git restore --source=main db"],
   ["builder", "ask_first", "find db/migrations -delete"],
   ["builder", "allow", "rm -rf empty"],
   ["reader", "allow", "cd src; ls; cd ..; ls"],

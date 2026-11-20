@@ -39,6 +39,8 @@ export interface Target {
   within?: boolean;
   /** Of what is inside, only names matching this (`find -name`). */
   only?: string;
+  /** Committed content is put back (`git restore x`, `git checkout -- x`): no change a human has not seen can come of it. */
+  restores?: true;
 }
 
 /** A read of everything under `roots`. `all`: files git ignores are read too. `filter`: only names matching one of these. */
@@ -325,7 +327,11 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
       const named = git.rest.map((w, k) => ({ w, v: rv[k]! })).filter((o, at) => (dashes >= 0 ? at > dashes : (o.v || !o.w.startsWith('-')) && !['-s', '--source'].includes(git.rest[at - 1] ?? '')));
       // `git checkout x` without `--`: a branch, unless there is such a path
       const put = git.sub === 'restore' || dashes >= 0 ? named : named.filter(o => !o.v && (o.w === '.' || resolve(o.w, bases).some(q => kindOf(q) !== null)));
-      if (!index) c.writes.push(...put.flatMap(o => target(o.w, o.v, false, true)));
+      // From the index or HEAD it is what was committed; from another revision (`--source=<rev>`, `git checkout <rev> -- x`) it is other content.
+      const sources = git.rest.flatMap((w, at) => (w === '-s' || w === '--source' ? [git.rest[at + 1] ?? ''] : w.startsWith('--source=') ? [w.slice(9)] : /^-s./.test(w) ? [w.slice(2)] : []));
+      const revs = git.sub === 'restore' ? sources : git.rest.filter((w, at) => (dashes >= 0 ? at < dashes : !put.some(o => o.w === w)) && (rv[at] || !w.startsWith('-')));
+      const committed = !rv.some(Boolean) && revs.every(r => r === 'HEAD');
+      if (!index) c.writes.push(...put.flatMap(o => target(o.w, o.v, false, true)).map(t => (committed ? { ...t, restores: true as const } : t)));
     }
     // A deleting program somewhere behind a program that is not known to pass its words on unchanged.
     const reads = REMOVERS.has(name) || git || c.cls === 'read' || NOT_PATHS.has(name) || SHELLS.has(name) || ['find', 'xargs', 'eval'].includes(name);
