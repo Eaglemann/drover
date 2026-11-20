@@ -2,8 +2,8 @@ import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname } from 'node:path';
-import { preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
-import { ConfigError } from '../config/project';
+import { kindsOf, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
+import { ConfigError, loadProject, unsupportedFields } from '../config/project';
 import { budgetView } from '../engine/budget';
 import { EngineError } from '../engine/errors';
 import type { Engine } from '../engine/engine';
@@ -28,13 +28,23 @@ const int = (p: Params, name: string): number => (Number.isInteger(p[name]) ? p[
 
 /**
  * A ticket that will run real agents starts only where they can be contained (`preflight`); every
- * problem is said at once. The agents' homes are made first, so that what a refusal tells the human to
- * run (a login for drover's Claude Code folder) has its folder.
+ * problem is said at once. It is asked outside the engine's queue (its probes start programs and may
+ * take seconds), on the project as it is read here; the returned text is that reading, which the
+ * start, in the queue, must find unchanged. Undefined when there is nothing to ask: the ticket is not
+ * new, is unknown, or its flow cannot run at all, which the start itself says. The agents' homes are
+ * made first, so that what a refusal tells the human to run (a login for drover's Claude Code folder)
+ * has its folder.
  */
-const vetRealAgents = (probe: Probe) => async (config: ProjectConfig): Promise<void> => {
-  const problems = await preflight(config, probe, stateDir(), prepareHomes());
+async function vetRealAgents(probe: Probe, repo: Repo, key: string): Promise<string | undefined> {
+  const ticket = repo.getTicket(key);
+  const project = ticket?.state === 'new' ? repo.getProject(ticket.project) : undefined;
+  if (!project) return undefined;
+  const config = loadProject(project.path);
+  if (unsupportedFields(config).length) return undefined;
+  const problems = await preflight(config, probe, stateDir(), prepareHomes(kindsOf(config)));
   if (problems.length) throw new EngineError('preflight_failed', problems.join('; '));
-};
+  return JSON.stringify(config);
+}
 
 /**
  * Personas whose token usage drover cannot read, so their stages run without a token cap (spec
@@ -86,7 +96,10 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     }), p),
     'ticket.start': async p => {
       const dry = p.dry === true;
-      await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : vetRealAgents(deps.probe ?? realProbe) });
+      const vetted = dry ? undefined : await vetRealAgents(deps.probe ?? realProbe, repo, str(p, 'key'));
+      await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : config => {
+        if (vetted !== undefined && JSON.stringify(config) !== vetted) throw new EngineError('preflight_failed', 'the project changed while this machine was checked for it; start the ticket again');
+      } });
       return ok;
     },
     'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length, ...budgetView(repo, t) })),

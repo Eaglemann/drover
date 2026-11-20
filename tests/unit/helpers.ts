@@ -119,8 +119,29 @@ export async function setup(overrides: Record<string, unknown> = {}, runCheck: C
   // `codexFeatures`: what the installed codex would list; no unit test starts it.
   const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git, codexFeatures: async () => ['hooks', 'shell_tool', 'apps'] });
   settleReports(engine, repo);
+  settleLaunches(engine, repo);
   await engine.addProject(projectRoot);
   return { engine, herdr, repo, projectRoot, clock, git };
+}
+
+/**
+ * A real agent's launch looks at the worktrees outside the engine's queue (launching.ts), so the
+ * operation that starts a stage returns before the agent is started. The tests written as if it were
+ * one step wait here until no persona run is `starting` any more; one that stays so on purpose (a
+ * setup that is held, a launch prompt herdr refuses) ends the wait after a bounded number of turns.
+ */
+export function settleLaunches(engine: Engine, repo: Repo): void {
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 200 && repo.liveRuns().some(r => r.state === 'starting' && r.persona !== null); i++) await new Promise(r => setImmediate(r));
+  };
+  for (const name of ['startTicket', 'moveTicket', 'resumeTicket', 'answerAsk', 'agentDone', 'tick', 'reconcile'] as const) {
+    const op = (engine[name] as (...a: unknown[]) => Promise<unknown>).bind(engine);
+    (engine as unknown as Record<string, unknown>)[name] = async (...a: unknown[]) => {
+      const result = await op(...a);
+      await settle();
+      return result;
+    };
+  }
 }
 
 /**

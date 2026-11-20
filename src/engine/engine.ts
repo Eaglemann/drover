@@ -1,11 +1,8 @@
 import { cliPath, ctlDir, prepareRun } from '../agents/channel';
-import { prepareLaunch } from '../agents/launch';
 import { loadProject, unsupportedFields } from '../config/project';
 import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
-import { ticketDir } from '../paths';
-import type { Repo } from '../store/repo';
-import type { Actor, AgentKind, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
-import { assertAgentFiles } from './agent-files';
+import { LIVE_RUN_STATES, type Repo } from '../store/repo';
+import type { Actor, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import { answer, FAILED_OPTIONS, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHumanStage, stopRejects } from './asks';
 import { holdForBudget, raiseBudget } from './budget';
 import type { CheckRunner } from './check';
@@ -18,15 +15,15 @@ import { approveSpec, holdSpec, readSpecScope } from './gates';
 import type { GitReader } from './git';
 import { raiseGrant } from './grants';
 import { type CheckOutcome, checkSteps, RoundTimers } from './loop';
-import { buildPrompt } from './prompt';
 import { ours, panesOf, present } from './ownership';
-import { nudge, PendingPrompts, sendLaunch, sendWaiting } from './pending';
+import { nudge, PendingPrompts, sendWaiting } from './pending';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { failedRound, stopStage } from './rounds';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
 import { carried, closeAwaited, closeWaitOver, diffCheck, recordBase, resumeCommit } from './stage-diff';
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
+import { lookFirst, startReal } from './launching';
 import { keptRepos, orderedWorktrees, pruneWorktrees, writeWorktreeList } from './worktrees';
 
 export interface Clock { now(): number }
@@ -195,10 +192,19 @@ export class Engine {
     return this.enqueue(() => raiseGrant(this.core, runId, grantId, title, body));
   }
 
-  /** A real agent's `done` or `ask` came with no hook call of its run judged (daemon/agents.ts): said once; the stage's stop then names it. */
-  hookMissing(run: StageRun): void {
+  /** A real agent's `done` or `ask` came with no hook call of its run judged (daemon/agents.ts): said once, and the stage's stop then names it, until one is (`wired`). */
+  hookMissing(run: StageRun, wired = false): void {
+    if (wired) return void this.unwired.delete(run.id);
     if (!this.unwired.has(run.id)) this.deps.repo.log({ ticket: run.ticket, actor: 'daemon', action: 'hook.missing', reason: `run ${run.id}: done or ask before any hook call` });
     this.unwired.add(run.id);
+  }
+
+  /** A hook call showed the run's agent is not what drover started (daemon/agents.ts): the run and its ticket fail with `reason`. */
+  failAgent(runId: number, reason: string): Promise<void> {
+    return this.enqueue(() => {
+      const run = this.deps.repo.getRun(runId);
+      if (run && LIVE_RUN_STATES.includes(run.state)) this.failRun(this.ticket(run.ticket), run, new Error(reason));
+    });
   }
 
   /** A ticket the budget reader found at its cap (budget.ts); the token totals are read outside this queue. */
@@ -370,10 +376,10 @@ export class Engine {
    * its id now names something else, another pane of that workspace is split and recorded as root.
    * Before an agent that edits code, or in a stage with a check, `setup` runs first (commands.ts),
    * and this is called again once it is applied. The worktree list is written for the agent to read.
-   * A real agent starts with the arguments and settings of launch.ts, in its first worktree, and only
-   * while every agent and config file in the worktrees is as committed (agent-files.ts).
+   * A real agent is started by launching.ts: after a look at the worktrees outside this queue (`lookFirst`),
+   * which calls this again with the Codex `features` it found (none for the other kinds).
    */
-  private async launchAgent(ticket: Ticket, run: StageRun, stage: Stage, dir: string, feedback?: string): Promise<void> {
+  private async launchAgent(ticket: Ticket, run: StageRun, stage: Stage, dir: string, feedback?: string, features?: string[]): Promise<void> {
     const { repo, herdr } = this.deps;
     const config = ticket.config!;
     const persona = config.personas[stage.owner!]!;
@@ -399,35 +405,18 @@ export class Engine {
       const failed = (t: Ticket, r: StageRun, e: unknown) => this.launchFailed(t, r, e);
       return this.inFlight.start(run.id, steps, stage.timeoutMin * 60_000, outcome => applySetup(this.core, run.id, outcome, launch, failed));
     }
+    if (!fake && features === undefined) {
+      return lookFirst(this.core, ticket, run, persona.agent, (t, r, on) => this.launchAgent(t, r, stage, dir, feedback, on), (t, r, e) => this.launchFailed(t, r, e));
+    }
     await recordBase(this.core, ticket, run); // the base of the stage's diff: after any setup, right before the agent starts
     const worktreesFile = writeWorktreeList(repo, ticket);
-    if (!fake) await assertAgentFiles(this.core, ticket, run);
-    const others = fake ? [] : repo.listTickets().filter(t => t.key !== ticket.key).flatMap(t => repo.worktreesFor(t.key).map(w => w.path));
-    const plan = fake ? null : await prepareLaunch({
-      persona, runId: run.id, runDir: dir, ticketDir: ticketDir(ticket.key), worktrees, mains: config.repos, others, git: this.deps.git, codexFeatures: this.deps.codexFeatures,
-    });
-    const paneId = plan ? await herdr.splitPane(root, { cwd: plan.cwd, env: plan.env }) : await herdr.splitPane(root);
+    if (!fake) return startReal(this.core, ticket, run, { stage, dir, root, worktrees, worktreesFile, feedback, features: features! });
+    const paneId = await herdr.splitPane(root);
     repo.updateRun(run.id, { paneId });
     // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
     const split = await this.snapshot();
     if (split) this.runPane(ticket, { ...run, paneId }, split);
-    if (fake) {
-      await herdr.runInPane(paneId, this.deps.fakeAgentCommand(dir, ctlDir(run.id)));
-    } else {
-      await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, plan!.args).catch(e => {
-        throw persona.agent === 'claude' ? new Error(`${message(e)}; if Claude Code is waiting on a dialog in the pane, answer it there and retry the ticket`) : e;
-      });
-      // Again, now that the agent's program is up and before it is given anything to do: a file put there since the first look closes the pane.
-      await assertAgentFiles(this.core, ticket, run).catch(async e => {
-        await closePane(this.core, ticket.key, paneId);
-        throw e;
-      });
-      const stagePrompt = stage.prompt === undefined ? '' : config.prompts[stage.prompt]!;
-      const fed = feedback === undefined ? undefined : feedbackFile(ticket.key, run.n, stage.id); // written by `startStage`
-      const text = buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: dir, worktreesFile, cli: cliPath(run.id), feedbackFile: fed });
-      // An agent that opened on a dialog stays `starting`, its prompt waiting (pending.ts); timers run, so a block ask shows the dialog.
-      if (!(await sendLaunch(this.core, ticket, { ...run, paneId }, text))) return this.timers.start(run.id, this.deps.clock.now());
-    }
+    await herdr.runInPane(paneId, this.deps.fakeAgentCommand(dir, ctlDir(run.id)));
     runTo(repo, run.id, 'working');
     this.timers.start(run.id, this.deps.clock.now());
   }
@@ -544,7 +533,7 @@ export class Engine {
           await interrupt(this.core, ticket, run, false, 'running');
         } else if (run.state === 'checking') {
           await this.considerCheck(ticket, run, stage, pane ? pane.status : 'working');
-        } else if (run.state === 'starting' && panes && this.prompts.first(run.id)?.kind !== 'launch') {
+        } else if (run.state === 'starting' && panes && this.prompts.first(run.id)?.kind !== 'launch' && !this.inFlight.has(run.id)) {
           await interrupt(this.core, ticket, run, true, 'running');
         } else if ((run.state === 'working' || run.state === 'starting') && panes) {
           if (this.timers.blocked(run.id, pane!.status, clock.now()) && await raiseBlock(this.core, ticket, run, stage)) continue;

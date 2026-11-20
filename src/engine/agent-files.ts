@@ -65,10 +65,8 @@ export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun):
   return found;
 }
 
-/** `agentFileDrift`, as the error a launch fails with; the human reads it in the ticket's `failed` ask. */
-export async function assertAgentFiles(core: Core, ticket: Ticket, run: StageRun): Promise<void> {
-  const drift = await agentFileDrift(core, ticket, run);
-  if (!drift.length) return;
-  throw new Error(`agent or config files differ from the last commit of the ticket's branch, and an agent started now would load them: ${drift.slice(0, 20).join(', ')}`
+/** What `agentFileDrift` found, as the error a launch fails with; the human reads it in the ticket's `failed` ask. */
+export function driftError(drift: string[]): Error {
+  return new Error(`agent or config files differ from the last commit of the ticket's branch, and an agent started now would load them: ${drift.slice(0, 20).join(', ')}`
     + `${drift.length > 20 ? `, and ${drift.length - 20} more` : ''}. Revert them, or commit them on that branch yourself, then retry`);
 }

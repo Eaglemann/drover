@@ -1,8 +1,8 @@
 import { readdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, pendingHooks, respond, runsDir } from '../agents/channel';
 import { HOOK_LIMIT_MS } from '../agents/hook';
-import { agentHomes } from '../agents/launch';
+import { agentHomes, MISPLACED } from '../agents/launch';
 import { fakeRun } from '../engine/control';
 import { overBudget } from '../engine/budget';
 import type { Engine } from '../engine/engine';
@@ -11,6 +11,7 @@ import { ownDir, runPath } from '../engine/folder';
 import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
 import { orderedWorktrees } from '../engine/worktrees';
 import { ticketDir } from '../paths';
+import { realNearest } from '../policy/actions';
 import { policyFor } from '../policy/run-policy';
 import { widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
@@ -30,7 +31,7 @@ const optStrings = (p: Params, name: string): string[] | undefined => {
 export type Handler = (run: StageRun, params: Params) => unknown | Promise<unknown>;
 
 export type Decision = { decision: 'allow' } | { decision: 'deny'; message: string };
-export interface HookDeps { repo: Repo; engine: Pick<Engine, 'raiseGrantAsk'>; judge: Judge }
+export interface HookDeps { repo: Repo; engine: Pick<Engine, 'raiseGrantAsk' | 'failAgent'>; judge: Judge }
 
 const WAIT = 'wait for the answer to the ask already raised for this run. Do nothing else until you are told.';
 const PAUSED = 'this ticket is paused by a human; the action is denied. Do nothing until you are told.';
@@ -44,7 +45,7 @@ const TOO_LONG = 'this needs a human\'s approval, and it is too long to show a h
 const BAD_NAME = 'this needs a human\'s approval, and drover cannot record an approval for a file name like this one (too long, a control character, or a space at either end). Use another name.';
 const TOO_MANY = 'too many important changes are waiting for an ask. Raise the ask for them first, as you were told, then stop and wait.';
 const SPENT = 'the approval for this action was used by another call. Try it again; it will be asked about.';
-const UNWIRED = 'no tool call of this stage run has reached drover\'s check, so its hook is not wired and nothing is taken from it. Stop and wait for the human.';
+const UNWIRED = 'no tool call of this stage run has reached drover\'s check yet, so nothing is taken from it. Run the same command again.';
 const MAX_SHOWN = 4096;
 const MAX_SHOWN_LINES = 60;
 const MAX_TITLE = 200;
@@ -105,13 +106,23 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     return denied(UNREADABLE, `run ${called.id}`, 'request');
   }
   const tool = typeof payload.tool_name === 'string' ? payload.tool_name : '';
+  // The agent keeps its session record in its home. One kept elsewhere means the agent is not in drover's home (a variable or an alias of the
+  // user's shell overrode what was set on the pane), and so not in drover's settings: nothing of it is allowed, and the run fails with the reason.
+  // Claude Code always names its record; Codex may name none. The path is compared as written, never opened.
+  const records = agent === 'claude' ? join(agentHomes().claude, 'projects') : join(agentHomes().codex, 'sessions');
+  const given = payload.transcript_path;
+  const inHome = typeof given === 'string' && isAbsolute(given) && [records, realNearest(records)].some(dir => resolve(given).startsWith(`${dir}/`));
+  if (!inHome && !(agent === 'codex' && (given === null || given === undefined))) {
+    void deps.engine.failAgent(called.id, MISPLACED).catch(e => console.error(`drover: failing run ${called.id} failed: ${message(e)}`));
+    return denied(`${MISPLACED}. The action is denied.`, `run ${called.id}`, 'home');
+  }
   // The stored token total (budget.ts), and an over-budget ask still open: only a human's answer lifts it.
   const over = overBudget(repo, at.ticket) || repo.openAsks().some(a => a.ticket === at.ticket.key && a.kind === 'budget');
   const base = policyFor(deps, at.ticket, at.run, over);
   // Nothing here follows a path the agent gave: its working directory and its transcript are looked at by the judge, off this thread.
   const mains = Object.fromEntries(repo.worktreesFor(at.ticket.key).map(w => [w.path, at.ticket.config!.repos[w.repo]!]));
   const transcript = at.run.transcript === null
-    ? { path: payload.transcript_path, session: payload.session_id, under: agent === 'claude' ? join(agentHomes().claude, 'projects') : join(agentHomes().codex, 'sessions') } // drover's homes for the agents (launch.ts)
+    ? { path: payload.transcript_path, session: payload.session_id, under: records }
     : undefined;
   const judged = await deps.judge.judge(at.run.id, { agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: base, owner: ticketDir(at.ticket.key), transcript, mains });
 
@@ -184,7 +195,10 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
     // A call whose hook has given up waiting is not decided: nobody reads its answer, and it must spend no grant and raise no ask.
     const decision = turn.last.then((): Decision | Promise<Decision> => {
       // Decided only when its answer can still be read: judging may take its whole deadline.
-      if (Date.now() - taken + JUDGE_DEADLINE_MS < HOOK_LIMIT_MS) return decide({ repo, engine, judge: judge! }, run, p).finally(() => judged.add(run.id));
+      if (Date.now() - taken + JUDGE_DEADLINE_MS < HOOK_LIMIT_MS) return decide({ repo, engine, judge: judge! }, run, p).finally(() => {
+        judged.add(run.id);
+        engine.hookMissing(run, true); // heard again: a stop of this run is no longer for a missing hook
+      });
       repo.log({ ticket: run.ticket, actor: 'daemon', action: 'hook.drop', reason: `run ${run.id}: its hook gave up while the call waited its turn` });
       return { decision: 'deny', message: `drover: ${BUSY}` };
     });
@@ -203,7 +217,7 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
    * What counts as judged: a call this daemon decided (kept in memory), or the run's stored
    * `transcript`, which only a judged hook call sets. So a `done` that waited through a daemon restart
    * is carried out when the run has its transcript; one of a run without (its hook named no session
-   * record) is refused once, and taken when the agent runs it again, its hook call first.
+   * record) is refused once, with a sentence that says to run it again, and taken then, its hook call first.
    */
   const judged = new Set<number>();
   const wired = (run: StageRun): void => {

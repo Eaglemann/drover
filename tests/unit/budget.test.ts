@@ -68,10 +68,12 @@ function judge(env: { git: Parameters<typeof startJudge>[0] }): Judge {
   judges.push(j);
   return j;
 }
+/** The session record a Claude Code hook call names: in drover's own Claude Code folder (a call that names one elsewhere fails its run). Not there, so none is stored. */
+const RECORD = () => ({ transcript_path: join(stateDir(), 'claude-home/projects/none/none.jsonl'), session_id: 'none' });
 const bash = async (env: Awaited<ReturnType<typeof atBuild>>, command: string, extra: Record<string, unknown> = {}): Promise<Decision> => {
   const api = realpathSync(env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path);
   const d = await decide({ repo: env.repo, engine: env.engine, judge: judge(env) }, liveRun(env.repo),
-    { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: api, ...extra } });
+    { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: api, ...RECORD(), ...extra } });
   await env.engine.idle();
   return d;
 };

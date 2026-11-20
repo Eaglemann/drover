@@ -391,7 +391,7 @@ test('a real hook call is decided by the daemon: allowed, denied with an ask, an
   const rd = runDirOf(run); // taken once: the helper would make the directory again
   const call = async (agent: string, command: string, limit?: string) => {
     const proc = Bun.spawn(['/bin/sh', '-c', limit ? `DROVER_TEST=1 DROVER_HOOK_LIMIT_MS=${limit} exec "$0" "$@"` : 'exec "$0" "$@"', ...(limit ? [process.execPath, HOOK, agent, rd, ctlDir(run.id)] : hookArgv(rd, ctlDir(run.id), agent as 'claude'))],
-      { cwd, stdin: new Blob([JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd })]), stdout: 'pipe', stderr: 'pipe' });
+      { cwd, stdin: new Blob([JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd, transcript_path: join(stateDir(), 'claude-home/projects/x/s.jsonl'), session_id: 's' })]), stdout: 'pipe', stderr: 'pipe' });
     const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
     return { code, out: out === '' ? null : JSON.parse(out).hookSpecificOutput };
   };

@@ -37,6 +37,9 @@ function judge(...args: Parameters<typeof startJudge>): Judge {
   return j;
 }
 
+/** The session record a Claude Code hook call names: in drover's own Claude Code folder (a call that names one elsewhere fails its run). Not there, so none is stored. */
+const RECORD = () => ({ transcript_path: join(stateDir(), 'claude-home/projects/none/none.jsonl'), session_id: 'none' });
+
 /** Ticket `key` at its only stage, build, run by a `claude` minimalist with `can`; `src` exists in the api worktree. */
 async function atBuild(can = 'read_code, edit_code, run_tests', key = 'S-1') {
   const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
@@ -48,7 +51,7 @@ async function atBuild(can = 'read_code, edit_code, run_tests', key = 'S-1') {
   const deps = { repo: env.repo, engine: env.engine, judge: judge(env.git) };
   /** One hook call of the ticket's live run, and everything it queued. */
   const call = async (tool: string, input: unknown, over: Record<string, unknown> = {}, d = deps): Promise<Decision> => {
-    const decision = await decide(d, liveRun(env.repo), { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, cwd: api, ...over } });
+    const decision = await decide(d, liveRun(env.repo), { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, cwd: api, ...RECORD(), ...over } });
     await d.engine.idle();
     return decision;
   };
@@ -101,8 +104,15 @@ test.each(['/etc/passwd', 'RUN/fake.jsonl', 'FIFO', 'LINK', 'DIR', '../.claude/p
   symlinkSync(join(runDir, 'fake.jsonl'), join(projects, 'link.jsonl'));
   const path = given === 'RUN/fake.jsonl' ? join(runDir, 'fake.jsonl') : given === 'FIFO' ? join(projects, 'fifo')
     : given === 'LINK' ? join(projects, 'link.jsonl') : given === 'DIR' ? join(projects, 'x') : given;
-  expect(await env.call('Bash', { command: 'ls' }, { transcript_path: path, session_id: 'fake' })).toEqual({ decision: 'allow' });
-  expect(liveRun(env.repo).transcript).toBeNull();
+  const run = liveRun(env.repo);
+  const decision = await env.call('Bash', { command: 'ls' }, { transcript_path: path, session_id: 'fake' });
+  // In drover's own Claude Code folder but not a record of the session: judged, nothing stored. Anywhere else: the agent is not in drover's folder, and its run fails.
+  if (['FIFO', 'LINK', 'DIR'].includes(given as string)) expect(decision).toEqual({ decision: 'allow' });
+  else {
+    expect(message(decision)).toContain("the agent is not running in drover's own configuration directory");
+    expect(env.repo.getRun(run.id)!.state).toBe('failed');
+  }
+  expect(env.repo.getRun(run.id)!.transcript).toBeNull();
 });
 
 test('a codex transcript is the rollout file of its session', async () => {
@@ -190,7 +200,7 @@ test('two calls at once cannot both spend one grant', async () => {
   await env.bash(PUSH);
   await answer(env.engine, env.repo, 'S-1', 'approve');
   const hook = agentHandlers(env.engine, env.repo, env.deps.judge).hook!;
-  const params = { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: PUSH }, cwd: env.api } };
+  const params = { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: PUSH }, cwd: env.api, ...RECORD() } };
   const both = await Promise.all([hook(liveRun(env.repo), params), hook(liveRun(env.repo), params)]) as Decision[];
   expect(both.map(d => d.decision).sort()).toEqual(['allow', 'deny']);
   // And decided side by side, without the handler's turn-taking: the grant is still spent once.
@@ -398,7 +408,7 @@ test('more than 20 important changes without an ask are refused', async () => {
 test('a request the daemon cannot read is denied', async () => {
   const env = await atBuild();
   const run = liveRun(env.repo);
-  const payload = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: env.api };
+  const payload = { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: env.api, ...RECORD() };
   for (const params of [{ agent: 'codex', payload }, { payload }, { agent: 'claude' }, { agent: 'claude', payload: [payload] }, { agent: 'claude', payload: 'ls' }]) {
     expect(message(await decide(env.deps, run, params))).toBe('drover: the tool call could not be read; the action is denied.');
   }
@@ -470,7 +480,7 @@ test('cancelling while a grant ask is open supersedes it and grants nothing', as
   expect(env.repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
   await expect(env.engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'already_answered' });
   expect(grants(env.repo)).toEqual(['once pending']);
-  expect(message(await decide(env.deps, run, { agent: 'claude', payload: { tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: env.api } }))).toContain('is not at work');
+  expect(message(await decide(env.deps, run, { agent: 'claude', payload: { tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: env.api, ...RECORD() } }))).toContain('is not at work');
 });
 
 test('a grant for a run that has ended raises no ask and serves nobody', async () => {
@@ -600,7 +610,7 @@ test('the hook answers while the engine queue is busy', async () => {
   void env.engine.startTicket('S-2');
   await new Promise(r => setTimeout(r, 20));
   const run = liveRun(env.repo);
-  const payload = (command: string) => ({ agent: 'claude', payload: { tool_name: 'Bash', tool_input: { command }, cwd: env.api } });
+  const payload = (command: string) => ({ agent: 'claude', payload: { tool_name: 'Bash', tool_input: { command }, cwd: env.api, ...RECORD() } });
   expect(await decide(env.deps, run, payload('ls'))).toEqual({ decision: 'allow' });
   expect(message(await decide(env.deps, run, payload(PUSH)))).toBe(RAISED(`push: ${PUSH}`)); // decided; its ask waits in the queue
   expect(env.repo.openAsks()).toEqual([]);
@@ -622,7 +632,7 @@ test('a policy call that never returns is a denial within the deadline, and hold
   await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
   await env.engine.startTicket('S-2');
   const [one, two] = ['S-1', 'S-2'].map(key => env.repo.liveRuns().find(r => r.ticket === key)!);
-  const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.api } });
+  const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.api, ...RECORD() } });
   await decide(stuck, two!, payload('Read')); // both workers are up before anything is timed
   let ticks = 0;
   const timer = setInterval(() => ticks++, 10); // the daemon's own loop
@@ -649,7 +659,7 @@ test('a policy call that never returns is a denial within the deadline, and hold
 test('a worker that throws is a denial, and a fresh worker judges the next call', async () => {
   const env = await atBuild();
   const broken = { ...env.deps, judge: judge(env.git, STUB, 2000) };
-  const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.api } });
+  const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.api, ...RECORD() } });
   const run = liveRun(env.repo);
   expect(message(await decide(broken, run, payload('Throw')))).toContain('could not be judged in time');
   expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny')).toMatchObject([{ source: 'error' }]);
@@ -675,7 +685,7 @@ test('a worker blocked in a system call is a denial at the deadline; its run is 
   try {
     const stuck = judge(env.git, STUB, 300, 8, 1);
     const hook = agentHandlers(env.engine, env.repo, stuck).hook!;
-    const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: { fifo }, cwd: env.api } });
+    const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: { fifo }, cwd: env.api, ...RECORD() } });
     await hook(one!, payload('Read'));
     const t = Date.now();
     expect(message(await hook(one!, payload('Block')) as Decision)).toContain('could not be judged in time');
@@ -729,7 +739,7 @@ test('the deadline covers all of a decision: a slow git is a denial in time, and
 test('with every worker taken a call is denied at once, and a run\'s calls beyond its queue too', async () => {
   const env = await atBuild();
   const small = judge(env.git, STUB, 400, 1);
-  const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.api } });
+  const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.api, ...RECORD() } });
   const run = liveRun(env.repo);
   const spin = decide({ ...env.deps, judge: small }, run, payload('Spin'));
   const t = Date.now();
@@ -911,7 +921,7 @@ test('a queued hook call whose hook gave up is dropped, not decided', async () =
   const slow = judge(env.git, STUB, 300);
   const hook = agentHandlers(env.engine, env.repo, slow).hook!;
   const run = liveRun(env.repo);
-  const payload = (tool: string, input: unknown = {}) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: input, cwd: env.api } });
+  const payload = (tool: string, input: unknown = {}) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: input, cwd: env.api, ...RECORD() } });
   const now = Date.now;
   try {
     const spin = hook(run, payload('Spin'));
