@@ -1,9 +1,9 @@
 import { afterEach, expect, setSystemTime, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
-import { type BoardIO, boardOnTerminal, keyReader, RESTORE, runBoard, type Terminal } from '../../src/board/app';
+import { type BoardIO, boardOnTerminal, keyReader, PASTE_HELD, PASTE_RESUMED, RESTORE, runBoard, type Terminal } from '../../src/board/app';
 import type { BoardView } from '../../src/board/keys';
 import { RpcError } from '../../src/daemon/protocol';
-import { sketch } from './helpers-board';
+import { project, sketch } from './helpers-board';
 
 afterEach(() => { setSystemTime(); });
 
@@ -395,51 +395,75 @@ test('a slow bracketed paste is text to the end, whatever its pace: nothing of i
   t.stdin.emit('data', 'xy tp\x1b[201~');
   await tick(150);
   expect(sentBy(t)).toEqual([]);
-  expect(t.stdout.written).not.toContain('a paste stopped');
+  expect(t.stdout.written).not.toContain(PASTE_HELD);
   t.stdin.emit('data', '\x03');
   await done;
 }, 10000);
 
-test('a paste that stalls 2 s is dropped with a word; what follows is thrown away up to its end or a 500 ms gap', async () => {
+/** A board on a fake terminal, focus moved by `before`, then a bracketed paste that stalls past 2 s and comes back later with `tail`. */
+async function stalledPaste(before: string[], tail: string[]) {
   const t = fakeTerminal();
   const done = boardOnTerminal(undefined, t.term);
   await until(() => t.stdout.written.includes('+ BOARD'), 'a frame');
-  const at = Date.now();
-  t.stdin.emit('data', '\x1b[200~half a paste\rx');
-  await until(() => t.stdout.written.includes('a paste stopped for 2 s before its end; it was dropped'), 'the word on the status line');
-  expect(Date.now() - at).toBeGreaterThanOrEqual(1900);
-  t.stdin.emit('data', 'the rest: xy tp'); // the stalled paste goes on: thrown away, not keys
-  await tick(200);
-  t.stdin.emit('data', 'more x\x1b[2'); // still within 500 ms of the last read
-  t.stdin.emit('data', '01~o'); // its end marker, split: what follows it is keys again
-  await until(() => t.stdout.written.includes('+ TICKET SHOP-150 -'), 'the detail');
+  for (const k of before) {
+    t.stdin.emit('data', k);
+    await tick(20);
+  }
+  t.stdin.emit('data', '\x1b[200~a long paste');
+  await until(() => t.stdout.written.includes(PASTE_HELD), 'the paste dropped');
+  await tick(600);
+  for (const piece of tail) {
+    t.stdin.emit('data', piece);
+    await tick(700); // however late each piece comes
+  }
+  return { t, done };
+}
+
+test('the rest of a stalled paste is never keys, however late it comes, until esc: no cancel, no autonomy, no accept, no answer', async () => {
+  for (const [before, tail] of [
+    [[], [' use the proxy', ' and more']], // board: o, x and y would cancel SHOP-150
+    [[], ['Aye']], // A then y would turn autonomous mode on
+    [['\t', 'j'], ['ok\r']], // the approve gate of ask 2: o then enter would approve it
+    [['\t'], ['a fix for it\r']], // ask 1: a would answer it
+  ] as const) {
+    const { t, done } = await stalledPaste([...before], [...tail]);
+    expect(sentBy(t)).toEqual([]);
+    expect(t.stdout.written.slice(t.stdout.written.lastIndexOf('\x1b[H'))).toContain(PASTE_HELD); // said until esc
+    t.stdin.emit('data', '\x1b'); // the human's esc: keys again
+    await until(() => !t.stdout.written.slice(t.stdout.written.lastIndexOf('\x1b[H')).includes(PASTE_HELD), 'the word to go');
+    t.stdin.emit('data', 'p');
+    await until(() => sentBy(t).length > 0, 'the key after esc');
+    expect(sentBy(t).at(-1)![0]).toBe('ticket.pause');
+    t.stdin.emit('data', 'q');
+    await done;
+  }
+}, 40000);
+
+test('the rest of a stalled paste ends at its end marker, split or not; keys after it are read', async () => {
+  const { t, done } = await stalledPaste([], ['the rest: xy tp', 'more x\x1b[2', '01~']);
   expect(sentBy(t)).toEqual([]);
-  t.stdin.emit('data', '\x1b');
-  await tick(150);
-  const mark = t.stdout.written.length;
-  t.stdin.emit('data', '\x1b[200~stalls');
-  await tick(2200); // it stalls: dropped (the first word may still be on the status line, so this waits by the clock)
-  t.stdin.emit('data', 'xy');
-  await tick(650); // a gap of 500 ms ends the throwing away
   t.stdin.emit('data', 'o');
-  await until(() => t.stdout.written.slice(mark).includes('+ TICKET SHOP-150 -'), 'the detail again');
+  await until(() => t.stdout.written.includes('+ TICKET SHOP-150 -'), 'the detail');
+  expect(t.stdout.written.slice(t.stdout.written.lastIndexOf('\x1b[H'))).not.toContain(PASTE_HELD);
   expect(sentBy(t)).toEqual([]);
   t.stdin.emit('data', 'q');
   expect(await done).toBe(0);
 }, 20000);
 
-test('the reader drops a paste on request and throws away what follows until its end, or until told', () => {
+test('the reader throws away everything after a dropped paste until its end marker or a lone ESC read', () => {
   const r = keyReader();
   expect(r.feed('\x1b[200~abc')).toEqual([]);
   expect(r.pasting()).toBe(true);
   r.dropPaste();
   expect([r.pasting(), r.discarding()]).toEqual([false, true]);
   expect(r.feed('jx\x1b[20')).toEqual([]);
-  expect(r.feed('1~j')).toEqual(['j']);
+  expect(r.feed('1~j')).toEqual([PASTE_RESUMED, 'j']);
   r.dropPaste();
   expect(r.feed('xy')).toEqual([]);
-  r.endDiscard();
-  expect(r.feed('j')).toEqual(['j']);
+  expect(r.feed('\x1bx')).toEqual([]); // an ESC inside a read is not the human's esc
+  expect(r.feed('\x1b')).toEqual([PASTE_RESUMED]);
+  expect(r.feed('[201~j')).toEqual(['j']); // were that ESC a split end marker's first byte, its tail is no keys
+  expect(r.discarding()).toBe(false);
 });
 
 test('an arrow split by a gap shorter than 100 ms is one key; after a longer gap neither half is', async () => {
@@ -588,4 +612,20 @@ test('A asks before turning autonomous mode on; y sends it', async () => {
   expect(io.calls.filter(c => c[0] === 'auto.set')).toEqual([['auto.set', { project: 'shop', on: true }]]);
   io.press('q');
   await done;
+});
+
+test('a confirm to turn a project\'s autonomous mode on stays open across polls on an empty project', async () => {
+  for (const focus of [[], ['tab']]) {
+    const io = scripted(m => (m === 'board' ? { projects: [project()] } : { ok: true }));
+    const done = runBoard(io, { intervalMs: 10 });
+    await until(() => io.screen().includes('+ BOARD'), 'a frame');
+    io.press(...focus, 'A');
+    await tick(100); // ten polls
+    expect(io.screen()).toContain('turn autonomous mode on for project shop?');
+    io.press('y');
+    await until(() => io.calls.some(c => c[0] === 'auto.set'), 'the request');
+    expect(io.calls.filter(c => c[0] === 'auto.set')).toEqual([['auto.set', { project: 'shop', on: true }]]);
+    io.press('q');
+    await done;
+  }
 });

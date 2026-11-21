@@ -247,3 +247,14 @@ test('the detail of an ask accepts only the proposal it showed when it opened', 
   expect(follow(empty, none, v)).toMatchObject({ stale: 'the proposal for ask 3 changed' }); // one that appeared while it was read
   expect(press(open, 'enter', v).send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 9 } });
 });
+
+test('a confirm to turn the project\'s autonomous mode on follows the project, not a row', () => {
+  const empty: BoardView = { projects: [project()] };
+  const asking = press(ui(), 'A', empty).ui;
+  expect(follow(asking, empty, empty)).toEqual(asking); // nothing selected: still open
+  const before = sketch();
+  const gone = sketch();
+  gone.projects[0]!.tickets.splice(0, 1); // the selected ticket goes
+  expect(follow({ ...asking, row: 0 }, before, gone).mode).toEqual({ confirm: 'auto-project' });
+  expect(follow(asking, empty, { projects: [project({ name: 'blog' })] })).toEqual(ui({ status: 'project shop is no longer on the board' }));
+});

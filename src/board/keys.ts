@@ -188,6 +188,10 @@ export function follow(ui: Ui, before: BoardView, after: BoardView): Ui {
   const p = after.projects[project];
   const row = !p ? -1 : ui.focus === 'inbox' ? p.inbox.findIndex(a => a.id === was.ask?.id) : boardOrder(p).findIndex(t => t.key === was.ticket?.key);
   const at: Ui = { ...ui, project: project < 0 ? ui.project : project, row: row < 0 ? ui.row : row };
+  // Turning the project's autonomous mode on does not hang on a selected row: it waits for y while the project is there.
+  if (typeof ui.mode === 'object' && 'confirm' in ui.mode && ui.mode.confirm === 'auto-project') {
+    return p ? at : staled(at, `project ${was.project.name} is no longer on the board`);
+  }
   const what = ui.focus === 'inbox' ? (was.ask ? `ask ${was.ask.id} is no longer open` : null) : (was.ticket ? `${was.ticket.key} is no longer on the board` : null);
   if (row < 0) return what === null ? (ui.mode === 'list' || ui.stale !== undefined ? at : { ...closed(at), mode: 'list' }) : staled(at, what);
   if (ui.focus !== 'inbox' || ui.stale !== undefined) return at;

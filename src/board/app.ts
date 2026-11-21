@@ -18,9 +18,12 @@ export interface BoardIO { call<T>(method: string, params: object): Promise<T>; 
 const STATUS_MS = 5000;
 const ESC_MS = 100; // a lone ESC this long with nothing after it is the esc key, not the start of a sequence split across reads (vim's ttimeoutlen)
 const PASTE_MS = 2000; // a bracketed paste that gets no data for this long before its end is dropped
-const DISCARD_MS = 500; // after that, what comes is thrown away up to the paste's end marker or a gap this long
 /** The key boardOnTerminal makes of a paste that did not end. */
 export const PASTE_DROPPED = 'paste-dropped';
+/** The key keyReader makes when it reads keys again after a dropped paste. */
+export const PASTE_RESUMED = 'paste-resumed';
+/** The status line while a dropped paste's rest is thrown away. */
+export const PASTE_HELD = 'paste dropped: press esc to go on';
 const NO_PROJECTS: BoardView = { projects: [] };
 const HIDE_CURSOR = '\x1b[?25l';
 const SHOW_CURSOR = '\x1b[?25h';
@@ -49,20 +52,26 @@ const ESC_TAIL = /^(\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|O[\x40-\x7e])/;
  * of a read waits for the next (`waiting`); `flush` ends the wait, a lone ESC then being esc. Nothing
  * after an `enter` in one read is a key: a multi-line paste into a terminal without bracketed paste
  * sends its first line and runs none of the rest as commands. A paste that stalls is dropped by
- * `dropPaste`: what comes after it is thrown away (`discarding`) up to the paste's end marker, or
- * until `endDiscard`, never read as keys. What `flush` ended takes the rest of its sequence at the start
+ * `dropPaste`: every read after it is thrown away (`discarding`), however late it comes, up to the
+ * paste's end marker or a read that is a lone ESC (the human's esc: no paste's text holds one), and
+ * then `PASTE_RESUMED` is the next key. What `flush` ended takes the rest of its sequence at the start
  * of the next read with it: after a dropped `ESC [` its parameters and final byte, after `ESC O` its
  * final byte, after a lone ESC (read as esc) a `[`- or `O`-sequence tail. So no half of an arrow split
  * by a slow link is read as keys (`[` switches project, `A` autonomous mode).
  */
 export function keyReader(): {
-  feed(chunk: string): string[]; flush(): string[]; waiting(): boolean; pasting(): boolean; dropPaste(): void; discarding(): boolean; endDiscard(): void;
+  feed(chunk: string): string[]; flush(): string[]; waiting(): boolean; pasting(): boolean; dropPaste(): void; discarding(): boolean;
 } {
   let pending = '';
   let paste: string | null = null;
   let discard: string | null = null; // the end of what was thrown away, enough to find an end marker split across reads
   let cut: RegExp | null = null; // the tail to strip from the next read, after `flush`
   const feed = (chunk: string): string[] => {
+    if (discard !== null && chunk === '\x1b') {
+      discard = null;
+      cut = ESC_TAIL; // were this ESC an end marker's first byte, its tail is no keys
+      return [PASTE_RESUMED];
+    }
     let s = pending + chunk;
     if (cut) s = s.replace(cut, '');
     pending = '';
@@ -79,6 +88,7 @@ export function keyReader(): {
         }
         s = discard.slice(end + PASTE_END.length);
         discard = null;
+        keys.push(PASTE_RESUMED);
         continue;
       }
       if (paste !== null) {
@@ -122,7 +132,6 @@ export function keyReader(): {
       paste = null;
       discard = '';
     },
-    endDiscard: () => { discard = null; },
   };
 }
 
@@ -140,6 +149,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
   let statusUntil = 0;
   let done = false;
   let note: string | null = null; // said once the daemon is back
+  let held = false; // a dropped paste's rest is being thrown away: the status line says so until it ends
 
   const set = (next: Ui) => {
     if (next.status !== null && next.status !== ui.status) statusUntil = Date.now() + STATUS_MS;
@@ -151,7 +161,8 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
   };
   const draw = () => {
     if (done) return;
-    if (ui.status !== null && Date.now() >= statusUntil) ui = { ...ui, status: null };
+    if (held) ui = { ...ui, status: PASTE_HELD };
+    else if (ui.status !== null && Date.now() >= statusUntil) ui = { ...ui, status: null };
     const { cols, rows } = io.size();
     const lines = render(view, ui, cols, rows, detail);
     // Each line is cleared before it is written (after it, a full-width line would lose its last cell); below the last, the screen is cleared.
@@ -220,8 +231,9 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
     timer = setInterval(() => void poll(), opts.intervalMs ?? 1000);
     for await (const typed of io.keys) {
       if (typed === 'ctrl-c') break;
-      if (typed === PASTE_DROPPED) {
-        set({ ...ui, status: `a paste stopped for ${PASTE_MS / 1000} s before its end; it was dropped` });
+      if (typed === PASTE_DROPPED || typed === PASTE_RESUMED) {
+        held = typed === PASTE_DROPPED;
+        ui = { ...ui, status: held ? PASTE_HELD : null };
         draw();
         continue;
       }
@@ -291,15 +303,14 @@ export async function boardOnTerminal(project?: string, term: Terminal = realTer
     clearTimeout(escTimer);
     reader.feed(s).forEach(push);
     if (reader.waiting()) escTimer = setTimeout(() => reader.flush().forEach(push), ESC_MS);
-    // Both waits run from the last read: a slow paste is not cut while its data still comes.
+    // The wait runs from the last read: a slow paste is not cut while its data still comes.
     clearTimeout(pasteTimer);
     if (reader.pasting()) {
       pasteTimer = setTimeout(() => {
         reader.dropPaste();
         push(PASTE_DROPPED);
-        pasteTimer = setTimeout(() => reader.endDiscard(), DISCARD_MS);
       }, PASTE_MS);
-    } else if (reader.discarding()) pasteTimer = setTimeout(() => reader.endDiscard(), DISCARD_MS);
+    }
   };
   const onEnd = () => push(null);
   const onResize = () => push('resize');
