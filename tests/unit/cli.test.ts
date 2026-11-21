@@ -243,11 +243,11 @@ test('accept approves an approve ask', async () => {
   expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'approve' });
 });
 
-test('accept on a question ask exits 2', async () => {
+test('accept on a question ask with no proposal exits 1', async () => {
   const { repo } = await withStartedTicket();
   await agent(repo, 'ask', '--type', 'question', '--title', 'Q?');
   const id = openAsk(repo, 'SHOP-1').id;
-  expect(await run('accept', String(id))).toMatchObject({ code: 2, err: 'error: accept only applies to approve and task asks\n' });
+  expect(await run('accept', String(id))).toMatchObject({ code: 1, err: `error: ask ${id} has no proposal to accept\n` });
   expect(repo.getAsk(id)!.state).toBe('open');
 });
 

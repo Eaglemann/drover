@@ -7,6 +7,7 @@ import { ConfigError, loadProject, unsupportedFields } from '../config/project';
 import { budgetView } from '../engine/budget';
 import { takeOver } from '../engine/control';
 import { EngineError } from '../engine/errors';
+import { accept, setAuto } from '../engine/proposals';
 import type { Engine } from '../engine/engine';
 import { HerdrError } from '../herdr/driver';
 import { stateDir } from '../paths';
@@ -135,6 +136,14 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       reason: repo.logFor(t.key).filter(e => e.action === 'stage.fail' || e.action === 'ticket.fail').at(-1)?.reason ?? '',
     })),
     'ask.answer': async p => (await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note') }), ok),
+    'ask.accept': async p => (await engine.op(core => accept(core, int(p, 'id'))), ok),
+    'auto.set': async p => {
+      const project = optStr(p, 'project'), ticket = optStr(p, 'ticket');
+      if ((project === undefined) === (ticket === undefined)) throw new BadParams('give project or ticket, one of them');
+      const on = typeof p.on === 'boolean' ? p.on : bad('on', 'true or false');
+      await engine.op(core => setAuto(core, project !== undefined ? { project } : { ticket: ticket! }, on));
+      return ok;
+    },
     log: p => repo.logFor(str(p, 'ticket')),
   };
 

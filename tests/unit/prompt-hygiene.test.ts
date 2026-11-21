@@ -6,9 +6,10 @@ import { cliPath } from '../../src/agents/channel';
 import { Engine } from '../../src/engine/engine';
 import type { WorktreeInfo } from '../../src/herdr/driver';
 import { MockHerdr } from '../../src/herdr/mock';
+import { accept, propose, setAuto } from '../../src/engine/proposals';
 import { ticketDir } from '../../src/paths';
 import type { StageRun } from '../../src/types';
-import { settleLaunches, answer, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown, writeDefaultScope } from './helpers';
+import { settleLaunches, answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown, withSupervisor, writeDefaultScope } from './helpers';
 
 /** MockHerdr with each checkout where real herdr puts it, `<dir>/<repo>/<branch>` (real.ts), so the branch's slug of the title is in its path. */
 class BranchPaths extends MockHerdr {
@@ -154,4 +155,21 @@ test('a human answer is typed as given', async () => {
   await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'And the retries?' });
   await answer(engine, repo, 'SHOP-1', 'three', 'see ADR 4');
   expect(herdr.prompts(run.paneId!).at(-1)).toBe('Your ask 4 was answered: three\nNote: see ADR 4');
+});
+
+test('no proposal text is ever typed into a pane', async () => {
+  const env = await atStage('S-1', 'build', undefined, withSupervisor());
+  const { engine, herdr, repo } = env;
+  const run = liveRun(repo);
+  for (const how of ['accept', 'auto'] as const) {
+    if (how === 'auto') await engine.op(core => setAuto(core, { project: 'shop' }, true));
+    const ask = await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
+    const turn = repo.liveTurns()[0]!;
+    await engine.op(core => propose(core, turn.id, { askId: ask.id, answer: `use ${MARK} now`, source: 'ticket.md' }));
+    if (how === 'accept') await engine.op(core => accept(core, ask.id));
+    expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: `use ${MARK} now` });
+  }
+  const typed = herdr.calls.filter(c => c.method === 'prompt').map(c => String(c.args[1]));
+  expect(typed.filter(t => t.includes('proposed by drover\'s supervisor'))).toHaveLength(2);
+  for (const t of typed) expect(t).not.toContain(MARK);
 });

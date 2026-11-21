@@ -5,7 +5,7 @@ import type { Engine } from '../engine/engine';
 import { supervisorOver } from '../engine/budget';
 import { EngineError, message } from '../engine/errors';
 import { askFile } from '../engine/folder';
-import { propose } from '../engine/proposals';
+import { propose, supervisorPause, supervisorRestart } from '../engine/proposals';
 import { endTurn } from '../engine/supervisor';
 import { ticketDir } from '../paths';
 import { supervisorPolicy } from '../policy/run-policy';
@@ -13,7 +13,7 @@ import type { Repo } from '../store/repo';
 import type { SupervisorRun } from '../types';
 import { type Decision, type HookDeps, judgeCall, keepTranscript, screen, UNJUDGED, UNREADABLE } from './agents';
 import type { Judge } from './judge';
-import { bad, optStr, type Params } from './server';
+import { bad, optStr, type Params, str } from './server';
 
 /** Carries out one request of a supervisor turn: the turn is the one whose directory the request was written in. */
 export type TurnHandler = (turn: SupervisorRun, params: Params) => unknown | Promise<unknown>;
@@ -74,14 +74,14 @@ export async function decideTurn(deps: HookDeps, called: SupervisorRun, params: 
 }
 
 /**
- * What the daemon does for a supervisor turn's `propose`, `context` and `hook` (agents.ts takes their
- * requests as it takes a stage run's). Nothing in `params` names a turn, a ticket or a pane; `askId`
- * is checked against the turn's own ask (proposals.ts). As for a stage run's `done` (agents.ts), a
- * Claude Code or Codex turn's `propose` is taken only once a hook call of it was judged: its own
- * command passes the hook first. An OpenCode or Cursor turn has no hook and needs none. Without a
- * judge no hook call is decided and nothing waits for one.
+ * What the daemon does for a supervisor turn's `propose`, `pause`, `restart`, `context` and `hook`
+ * (agents.ts takes their requests as it takes a stage run's). Nothing in `params` names a turn, a
+ * ticket or a pane; `askId` is checked against the turn's own ask (proposals.ts). As for a stage run's
+ * `done` (agents.ts), a Claude Code or Codex turn's own commands are taken only once a hook call of it
+ * was judged: each passes the hook first. An OpenCode or Cursor turn has no hook and needs none.
+ * Without a judge no hook call is decided and nothing waits for one.
  */
-export function turnHandlers(engine: Engine, repo: Repo, judge?: Judge): Partial<Record<'propose' | 'context' | 'hook', TurnHandler>> {
+export function turnHandlers(engine: Engine, repo: Repo, judge?: Judge): Partial<Record<'propose' | 'pause' | 'restart' | 'context' | 'hook', TurnHandler>> {
   const judged = new Set<number>(); // turns with a hook call decided by this daemon
   const wired = (turn: SupervisorRun): void => {
     const now = repo.getTurn(turn.id) ?? turn;
@@ -97,6 +97,17 @@ export function turnHandlers(engine: Engine, repo: Repo, judge?: Judge): Partial
       const none = p.none === undefined ? undefined : p.none === true ? true : bad('none', 'true');
       wired(turn);
       return engine.op(core => propose(core, turn.id, { askId, answer: optStr(p, 'answer'), source: optStr(p, 'source'), none }));
+    },
+    pause: async (turn, p) => {
+      const reason = str(p, 'reason');
+      wired(turn);
+      await engine.op(core => supervisorPause(core, turn.id, reason));
+      return { ok: true };
+    },
+    restart: async turn => {
+      wired(turn);
+      await engine.op(core => supervisorRestart(core, turn.id));
+      return { ok: true };
     },
     context: turn => ({
       askId: turn.askId, ticket: turn.ticket, askFile: askFile(turn.ticket, turn.askId), ticketDir: ticketDir(turn.ticket),

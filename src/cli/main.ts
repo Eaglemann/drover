@@ -213,11 +213,17 @@ const commands: Record<string, Cmd> = {
     usage: 'accept <ask-id>', args: 1,
     run: async ([id]) => {
       const n = num(id!, 'ask-id');
-      const ask = (await call<Ask[]>('inbox', {})).find(a => a.id === n);
-      if (!ask) throw new RpcError('unknown_ask', `no open ask ${n}`);
-      if (ask.type !== 'approve' && ask.type !== 'task') throw new Usage('accept only applies to approve and task asks');
-      await call('ask.answer', { id: n, answer: ask.type === 'approve' ? 'approve' : 'pass' });
+      await call('ask.accept', { id: n });
       return { data: { ok: true }, text: `ask ${n} answered` };
+    },
+  },
+  auto: {
+    usage: 'auto on|off (--project <p> | --ticket <k>)', args: 1, options: { project: { type: 'string' }, ticket: { type: 'string' } },
+    run: async ([state], v) => {
+      if (state !== 'on' && state !== 'off') throw new Usage('usage: drover auto on|off (--project <p> | --ticket <k>)');
+      if ((v.project === undefined) === (v.ticket === undefined)) throw new Usage('give --project or --ticket');
+      await call('auto.set', { project: v.project, ticket: v.ticket, on: state === 'on' });
+      return { data: { ok: true }, text: plain(`autonomous mode ${state} for ${v.project !== undefined ? `project ${v.project}` : `ticket ${v.ticket}`}`) };
     },
   },
   log: {
@@ -263,6 +269,20 @@ const commands: Record<string, Cmd> = {
       return { data: { ok: true }, text: none ? `no proposal for ask ${askId}` : `proposal for ask ${askId} recorded` };
     },
   },
+  pause: {
+    usage: 'pause --reason <text>', args: 0, agent: true, options: { reason: { type: 'string' } },
+    run: async (_, v) => {
+      await fromAgent('pause', { reason: need(v, 'reason') });
+      return { data: { ok: true }, text: 'ticket paused' };
+    },
+  },
+  restart: {
+    usage: 'restart', args: 0, agent: true,
+    run: async () => {
+      await fromAgent('restart', {});
+      return { data: { ok: true }, text: 'stage restarted' };
+    },
+  },
 };
 
 const defaultIO: IO = { out: s => process.stdout.write(s), err: s => process.stderr.write(s) };
@@ -277,7 +297,7 @@ export async function main(argv: string[], io: IO = defaultIO): Promise<number> 
     return code;
   };
   try {
-    // An agent's `drover` command sets DROVER_RUN_DIR: from there only the agent commands (`done`, `ask`, `propose`) are served.
+    // An agent's `drover` command sets DROVER_RUN_DIR: from there only the agent commands (`done`, `ask`, `propose`, `pause`, `restart`) are served.
     if (process.env.DROVER_RUN_DIR && !cmd?.agent) throw new Usage('this command is not for agents');
     if (!cmd) throw new Usage(`unknown command${argv.length ? `: ${argv.slice(0, 2).join(' ')}` : ''}; commands: ${Object.values(commands).map(c => c.usage).join(' | ')}`);
     let parsed;

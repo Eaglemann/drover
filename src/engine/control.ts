@@ -203,15 +203,16 @@ export async function restartStage(core: Core, ticket: Ticket, run: StageRun, wh
 
 /**
  * Stops the ticket's timers; panes and open asks stay as they are. `answered` is the ask whose
- * answer this carries out (a reject-limit `take over`, a budget reject; see `logApplied`).
+ * answer this carries out (a reject-limit `take over`, a budget reject; see `logApplied`). `reason`
+ * is logged: the supervisor's, when it paused the ticket (proposals.ts).
  */
-export function pause(core: Core, ticket: Ticket, answered?: Ask, actor: Actor = 'human'): void {
+export function pause(core: Core, ticket: Ticket, answered?: Ask, actor: Actor = 'human', reason?: string): void {
   const { repo } = core.deps;
   requireState(ticket, ['queued', 'active', 'waiting_human'], 'pause');
   const run = openRun(repo, ticket.key);
   if (run) core.dropTimers(run.id);
   ticketTo(repo, ticket.key, 'paused');
-  repo.log({ ticket: ticket.key, actor, action: 'ticket.pause' });
+  repo.log({ ticket: ticket.key, actor, action: 'ticket.pause', reason });
   if (answered) logApplied(repo, answered);
 }
 

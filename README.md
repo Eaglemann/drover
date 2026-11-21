@@ -111,7 +111,7 @@ Valid answers depend on the ask type:
 | `choice` | one of the ask's options |
 | `question` | any text |
 
-`accept` is the shortcut for `approve` on an approve ask and `pass` on a task ask.
+`accept` is the shortcut for `approve` on an approve ask and `pass` on a task ask. On a question or a choice it applies the supervisor's proposal (see The supervisor).
 
 The `pr` stage ends in a second gate:
 
@@ -189,6 +189,24 @@ $ drover answer 4 "more rounds"
 
 **`drover has not finished starting; herdr could not be read yet`.** The daemon is up but could not read herdr's state when it started, so it does not know which panes exist. Until it can, it starts no agent: `ticket start`, `ticket resume` and `ticket move` are refused with this message, and answers that would start an agent wait. It tries again every five seconds. Make sure herdr is running, then repeat the command.
 
+## The supervisor
+
+A project whose `drover.yaml` names a `supervisor:` persona (the template's is `dispatcher`) gets a drafted answer for some asks before you look at them.
+
+**What it answers.** A `question` or `choice` ask raised by a ticket's agent, and the daemon's own choices: a stopped stage, a stage stopped for its rejects, a failed ticket. Never an `approve` or `task` ask, a gate, a blocked agent's keys, a request for an important change or a human-owned stage: the supervisor cannot grant a power. It also stays away from a ticket you have taken over.
+
+**The turn.** Each such ask gets one turn: a fresh agent of the supervisor persona, started read-only in its own pane split from the ticket's workspace, working in its own directory in the ticket folder (`sup-<n>`), the only place it may write. It is typed only paths and fixed sentences; the ask's text is in a file it reads. One turn runs per project at a time, asks in id order. A turn ends when it proposes, after ten minutes, when its pane goes away, when the ask is answered, or when the daemon restarts; an ask gets a second turn only after an interrupted first. So the supervisor is a visible pane per ask, at most one per project at a time, not one standing pane.
+
+**`propose` and its source.** The turn ends with `<its drover> propose <ask-id> --answer "<text>" --source "<file>"`, or `--none`. The answer must be one line of at most 2000 characters, and for a choice one of its options. The source is the one file that supports the answer: drover checks only that it is a regular file in the ticket folder, one of its worktrees or the project folder, that the supervisor may read and that holds nobody's own word on the ask (not the ask, the asking run's directory, drover's records of what agents said, or the turn's own directory). It does not check that the file supports the answer.
+
+**`accept`.** `drover accept <ask-id>` applies the proposal as your answer; `drover answer` with anything else replaces it. An accepted answer on an agent's ask is not typed into its pane: the agent is told the path of a note in `notes/` that holds it, as data to read. On a stopped stage, a reject limit or a failed ticket the proposal is one of the ask's options and is carried out as if you had typed it. The log records every applied answer with its proposal and source.
+
+**Autonomous mode.** `drover auto on --project <p>` (or `--ticket <k>`, which wins over its project's setting) applies a proposal the moment it is made, as the supervisor's answer, when it is on an agent's own `question` or `choice`, its source was found, and the ticket is waiting on that ask and not taken over. Everything else waits for you, and the log says why (`proposal.hold`): autonomous mode is off, the ask is one of the daemon's (applying `more rounds` alone would let a stage run without bound), the source was not found, or the ticket is not waiting on the ask. Turning it on applies nothing already open.
+
+**Pause and restart.** A supervisor persona holding `pause_ticket` may run `<its drover> pause --reason "<one line>"`: the ticket is paused, the reason logged, and the ask waits for you. One holding `restart_agent` may run `<its drover> restart` on a stopped stage whose agent timed out: the stopped agent's pane is closed, and the stage starts again with a fresh agent, told the previous one stopped responding. That happens once per ticket and stage; the next time the stop waits for you.
+
+**Its budget.** The supervisor's turns spend tokens against the project, never a ticket: `limits.supervisor_tokens` in `drover.yaml`, default 2,000,000. At the cap no turn starts, a live one ends, and asks wait for you. Run `drover project add <path>` again after changing it.
+
 ## Commands
 
 | Command | What it does |
@@ -212,12 +230,16 @@ $ drover answer 4 "more rounds"
 | `drover ticket close <key>` | For a done or cancelled ticket: remove its clean worktrees, keep and name the dirty ones. Branches and the ticket's state stay. |
 | `drover inbox` | List open asks, then failed tickets (lines starting with `!`). With `--json`: `{"asks": [...], "failed": [...]}`. |
 | `drover answer <ask-id> <answer> [--note <text>]` | Answer an ask. Valid answers: `approve` or `reject` (approve), `pass` or `fail` (task), one of the options (choice), any text (question). |
-| `drover accept <ask-id>` | Answer `approve` on an approve ask, or `pass` on a task ask. |
+| `drover accept <ask-id>` | Answer `approve` on an approve ask, `pass` on a task ask, or the supervisor's proposal on a question or choice. |
+| `drover auto on\|off (--project <p> \| --ticket <k>)` | Turn autonomous mode on or off for a project, or for one ticket over its project. |
 | `drover log <ticket>` | Show the ticket's event log. |
 | `<run's drover> done --status pass\|reject (--summary <text> \| --summary-file <file>) [--artifact <path>]` | Used by agents: finish the current stage. |
 | `<run's drover> ask --type approve\|question\|task\|choice --title <t> [--body-file <f>] [--option <o>]...` | Used by agents: raise an ask. |
+| `<turn's drover> propose <ask-id> (--answer <text> --source <file> \| --none)` | Used by supervisor turns: propose an answer, or none. |
+| `<turn's drover> pause --reason <text>` | Used by supervisor turns holding `pause_ticket`: pause the ticket. |
+| `<turn's drover> restart` | Used by supervisor turns holding `restart_agent`: restart a stage whose agent timed out. |
 
-All commands also accept `--json`. `done` and `ask` are for agents only: each stage run gets its own `drover` command, whose path is in the agent's prompt, and a call counts for the run whose command it is. They take no run id and do not use the socket. `--summary-file` and `--body-file` name a file in the stage-run directory. Exit codes: 0 success, 1 failure, 2 usage error.
+All commands also accept `--json`. `done` and `ask` are for agents only, and `propose`, `pause` and `restart` for supervisor turns only: each stage run and each turn gets its own `drover` command, whose path is in the agent's prompt, and a call counts for the run or turn whose command it is. They take no run id and do not use the socket. `--summary-file` and `--body-file` name a file in the stage-run directory. Exit codes: 0 success, 1 failure, 2 usage error.
 
 ## How it works
 
@@ -303,7 +325,8 @@ The version is read from the `claude` or `codex` the daemon finds on its `PATH`;
 - `commit`: the daemon commits this persona's stage when it passes. Agents never commit themselves.
 - `comment`: write findings in the stage-run directory.
 - `reject_stage`: end the stage with `reject`.
-- `write_vault`, `nudge_agent`, `restart_agent`, `pause_ticket`: accepted in a persona file; nothing uses them yet.
+- `restart_agent`, `pause_ticket`: used only by the supervisor persona (see The supervisor).
+- `write_vault`, `nudge_agent`: accepted in a persona file; nothing uses them yet.
 
 `opencode` and `cursor` personas may hold only `read_code`, `comment` and `reject_stage`: drover has no hook into them and gives them no sandbox, so it cannot stop an action of theirs before it happens. Their token use is unknown and their `model` and `effort` are not passed on. In this version `codex` personas are held to the same three powers: Codex runs drover's hook as a command line given to your shell (the shell your account is set to, with `-c`; `$SHELL -lc` in a case its source names), a path a real session has now shown reaching drover's hook with nothing read first, but no Codex agent that edits has run under drover yet, so drover does not let one edit. drover keeps that shell from reading any start file before its hook: the command line's first word is drover's `/usr/bin/env` by its absolute path, which no exported shell function can stand in for, and a Codex agent's pane is given `ZDOTDIR` set to an empty folder of drover's that nobody may write (zsh reads its start files from there, so neither yours nor anyone's are read, in the pane's shell either), and `BASH_ENV`, `ENV`, `SHELLOPTS` and `PS4` set empty. That holds for zsh only, so a ticket with a Codex stage does not start unless both your account's shell and the shell herdr starts the pane with are zsh. herdr starts a pane with the `SHELL` its server was started with, which drover cannot read: it checks the `SHELL` the drover daemon was started with in its place, so a herdr server started with another shell is not caught. Start both with zsh: bash and sh obey `BASH_ENV`, `SHELLOPTS` and `PS4`, and read start files (`~/.bash_profile`, `~/.bashrc`, `~/.profile` and the direnv or mise hooks they load) that can set them again and run code before drover's hook, which nothing drover sets on the pane can undo. Make zsh your login shell (`chsh -s /bin/zsh`) and start herdr's server and the daemon with `SHELL` set to it, or give the stage to a `claude` persona. So in a Codex agent's pane zsh runs none of your start files: `codex` must be on the `PATH` herdr's server was started with (or the system's), not only on one your `~/.zshrc` builds, and direnv, mise or nvm hooks you load there do not run in that pane. The pane also gets `CODEX_EXEC_SERVER_URL` and the other `CODEX_EXEC_SERVER_*` variables Codex reads set empty, which Codex takes as unset: one of them set would have Codex run commands on a remote exec server, outside drover's sandbox.
 
