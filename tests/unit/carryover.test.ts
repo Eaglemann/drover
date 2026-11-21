@@ -151,7 +151,7 @@ test('when the snapshot taken at launch fails, the first later sighting records 
 async function closedCheckout() {
   const env = await atStage('S-1', 'build');
   const web = env.repo.worktreesFor('S-1').find(w => w.repo === 'web')!;
-  env.herdr.closeWorkspace(web.workspaceId); // the checkout stays on disk
+  env.herdr.closeWorkspaceByUser(web.workspaceId); // the checkout stays on disk
   await env.engine.reconcile();
   await env.engine.idle();
   return { ...env, web, ask: openAsk(env.repo, 'S-1') };

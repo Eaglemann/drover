@@ -519,3 +519,37 @@ test('propose --none prints that there is no proposal', async () => {
   expect(await run('propose', String(ask.id), '--none')).toEqual({ code: 0, out: `no proposal for ask ${ask.id}\n`, err: '' });
   expect(env.repo.getTurn(turn.id)!.outcome).toBe('declined');
 });
+
+test('plugin link prints the id and each warning; board --open opens the board pane where herdr says the human is', async () => {
+  const { herdr } = await serve();
+  const saved = [process.env.HERDR_PANE_ID, process.env.HERDR_WORKSPACE_ID];
+  delete process.env.HERDR_PANE_ID;
+  delete process.env.HERDR_WORKSPACE_ID;
+  try {
+    expect(await run('board')).toMatchObject({ code: 2, err: expect.stringContaining('usage: drover board --open') });
+    expect(await run('board', '--open')).toMatchObject({ code: 1, err: 'error: the drover plugin is not linked to herdr; run drover plugin link\n' });
+    expect(await run('plugin', 'link')).toEqual({ code: 0, out: 'drover plugin linked to herdr as drover\n', err: '' });
+    expect(herdr.calls.find(c => c.method === 'linkPlugin')!.args).toEqual([resolve(import.meta.dir, '../..')]); // the drover checkout, where its manifest is
+    herdr.linkPlugin = async () => ({ pluginId: 'drover', warnings: ['unknown event \'x\'', 'another'] });
+    expect((await run('plugin', 'link')).out).toBe('drover plugin linked to herdr as drover\nunknown event \'x\'\nanother\n');
+
+    const w = await herdr.createWorktree('/r', 'b');
+    process.env.HERDR_PANE_ID = w.rootPaneId;
+    process.env.HERDR_WORKSPACE_ID = w.workspaceId;
+    expect(await run('board', '--open')).toEqual({ code: 0, out: 'board pane opened\n', err: '' });
+    delete process.env.HERDR_PANE_ID;
+    expect((await run('board', '--open')).code).toBe(0);
+    delete process.env.HERDR_WORKSPACE_ID;
+    expect((await run('board', '--open')).code).toBe(0);
+    expect(herdr.calls.filter(c => c.method === 'openPluginPane').map(c => c.args)).toEqual([
+      ['drover', 'board', { targetPaneId: w.rootPaneId, placement: 'split' }],
+      ['drover', 'board', { workspaceId: w.workspaceId, placement: 'tab' }],
+      ['drover', 'board', { placement: 'tab' }],
+    ]);
+  } finally {
+    for (const [k, v] of [['HERDR_PANE_ID', saved[0]], ['HERDR_WORKSPACE_ID', saved[1]]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

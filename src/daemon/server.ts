@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { kindsOf, otherWorktrees, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
 import { ConfigError, loadProject, unsupportedFields } from '../config/project';
 import { budgetView } from '../engine/budget';
@@ -9,14 +9,17 @@ import { takeOver } from '../engine/control';
 import { EngineError } from '../engine/errors';
 import { accept, setAuto } from '../engine/proposals';
 import type { Engine } from '../engine/engine';
-import { HerdrError } from '../herdr/driver';
+import { type HerdrDriver, HerdrError } from '../herdr/driver';
 import { stateDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { ProjectConfig, Ticket } from '../types';
 import { MAX_LINE, type Request, type Response } from './protocol';
 
 /** `probe`: what the preflight asks of this machine; the installed programs when left out. */
-export interface ServerDeps { engine: Engine; repo: Repo; key: string; onStop?: () => void; probe?: Probe }
+export interface ServerDeps { engine: Engine; repo: Repo; herdr: HerdrDriver; key: string; onStop?: () => void; probe?: Probe }
+
+const DROVER_ROOT = resolve(import.meta.dir, '../..'); // this checkout of drover, where herdr-plugin.toml is
+const PLUGIN_ID = 'drover'; // the manifest's `id`
 
 const SOCKET_PATH_LIMIT = 100; // bytes; macOS allows 104, Linux 108
 
@@ -145,6 +148,17 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       return ok;
     },
     log: p => repo.logFor(str(p, 'ticket')),
+    'plugin.link': () => deps.herdr.linkPlugin(DROVER_ROOT),
+    // The board pane split off the human's pane (`pane`, herdr's HERDR_PANE_ID), else in a tab of `workspace` (HERDR_WORKSPACE_ID), else of herdr's active workspace.
+    'board.open': async p => {
+      const pane = optStr(p, 'pane'), workspace = optStr(p, 'workspace');
+      if (!(await deps.herdr.plugins()).some(x => x.pluginId === PLUGIN_ID)) {
+        throw new EngineError('bad_state', 'the drover plugin is not linked to herdr; run drover plugin link');
+      }
+      const where = pane !== undefined ? { targetPaneId: pane, placement: 'split' as const }
+        : { ...(workspace === undefined ? {} : { workspaceId: workspace }), placement: 'tab' as const };
+      return { paneId: await deps.herdr.openPluginPane(PLUGIN_ID, 'board', where) };
+    },
   };
 
   const fail = (id: string, code: string, message: string): Response => ({ id, error: { code, message } });

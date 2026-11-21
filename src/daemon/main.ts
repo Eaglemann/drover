@@ -84,7 +84,7 @@ async function main(): Promise<void> {
     // The server listens first: it narrows the process umask while the socket is made, and nothing
     // else may create a file meanwhile.
     const server = await startServer({
-      engine, repo, key,
+      engine, repo, herdr, key,
       onStop: () => void shutdown(),
     }, socketPath());
     // Queued before any request can arrive (none is read before this turn ends), so every request's

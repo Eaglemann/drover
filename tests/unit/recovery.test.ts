@@ -432,7 +432,7 @@ test('a worktree whose workspace was closed keeps its checkout: approving opens 
   const env = await atStage('SHOP-1', 'build');
   const web = env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'web')!;
   env.repo.upsertWorktree({ ...web, setupDone: true });
-  env.herdr.closeWorkspace(web.workspaceId); // as a user closing it in herdr: the directory and the branch stay
+  env.herdr.closeWorkspaceByUser(web.workspaceId); // as a user closing it in herdr: the directory and the branch stay
   expect(existsSync(web.path)).toBe(true);
   const engine = await reconciled(env);
   expect(openAsk(env.repo, 'SHOP-1').title).toBe('worktree for web is missing');

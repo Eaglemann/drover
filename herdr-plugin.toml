@@ -1,0 +1,23 @@
+# drover's herdr plugin. Link it once with `drover plugin link`; drover never links, unlinks or
+# edits herdr's plugins by itself. herdr runs each command in this folder (the plugin root).
+id = "drover"
+name = "drover"
+version = "0.1.0"
+description = "drover's board and inbox, and its daemon started with herdr"
+min_herdr_version = "0.9.5"
+platforms = ["macos", "linux"]
+
+[[startup]]
+command = ["bun", "--no-env-file", "--config=/dev/null", "src/cli/main.ts", "daemon", "ensure"]
+
+[[panes]]
+id = "board"
+title = "drover"
+placement = "split"
+command = ["bun", "--no-env-file", "--config=/dev/null", "src/cli/main.ts", "board"]
+
+[[actions]]
+id = "board"
+title = "drover: board and inbox"
+contexts = ["global"]
+command = ["bun", "--no-env-file", "--config=/dev/null", "src/cli/main.ts", "board", "--open"]

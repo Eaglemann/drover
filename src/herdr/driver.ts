@@ -48,4 +48,10 @@ export interface HerdrDriver {
   onChange(cb: () => void): void; // fired on any event and after events_lost
   onReconnect(cb: () => void): void; // fired when the event connection was lost and is back: herdr may have restarted
   socketPath(): Promise<string>; // the socket of the herdr session this driver talks to
+  focusPane(paneId: string): Promise<void>;
+  closeWorkspace(workspaceId: string): Promise<void>; // no error if already gone; the checkout stays on disk
+  linkPlugin(dir: string): Promise<{ pluginId: string; warnings: string[] }>; // `dir`: absolute, holds herdr-plugin.toml
+  plugins(): Promise<{ pluginId: string; name: string; panes: string[] }[]>; // panes: entrypoint ids
+  // Split and zoomed plugin panes need `targetPaneId`; a tab opens in `workspaceId`, else in herdr's active workspace. Returns the new pane id.
+  openPluginPane(pluginId: string, entrypoint: string, opts: { targetPaneId?: string; workspaceId?: string; cwd?: string; placement: 'split' | 'tab' }): Promise<string>;
 }

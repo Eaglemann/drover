@@ -224,7 +224,7 @@ test('closing the last pane of a worktree workspace does not lose the workspace:
 // ---- a workspace with no pane, or opened for another checkout, is a missing worktree ----
 
 for (const [what, lose] of [
-  ['closed', (herdr: MockHerdr, ws: string) => herdr.closeWorkspace(ws)],
+  ['closed', (herdr: MockHerdr, ws: string) => herdr.closeWorkspaceByUser(ws)],
   ['handed to another checkout', (herdr: MockHerdr, ws: string) => void herdr.recycleWorkspace(ws)],
 ] as const) {
   test(`a worktree whose workspace was ${what} while the daemon runs: the next stage starts no agent and asks`, async () => {

@@ -22,7 +22,8 @@
  *   --focus, --trust-repository) → `result.worktree.path`, `result.workspace.workspace_id`,
  *   `result.root_pane.pane_id`. The checkout goes under `[worktrees] directory` of herdr's config
  *   (default ~/.herdr/worktrees/<repo>/<branch>). herdr also opens a workspace for the main checkout,
- *   or reuses an open one; drover leaves it alone. When the checkout directory already exists (its
+ *   or reuses an open one (the snapshot shows it with that `checkout_path`); one it opened for drover
+ *   is closed when nothing else runs in it (engine/worktrees.ts). When the checkout directory already exists (its
  *   workspace was closed, which leaves the checkout and the branch) herdr passes on git's refusal:
  *   `worktree_create_failed`, "fatal: '<path>' already exists". When only the branch exists (the
  *   checkout was removed) create works and checks that branch out.
@@ -81,6 +82,50 @@
  *   `/private/var/folders/x/T/d/wt/repo/b` for the same checkout, so paths are compared by real path.
  * - `status --json` has `server.socket`, `server.session`, `server.running`, `server.protocol` and
  *   versions; no pid and no start time, so nothing there tells one server process from the next.
+ * - `workspace close <workspace_id>` → `result.type: ok`; the checkout stays on disk. Unlike the other
+ *   commands it prints its error on stdout (exit 1), so a failed command's error is read from stderr,
+ *   else stdout. Unknown workspace: `workspace_not_found` → resolves. A main checkout's workspace with
+ *   a worktree workspace still linked to it is refused (`workspace_group_close_required`, "use --group
+ *   (close_group=true in the API) to close the group"): drover never closes a group.
+ * - `pane focus` focuses only a neighbour (`--direction left|right|up|down`, `--pane`, `--current`):
+ *   no CLI form takes a pane id (H5), so `focusPane` sends the socket request `pane.focus {pane_id}`
+ *   (answer `pane_info`; unknown pane `pane_not_found`). (`herdr pane focus --help`, `herdr workspace
+ *   close --help`, `herdr api schema --json`; 2026-11-21.)
+ *
+ * Socket requests (`request()`): `{id, method, params}` on a connection of its own, the first line
+ * back is the answer, 30 s limit like a CLI command. Used for `pane.focus` and these plugin requests
+ * (the binary also has a `herdr plugin ...` CLI that `herdr --help` does not list; drover uses the
+ * requests). Recorded 2026-11-21 against a `drover-test` server started with `XDG_CONFIG_HOME`,
+ * `HERDR_CONFIG_PATH` and `HOME` all under one /tmp folder, every herdr command run with the same
+ * three, and `~/.config/herdr` listed (names, sizes, mtimes) before and after: identical, `~/.herdr`
+ * absent. Checked again by tests/e2e/herdr-driver.test.ts.
+ * - H1: the plugin registry is `$XDG_CONFIG_HOME/herdr/plugins.json` (with `plugins/config/<id>/`)
+ *   of the server; plugin state goes to `$HOME/.local/state/herdr/plugins/<id>`. The session socket
+ *   follows `XDG_CONFIG_HOME` too (`<config>/herdr/sessions/<session>/herdr.sock`), so a client needs
+ *   the server's environment to find it, and a server whose socket path would pass 104 bytes does not
+ *   start ("local socket name length exceeds capacity of sun_path"): a macOS /var/folders temp dir is too long.
+ * - `plugin.link {path}` (absolute; a relative one is read from the server's cwd) → `result.plugin`:
+ *   `plugin_id` is the manifest's `id`, a required key (without it: `plugin_manifest_parse_failed`,
+ *   "missing field `id`"); `warnings[]` only when there are some ("unknown event 'x'", "manifest does
+ *   not declare platforms; platform support unknown"). No manifest: `plugin_manifest_not_found`.
+ *   Linking runs none of the plugin's commands; its `startup` commands run when the server starts,
+ *   with the plugin root as working directory and the server's environment plus `HERDR_PLUGIN_*`
+ *   (seen with a scratch manifest on a restart; drover's own is Task 11's H2).
+ * - `plugin.list {}` → `result.plugins[]`, each as `plugin.link` reports it; `panes[].id` are the entrypoints.
+ * - `plugin.pane.open {plugin_id, entrypoint, placement, target_pane_id?, workspace_id?, cwd?}` →
+ *   `result.plugin_pane.pane.pane_id`; the pane starts in the plugin root unless `cwd` is given.
+ *   `split` with `target_pane_id` opens beside that pane, `tab` with `workspace_id` a tab in that
+ *   workspace; without them herdr took the active pane or workspace (M14: `workspace_id` is not
+ *   required for a tab; drover passes the human's). Unknown plugin: `plugin_not_found`.
+ * - Every pane's shell has `HERDR_PANE_ID` and `HERDR_WORKSPACE_ID` (and `HERDR_TAB_ID`,
+ *   `HERDR_SOCKET_PATH`, `HERDR_SESSION`); so does a plugin action's command, for the focused pane,
+ *   with `HERDR_PLUGIN_ACTION_ID` and the rest of `HERDR_PLUGIN_*`.
+ * - `plugin.action.invoke` finds an action by `action_id` with `plugin_id`, or by `<plugin>.<action>` alone.
+ * - H4 (`herdr --default-config`, `herdr --skill`, `herdr config check` on a scratch config.toml):
+ *   `[[keys.command]]` takes `type = "shell" | "pane" | "popup" | "plugin_action"` (config check:
+ *   "expected one of `shell`, `pane`, `popup`, `plugin_action`"); `command` is required and no other
+ *   key names a plugin (`plugin`, `plugin_id`: "unknown config key"), so the action goes in `command`
+ *   (`drover.board`). That a bound key fires was not observed: no client is attached in tests.
  *
  * Ids (checked by tests/e2e/herdr-driver.test.ts unless marked "seen by hand"):
  * - Workspace ids are `w1` … `w9`, `wA`, … (not decimal); pane ids `<workspace>:p<n>`.
@@ -163,6 +208,7 @@ export class RealHerdr implements HerdrDriver {
   private resub?: ReturnType<typeof setTimeout>; // a resubscription that is due
   private subscribedAt = 0;
   private closed = false;
+  private requestTimeoutMs = COMMAND_TIMEOUT_MS;
 
   constructor(opts: { session?: string; bin?: string } = {}) {
     this.session = opts.session || undefined;
@@ -186,7 +232,7 @@ export class RealHerdr implements HerdrDriver {
     clearTimeout(timer);
     if (timedOut) throw new HerdrError('failed', `${label} timed out`);
     if (code !== 0) {
-      const body = parse(err)?.error;
+      const body = (parse(err) ?? parse(out))?.error; // `workspace close` prints its error on stdout
       throw new CommandError(body?.code, body?.message ?? (err.trim() || `${label} exited with ${code}`));
     }
     if (output === 'text') return out;
@@ -196,6 +242,34 @@ export class RealHerdr implements HerdrDriver {
     const value = output === 'result' ? json?.result : json?.server;
     if (!value || typeof value !== 'object') throw new HerdrError('failed', `${label} returned an unexpected answer`);
     return value;
+  }
+
+  /**
+   * One socket request `{id, method, params}` on a connection of its own, for what the CLI does not
+   * offer: the first line back is the answer, its `result` returned; an `error` fails with herdr's
+   * message (its code kept for the methods that map it).
+   */
+  private async request(method: string, params: object): Promise<any> {
+    const socket = await this.socketPath();
+    const line = await new Promise<string>((done, fail) => {
+      const conn = connect(socket);
+      let buf = '';
+      const timer = setTimeout(() => { conn.destroy(); fail(new HerdrError('failed', `herdr ${method} timed out`)); }, this.requestTimeoutMs);
+      const end = (f: () => void) => { clearTimeout(timer); conn.destroy(); f(); };
+      conn.setEncoding('utf8');
+      conn.on('connect', () => conn.write(`${JSON.stringify({ id: 'drover', method, params })}\n`));
+      conn.on('data', (chunk: string) => {
+        buf += chunk;
+        const nl = buf.indexOf('\n');
+        if (nl >= 0) end(() => done(buf.slice(0, nl)));
+      });
+      conn.on('error', e => end(() => fail(new HerdrError('failed', `cannot reach herdr for ${method}: ${e.message}`))));
+      conn.on('close', () => end(() => fail(new HerdrError('failed', `herdr closed the connection before answering ${method}`))));
+    });
+    const json = parse(line);
+    if (json?.error) throw new CommandError(json.error.code, json.error.message ?? `herdr ${method} failed`);
+    if (!json?.result || typeof json.result !== 'object') throw new HerdrError('failed', `herdr ${method} returned an unexpected answer`);
+    return json.result;
   }
 
   async ensureReady(): Promise<void> {
@@ -309,6 +383,42 @@ export class RealHerdr implements HerdrDriver {
         if (typeof p.terminal_id === 'string') pane.terminalId = p.terminal_id;
         return pane;
       });
+  }
+
+  async focusPane(paneId: string): Promise<void> {
+    await this.request('pane.focus', { pane_id: paneId });
+  }
+
+  async closeWorkspace(workspaceId: string): Promise<void> {
+    try {
+      await this.herdr(['workspace', 'close', workspaceId], 'none');
+    } catch (e) {
+      if (!isCode(e, 'workspace_not_found')) throw e;
+    }
+  }
+
+  async linkPlugin(dir: string): Promise<{ pluginId: string; warnings: string[] }> {
+    const plugin = (await this.request('plugin.link', { path: dir })).plugin;
+    const warnings: unknown[] = Array.isArray(plugin?.warnings) ? plugin.warnings : [];
+    return { pluginId: text(plugin?.plugin_id, 'herdr plugin.link'), warnings: warnings.map(String) };
+  }
+
+  async plugins(): Promise<{ pluginId: string; name: string; panes: string[] }[]> {
+    const plugins = (await this.request('plugin.list', {})).plugins;
+    if (!Array.isArray(plugins)) throw new HerdrError('failed', 'herdr plugin.list returned an unexpected answer');
+    return plugins.map((p: { plugin_id: string; name: string; panes?: { id: string }[] }) => ({
+      pluginId: p.plugin_id, name: p.name, panes: (p.panes ?? []).map(x => x.id),
+    }));
+  }
+
+  async openPluginPane(pluginId: string, entrypoint: string, opts: { targetPaneId?: string; workspaceId?: string; cwd?: string; placement: 'split' | 'tab' }): Promise<string> {
+    const result = await this.request('plugin.pane.open', {
+      plugin_id: pluginId, entrypoint, placement: opts.placement,
+      ...(opts.targetPaneId === undefined ? {} : { target_pane_id: opts.targetPaneId }),
+      ...(opts.workspaceId === undefined ? {} : { workspace_id: opts.workspaceId }),
+      ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
+    });
+    return text(result.plugin_pane?.pane?.pane_id, 'herdr plugin.pane.open');
   }
 
   onChange(cb: () => void): void {

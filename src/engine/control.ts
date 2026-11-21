@@ -14,7 +14,7 @@ import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './
 import { closeAwaited, forgetCarried } from './stage-diff';
 import { closeTurnPane, endTurn } from './supervisor'; // a cycle (supervisor.ts imports this file): both use the other's functions only when called, never at load
 import { runTo, ticketTo } from './transitions';
-import { createWorktrees, type Removal, removeWorktree } from './worktrees';
+import { closeMainWorkspaces, createWorktrees, type Removal, removeWorktree } from './worktrees';
 
 const OPEN_RUN: RunState[] = ['starting', 'working', 'checking', 'waiting_gate'];
 
@@ -333,6 +333,7 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   await closeLeftPanes(core, ticket.key);
   const panes = await core.snapshot(); // after the panes were closed: a workspace may have closed with its last pane
   for (const wt of repo.worktreesFor(ticket.key)) await removeWorktree(core.deps, wt, 'ticket cancelled', panes);
+  if (panes) await closeMainWorkspaces(core, panes);
 }
 
 export interface CloseReport { worktrees: { repo: string; path: string; outcome: Removal }[] }
@@ -354,6 +355,7 @@ export async function close(core: Core, ticket: Ticket): Promise<CloseReport> {
   for (const wt of repo.worktreesFor(ticket.key)) {
     worktrees.push({ repo: wt.repo, path: wt.path, outcome: await removeWorktree(core.deps, wt, 'ticket closed', panes) });
   }
+  await closeMainWorkspaces(core, panes);
   return { worktrees };
 }
 

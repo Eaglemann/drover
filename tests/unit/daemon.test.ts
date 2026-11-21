@@ -248,9 +248,9 @@ test.each(['agent.done', 'agent.ask', 'agent.context'])('%s is not on the socket
 });
 
 test('a server is not started with an empty key', async () => {
-  const { engine, repo, dir } = await serve();
+  const { engine, repo, herdr, dir } = await serve();
   const socket = join(dir, 'other.sock');
-  await expect(startServer({ engine, repo, key: '' }, socket)).rejects.toThrow('the daemon cannot serve without its human key');
+  await expect(startServer({ engine, repo, herdr, key: '' }, socket)).rejects.toThrow('the daemon cannot serve without its human key');
   expect(existsSync(socket)).toBe(false);
 });
 
@@ -267,12 +267,12 @@ test('a line over 1 MiB closes that connection', async () => {
 });
 
 test('the socket is mode 0600 and a missing state directory is created 0700', async () => {
-  const { socket, engine, repo } = await serve();
+  const { socket, engine, repo, herdr } = await serve();
   expect(statSync(socket).mode & 0o777).toBe(0o600);
   const parent = mkdtempSync('/tmp/drv-');
   try {
     const nested = join(parent, 'sub');
-    const server = await startServer({ engine, repo, key: 'k' }, join(nested, 's.sock'));
+    const server = await startServer({ engine, repo, herdr, key: 'k' }, join(nested, 's.sock'));
     try {
       expect(statSync(nested).mode & 0o777).toBe(0o700);
     } finally {
@@ -284,8 +284,8 @@ test('the socket is mode 0600 and a missing state directory is created 0700', as
 });
 
 test('a socket path that is too long fails clearly', async () => {
-  const { engine, repo, key } = await serve();
-  await expect(startServer({ engine, repo, key }, `/tmp/${'a'.repeat(120)}.sock`)).rejects.toThrow(/too long/);
+  const { engine, repo, herdr, key } = await serve();
+  await expect(startServer({ engine, repo, herdr, key }, `/tmp/${'a'.repeat(120)}.sock`)).rejects.toThrow(/too long/);
 });
 
 test('ticket.list and ticket.show omit the config snapshot unless asked', async () => {

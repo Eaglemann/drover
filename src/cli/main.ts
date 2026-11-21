@@ -226,6 +226,22 @@ const commands: Record<string, Cmd> = {
       return { data: { ok: true }, text: plain(`autonomous mode ${state} for ${v.project !== undefined ? `project ${v.project}` : `ticket ${v.ticket}`}`) };
     },
   },
+  'plugin link': {
+    usage: 'plugin link', args: 0,
+    run: async () => {
+      const r = await call<{ pluginId: string; warnings: string[] }>('plugin.link', {});
+      return { data: r, text: [`drover plugin linked to herdr as ${r.pluginId}`, ...r.warnings].map(plain).join('\n') };
+    },
+  },
+  board: {
+    usage: 'board --open', args: 0, options: { open: { type: 'boolean' } },
+    run: async (_, v) => {
+      if (v.open !== true) throw new Usage('usage: drover board --open');
+      // herdr sets both in its panes and in a plugin action's command
+      await call('board.open', { pane: process.env.HERDR_PANE_ID || undefined, workspace: process.env.HERDR_WORKSPACE_ID || undefined });
+      return { data: { ok: true }, text: 'board pane opened' };
+    },
+  },
   log: {
     usage: 'log <ticket>', args: 1,
     run: async ([ticket]) => {

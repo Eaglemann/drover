@@ -218,6 +218,24 @@ Configure it in the state directory with two things:
 
 The token is never logged: a failed ping logs only its HTTP status or the kind of error.
 
+## In herdr
+
+Run `drover plugin link` once. It asks herdr to link the plugin in this drover checkout (`herdr-plugin.toml`). drover never links, unlinks or changes herdr's plugins on its own. Once linked, herdr:
+
+- starts the daemon when its server starts (`drover daemon ensure`);
+- has drover's board pane (`board`), and the action "drover: board and inbox", which opens that pane beside the pane you are in (`drover board --open`, which you can also run from a shell in any herdr pane).
+
+herdr runs these commands with `bun` from its own `PATH`, in this checkout. The board itself is not built yet: for now the pane shows a usage line.
+
+To open the board with a key, bind the action in herdr's `config.toml` (any free key), then run `herdr server reload-config`:
+
+```toml
+[[keys.command]]
+key = "prefix+alt+d"
+type = "plugin_action"
+command = "drover.board"
+```
+
 ## Commands
 
 | Command | What it does |
@@ -244,6 +262,8 @@ The token is never logged: a failed ping logs only its HTTP status or the kind o
 | `drover accept <ask-id>` | Answer `approve` on an approve ask, `pass` on a task ask, or the supervisor's proposal on a question or choice. |
 | `drover auto on\|off (--project <p> \| --ticket <k>)` | Turn autonomous mode on or off for a project, or for one ticket over its project. |
 | `drover log <ticket>` | Show the ticket's event log. |
+| `drover plugin link` | Link drover's herdr plugin into herdr (see In herdr). |
+| `drover board --open` | Open drover's board pane beside the herdr pane you are in. Needs the plugin linked. |
 | `<run's drover> done --status pass\|reject (--summary <text> \| --summary-file <file>) [--artifact <path>]` | Used by agents: finish the current stage. |
 | `<run's drover> ask --type approve\|question\|task\|choice --title <t> [--body-file <f>] [--option <o>]...` | Used by agents: raise an ask. |
 | `<turn's drover> propose <ask-id> (--answer <text> --source <file> \| --none)` | Used by supervisor turns: propose an answer, or none. |
@@ -269,7 +289,7 @@ To stop the daemon, run `drover daemon stop`. A check command that is running is
 ## Things to know
 
 - drover creates one git worktree per repo per ticket, through herdr. herdr places them under its own worktree directory, by default `~/.herdr/worktrees/<repo>/<branch>`.
-- herdr also opens a workspace for the repo's main checkout. drover leaves it open.
+- herdr also opens a workspace for the repo's main checkout. When drover's worktree creation opened it, `drover ticket close` or `cancel` closes it once no ticket has a worktree of that repo left, as long as nothing else runs in it (one pane, no agent). One you had open before is never closed. herdr refuses to close it while another worktree workspace of that repo is open; it then stays open.
 - A done ticket keeps its worktrees, its branch and its herdr workspaces until you run `drover ticket close <key>`. Cancel removes the worktrees that are clean. Neither deletes a branch.
 - drover closes, prompts and removes only panes and worktrees that herdr still shows in the ticket's own workspaces. herdr reuses ids after a restart, so drover does not trust a recorded id alone.
 - This is a pre-release. A state directory written by an earlier build may not work with this one: discard it (`rm -rf` the state directory) rather than carry it over.
