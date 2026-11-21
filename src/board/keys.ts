@@ -23,7 +23,7 @@ export interface BoardView { projects: BoardProject[] }
 
 export interface Ui {
   project: number; focus: 'board' | 'inbox'; row: number;
-  mode: 'list' | 'detail' | { input: 'answer' | 'edit' | 'note' | 'move'; text: string } | { confirm: 'cancel' }; status: string | null;
+  mode: 'list' | 'detail' | { input: 'answer' | 'edit' | 'note' | 'move'; text: string } | { confirm: Confirm }; status: string | null;
   /** In the detail, the first line shown. */
   scroll?: number;
   /** In the detail of an ask, the id of the proposal it showed when it opened (null: none); `enter` accepts only that one. */
@@ -36,6 +36,8 @@ export interface Ui {
   stale?: string;
 }
 export type Request = { method: string; params: Record<string, unknown> };
+/** What waits for `y`: cancelling the ticket, or turning autonomous mode on for the project or the ticket (off is one key). */
+export type Confirm = 'cancel' | 'auto-project' | 'auto-ticket';
 
 /** The board's columns, each with its tickets in view order; a ticket at a stage that is no column is shown in the first. */
 export function columnsOf(p: BoardProject): { id: string; tickets: BoardTicket[] }[] {
@@ -112,7 +114,12 @@ export function press(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Re
   const list: Ui = { ...closed(ui), mode: 'list' };
   const mode = ui.mode;
   if (ui.stale !== undefined) return key === 'esc' ? { ui: list } : key === 'q' && mode === 'detail' ? { ui, quit: true } : { ui };
-  if (typeof mode === 'object' && 'confirm' in mode) return key === 'y' && ticket ? { ui: list, send: req('ticket.cancel', { key: ticket.key }) } : { ui: list };
+  if (typeof mode === 'object' && 'confirm' in mode) {
+    if (key !== 'y') return { ui: list };
+    if (mode.confirm === 'auto-project') return project ? { ui: list, send: req('auto.set', { project: project.name, on: true }) } : { ui: list };
+    if (!ticket) return { ui: list };
+    return { ui: list, send: mode.confirm === 'cancel' ? req('ticket.cancel', { key: ticket.key }) : req('auto.set', { ticket: ticket.key, on: true }) };
+  }
   if (typeof mode === 'object') {
     if (key === 'esc') return { ui: list };
     if (key === 'backspace') return { ui: { ...ui, mode: { ...mode, text: [...mode.text].slice(0, -1).join('') } } };
@@ -141,7 +148,8 @@ export function press(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Re
     case 'tab': return { ui: { ...ui, focus: ui.focus === 'board' ? 'inbox' : 'board', row: 0 } };
     case '[': case ']': return { ui: { ...ui, project: clamp(ui.project + (key === ']' ? 1 : -1), view.projects.length), row: 0 } };
   }
-  if (project && key === 'A') return send('auto.set', { project: project.name, on: !project.auto });
+  // Autonomous mode applies proposals with no human: turning it on waits for `y`, turning it off does not.
+  if (project && key === 'A') return project.auto ? send('auto.set', { project: project.name, on: false }) : { ui: { ...ui, mode: { confirm: 'auto-project' } } };
   if (ask) {
     if (key === 'enter' && (ask.type === 'approve' || ask.type === 'task' || ask.proposal)) return { ui, send: acceptOf(ask) };
     if (key === 'a') return input('answer');
@@ -159,7 +167,7 @@ export function press(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Re
     case 'x': return { ui: { ...ui, mode: { confirm: 'cancel' } } };
     case 'm': return input('move');
     case 'd': return send('ticket.diff', k);
-    case 'T': return send('auto.set', { ticket: ticket.key, on: !(ticket.auto ?? project!.auto) });
+    case 'T': return (ticket.auto ?? project!.auto) ? send('auto.set', { ticket: ticket.key, on: false }) : { ui: { ...ui, mode: { confirm: 'auto-ticket' } } };
   }
   return { ui };
 }

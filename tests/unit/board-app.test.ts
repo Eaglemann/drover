@@ -548,3 +548,44 @@ test('after esc from an input made stale by an outage, the selection is still on
   io.press('q');
   await done;
 });
+
+test('an escape sequence split anywhere by a 105 ms gap is no keys: neither esc and `[` nor its final byte act', async () => {
+  for (const [first, rest] of [['\x1b', '[A'], ['\x1b', 'OA'], ['\x1b[1;', '5A'], ['\x1b[', '1;5A']] as const) {
+    const t = fakeTerminal();
+    const done = boardOnTerminal(undefined, t.term);
+    await until(() => t.stdout.written.includes('+ BOARD'), 'a frame');
+    t.stdin.emit('data', first);
+    await tick(105);
+    t.stdin.emit('data', rest);
+    await tick(20);
+    t.stdin.emit('data', 'y'); // were the A read, its confirm would take this y
+    await tick(40);
+    expect(sentBy(t)).toEqual([]);
+    expect(t.stdout.written).not.toContain('turn autonomous mode on');
+    t.stdin.emit('data', 'q');
+    await done;
+  }
+  const r = keyReader();
+  for (const [first, rest] of [['\x1b', '[A'], ['\x1b', 'OA'], ['\x1b[1;', '5A'], ['\x1b[', '1;5A'], ['\x1bO', 'A']] as const) {
+    r.feed(first);
+    r.flush();
+    expect(r.feed(rest)).toEqual([]);
+  }
+  r.feed('\x1b');
+  expect(r.flush()).toEqual(['esc']);
+  expect(r.feed('jk')).toEqual(['j', 'k']); // no sequence's tail: keys as typed
+});
+
+test('A asks before turning autonomous mode on; y sends it', async () => {
+  const io = scripted(m => (m === 'board' ? sketch() : { ok: true }));
+  const done = runBoard(io, { intervalMs: 1000 });
+  await until(() => io.screen().includes('+ BOARD'), 'a frame');
+  io.press('A');
+  await until(() => io.screen().includes('turn autonomous mode on for project shop? y to turn it on'), 'the confirm');
+  expect(io.calls.filter(c => c[0] !== 'board')).toEqual([]);
+  io.press('y');
+  await until(() => io.calls.some(c => c[0] === 'auto.set'), 'the request');
+  expect(io.calls.filter(c => c[0] === 'auto.set')).toEqual([['auto.set', { project: 'shop', on: true }]]);
+  io.press('q');
+  await done;
+});

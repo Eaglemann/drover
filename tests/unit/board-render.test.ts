@@ -129,6 +129,8 @@ test('an input, a confirm and an error show on the status line', () => {
   expect(at(ui({ focus: 'inbox', row: 0, mode: { input: 'note', text: '' } }))).toBe('fail ask 1, note: '.padEnd(80));
   expect(at(ui({ row: 1, mode: { input: 'move', text: 'sp' } }))).toBe('move SHOP-142 to stage: sp'.padEnd(80));
   expect(at(ui({ row: 1, mode: { confirm: 'cancel' } }))).toBe('cancel SHOP-142? y to cancel it, any other key to keep it'.padEnd(80));
+  expect(render(v, ui({ row: 1, mode: { confirm: 'auto-ticket' } }), 100, 24).at(-1)).toBe('turn autonomous mode on for SHOP-142? y to turn it on, any other key to leave it off'.padEnd(100));
+  expect(render(v, ui({ row: 1, mode: { confirm: 'auto-project' } }), 100, 24).at(-1)).toBe('turn autonomous mode on for project shop? y to turn it on, any other key to leave it off'.padEnd(100));
   expect(at(ui({ status: 'bad answer \x1b[2J' }))).toBe('bad answer ?[2J'.padEnd(80));
   expect(at(ui({ focus: 'inbox', mode: { input: 'answer', text: `${'x'.repeat(100)}END` } }))).toEndWith('xxEND'); // a long input shows its end
 });

@@ -38,6 +38,9 @@ const NAMED: Record<string, string> = { '[A': 'up', '[B': 'down', '[C': 'right',
 const CONTROLS: Record<string, string> = { '\x1b': 'esc', '\r': 'enter', '\n': 'enter', '\t': 'tab', '\x7f': 'backspace', '\x08': 'backspace', '\x03': 'ctrl-c' };
 const SEQUENCE = /^\x1b(\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|O[\x40-\x7e])/;
 const UNFINISHED = /^\x1b(\[[\x30-\x3f]*[\x20-\x2f]*|O)?$/;
+const CSI_TAIL = /^[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/;
+const SS3_TAIL = /^[\x40-\x7e]/;
+const ESC_TAIL = /^(\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|O[\x40-\x7e])/;
 
 /**
  * Reads the keys out of what the terminal sends, read by read: arrows, enter, tab, backspace, esc and
@@ -47,8 +50,10 @@ const UNFINISHED = /^\x1b(\[[\x30-\x3f]*[\x20-\x2f]*|O)?$/;
  * after an `enter` in one read is a key: a multi-line paste into a terminal without bracketed paste
  * sends its first line and runs none of the rest as commands. A paste that stalls is dropped by
  * `dropPaste`: what comes after it is thrown away (`discarding`) up to the paste's end marker, or
- * until `endDiscard`, never read as keys. An unfinished sequence `flush` dropped takes a lone final
- * byte at the start of the next read with it (the `A` of an up arrow split by a slow link is no key).
+ * until `endDiscard`, never read as keys. What `flush` ended takes the rest of its sequence at the start
+ * of the next read with it: after a dropped `ESC [` its parameters and final byte, after `ESC O` its
+ * final byte, after a lone ESC (read as esc) a `[`- or `O`-sequence tail. So no half of an arrow split
+ * by a slow link is read as keys (`[` switches project, `A` autonomous mode).
  */
 export function keyReader(): {
   feed(chunk: string): string[]; flush(): string[]; waiting(): boolean; pasting(): boolean; dropPaste(): void; discarding(): boolean; endDiscard(): void;
@@ -56,12 +61,12 @@ export function keyReader(): {
   let pending = '';
   let paste: string | null = null;
   let discard: string | null = null; // the end of what was thrown away, enough to find an end marker split across reads
-  let cutSequence = false;
+  let cut: RegExp | null = null; // the tail to strip from the next read, after `flush`
   const feed = (chunk: string): string[] => {
     let s = pending + chunk;
-    if (cutSequence) s = s.replace(/^[\x40-\x7e]/, '');
+    if (cut) s = s.replace(cut, '');
     pending = '';
-    cutSequence = false;
+    cut = null;
     const keys: string[] = [];
     while (s.length) {
       if (discard !== null) {
@@ -107,7 +112,7 @@ export function keyReader(): {
   };
   const flush = (): string[] => {
     const lone = pending === '\x1b';
-    cutSequence = pending !== '' && !lone;
+    cut = lone ? ESC_TAIL : pending.startsWith('\x1b[') ? CSI_TAIL : pending === '\x1bO' ? SS3_TAIL : null;
     pending = ''; // an unfinished sequence is dropped
     return lone ? ['esc'] : [];
   };
@@ -171,7 +176,10 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
       if (!unreachable(e)) return say(e);
       view = null;
       // Nothing typed or confirmed before the daemon went away is sent once it is back: it was for what the human saw then.
-      if (typeof ui.mode === 'object' && 'confirm' in ui.mode && seen) note = `the daemon was away: the cancel of ${selection(seen, ui).ticket?.key} was dropped, nothing was sent`;
+      if (typeof ui.mode === 'object' && 'confirm' in ui.mode && seen) {
+        const what = ui.mode.confirm === 'cancel' ? `the cancel of ${selection(seen, ui).ticket?.key}` : 'turning autonomous mode on';
+        note = `the daemon was away: ${what} was dropped, nothing was sent`;
+      }
       if (ui.mode !== 'list' && ui.stale === undefined) ui = staled(ui, 'the daemon was away');
       ui = { ...ui, status: null }; // the retry line says it
     }

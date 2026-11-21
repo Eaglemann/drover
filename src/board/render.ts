@@ -119,7 +119,7 @@ function boardLines(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols
 
 function keyHint(ui: Ui): string {
   if (ui.stale !== undefined) return '  esc close   nothing here can be sent';
-  if (typeof ui.mode === 'object') return 'input' in ui.mode ? '  enter send   esc drop' : '  y cancel the ticket   any other key keeps it';
+  if (typeof ui.mode === 'object') return 'input' in ui.mode ? '  enter send   esc drop' : '  y yes   any other key no';
   if (ui.mode === 'detail') return ui.focus === 'inbox' ? '  j/k scroll  esc back  enter accept  a answer  e edit proposal  r reject/fail  q quit' : '  j/k scroll  esc back  g go to its pane  q quit';
   return ui.focus === 'board'
     ? '  j/k move  tab inbox  [ ] project  o open  g go to  t take over/hand back  p pause/resume  x cancel  m move  d diff  A auto project  T auto ticket  q quit'
@@ -127,9 +127,15 @@ function keyHint(ui: Ui): string {
 }
 
 function statusLine(view: BoardView, ui: Ui, cols: number): string {
-  const { ask, ticket } = selection(view, ui);
+  const { project, ask, ticket } = selection(view, ui);
   const mode = ui.mode;
-  if (typeof mode === 'object' && 'confirm' in mode) return fit(`cancel ${ticket?.key}? y to cancel it, any other key to keep it`, cols);
+  if (typeof mode === 'object' && 'confirm' in mode) {
+    return fit({
+      cancel: `cancel ${ticket?.key}? y to cancel it, any other key to keep it`,
+      'auto-project': `turn autonomous mode on for project ${project?.name}? y to turn it on, any other key to leave it off`,
+      'auto-ticket': `turn autonomous mode on for ${ticket?.key}? y to turn it on, any other key to leave it off`,
+    }[mode.confirm], cols);
+  }
   if (typeof mode !== 'object') return fit(ui.status ?? '', cols);
   if (ui.stale !== undefined) return fit(`${ui.stale}: nothing was sent; esc drops what you typed`, cols);
   const label = {

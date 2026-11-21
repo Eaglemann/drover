@@ -48,7 +48,6 @@ test.each([
   ['p', boardOn('SHOP-142'), { method: 'ticket.pause', params: { key: 'SHOP-142' } }],
   ['p', boardOn('taken over'), { method: 'ticket.resume', params: { key: 'SHOP-131' } }],
   ['d', boardOn('SHOP-142'), { method: 'ticket.diff', params: { key: 'SHOP-142' } }],
-  ['A', boardOn('SHOP-142'), { method: 'auto.set', params: { project: 'shop', on: true } }],
 ] as const)('%s sends %j', (key, [u, view], want) => expect(press(u, key, view).send).toEqual(want));
 
 test('up, down, j and k move within the list; tab switches board and inbox; [ and ] change project', () => {
@@ -92,17 +91,26 @@ test('e then enter with the proposal unchanged sends ask.accept, not ask.answer'
   expect(keys(u, v, 'e', 'x', 'backspace', 'enter').send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 1 } }); // edited back to it
 });
 
-test('T toggles the ticket from its own auto, else its project\'s', () => {
+test('T toggles the ticket from its own auto, else its project\'s; A the project; turning either on waits for y', () => {
   const v = world();
+  const on = (u: Ui, k: string) => keys(u, v, k, 'y').send;
   v.projects[0]!.auto = true;
-  expect(press(ui({ row: 2 }), 'T', v).send).toEqual({ method: 'auto.set', params: { ticket: 'SHOP-142', on: false } }); // ticket.auto null, project on
+  expect(press(ui({ row: 2 }), 'T', v).send).toEqual({ method: 'auto.set', params: { ticket: 'SHOP-142', on: false } }); // ticket.auto null, project on: off at once
   v.projects[0]!.tickets[0]!.auto = false;
-  expect(press(ui({ row: 2 }), 'T', v).send).toEqual({ method: 'auto.set', params: { ticket: 'SHOP-142', on: true } });
+  const asking = press(ui({ row: 2 }), 'T', v);
+  expect(asking).toEqual({ ui: ui({ row: 2, mode: { confirm: 'auto-ticket' } }) }); // on: asks first
+  expect(on(ui({ row: 2 }), 'T')).toEqual({ method: 'auto.set', params: { ticket: 'SHOP-142', on: true } });
   v.projects[0]!.tickets[0]!.auto = true;
   v.projects[0]!.auto = false;
   expect(press(ui({ row: 2 }), 'T', v).send).toEqual({ method: 'auto.set', params: { ticket: 'SHOP-142', on: false } });
-  expect(press(ui({ row: 2 }), 'A', v).send).toEqual({ method: 'auto.set', params: { project: 'shop', on: true } });
-  expect(press(ui({ project: 1 }), 'A', v).send).toEqual({ method: 'auto.set', params: { project: 'blog', on: false } });
+  expect(press(ui({ row: 2 }), 'A', v)).toEqual({ ui: ui({ row: 2, mode: { confirm: 'auto-project' } }) });
+  expect(on(ui({ row: 2 }), 'A')).toEqual({ method: 'auto.set', params: { project: 'shop', on: true } });
+  expect(press(ui({ project: 1 }), 'A', v).send).toEqual({ method: 'auto.set', params: { project: 'blog', on: false } }); // off: one key
+  // Anything but y drops the confirm and sends nothing: a stray A (from a split arrow, say) turns nothing on.
+  for (const k of ['A', 'T', 'n', 'enter', 'esc', 'paste:y', 'Y']) {
+    expect(keys(ui({ row: 2 }), v, 'A', k)).toEqual({ ui: ui({ row: 2 }) });
+    expect(keys(ui({ row: 2 }), v, 'A', k, 'y').send).toBeUndefined();
+  }
 });
 
 test('x asks to confirm; y cancels the ticket; anything else drops it', () => {
