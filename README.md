@@ -207,6 +207,17 @@ A project whose `drover.yaml` names a `supervisor:` persona (the template's is `
 
 **Its budget.** The supervisor's turns spend tokens against the project, never a ticket: `limits.supervisor_tokens` in `drover.yaml`, default 2,000,000. At the cap no turn starts, a live one ends, and asks wait for you. Run `drover project add <path>` again after changing it.
 
+## Telegram ping
+
+Optional, off unless configured. When an ask is raised, drover sends one Telegram message, `<ticket key>: <ask title>`. Nothing else is sent: never the ask's body or any ticket text. The ping is a hint (once per ask, one attempt, no retry), and raising the ask never waits for the network.
+
+Configure it in the state directory with two things:
+
+- `telegram.json`: `{"chat_id": "<id>"}`. An optional `"endpoint"` (an http or https URL) replaces `https://api.telegram.org`.
+- The bot token: the `DROVER_TELEGRAM_TOKEN` variable of the daemon, else the first line of the file `telegram-token`, which must be a regular file of yours that only you can read (`chmod 600`). Otherwise drover writes one line to `daemon.log` and sends no pings.
+
+The token is never logged: a failed ping logs only its HTTP status or the kind of error.
+
 ## Commands
 
 | Command | What it does |
