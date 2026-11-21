@@ -6,7 +6,7 @@ import { supervisorOver } from '../engine/budget';
 import { EngineError, message } from '../engine/errors';
 import { askFile } from '../engine/folder';
 import { propose, supervisorPause, supervisorRestart } from '../engine/proposals';
-import { endTurn } from '../engine/supervisor';
+import { endTurn, turnCommands } from '../engine/supervisor';
 import { ticketDir } from '../paths';
 import { supervisorPolicy } from '../policy/run-policy';
 import type { Repo } from '../store/repo';
@@ -70,7 +70,10 @@ export async function decideTurn(deps: HookDeps, called: SupervisorRun, params: 
   const v = judged.verdict;
   if (v.decision === 'allow') return { decision: 'allow' };
   const why = v.reason === 'hard' ? v.message : v.reason === 'ask_first' ? `${v.category}: ${v.path}` : v.title;
-  return denied(`the supervisor may only read files and run ${policy.cli} propose; ${why}`, v.reason === 'hard' ? s.tool : v.key, v.reason);
+  const ask = repo.getAsk(now.turn.askId)!;
+  const own = turnCommands(now.ticket.config!.personas[now.turn.persona]!, ask, ask.runId === null ? null : repo.getRun(ask.runId)).map(c => `${policy.cli} ${c}`);
+  const may = own.length > 1 ? `${own.slice(0, -1).join(', ')} or ${own.at(-1)}` : own[0];
+  return denied(`the supervisor may only read files and run ${may}; ${why}`, v.reason === 'hard' ? s.tool : v.key, v.reason);
 }
 
 /**

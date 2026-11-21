@@ -220,12 +220,12 @@ export const withSupervisor = (): Record<string, unknown> => ({ supervisor: 'dis
 
 /**
  * S-1 at its one stage, build (a fake agent), with the fixture's dispatcher, as an `agent` persona that
- * may only read, as its supervisor. `raise` has the build run ask a question (or a choice of jobs and
+ * holds `can` (by default only `read_code`), as its supervisor. `raise` has the build run ask a question (or a choice of jobs and
  * mail), which starts the supervisor's turn; `before` counts herdr's calls until then.
  */
-export async function realSupervisor(agent: AgentKind = 'claude') {
+export async function realSupervisor(agent: AgentKind = 'claude', can = 'read_code') {
   const env = await setup({ ...withSupervisor(), stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
-  writeFileSync(`${env.projectRoot}/personas/dispatcher.md`, `---\nagent: ${agent}\ncan: [read_code]\n---\nYou draft the answer from the ticket's files.\n`);
+  writeFileSync(`${env.projectRoot}/personas/dispatcher.md`, `---\nagent: ${agent}\ncan: [${can}]\n---\nYou draft the answer from the ticket's files.\n`);
   await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
   await env.engine.startTicket('S-1');
   const before = env.herdr.calls.length;

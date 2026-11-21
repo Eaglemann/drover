@@ -100,6 +100,31 @@ test('restart on a timed-out stop starts a fresh agent once per stage', async ()
   expect(repo.getTurn(second.turn.id)!.state).toBe('working');
 });
 
+test.each([['the close fails', 'closePane'], ['herdr cannot be read', 'snapshot']] as const)('restart is refused, with nothing written, when %s', async (_, method) => {
+  const { engine, repo, herdr, stop } = await atBuild();
+  const { ask, run, turn } = await stop('timed out');
+  const runs = repo.runsFor('S-1').length;
+  herdr.failNext(method);
+  await expect(engine.op(core => supervisorRestart(core, turn.id))).rejects.toMatchObject({
+    code: 'herdr_failed', message: 'drover could not close the stopped agent\'s pane, so no fresh agent is started; the stop waits for the human',
+  });
+  expect(repo.getAsk(ask.id)!.state).toBe('open');
+  expect(repo.getRun(run.id)!.state).toBe('working');
+  expect(repo.runsFor('S-1').length).toBe(runs);
+  expect(repo.getTurn(turn.id)!.state).toBe('working');
+  expect(repo.getTicket('S-1')!.state).toBe('waiting_human');
+  expect(repo.logFor('S-1').some(e => e.action === 'supervisor.restart')).toBe(false);
+});
+
+test('restart of a stop whose pane is gone starts the fresh agent', async () => {
+  const { engine, repo, herdr, stop } = await atBuild();
+  const { run, turn } = await stop('timed out');
+  await herdr.closePane(run.paneId!); // closed by hand: there is nothing to close
+  await engine.op(core => supervisorRestart(core, turn.id));
+  expect(repo.getTurn(turn.id)!.outcome).toBe('restarted');
+  expect(liveRun(repo)).toMatchObject({ stageId: 'build', n: run.n + 1 });
+});
+
 test('restart on a stop for rounds used up is not_permitted', async () => {
   const { engine, repo, stop } = await atBuild();
   const { ask, run, turn } = await stop('rounds used up');

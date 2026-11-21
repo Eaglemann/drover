@@ -38,7 +38,7 @@ test('the logged reason cuts the answer to 80 characters', async () => {
 });
 
 test.each([
-  ['', 'bad_proposal'], ['a\nb', 'bad_proposal'], ['x'.repeat(2001), 'bad_proposal'], ['ok\u202e', 'bad_proposal'], ['a\u2028b', 'bad_proposal'], ['tab\there', 'bad_proposal'],
+  ['', 'bad_proposal'], ['a\nb', 'bad_proposal'], ['x'.repeat(2001), 'bad_proposal'], ['ok\u202e', 'bad_proposal'], ['a\u2028b', 'bad_proposal'], ['tab\there', 'bad_proposal'], ['   ', 'bad_proposal'],
 ])('answer %p is refused with %s and nothing changes', async (answer, code) => {
   const { engine, repo, askId, turn } = await asked();
   await expect(engine.op(core => propose(core, turn.id, { askId, answer, source: 'ticket.md' }))).rejects.toMatchObject({

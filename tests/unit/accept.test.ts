@@ -51,6 +51,30 @@ test('accept of a proposal whose source was not found is the human\'s call', asy
   expect(repo.logFor('S-1').findLast(e => e.action === 'ask.answer')!.source).toBe(`proposal ${p!.id}: nope.md`);
 });
 
+test('an accepted answer deferred while herdr cannot be read is delivered later from the store, as a note file', async () => {
+  const { engine, repo, herdr, run, askId, offer } = await asked();
+  const p = await offer('the job queue');
+  const read = herdr.snapshot.bind(herdr);
+  let down = true;
+  herdr.snapshot = async () => {
+    if (down) throw new Error('herdr is down');
+    return read();
+  };
+  await engine.op(core => accept(core, askId));
+  expect(repo.getAsk(askId)).toMatchObject({ state: 'answered', deliveredAt: null });
+  expect(repo.logFor('S-1').some(e => e.action === 'ask.defer' && e.reason === String(askId))).toBe(true);
+  const before = herdr.prompts(run.paneId!).length;
+  down = false;
+  await engine.tick(); // the scheduler delivers what the store holds: the answer and its applied proposal
+  await engine.idle();
+  const typed = herdr.prompts(run.paneId!).slice(before);
+  expect(typed).toHaveLength(1);
+  expect(typed[0]).toMatch(NOTED);
+  expect(typed[0]).not.toContain('the job queue');
+  expect(readFileSync(NOTED.exec(typed[0]!)![1]!, 'utf8')).toBe('the job queue\n');
+  expect(repo.proposalFor(askId)).toMatchObject({ id: p!.id, state: 'applied' });
+});
+
 test('accept on a question with no proposal is refused', async () => {
   const { engine, repo, askId } = await asked();
   await expect(engine.op(core => accept(core, askId))).rejects.toMatchObject({ code: 'bad_ask', message: `ask ${askId} has no proposal to accept` });

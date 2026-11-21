@@ -8,6 +8,8 @@ import { loadProject } from '../../src/config/project';
 import { call } from '../../src/daemon/client';
 import { askFile } from '../../src/engine/folder';
 import { propose } from '../../src/engine/proposals';
+import { stopStage } from '../../src/engine/rounds';
+import { turnCommands } from '../../src/engine/supervisor';
 import { HerdrError } from '../../src/herdr/driver';
 import { stateDir, ticketDir, turnIdOf } from '../../src/paths';
 import { evaluate } from '../../src/policy/evaluate';
@@ -73,6 +75,37 @@ test('a real supervisor is split in the ticket\'s workspace, started read-only i
   expect(text).toContain(`${turnCli(turn.id)} propose ${ask.id} --answer`);
   expect(text).not.toContain('Which queue?'); // the ask's title is never typed
   expect(env.repo.logFor('S-1').find(e => e.action === 'supervisor.start')).toMatchObject({ actor: 'daemon', reason: `ask ${ask.id}` });
+});
+
+const PAUSE = (cli: string) => `If the ticket should wait until a human looks at it, run exactly this instead, as one command by itself: ${cli} pause --reason "<one line>".`;
+const RESTART = (cli: string) => `The stage's agent timed out. If the stage should start again with a fresh agent, run exactly this instead, as one command by itself: ${cli} restart.`;
+
+test.each([
+  ['read_code', 'question', []],
+  ['read_code, pause_ticket', 'question', ['pause']],
+  ['read_code, restart_agent', 'question', []],
+  ['read_code, pause_ticket, restart_agent', 'timed out', ['pause', 'restart']],
+  ['read_code, pause_ticket, restart_agent', 'rounds used up', ['pause']],
+  ['read_code, pause_ticket', 'timed out', ['pause']],
+  ['read_code, restart_agent', 'timed out', ['restart']],
+] as const)('a supervisor holding %s, on a %s ask, is told of %j beside propose', async (can, on, told) => {
+  ownHome();
+  const env = await atBuild('claude', can);
+  if (on === 'question') await env.raise();
+  else {
+    await env.engine.op(core => {
+      const ticket = core.ticket('S-1');
+      const run = liveRun(env.repo);
+      stopStage(core, ticket, run, core.stage(ticket, 'build'), on, 'the output');
+    });
+  }
+  const turn = env.repo.liveTurns()[0]!;
+  const cli = turnCli(turn.id);
+  const parts = (env.herdr.calls.slice(env.before).find(c => c.method === 'prompt')!.args[1] as string).split('\n\n');
+  const extra = parts.filter(p => p === PAUSE(cli) || p === RESTART(cli));
+  expect(extra).toEqual(told.map(c => (c === 'pause' ? PAUSE(cli) : RESTART(cli))));
+  expect(parts.at(-1)).toStartWith('Propose an answer only if'); // the powers come before it: its "Do nothing else." closes the list
+  expect(turnCommands(env.repo.getTicket('S-1')!.config!.personas.dispatcher!, env.repo.getAsk(turn.askId)!, liveRun(env.repo))).toEqual(['propose', ...told]);
 });
 
 test('a choice\'s supervisor is told to answer with one of its options, which it reads in the ask file only', async () => {

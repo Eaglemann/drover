@@ -82,6 +82,16 @@ test.each([
   expect(env.repo.getTurn(env.turn.id)!.state).toBe('working'); // denied, not ended
 });
 
+test('a denial names exactly the commands the turn may run', async () => {
+  const env = await turnAt();
+  const cli = turnCli(env.turn.id);
+  const config = env.repo.getTicket('S-1')!.config!;
+  const dispatcher = config.personas.dispatcher!;
+  env.repo.updateTicket('S-1', { config: { ...config, personas: { ...config.personas, dispatcher: { ...dispatcher, can: ['read_code', 'pause_ticket', 'restart_agent'] } } } });
+  // On a question: pause, and no restart, which is only for a timed-out stop.
+  expect(message(await env.decideOn('Bash', { command: 'npm test' }))).toStartWith(`drover: the supervisor may only read files and run ${cli} propose or ${cli} pause; `);
+});
+
 test('a turn that is not at work is denied', async () => {
   const env = await turnAt();
   await env.engine.answerAsk(env.ask.id, { answer: 'jobs' }); // the human answered: the turn is superseded

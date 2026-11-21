@@ -20,7 +20,7 @@ import { closePane, endRun, pause } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { realInside, runPath } from './folder';
-import { endTurn } from './supervisor';
+import { endTurn, timedOutStop } from './supervisor';
 import { ticketTo } from './transitions';
 
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
@@ -66,7 +66,7 @@ export async function propose(core: Core, turnId: number, p: { askId: number; an
     return null;
   }
   const { answer = '', source = '' } = p;
-  if (length(answer) < 1 || length(answer) > MAX_ANSWER || UNPRINTABLE.test(answer)) {
+  if (answer.trim() === '' || length(answer) > MAX_ANSWER || UNPRINTABLE.test(answer)) {
     throw new EngineError('bad_proposal', 'the answer must be one line of 1 to 2000 characters, with no control characters');
   }
   if (ask.type === 'choice' && !ask.options.includes(answer)) {
@@ -117,8 +117,8 @@ function holdWhy(core: Core, proposal: Proposal, ask: Ask): string | null {
 /**
  * Autonomous mode, in the operation that stored the proposal: one on an agent's own ask, whose source
  * was found (`checkSource`), while its ticket waits on the human and is not taken over, is applied at
- * once as the supervisor's answer. Any other is held for the human (`proposal.hold`, with why). An
- * answer the ask refuses (it changes nothing then) is held too.
+ * once as the supervisor's answer. Any other is held for the human (`proposal.hold`, with why), and
+ * so is one whose ticket `answer` finds in no state to take it (`bad_state`: it changes nothing then).
  */
 async function applyAlone(core: Core, proposal: Proposal, ask: Ask): Promise<void> {
   let why = holdWhy(core, proposal, ask);
@@ -126,8 +126,8 @@ async function applyAlone(core: Core, proposal: Proposal, ask: Ask): Promise<voi
     try {
       return await answer(core, ask.id, { answer: proposal.answer }, proposal, 'supervisor');
     } catch (e) {
-      if (!(e instanceof EngineError)) throw e;
-      why = e.code === 'bad_state' ? NOT_WAITING : e.message;
+      if (!(e instanceof EngineError && e.code === 'bad_state')) throw e; // refused before anything was written
+      why = NOT_WAITING;
     }
   }
   core.deps.repo.log({ ticket: ask.ticket, actor: 'daemon', action: 'proposal.hold', reason: why });
@@ -183,19 +183,24 @@ export async function supervisorPause(core: Core, turnId: number, reason: string
  * `drover restart` from a turn whose persona holds `restart_agent`, on the stop of a stage whose agent
  * timed out, once per ticket and stage (a second time the human decides): the stopped agent's pane is
  * closed and its run ended (its stop ask superseded), the turn ends `restarted`, and the stage starts
- * again with a fresh agent, told why (`RESTARTED`).
+ * again with a fresh agent, told why (`RESTARTED`). While herdr cannot be read, or the pane is there
+ * and its close fails, it is refused with nothing written: the turn goes on and the stop stays open.
  */
 export async function supervisorRestart(core: Core, turnId: number): Promise<void> {
   const { repo } = core.deps;
   const { turn, ask, ticket } = await empowered(core, turnId, 'restart_agent', 'restart an agent');
   const run = ask.runId === null ? null : repo.getRun(ask.runId);
-  if (ask.kind !== 'stopped_stage' || run?.stopCause !== 'timed out') throw new EngineError('not_permitted', `ask ${ask.id} is not the stop of an agent that timed out`);
+  if (!run || !timedOutStop(ask, run)) throw new EngineError('not_permitted', `ask ${ask.id} is not the stop of an agent that timed out`);
   const stageOf = (t: SupervisorRun) => repo.getRun(repo.getAsk(t.askId)!.runId ?? 0)?.stageId;
   if (repo.turnsForProject(turn.project).some(t => t.ticket === ticket.key && t.outcome === 'restarted' && stageOf(t) === run.stageId)) {
     throw new EngineError('not_permitted', `drover's supervisor restarted ${run.stageId} of ticket ${ticket.key} once already; the human decides`);
   }
   if (ticket.state !== 'waiting_human' || ticket.takenOver) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not waiting_human`);
-  if (run.paneId) await closePane(core, ticket.key, run.paneId);
+  // No second agent while the first may still be alive in the worktree: its pane, while it is there, must close first.
+  const panes = run.paneId === null ? [] : await core.snapshot();
+  if (!panes || (core.runPane(ticket, run, panes) && !(await closePane(core, ticket.key, run.paneId!, panes)))) {
+    throw new EngineError('herdr_failed', 'drover could not close the stopped agent\'s pane, so no fresh agent is started; the stop waits for the human');
+  }
   endRun(core, run, 'restarted by the supervisor');
   ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'supervisor', action: 'supervisor.restart', reason: `${run.stageId}: ask ${ask.id}` });
