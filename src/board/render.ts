@@ -182,6 +182,18 @@ export function detailMax(view: BoardView, ui: Ui, cols: number, rows: number, d
   return Math.max(0, lines - Math.max(0, rows - 5));
 }
 
+/** Whether the detail of an ask shows all of its proposal's line now, as `render` draws it: `enter` there accepts only then. */
+export function proposalOnScreen(view: BoardView, ui: Ui, cols: number, rows: number): boolean {
+  const { ask } = selection(view, ui);
+  if (!ask?.proposal || ui.mode !== 'detail' || ui.focus !== 'inbox' || ui.stale !== undefined) return false;
+  const wrapped = detailOf(view, ui, undefined).lines.map(l => wrap(l, cols - 3).length);
+  const at = ask.options.length ? 2 : 1; // the ask's line, its options, then its proposal (detailOf)
+  const start = wrapped.slice(0, at).reduce((a, b) => a + b, 0);
+  const room = Math.max(0, rows - 5);
+  const from = Math.min(ui.scroll ?? 0, Math.max(0, wrapped.reduce((a, b) => a + b, 0) - room));
+  return from <= start && start + wrapped[at]! <= from + room;
+}
+
 export function render(view: BoardView | null, ui: Ui, cols: number, rows: number, detail?: unknown): string[] {
   if (rows <= 0 || cols <= 0) return [];
   // No view: the daemon is away, unless an error of the board's own came before any view (app.ts clears the status while the daemon is away).

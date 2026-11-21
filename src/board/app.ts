@@ -11,13 +11,14 @@ import { call } from '../daemon/client';
 import { RpcError } from '../daemon/protocol';
 import type { LogEntry } from '../types';
 import { type BoardView, follow, PASTE, press, selection, staled, type Ui } from './keys';
-import { detailMax, proposalFits, render, type TicketDetail } from './render';
+import { detailMax, proposalFits, proposalOnScreen, render, type TicketDetail } from './render';
 
 export interface BoardIO { call<T>(method: string, params: object): Promise<T>; out(s: string): void; keys: AsyncIterable<string>; size(): { cols: number; rows: number } }
 
 const STATUS_MS = 5000;
-const ESC_MS = 30; // a lone ESC this long with nothing after it is the esc key, not the start of a sequence split across reads
-const PASTE_MS = 2000; // a bracketed paste not ended this long after it began is dropped
+const ESC_MS = 100; // a lone ESC this long with nothing after it is the esc key, not the start of a sequence split across reads (vim's ttimeoutlen)
+const PASTE_MS = 2000; // a bracketed paste that gets no data for this long before its end is dropped
+const DISCARD_MS = 500; // after that, what comes is thrown away up to the paste's end marker or a gap this long
 /** The key boardOnTerminal makes of a paste that did not end. */
 export const PASTE_DROPPED = 'paste-dropped';
 const NO_PROJECTS: BoardView = { projects: [] };
@@ -44,17 +45,37 @@ const UNFINISHED = /^\x1b(\[[\x30-\x3f]*[\x20-\x2f]*|O)?$/;
  * bracketed paste is one key, `PASTE` and its text, whatever reads it spans. A sequence cut by the end
  * of a read waits for the next (`waiting`); `flush` ends the wait, a lone ESC then being esc. Nothing
  * after an `enter` in one read is a key: a multi-line paste into a terminal without bracketed paste
- * sends its first line and runs none of the rest as commands. A paste whose end never comes is
- * dropped by `dropPaste`, and what follows is read as keys again.
+ * sends its first line and runs none of the rest as commands. A paste that stalls is dropped by
+ * `dropPaste`: what comes after it is thrown away (`discarding`) up to the paste's end marker, or
+ * until `endDiscard`, never read as keys. An unfinished sequence `flush` dropped takes a lone final
+ * byte at the start of the next read with it (the `A` of an up arrow split by a slow link is no key).
  */
-export function keyReader(): { feed(chunk: string): string[]; flush(): string[]; waiting(): boolean; pasting(): boolean; dropPaste(): void } {
+export function keyReader(): {
+  feed(chunk: string): string[]; flush(): string[]; waiting(): boolean; pasting(): boolean; dropPaste(): void; discarding(): boolean; endDiscard(): void;
+} {
   let pending = '';
   let paste: string | null = null;
+  let discard: string | null = null; // the end of what was thrown away, enough to find an end marker split across reads
+  let cutSequence = false;
   const feed = (chunk: string): string[] => {
     let s = pending + chunk;
+    if (cutSequence) s = s.replace(/^[\x40-\x7e]/, '');
     pending = '';
+    cutSequence = false;
     const keys: string[] = [];
     while (s.length) {
+      if (discard !== null) {
+        discard += s;
+        s = '';
+        const end = discard.indexOf(PASTE_END);
+        if (end < 0) {
+          discard = discard.slice(-(PASTE_END.length - 1));
+          break;
+        }
+        s = discard.slice(end + PASTE_END.length);
+        discard = null;
+        continue;
+      }
       if (paste !== null) {
         paste += s;
         s = '';
@@ -86,10 +107,18 @@ export function keyReader(): { feed(chunk: string): string[]; flush(): string[];
   };
   const flush = (): string[] => {
     const lone = pending === '\x1b';
+    cutSequence = pending !== '' && !lone;
     pending = ''; // an unfinished sequence is dropped
     return lone ? ['esc'] : [];
   };
-  return { feed, flush, waiting: () => pending !== '', pasting: () => paste !== null, dropPaste: () => { paste = null; } };
+  return {
+    feed, flush, waiting: () => pending !== '', pasting: () => paste !== null, discarding: () => discard !== null,
+    dropPaste: () => {
+      paste = null;
+      discard = '';
+    },
+    endDiscard: () => { discard = null; },
+  };
 }
 
 /** Errors that mean the daemon is not there to answer (down, starting, restarting): the board shows the retry line. */
@@ -105,6 +134,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
   let ui: Ui = { project: 0, focus: 'board', row: 0, mode: 'list', status: null };
   let statusUntil = 0;
   let done = false;
+  let note: string | null = null; // said once the daemon is back
 
   const set = (next: Ui) => {
     if (next.status !== null && next.status !== ui.status) statusUntil = Date.now() + STATUS_MS;
@@ -127,6 +157,10 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
     try {
       const next = await io.call<BoardView>('board', opts.project === undefined ? {} : { project: opts.project });
       if (seen !== null) set(follow(ui, seen, next));
+      if (note !== null) {
+        set({ ...ui, status: note }); // a confirm the outage closed has no stale line of its own to say so
+        note = null;
+      }
       view = seen = next;
       const ticket = ui.mode === 'detail' && ui.focus === 'board' ? selection(next, ui).ticket : undefined;
       if (ticket) {
@@ -137,6 +171,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
       if (!unreachable(e)) return say(e);
       view = null;
       // Nothing typed or confirmed before the daemon went away is sent once it is back: it was for what the human saw then.
+      if (typeof ui.mode === 'object' && 'confirm' in ui.mode && seen) note = `the daemon was away: the cancel of ${selection(seen, ui).ticket?.key} was dropped, nothing was sent`;
       if (ui.mode !== 'list' && ui.stale === undefined) ui = staled(ui, 'the daemon was away');
       ui = { ...ui, status: null }; // the retry line says it
     }
@@ -178,7 +213,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
     for await (const typed of io.keys) {
       if (typed === 'ctrl-c') break;
       if (typed === PASTE_DROPPED) {
-        set({ ...ui, status: `a paste did not end within ${PASTE_MS / 1000} s; it was dropped` });
+        set({ ...ui, status: `a paste stopped for ${PASTE_MS / 1000} s before its end; it was dropped` });
         draw();
         continue;
       }
@@ -187,6 +222,12 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
       const { ask } = view ? selection(view, ui) : {};
       // `enter` accepts only a proposal the human could read: one cut off on its row is shown whole first.
       const key = typed === 'enter' && ui.mode === 'list' && ui.focus === 'inbox' && ask?.proposal && !proposalFits(ask, cols) ? 'o' : typed;
+      // In an ask's detail, likewise, only a proposal whose line is all on screen is accepted.
+      if (key === 'enter' && view && ui.mode === 'detail' && ui.focus === 'inbox' && ui.stale === undefined && ask?.proposal && !proposalOnScreen(view, ui, cols, rows)) {
+        set(staled(ui, `the proposal for ask ${ask.id} was not all on screen; nothing was sent`));
+        draw();
+        continue;
+      }
       const opened = ui.mode !== 'detail';
       const r = press(ui, key, view ?? NO_PROJECTS);
       set(r.ui.mode === 'detail' && view ? { ...r.ui, scroll: Math.min(r.ui.scroll ?? 0, detailMax(view, r.ui, cols, rows, detail)) } : r.ui);
@@ -242,16 +283,15 @@ export async function boardOnTerminal(project?: string, term: Terminal = realTer
     clearTimeout(escTimer);
     reader.feed(s).forEach(push);
     if (reader.waiting()) escTimer = setTimeout(() => reader.flush().forEach(push), ESC_MS);
-    if (!reader.pasting()) {
-      clearTimeout(pasteTimer);
-      pasteTimer = undefined;
-    } else if (pasteTimer === undefined) {
+    // Both waits run from the last read: a slow paste is not cut while its data still comes.
+    clearTimeout(pasteTimer);
+    if (reader.pasting()) {
       pasteTimer = setTimeout(() => {
-        pasteTimer = undefined;
         reader.dropPaste();
         push(PASTE_DROPPED);
+        pasteTimer = setTimeout(() => reader.endDiscard(), DISCARD_MS);
       }, PASTE_MS);
-    }
+    } else if (reader.discarding()) pasteTimer = setTimeout(() => reader.endDiscard(), DISCARD_MS);
   };
   const onEnd = () => push(null);
   const onResize = () => push('resize');

@@ -267,7 +267,7 @@ The header counts the project's active tickets and running agents against its li
 | `up`/`k`, `down`/`j` | Move the selection (the board runs column by column); in an open ask or ticket, scroll. |
 | `tab` | Switch between the board and the inbox. |
 | `[`, `]` | The previous or next project. |
-| `enter` | On an ask: accept it (`drover accept`: approve, pass, or the supervisor's proposal). A proposal cut off on its row opens the ask first, so you read all of it; `enter` there accepts. The proposal accepted is the one you were shown: if the supervisor's proposal was replaced meanwhile, the daemon refuses and you look again. |
+| `enter` | On an ask: accept it (`drover accept`: approve, pass, or the supervisor's proposal). A proposal cut off on its row opens the ask first, so you read all of it; `enter` there accepts, but only while the proposal's line is all on screen and it is still the proposal the ask showed when you opened it (if not, nothing is sent and the status line says why). The proposal accepted is the one you were shown: if the supervisor's proposal was replaced meanwhile, the daemon refuses and you look again. |
 | `a` | Answer the ask: type the answer, `enter` sends it. |
 | `e` | Edit the supervisor's proposal: the line starts with it. Sent unchanged, it is accepted (the agent reads it from a note, as with `enter`); changed, it is your answer. |
 | `r` | Reject an approve ask, or fail a task, with a note you type (it may be empty). |
@@ -282,7 +282,7 @@ The header counts the project's active tickets and running agents against its li
 | `T` | Turn autonomous mode on or off for the ticket (from its own setting, else its project's). |
 | `q` | Quit. `ctrl-c` quits too. |
 
-The keys on a ticket act on the selected ticket on the board, or on the selected ask's ticket in the inbox. In a line you are typing, `backspace` deletes, `enter` sends and `esc` drops it; pasted text goes into the line (its line breaks as spaces), and a paste anywhere else does nothing; a paste that has not ended after two seconds is dropped and the status line says so. A key that does not apply does nothing. When the selected ask or ticket goes away (answered from another terminal, say), the status line says so. If you were typing for it or reading it, or the proposal you are editing was replaced, or the daemon went away meanwhile, the line or the open ask stays on screen but can no longer send anything; `esc` closes it.
+The keys on a ticket act on the selected ticket on the board, or on the selected ask's ticket in the inbox. In a line you are typing, `backspace` deletes, `enter` sends and `esc` drops it; pasted text goes into the line (its line breaks as spaces), and a paste anywhere else does nothing; a paste that stops for two seconds before its end is dropped, the status line says so, and what comes after it is thrown away up to the paste's end or a half-second pause, never read as keys. A key that does not apply does nothing. When the selected ask or ticket goes away (answered from another terminal, say), the status line says so. If you were typing for it or reading it, or the proposal you are editing was replaced, or the daemon went away meanwhile, the line or the open ask stays on screen but can no longer send anything; `esc` closes it.
 
 ## Commands
 

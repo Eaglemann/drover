@@ -255,7 +255,7 @@ test('a cancel confirm open across an outage cancels nothing', async () => {
   after.projects[0]!.tickets.splice(1, 1); // SHOP-142 gone: SHOP-147 now sits in its row
   const r = await acrossOutage(after, ['down', 'x'], ['y']);
   expect(r.sent).toEqual([]);
-  expect(r.screen).toContain('SHOP-142 is no longer on the board');
+  expect(r.screen).toContain('the daemon was away: the cancel of SHOP-142 was dropped, nothing was sent');
 });
 
 test('the selection follows its ask across an outage', async () => {
@@ -315,6 +315,7 @@ test('an error of the board itself is shown as one, not as a daemon that is down
 
 /** A terminal for boardOnTerminal: stdin and stdout as event emitters, its process's signals and exit recorded. */
 function fakeTerminal() {
+  const calls: [string, object][] = [];
   const answer = (method: string) => (method === 'board' ? sketch() : method === 'log' ? [] : {
     ticket: { key: 'SHOP-142', project: 'shop', title: 'Fix', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false },
     runs: [], tokens: null, cacheTokens: null, budget: null,
@@ -322,8 +323,8 @@ function fakeTerminal() {
   const stdin = Object.assign(new EventEmitter(), { isTTY: true, raw: false, setRawMode(on: boolean) { this.raw = on; return this; }, setEncoding() { return this; }, pause() { return this; } });
   const stdout = Object.assign(new EventEmitter(), { written: '', columns: 80, rows: 24, write(s: string) { this.written += s; return true; } });
   const proc = Object.assign(new EventEmitter(), { exits: [] as number[], exit(code: number) { this.exits.push(code); } });
-  const term = { stdin, stdout, process: proc, call: async <T>(method: string) => answer(method) as T } as unknown as Terminal;
-  return { term, stdin, stdout, proc };
+  const term = { stdin, stdout, process: proc, call: async <T>(method: string, params: object) => { calls.push([method, params]); return answer(method) as T; } } as unknown as Terminal;
+  return { term, stdin, stdout, proc, calls };
 }
 
 test('boardOnTerminal gives the terminal back on quit, on a signal and on an uncaught error', async () => {
@@ -378,26 +379,172 @@ test('boardOnTerminal reads a lone ESC as esc once nothing follows it, and a spl
   await done;
 });
 
-test('a bracketed paste whose end never comes is dropped after 2 s, with a word, and keys are read again', async () => {
+/** What boardOnTerminal sent besides polling. */
+const sentBy = (t: ReturnType<typeof fakeTerminal>) => t.calls.filter(c => !['board', 'ticket.show', 'log'].includes(c[0]));
+
+test('a slow bracketed paste is text to the end, whatever its pace: nothing of it runs as a key', async () => {
+  const t = fakeTerminal();
+  const done = boardOnTerminal(undefined, t.term);
+  await until(() => t.stdout.written.includes('+ BOARD'), 'a frame');
+  // On the board, SHOP-150 selected: as keys, its tail would take over, pause and cancel it.
+  t.stdin.emit('data', '\x1b[200~first part of a long paste ');
+  await tick(1200);
+  t.stdin.emit('data', 'still pasting, ');
+  await tick(1200);
+  t.stdin.emit('data', 'the plan is fine\r');
+  t.stdin.emit('data', 'xy tp\x1b[201~');
+  await tick(150);
+  expect(sentBy(t)).toEqual([]);
+  expect(t.stdout.written).not.toContain('a paste stopped');
+  t.stdin.emit('data', '\x03');
+  await done;
+}, 10000);
+
+test('a paste that stalls 2 s is dropped with a word; what follows is thrown away up to its end or a 500 ms gap', async () => {
   const t = fakeTerminal();
   const done = boardOnTerminal(undefined, t.term);
   await until(() => t.stdout.written.includes('+ BOARD'), 'a frame');
   const at = Date.now();
   t.stdin.emit('data', '\x1b[200~half a paste\rx');
-  t.stdin.emit('data', 'y and more');
-  await until(() => t.stdout.written.includes('a paste did not end within 2 s; it was dropped'), 'the word on the status line');
+  await until(() => t.stdout.written.includes('a paste stopped for 2 s before its end; it was dropped'), 'the word on the status line');
   expect(Date.now() - at).toBeGreaterThanOrEqual(1900);
-  t.stdin.emit('data', 'o'); // read as a key again: the selected ticket opens
+  t.stdin.emit('data', 'the rest: xy tp'); // the stalled paste goes on: thrown away, not keys
+  await tick(200);
+  t.stdin.emit('data', 'more x\x1b[2'); // still within 500 ms of the last read
+  t.stdin.emit('data', '01~o'); // its end marker, split: what follows it is keys again
   await until(() => t.stdout.written.includes('+ TICKET SHOP-150 -'), 'the detail');
+  expect(sentBy(t)).toEqual([]);
+  t.stdin.emit('data', '\x1b');
+  await tick(150);
+  const mark = t.stdout.written.length;
+  t.stdin.emit('data', '\x1b[200~stalls');
+  await tick(2200); // it stalls: dropped (the first word may still be on the status line, so this waits by the clock)
+  t.stdin.emit('data', 'xy');
+  await tick(650); // a gap of 500 ms ends the throwing away
+  t.stdin.emit('data', 'o');
+  await until(() => t.stdout.written.slice(mark).includes('+ TICKET SHOP-150 -'), 'the detail again');
+  expect(sentBy(t)).toEqual([]);
   t.stdin.emit('data', 'q');
   expect(await done).toBe(0);
-});
+}, 20000);
 
-test('the reader drops a paste on request and reads keys again', () => {
+test('the reader drops a paste on request and throws away what follows until its end, or until told', () => {
   const r = keyReader();
   expect(r.feed('\x1b[200~abc')).toEqual([]);
   expect(r.pasting()).toBe(true);
   r.dropPaste();
-  expect(r.pasting()).toBe(false);
+  expect([r.pasting(), r.discarding()]).toEqual([false, true]);
+  expect(r.feed('jx\x1b[20')).toEqual([]);
+  expect(r.feed('1~j')).toEqual(['j']);
+  r.dropPaste();
+  expect(r.feed('xy')).toEqual([]);
+  r.endDiscard();
   expect(r.feed('j')).toEqual(['j']);
+});
+
+test('an arrow split by a gap shorter than 100 ms is one key; after a longer gap neither half is', async () => {
+  for (const [gap, want] of [[50, [['ticket.pause', { key: 'SHOP-142' }]]], [150, []]] as const) {
+    for (const start of ['\x1b[', '\x1bO']) {
+      const t = fakeTerminal();
+      const done = boardOnTerminal(undefined, t.term);
+      await until(() => t.stdout.written.includes('+ BOARD'), 'a frame');
+      t.stdin.emit('data', start);
+      await tick(gap);
+      t.stdin.emit('data', 'B'); // down, onto SHOP-142; were the B a key alone, nothing; were `[` one, the project switch
+      await tick(20);
+      t.stdin.emit('data', 'p');
+      await tick(60);
+      // after the long gap the selection did not move: p pauses SHOP-150
+      expect(sentBy(t)).toEqual(gap === 50 ? want as unknown as [string, object][] : [['ticket.pause', { key: 'SHOP-150' }]]);
+      t.stdin.emit('data', 'q');
+      await done;
+    }
+  }
+  const r = keyReader();
+  expect(r.feed('\x1b[')).toEqual([]);
+  expect(r.flush()).toEqual([]);
+  expect(r.feed('A')).toEqual([]); // the lone final byte goes with its sequence: no auto.set
+  expect(r.feed('A')).toEqual(['A']);
+});
+
+/** A board on `view()` (read at every poll), the keys pressed in turn. */
+async function pressing(view: () => BoardView, ...ks: string[]) {
+  const io = scripted(m => (m === 'board' ? view() : m === 'log' ? [] : { ok: true }));
+  const done = runBoard(io, { intervalMs: 10 });
+  await until(() => io.screen().includes('+ BOARD'), 'a frame');
+  for (const k of ks) {
+    io.press(k);
+    await tick(15);
+  }
+  return { io, done, sent: () => io.calls.filter(c => c[0] !== 'board') };
+}
+
+test('enter in a scrolled ask detail accepts no proposal it did not show: replaced, appeared, or scrolled off', async () => {
+  const long = (proposal: BoardView['projects'][0]['inbox'][0]['proposal'], type: 'choice' | 'question' = 'choice') => {
+    const v = sketch();
+    const a = v.projects[0]!.inbox[2]!;
+    Object.assign(a, { proposal, type, options: type === 'question' ? [] : a.options, body: Array.from({ length: 60 }, (_, i) => `body line ${i}`).join('\n') });
+    return v;
+  };
+  // Replaced while the detail is open, scrolled 40 lines.
+  let cur = long({ id: 9, answer: 'in-process', source: 'notes/cache.md', sourceOk: true });
+  const a = await pressing(() => cur, 'tab', 'down', 'down', 'o', ...Array(40).fill('j'));
+  cur = long({ id: 12, answer: 'Redis', source: 'x', sourceOk: true });
+  await tick(40);
+  a.io.press('enter');
+  await tick(40);
+  expect(a.sent()).toEqual([]);
+  expect(a.io.screen()).toContain('the proposal for ask 3 changed');
+  a.io.press('ctrl-c');
+  await a.done;
+  // A question with no proposal yet; one appears while it is read.
+  cur = long(null, 'question');
+  const b = await pressing(() => cur, 'tab', 'down', 'down', 'o', ...Array(10).fill('j'), 'enter');
+  expect(b.sent()).toEqual([]);
+  cur = long({ id: 12, answer: 'drop the table', source: 'x', sourceOk: true }, 'question');
+  await tick(40);
+  b.io.press('enter');
+  await tick(40);
+  expect(b.sent()).toEqual([]);
+  b.io.press('ctrl-c');
+  await b.done;
+  // The same proposal, scrolled off the screen: the detail goes stale rather than accept it unseen.
+  cur = long({ id: 9, answer: 'in-process', source: 'notes/cache.md', sourceOk: true });
+  const c = await pressing(() => cur, 'tab', 'down', 'down', 'o', ...Array(10).fill('j'), 'enter');
+  expect(c.sent()).toEqual([]);
+  expect(c.io.screen()).toContain('the proposal for ask 3 was not all on screen; nothing was sent');
+  c.io.press('ctrl-c');
+  await c.done;
+  // Scrolled back to it, a fresh detail accepts.
+  const d = await pressing(() => cur, 'tab', 'down', 'down', 'o', 'j', 'k', 'enter');
+  await until(() => d.sent().length > 0, 'the accept');
+  expect(d.sent()).toEqual([['ask.accept', { id: 3, proposal: 9 }]]);
+  d.io.press('q');
+  await d.done;
+});
+
+test('after esc from an input made stale by an outage, the selection is still on its ask', async () => {
+  let state: 'up' | 'down' | 'back' = 'up';
+  const after = sketch();
+  after.projects[0]!.inbox.shift(); // ask 1 answered meanwhile: ask 2 moves up a row
+  const io = scripted(m => {
+    if (state === 'down') throw new RpcError('daemon_unavailable', 'down');
+    return m === 'board' ? (state === 'up' ? sketch() : after) : { ok: true };
+  });
+  const done = runBoard(io, { intervalMs: 10 });
+  await until(() => io.screen().includes('+ BOARD'), 'a frame');
+  io.press('tab', 'down', 'r'); // a reject note on ask 2
+  await tick(30);
+  state = 'down';
+  await until(() => io.screen().includes('drover daemon is not running'), 'the outage');
+  state = 'back';
+  await until(() => io.screen().includes('+ BOARD'), 'the board again');
+  io.press('esc');
+  await tick(30);
+  expect(io.screen().split('\r\n').find(l => l.includes('\x1b[7m'))).toContain('SHOP-150 approve  Spec ready');
+  io.press('a', 'n', 'o', 'enter');
+  await until(() => io.calls.some(c => c[0] === 'ask.answer'), 'the answer');
+  expect(io.calls.filter(c => c[0] !== 'board')).toEqual([['ask.answer', { id: 2, answer: 'no' }]]);
+  io.press('q');
+  await done;
 });

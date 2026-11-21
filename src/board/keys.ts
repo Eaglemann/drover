@@ -26,6 +26,8 @@ export interface Ui {
   mode: 'list' | 'detail' | { input: 'answer' | 'edit' | 'note' | 'move'; text: string } | { confirm: 'cancel' }; status: string | null;
   /** In the detail, the first line shown. */
   scroll?: number;
+  /** In the detail of an ask, the id of the proposal it showed when it opened (null: none); `enter` accepts only that one. */
+  shown?: number | null;
   /**
    * Why the open input or detail can no longer be acted on (its ask or ticket went, its proposal was
    * replaced, or the daemon was away): it is kept on screen, sends nothing, and `esc` closes it. It is
@@ -78,7 +80,7 @@ const acceptOf = (ask: BoardAsk): Request => req('ask.accept', ask.proposal ? { 
 
 /** The UI without what belongs to an open detail or input. */
 export function closed(ui: Ui): Ui {
-  const { scroll: _scroll, stale: _stale, ...rest } = ui;
+  const { scroll: _scroll, stale: _stale, shown: _shown, ...rest } = ui;
   return rest;
 }
 
@@ -124,6 +126,7 @@ export function press(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Re
   if (key === 'q') return { ui, quit: true };
   if (mode === 'detail') {
     if (key === 'esc') return { ui: list };
+    if (key === 'enter' && ask && (ask.proposal?.id ?? null) !== ui.shown) return { ui: staled(ui, `the proposal for ask ${ask.id} changed`) };
     // The detail scrolls (app.ts keeps it within what there is to show); it stays on its selection.
     if (key === 'up' || key === 'k') return { ui: { ...ui, scroll: Math.max(0, (ui.scroll ?? 0) - 1) } };
     if (key === 'down' || key === 'j') return { ui: { ...ui, scroll: (ui.scroll ?? 0) + 1 } };
@@ -145,7 +148,8 @@ export function press(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Re
     if (key === 'e' && ask.proposal) return input('edit', ask.proposal.answer);
     if (key === 'r' && (ask.type === 'approve' || ask.type === 'task')) return input('note');
   }
-  if ((ask || (ui.focus === 'board' && ticket)) && key === 'o') return { ui: { ...ui, mode: 'detail', scroll: 0 } };
+  if (ask && key === 'o') return { ui: { ...ui, mode: 'detail', scroll: 0, shown: ask.proposal?.id ?? null } };
+  if (ui.focus === 'board' && ticket && key === 'o') return { ui: { ...ui, mode: 'detail', scroll: 0 } };
   if (!ticket) return { ui };
   const k = { key: ticket.key };
   switch (key) {
@@ -163,20 +167,24 @@ export function press(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Re
 /**
  * The UI after a poll brought `after`: the selection stays on the same project and the same ask or
  * ticket as rows come and go. When that ask or ticket is gone the status line says so, and what is
- * open on it can no longer send (`staled`); so does an edit whose proposal was replaced. Nothing is
+ * open on it can no longer send (`staled`); so does an edit, or the detail of an ask, whose proposal
+ * was replaced (or, for a detail, appeared). An input or detail already stale still follows its item;
+ * only its mode stays as it is. Nothing is
  * sent for what the human did not see. `before` is the last view the human saw, however long ago
  * (app.ts keeps it across a daemon outage).
  */
 export function follow(ui: Ui, before: BoardView, after: BoardView): Ui {
   const was = selection(before, ui);
-  if (!was.project || ui.stale !== undefined) return ui;
+  if (!was.project) return ui;
   const project = after.projects.findIndex(p => p.name === was.project!.name);
   const p = after.projects[project];
   const row = !p ? -1 : ui.focus === 'inbox' ? p.inbox.findIndex(a => a.id === was.ask?.id) : boardOrder(p).findIndex(t => t.key === was.ticket?.key);
   const at: Ui = { ...ui, project: project < 0 ? ui.project : project, row: row < 0 ? ui.row : row };
   const what = ui.focus === 'inbox' ? (was.ask ? `ask ${was.ask.id} is no longer open` : null) : (was.ticket ? `${was.ticket.key} is no longer on the board` : null);
-  if (row < 0) return what === null ? (ui.mode === 'list' ? at : { ...closed(at), mode: 'list' }) : staled(at, what);
+  if (row < 0) return what === null ? (ui.mode === 'list' || ui.stale !== undefined ? at : { ...closed(at), mode: 'list' }) : staled(at, what);
+  if (ui.focus !== 'inbox' || ui.stale !== undefined) return at;
+  const now = p!.inbox[row]!.proposal?.id ?? null;
   const edit = typeof ui.mode === 'object' && 'input' in ui.mode && ui.mode.input === 'edit';
-  if (edit && p!.inbox[row]!.proposal?.id !== was.ask!.proposal?.id) return staled(at, `the proposal for ask ${was.ask!.id} changed`);
+  if ((edit && now !== (was.ask!.proposal?.id ?? null)) || (ui.mode === 'detail' && now !== ui.shown)) return staled(at, `the proposal for ask ${was.ask!.id} changed`);
   return at;
 }

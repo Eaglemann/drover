@@ -178,7 +178,7 @@ test('when the selected ask or ticket goes, the status line says so; an input or
   expect(press(reading, 'enter', gone).send).toBeUndefined();
   expect(press(reading, 'q', gone).quit).toBe(true);
   expect(press(reading, 'esc', gone).ui).toEqual(ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open' }));
-  expect(follow(typing, gone, sketch())).toEqual(typing); // stale stays stale, even if it comes back
+  expect(follow(typing, gone, sketch())).toEqual({ ...typing, row: 1 }); // stale stays stale; the selection follows what it is on (ask 2)
   // A list just says so: the next row slid under the selection.
   expect(follow(ui({ focus: 'inbox', row: 2 }), before, gone)).toEqual(ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open' }));
   const changed = sketch();
@@ -203,9 +203,39 @@ test('a paste is text in an input and nothing anywhere else', () => {
 test('the detail scrolls with up and down, and enter accepts from the detail of an ask', () => {
   const [u, v] = inboxOn('question with proposal');
   const open = press(u, 'o', v).ui;
-  expect(open).toEqual(ui({ focus: 'inbox', mode: 'detail', scroll: 0 }));
+  expect(open).toEqual(ui({ focus: 'inbox', mode: 'detail', scroll: 0, shown: 1 }));
   expect(keys(open, v, 'down', 'j', 'down', 'k').ui).toEqual({ ...open, scroll: 2 });
   expect(keys(open, v, 'up').ui.scroll).toBe(0);
   expect(press(open, 'enter', v)).toEqual({ ui: open, send: { method: 'ask.accept', params: { id: 3, proposal: 1 } } });
   expect(press({ ...open, scroll: 4 }, 'esc', v).ui).toEqual(ui({ focus: 'inbox' }));
+});
+
+test('a stale input or detail still follows its item and project; only its mode stays', () => {
+  const before = sketch();
+  const stale = ui({ focus: 'inbox', row: 1, mode: { input: 'note', text: 'no' }, stale: 'the daemon was away', status: null });
+  const after = sketch();
+  after.projects[0]!.inbox.shift(); // ask 1 answered: ask 2 is now row 0
+  const two: BoardView = { projects: [project({ name: 'blog' }), ...after.projects] };
+  const moved = follow(stale, before, two);
+  expect(moved).toEqual({ ...stale, project: 1, row: 0 });
+  expect(press(moved, 'esc', two).ui).toEqual(ui({ focus: 'inbox', project: 1, row: 0 })); // back on ask 2
+  const gone = sketch();
+  gone.projects[0]!.inbox.splice(1, 1);
+  expect(follow(stale, before, gone)).toEqual({ ...stale, status: 'ask 2 is no longer open' }); // and says when it went
+});
+
+test('the detail of an ask accepts only the proposal it showed when it opened', () => {
+  const v = sketch();
+  const open = press(ui({ focus: 'inbox', row: 2 }), 'o', v).ui;
+  expect(open.shown).toBe(9);
+  const replaced = sketch();
+  replaced.projects[0]!.inbox[2]!.proposal = { id: 12, answer: 'Redis', source: 'x', sourceOk: true };
+  expect(press(open, 'enter', replaced)).toEqual({ ui: { ...open, stale: 'the proposal for ask 3 changed', status: 'the proposal for ask 3 changed' } });
+  expect(follow(open, v, replaced)).toMatchObject({ stale: 'the proposal for ask 3 changed' });
+  const none = sketch();
+  none.projects[0]!.inbox[2]!.proposal = null;
+  const empty = press(ui({ focus: 'inbox', row: 2 }), 'o', none).ui;
+  expect(empty.shown).toBeNull();
+  expect(follow(empty, none, v)).toMatchObject({ stale: 'the proposal for ask 3 changed' }); // one that appeared while it was read
+  expect(press(open, 'enter', v).send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 9 } });
 });
