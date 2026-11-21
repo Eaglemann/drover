@@ -1,0 +1,131 @@
+import { afterEach, expect, test } from 'bun:test';
+import { call } from '../../src/daemon/client';
+import { loadProject } from '../../src/config/project';
+import { propose } from '../../src/engine/proposals';
+import { boardView, inboxRows, ticketMark } from '../../src/engine/views';
+import type { ProjectConfig, RunState, StageRun, Ticket, TicketState } from '../../src/types';
+import { atStage, liveRun, setup, teardown, withSupervisor } from './helpers';
+import { serve, stopServers } from './helpers-server';
+
+afterEach(async () => {
+  await stopServers();
+  teardown();
+});
+
+/** An engine with project shop and nothing started: tickets and runs are written to the store as a test needs them. */
+async function store() {
+  const env = await setup();
+  const config = loadProject(env.projectRoot);
+  let seq = 0;
+  const ticket = (key: string, state: TicketState, extra: Partial<Ticket> = {}): Ticket => {
+    const t: Ticket = {
+      key, project: 'shop', title: `Title ${key}`, state, stageId: state === 'new' ? null : 'build', dry: false, config: state === 'new' ? null : config,
+      queuedSeq: state === 'new' ? null : ++seq, budgetGrants: 0, auto: null, takenOver: false, ...extra,
+    };
+    env.repo.insertTicket(t);
+    return t;
+  };
+  const run = (key: string, state: RunState, extra: Partial<StageRun> = {}): StageRun => env.repo.insertRun({
+    ticket: key, stageId: 'build', n: env.repo.runsFor(key).length + 1, round: 1, persona: 'minimalist', paneId: null, state, proof: null, summary: null,
+    lastOutput: null, startedAt: 0, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, ...extra,
+  });
+  const flow = (...ids: string[]): ProjectConfig => ({ ...config, stages: ids.map(id => ({ ...config.stages[0]!, id })) });
+  return { ...env, config, ticket, run, flow };
+}
+
+test('marks follow the spec\'s legend', async () => {
+  const { repo, ticket, run } = await store();
+  const working = ticket('S-1', 'active');
+  run('S-1', 'working');
+  const waiting = ticket('S-2', 'waiting_human');
+  const takenOver = ticket('S-3', 'paused', { takenOver: true });
+  run('S-3', 'working');
+  const failed = ticket('S-4', 'failed');
+  const queued = ticket('S-5', 'queued');
+  expect([working, waiting, takenOver, failed, queued].map(t => ticketMark(repo, t))).toEqual(['*', '^', '=', '!', ' ']);
+  expect(boardView(repo).projects[0]!.tickets).toEqual([
+    { key: 'S-1', title: 'Title S-1', stageId: 'build', mark: '*', takenOver: false, auto: null },
+    { key: 'S-2', title: 'Title S-2', stageId: 'build', mark: '^', takenOver: false, auto: null },
+    { key: 'S-3', title: 'Title S-3', stageId: 'build', mark: '=', takenOver: true, auto: null },
+    { key: 'S-4', title: 'Title S-4', stageId: 'build', mark: '!', takenOver: false, auto: null },
+    { key: 'S-5', title: 'Title S-5', stageId: 'build', mark: ' ', takenOver: false, auto: null },
+  ]);
+});
+
+test('a failed ticket shows once, as its ask with !', async () => {
+  const { repo, herdr, engine } = await serve();
+  await engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: '' });
+  await engine.startTicket('S-1');
+  herdr.failNext('splitPane');
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' }); // spec cannot be launched
+  expect(repo.getTicket('S-1')!.state).toBe('failed');
+  const rows = inboxRows(repo);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ kind: 'failed', mark: '!', ticket: 'S-1', stageId: 'spec', proposal: null });
+  expect(await call('failed', {}, { autoStart: false })).toEqual([]);
+  expect((await call<{ id: number }[]>('inbox', {}, { autoStart: false })).map(r => r.id)).toEqual([rows[0]!.id]);
+});
+
+test('the inbox row carries the open proposal', async () => {
+  const env = await atStage('S-1', 'build', undefined, withSupervisor());
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  expect(inboxRows(env.repo)).toMatchObject([{ id: ask.id, mark: '^', stageId: 'build', proposal: null }]);
+  const turn = env.repo.liveTurns()[0]!;
+  const p = await env.engine.op(core => propose(core, turn.id, { askId: ask.id, answer: 'the job queue', source: 'ticket.md' }));
+  expect(inboxRows(env.repo)).toMatchObject([{ id: ask.id, type: 'question', title: 'Which queue?', proposal: { id: p!.id, answer: 'the job queue', source: 'ticket.md', sourceOk: true } }]);
+  expect(Object.keys(inboxRows(env.repo)[0]!.proposal!).sort()).toEqual(['answer', 'id', 'source', 'sourceOk']);
+  expect(inboxRows(env.repo, 'other')).toEqual([]);
+  await env.engine.answerAsk(ask.id, { answer: 'the mail queue' });
+  expect(inboxRows(env.repo)).toEqual([]);
+});
+
+test('board columns follow the earliest ticket\'s flow, others appended', async () => {
+  const { repo, ticket, run, flow } = await store();
+  ticket('S-1', 'active', { config: flow('intake', 'triage', 'build', 'ship') });
+  run('S-1', 'working', { startedAt: 20 });
+  ticket('S-2', 'done', { config: flow('intake', 'spec', 'build') });
+  run('S-2', 'passed', { startedAt: 10, endedAt: 15 });
+  ticket('S-3', 'new');
+  expect(boardView(repo).projects[0]!.columns).toEqual(['intake', 'spec', 'build', 'triage', 'ship']);
+});
+
+test('header counts: 3/5 active, 2/8 agents; the supervisor working and its budget', async () => {
+  const { repo, ticket, run, config } = await store();
+  ticket('S-1', 'active', { config: { ...config, limits: { ...config.limits, maxActiveTickets: 2, maxAgents: 2 } } });
+  run('S-1', 'working', { startedAt: 1 });
+  ticket('S-2', 'active', { config: { ...config, supervisor: 'dispatcher' } });
+  run('S-2', 'checking', { startedAt: 2 });
+  ticket('S-3', 'active');
+  run('S-3', 'waiting_gate', { startedAt: 0, persona: null });
+  ticket('S-4', 'queued');
+  run('S-4', 'interrupted', { startedAt: 0, endedAt: 1 });
+  repo.setSupervisorTokens('shop', 1000);
+  repo.insertTurn({ project: 'shop', ticket: 'S-1', askId: 1, persona: 'dispatcher', paneId: null, terminalId: null, state: 'ended', outcome: 'declined',
+    transcript: null, tokens: 400, cacheTokens: 0, startedAt: 0, endedAt: 1 });
+  repo.insertTurn({ project: 'shop', ticket: 'S-2', askId: 2, persona: 'dispatcher', paneId: null, terminalId: null, state: 'working', outcome: null,
+    transcript: null, tokens: 700, cacheTokens: 0, startedAt: 2, endedAt: null });
+  repo.setProjectAuto('shop', true);
+  const view = boardView(repo).projects[0]!;
+  expect(view).toMatchObject({ name: 'shop', active: 3, maxActive: 5, agents: 2, maxAgents: 8, auto: true });
+  expect(view.supervisor).toEqual({ persona: 'dispatcher', working: true, over: true, tokens: 1100, cap: 1000 });
+});
+
+test('a project with no ticket started has the default limits, no supervisor and no tokens', async () => {
+  const { repo } = await store();
+  expect(boardView(repo)).toEqual({ projects: [{
+    name: 'shop', active: 0, maxActive: 5, agents: 0, maxAgents: 8, auto: false,
+    supervisor: { persona: null, working: false, over: false, tokens: null, cap: 2_000_000 }, columns: [], tickets: [], inbox: [],
+  }] });
+  expect(boardView(repo, 'other')).toEqual({ projects: [] });
+});
+
+test('done, cancelled and new tickets are not on the board', async () => {
+  const { repo, ticket } = await store();
+  ticket('S-1', 'done');
+  ticket('S-2', 'cancelled');
+  ticket('S-3', 'new');
+  ticket('S-4', 'waiting_human', { auto: true });
+  ticket('S-5', 'queued');
+  repo.queueTicket('S-4'); // last in line now
+  expect(boardView(repo).projects[0]!.tickets.map(t => [t.key, t.auto])).toEqual([['S-5', null], ['S-4', true]]);
+});

@@ -82,6 +82,9 @@ function readRec(ticket: Ticket, run: StageRun): Rec | null {
   return text === undefined ? null : JSON.parse(text);
 }
 
+/** The tree the run's diff in `repo`'s worktree is taken from, as recorded at its launch (`recordBase`); null when none was. */
+export const baseTree = (ticket: Ticket, run: StageRun, repo: string): string | null => readRec(ticket, run)?.base[repo]?.tree ?? null;
+
 const writeRec = (ticket: Ticket, run: StageRun, rec: Rec): void => keepFile(`${named(ticket, run)}.json`, `${JSON.stringify(rec)}\n`);
 
 /**

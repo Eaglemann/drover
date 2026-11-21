@@ -4,7 +4,8 @@ import { dirname, join, resolve } from 'node:path';
 import { ctlDir, prepareRun, turnCtl, turnDir } from '../../src/agents/channel';
 import { main } from '../../src/cli/main';
 import { ticketDir } from '../../src/paths';
-import { plain, showText, ticketLine } from '../../src/cli/format';
+import { inboxLine, plain, showText, ticketLine } from '../../src/cli/format';
+import { propose } from '../../src/engine/proposals';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { turnHandlers } from '../../src/daemon/turns';
 import { acquireLock } from '../../src/daemon/lock';
@@ -219,7 +220,7 @@ test('ask prints the wait instruction and shows in the inbox', async () => {
   const id = openAsk(repo, 'SHOP-1').id;
   expect(r).toEqual({ code: 0, out: `ask ${id} raised. Stop here and wait; the answer will arrive as a prompt.\n`, err: '' });
   expect(openAsk(repo, 'SHOP-1').options).toEqual(['pg', 'sqlite']);
-  expect((await run('inbox')).out).toBe(`#${id}  SHOP-1  choice  Which db?\n`);
+  expect((await run('inbox')).out).toBe(`^ #${id}  SHOP-1  choice  Which db?\n`);
 });
 
 test('answer answers an ask', async () => {
@@ -327,7 +328,7 @@ test('an ask title with a newline and an ESC yields exactly one inbox line', asy
   await agent(repo, 'ask', '--type', 'approve', '--title', NASTY);
   const id = openAsk(repo, 'SHOP-1').id;
   const { out } = await run('inbox');
-  expect(out.trimEnd().split('\n')).toEqual([`#${id}  SHOP-1  approve  ${plain(NASTY)}`]);
+  expect(out.trimEnd().split('\n')).toEqual([`^ #${id}  SHOP-1  approve  ${plain(NASTY)}`]);
   expect(out).not.toContain('\x1b');
   expect(JSON.parse((await run('inbox', '--json')).out).asks[0].title).toBe(NASTY); // json is untouched
   const show = (await run('ticket', 'show', 'SHOP-1')).out;
@@ -459,7 +460,7 @@ test('daemon stop returns only once the lock file is gone', async () => {
   expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
 });
 
-test('inbox lists failed tickets after the asks, with the reason they failed', async () => {
+test('inbox shows a failed ticket once, as its failed ask marked !; one with no such ask after the asks, with the reason it failed', async () => {
   const { repo, herdr, engine } = await withStartedTicket();
   expect((await run('ticket', 'add', 'SHOP-2', '--project', 'shop', '--title', 'Other')).code).toBe(0);
   expect((await run('ticket', 'start', 'SHOP-2')).code).toBe(0);
@@ -468,11 +469,57 @@ test('inbox lists failed tickets after the asks, with the reason they failed', a
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' }); // spec cannot be launched
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
   const failed = repo.openAsks().find(a => a.kind === 'failed')!;
-  expect((await run('inbox')).out).toBe(`#${ask.id}  SHOP-2  question  Which db?\n#${failed.id}  SHOP-1  choice  SHOP-1 failed\n!  SHOP-1  failed  herdr said?no ?[31m\n`);
+  // A failed ticket with no open failed ask (a store from before it was raised, say) still shows, on its own line.
+  expect((await run('ticket', 'add', 'SHOP-3', '--project', 'shop', '--title', 'Third')).code).toBe(0);
+  repo.setTicketState('SHOP-3', 'failed', { stageId: 'build' });
+  repo.log({ ticket: 'SHOP-3', actor: 'daemon', action: 'ticket.fail', reason: 'herdr said\nno \x1b[31m' });
+  expect((await run('inbox')).out).toBe(`^ #${ask.id}  SHOP-2  question  Which db?\n! #${failed.id}  SHOP-1  choice  SHOP-1 failed\n!  SHOP-3  failed  herdr said?no ?[31m\n`);
   const json = JSON.parse((await run('inbox', '--json')).out);
-  expect(json.asks.map((a: { id: number }) => a.id)).toEqual([ask.id, failed.id]);
-  expect(json.failed).toEqual([{ key: 'SHOP-1', stageId: 'spec', reason: 'herdr said\nno \x1b[31m' }]);
+  expect(json.asks.map((a: { id: number; mark: string }) => [a.id, a.mark])).toEqual([[ask.id, '^'], [failed.id, '!']]);
+  expect(json.failed).toEqual([{ key: 'SHOP-3', stageId: 'build', reason: 'herdr said\nno \x1b[31m' }]);
   expect((await run('ticket', 'list')).out).toContain('SHOP-1  failed  spec');
+});
+
+test('inbox prints marks and proposals', async () => {
+  const env = await serve({ ...withSupervisor(), stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: '' });
+  await env.engine.startTicket('S-1');
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  const turn = env.repo.liveTurns()[0]!;
+  await env.engine.op(core => propose(core, turn.id, { askId: ask.id, answer: 'the job queue', source: 'ticket.md' }));
+  expect((await run('inbox')).out).toContain(`^ #${ask.id}  S-1  question  Which queue?  proposed: the job queue`);
+  expect(JSON.parse((await run('inbox', '--json')).out).asks[0]).toMatchObject({ id: ask.id, mark: '^', proposal: { answer: 'the job queue', sourceOk: true } });
+});
+
+test('an inbox line cuts a proposal to 60 characters and says when its source was not found', () => {
+  const row = { id: 3, ticket: 'S-1', type: 'question', title: 'Which \x1b[31mqueue?', mark: '^' } as const;
+  const long = 'x'.repeat(70);
+  expect(inboxLine({ ...row, proposal: { answer: long, sourceOk: false } }))
+    .toBe(`^ #3  S-1  question  Which ?[31mqueue?  proposed (no source): ${'x'.repeat(59)}…`);
+  expect(inboxLine({ ...row, proposal: { answer: 'x'.repeat(60), sourceOk: true } })).toBe(`^ #3  S-1  question  Which ?[31mqueue?  proposed: ${'x'.repeat(60)}`);
+  expect(inboxLine({ ...row, proposal: null })).toBe('^ #3  S-1  question  Which ?[31mqueue?');
+});
+
+test('stats prints a row per persona and stage, then each project\'s supervisor', async () => {
+  const { repo, engine } = await serve();
+  await engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: '' });
+  const insert = (stageId: string, persona: string, state: 'passed' | 'rejected', tokens: number | null, ms: number) => repo.insertRun({
+    ticket: 'S-1', stageId, n: repo.runsFor('S-1').length + 1, round: 1, persona, paneId: null, state, proof: state === 'passed' ? 'verified' : null, summary: null,
+    lastOutput: null, startedAt: 0, endedAt: ms, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens, cacheTokens: null,
+  });
+  insert('build', 'minimalist', 'passed', 1_204_331, 3_720_000);
+  insert('review', 'skeptic', 'rejected', null, 90_000);
+  repo.insertTurn({ project: 'shop', ticket: 'S-1', askId: 1, persona: 'dispatcher', paneId: null, terminalId: null, state: 'ended', outcome: 'declined',
+    transcript: null, tokens: 1500, cacheTokens: 0, startedAt: 0, endedAt: 1 });
+  expect((await run('stats')).out).toBe([
+    'persona     stage   runs  passes  rejects  attempts  tokens     time',
+    'minimalist  build   1     1       0        1         1,204,331  1h 02m',
+    'skeptic     review  1     0       1        1         unknown    0h 01m',
+    'supervisor shop: 1 turns, 0 proposals, 0 applied, 1,500 tokens',
+    '',
+  ].join('\n'));
+  expect((await run('stats', '--project', 'other')).out).toBe('');
+  expect(JSON.parse((await run('stats', '--json')).out)).toMatchObject({ personas: [{ persona: 'minimalist' }, { persona: 'skeptic' }], supervisors: [{ project: 'shop', tokens: 1500 }] });
 });
 
 test('ticket close removes the clean worktrees of a finished ticket, keeps dirty ones and says so', async () => {

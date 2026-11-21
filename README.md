@@ -86,7 +86,7 @@ The fake agents run in herdr panes. Intake and spec finish by themselves. At the
 $ drover ticket list
 DEMO-1  waiting_human  spec
 $ drover inbox
-#1  DEMO-1  approve  spec ready
+^ #1  DEMO-1  approve  spec ready
 $ drover accept 1
 ask 1 answered
 ```
@@ -95,7 +95,7 @@ Build and review run next. Then the test stage, which is owned by a human, raise
 
 ```
 $ drover inbox
-#2  DEMO-1  task  test to do
+^ #2  DEMO-1  task  test to do
 $ drover answer 2 pass
 ask 2 answered
 ```
@@ -117,7 +117,7 @@ The `pr` stage ends in a second gate:
 
 ```
 $ drover inbox
-#3  DEMO-1  approve  pr ready
+^ #3  DEMO-1  approve  pr ready
 $ drover answer 3 approve --note "looks good"
 ask 3 answered
 $ drover ticket list
@@ -160,13 +160,14 @@ DEMO-1 closed
 
 ## When a ticket needs you
 
-`drover inbox` lists what waits for you: open asks first, then failed tickets.
+`drover inbox` lists what waits for you, one open ask per line in id order: `^` for an ask, `!` for a failed ticket's ask. When the supervisor has proposed an answer, it follows the title (cut to 60 characters), as `proposed (no source):` when its source was not found.
 
 ```
 $ drover inbox
-#4  DEMO-2  choice  build stopped: rounds used up
-#5  DEMO-3  approve  worktree for api is missing
-!  DEMO-4  failed  cannot prompt run 9: its pane w3:p2 is gone
+^ #4  DEMO-2  choice  build stopped: rounds used up  proposed: more rounds
+^ #5  DEMO-3  approve  worktree for api is missing
+^ #6  DEMO-5  question  Which queue?  proposed: the job queue
+! #7  DEMO-4  choice  DEMO-4 failed
 ```
 
 **A stopped stage.** A stage stops when its check has failed `max_attempts` times, when a failing check gives the same output twice in a row, when a round runs past twice its `timeout`, or when its agent sits idle after being nudged. The ask is a choice with three answers:
@@ -181,7 +182,7 @@ $ drover answer 4 "more rounds"
 
 **A missing worktree.** When a worktree's herdr workspace is gone (you closed it, or herdr lost it), drover starts no agent for that ticket and asks `worktree for <repo> is missing`. `approve` opens the checkout again if its folder is still there, or creates the worktree again on the ticket's branch if not; then the ticket goes on where it was. `reject` cancels the ticket. Until you answer, every other answer for that ticket, `ticket resume` and `ticket move` are refused with `answer the missing worktree ask for <key> first`. `ticket cancel` always works.
 
-**A failed ticket.** A ticket fails when herdr cannot do what a stage needs, for example when a pane cannot be created or prompted. A failed ticket raises a choice ask, `<key> failed`, with the reason as its body: `retry` starts the stage again on a fresh run, `cancel` ends the ticket. It also shows in `drover inbox` on a line that starts with `!`, and as `failed` in `drover ticket list`. `drover ticket move <key> <stage>` and `drover ticket cancel <key>` work too.
+**A failed ticket.** A ticket fails when herdr cannot do what a stage needs, for example when a pane cannot be created or prompted. A failed ticket raises a choice ask, `<key> failed`, with the reason as its body: `retry` starts the stage again on a fresh run, `cancel` ends the ticket. In `drover inbox` the failed ticket is that ask, on a line that starts with `!`; a failed ticket without an open `failed` ask is listed after the asks as `!  <key>  failed  <reason>`. It shows as `failed` in `drover ticket list`. `drover ticket move <key> <stage>` and `drover ticket cancel <key>` work too.
 
 **A closed pane.** If the pane of a working agent disappears, drover ends that run as `interrupted` and starts the stage again in a new pane, telling the agent the previous attempt was interrupted. If the stage has no rounds left, you get the stopped-stage choice instead. The same happens when herdr restarts: herdr restores its panes, but the agents in them are gone.
 
@@ -257,11 +258,12 @@ command = "drover.board"
 | `drover ticket cancel <key>` | Cancel a ticket and remove its clean worktrees. Not for a ticket that is done. |
 | `drover ticket move <key> <stage>` | Move a ticket to a stage, on a fresh run. Also the way out of `failed`. |
 | `drover ticket close <key>` | For a done or cancelled ticket: remove its clean worktrees, keep and name the dirty ones. Branches and the ticket's state stay. |
-| `drover inbox` | List open asks, then failed tickets (lines starting with `!`). With `--json`: `{"asks": [...], "failed": [...]}`. |
+| `drover inbox` | List open asks (`^`, or `!` for a failed ticket's ask), each with the supervisor's proposal if it has one, then failed tickets without an open ask. With `--json`: `{"asks": [...], "failed": [...]}`. |
 | `drover answer <ask-id> <answer> [--note <text>]` | Answer an ask. Valid answers: `approve` or `reject` (approve), `pass` or `fail` (task), one of the options (choice), any text (question). |
 | `drover accept <ask-id>` | Answer `approve` on an approve ask, `pass` on a task ask, or the supervisor's proposal on a question or choice. |
 | `drover auto on\|off (--project <p> \| --ticket <k>)` | Turn autonomous mode on or off for a project, or for one ticket over its project. |
 | `drover log <ticket>` | Show the ticket's event log. |
+| `drover stats [--project <p>]` | Per persona and stage: runs, passes, rejects, attempts (rounds), tokens and time; then per project its supervisor's turns, proposals, applied proposals and tokens. |
 | `drover plugin link` | Link drover's herdr plugin into herdr (see In herdr). |
 | `drover board --open` | Open drover's board pane beside the herdr pane you are in. Needs the plugin linked. |
 | `<run's drover> done --status pass\|reject (--summary <text> \| --summary-file <file>) [--artifact <path>]` | Used by agents: finish the current stage. |
@@ -289,7 +291,7 @@ To stop the daemon, run `drover daemon stop`. A check command that is running is
 ## Things to know
 
 - drover creates one git worktree per repo per ticket, through herdr. herdr places them under its own worktree directory, by default `~/.herdr/worktrees/<repo>/<branch>`.
-- herdr also opens a workspace for the repo's main checkout. When drover's worktree creation opened it, `drover ticket close` or `cancel` closes it once no ticket has a worktree of that repo left, as long as nothing else runs in it (one pane, no agent). One you had open before is never closed. herdr refuses to close it while another worktree workspace of that repo is open; it then stays open.
+- herdr also opens a workspace for the repo's main checkout. When drover's worktree creation opened it, `drover ticket close` or `cancel` closes it once no ticket has a worktree of that repo left, as long as nothing else runs in it (one pane, no agent). One you had open before is never closed. herdr refuses to close it while another worktree workspace of that repo is open; it then stays open. drover sees only what runs in the foreground of that workspace's pane: a job started there in the background with `&` is not seen, and ends when `ticket close` closes the workspace.
 - A done ticket keeps its worktrees, its branch and its herdr workspaces until you run `drover ticket close <key>`. Cancel removes the worktrees that are clean. Neither deletes a branch.
 - drover closes, prompts and removes only panes and worktrees that herdr still shows in the ticket's own workspaces. herdr reuses ids after a restart, so drover does not trust a recorded id alone.
 - This is a pre-release. A state directory written by an earlier build may not work with this one: discard it (`rm -rf` the state directory) rather than carry it over.

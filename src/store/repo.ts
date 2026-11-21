@@ -274,6 +274,10 @@ export class Repo {
     const r = this.one('SELECT * FROM proposals WHERE ask_id = ? ORDER BY id DESC LIMIT 1', askId);
     return r && toProposal(r);
   }
+  /** Every proposal of the project's supervisor turns, oldest first. */
+  proposalsForProject(project: string): Proposal[] {
+    return this.all('SELECT p.* FROM proposals p JOIN supervisor_runs t ON t.id = p.turn_id WHERE t.project = ? ORDER BY p.id', project).map(toProposal);
+  }
   updateProposal(id: number, patch: Partial<Pick<Proposal, 'state'>>): void {
     this.patch('proposals', 'id', id, PROPOSAL_COLS, patch);
   }

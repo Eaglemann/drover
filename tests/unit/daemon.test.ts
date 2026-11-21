@@ -12,7 +12,7 @@ import { HerdrError } from '../../src/herdr/driver';
 import { createHerdr } from '../../src/herdr/index';
 import { MockHerdr } from '../../src/herdr/mock';
 import { RealHerdr } from '../../src/herdr/real';
-import { liveRun, teardown } from './helpers';
+import { liveRun, runDirOf, teardown } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const MAIN = resolve(import.meta.dir, '../../src/daemon/main.ts');
@@ -319,6 +319,85 @@ test('inbox and ask.answer round-trip an agent\'s ask', async () => {
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
   const log = await call<any[]>('log', { ticket: 'SHOP-1' }, noAuto);
   expect(log.map(e => e.action)).toContain('ticket.start');
+});
+
+test('ticket.focus refuses a ticket with no agent pane', async () => {
+  const { repo, herdr } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await expect(call('ticket.focus', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no agent pane' });
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const run = liveRun(repo);
+  expect(await call('ticket.focus', { key: 'SHOP-1' }, noAuto)).toEqual({ ok: true });
+  expect(herdr.calls.filter(c => c.method === 'focusPane').map(c => c.args)).toEqual([[run.paneId]]);
+  herdr.recyclePane(run.paneId!); // its id now names a pane elsewhere: not the ticket's
+  await expect(call('ticket.focus', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no agent pane' });
+  expect(herdr.calls.filter(c => c.method === 'focusPane')).toHaveLength(1);
+  await expect(call('ticket.focus', { key: 'NOPE' }, noAuto)).rejects.toMatchObject({ code: 'unknown_ticket' });
+});
+
+test('ticket.show gives each run its artifact', async () => {
+  const { repo, engine } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const run = liveRun(repo);
+  const file = join(runDirOf(run), 'notes.md');
+  writeFileSync(file, 'what intake found');
+  await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok', artifact: file });
+  await engine.idle();
+  const show = await call<any>('ticket.show', { key: 'SHOP-1' }, noAuto);
+  expect(show.runs.map((r: { stageId: string; artifact: string | null }) => [r.stageId, r.artifact])).toEqual([['intake', realpathSync(file)], ['spec', null]]);
+  expect(show.ticket.takenOver).toBe(false);
+});
+
+test('ticket.diff types no path and refuses a base that is not a tree id', async () => {
+  const env = await serve();
+  const tree = 'ab12'.repeat(10);
+  const snapshot = env.git.snapshot;
+  env.git.snapshot = async (co, ...rest) => ({ ...(await snapshot(co, ...rest))!, tree });
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await expect(call('ticket.diff', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state' });
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const [api] = env.repo.worktreesFor('SHOP-1');
+  const since = (n: number, method: string) => env.herdr.calls.slice(n).filter(c => c.method === method).map(c => c.args);
+  const before = env.herdr.calls.length;
+  const { paneId } = await call<{ paneId: string }>('ticket.diff', { key: 'SHOP-1' }, noAuto);
+  expect(since(before, 'splitPane')).toEqual([[api!.rootPaneId, { cwd: api!.path }]]);
+  const typed = since(before, 'runInPane');
+  expect(typed).toEqual([[paneId, `git --no-pager diff ${tree}`]]);
+  expect(typed[0]![1]).not.toContain('/');
+
+  // A diff plugin herdr has: its first pane opens in the first worktree, and nothing is typed.
+  env.herdr.addPlugin('herdr-reviewr', ['review', 'other']);
+  const plugin = await call<{ paneId: string }>('ticket.diff', { key: 'SHOP-1' }, noAuto);
+  expect(env.herdr.calls.filter(c => c.method === 'openPluginPane').map(c => c.args)).toEqual([
+    ['herdr-reviewr', 'review', { targetPaneId: api!.rootPaneId, cwd: api!.path, placement: 'split' }],
+  ]);
+  expect(plugin.paneId).not.toBe(paneId);
+  expect(since(before, 'runInPane')).toHaveLength(1);
+});
+
+test('ticket.diff refuses a recorded base that is not a hex tree id, and types nothing', async () => {
+  const env = await serve(); // fakeGit's trees are named t0, t1, ...
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const before = env.herdr.calls.length;
+  await expect(call('ticket.diff', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no recorded base to diff against' });
+  expect(env.herdr.calls.slice(before).filter(c => c.method === 'splitPane' || c.method === 'runInPane')).toEqual([]);
+});
+
+test('board, inbox and stats take a project', async () => {
+  const { engine, repo } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const board = await call<any>('board', {}, noAuto);
+  expect(board.projects.map((p: { name: string }) => p.name)).toEqual(['shop']);
+  expect(board.projects[0].tickets).toMatchObject([{ key: 'SHOP-1', mark: '*', stageId: 'intake' }]);
+  expect(await call('board', { project: 'other' }, noAuto)).toEqual({ projects: [] });
+  await engine.raiseAsk({ runId: liveRun(repo).id }, { type: 'question', title: 'Which?' });
+  expect(await call<any[]>('inbox', { project: 'shop' }, noAuto)).toMatchObject([{ title: 'Which?', mark: '^' }]);
+  expect(await call('inbox', { project: 'other' }, noAuto)).toEqual([]);
+  expect(await call('stats', { project: 'shop' }, noAuto)).toMatchObject({ personas: [{ persona: 'planner', stage: 'intake', runs: 1 }], supervisors: [{ project: 'shop' }] });
+  await expect(call('board', { project: 3 }, noAuto)).rejects.toMatchObject({ code: 'bad_params' });
 });
 
 test('daemon.stop answers ok first and then calls onStop', async () => {

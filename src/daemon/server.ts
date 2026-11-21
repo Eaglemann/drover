@@ -5,14 +5,20 @@ import { dirname, resolve } from 'node:path';
 import { kindsOf, otherWorktrees, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
 import { ConfigError, loadProject, unsupportedFields } from '../config/project';
 import { budgetView } from '../engine/budget';
-import { takeOver } from '../engine/control';
+import { openRun, takeOver } from '../engine/control';
+import type { Core } from '../engine/core';
 import { EngineError } from '../engine/errors';
+import { readKept, resultFile } from '../engine/folder';
+import { present } from '../engine/ownership';
 import { accept, setAuto } from '../engine/proposals';
 import type { Engine } from '../engine/engine';
+import { baseTree } from '../engine/stage-diff';
+import { boardView, inboxRows, stats } from '../engine/views';
+import { orderedWorktrees, rootPane } from '../engine/worktrees';
 import { type HerdrDriver, HerdrError } from '../herdr/driver';
 import { stateDir } from '../paths';
-import type { Repo } from '../store/repo';
-import type { ProjectConfig, Ticket } from '../types';
+import { LIVE_RUN_STATES, type Repo } from '../store/repo';
+import type { ProjectConfig, StageRun, Ticket } from '../types';
 import { MAX_LINE, type Request, type Response } from './protocol';
 
 /** `probe`: what the preflight asks of this machine; the installed programs when left out. */
@@ -20,6 +26,8 @@ export interface ServerDeps { engine: Engine; repo: Repo; herdr: HerdrDriver; ke
 
 const DROVER_ROOT = resolve(import.meta.dir, '../..'); // this checkout of drover, where herdr-plugin.toml is
 const PLUGIN_ID = 'drover'; // the manifest's `id`
+const DIFF_PLUGINS = ['herdr-reviewr', 'herdr-annotate']; // herdr plugins that show a diff, by plugin id (spec section 17)
+const TREE_ID = /^[0-9a-f]{40,64}$/; // a git object id (sha1 or sha256): the only thing typed after `git --no-pager diff`
 
 const SOCKET_PATH_LIMIT = 100; // bytes; macOS allows 104, Linux 108
 
@@ -71,6 +79,46 @@ const view = (t: Ticket, p: Params): Partial<Ticket> => {
   return rest;
 };
 
+/** The artifact the run's last `done` named, from its result in the ticket folder; null when it named none or has no result. */
+function artifactOf(key: string, run: StageRun): string | null {
+  const kept = readKept(resultFile(key, run.n, run.stageId));
+  return kept === undefined ? null : JSON.parse(kept).artifact ?? null;
+}
+
+const herdrDown = (): never => { throw new EngineError('herdr_failed', 'herdr cannot be read; try again'); };
+
+/** Brings the pane of the ticket's live run to the front in herdr, while the snapshot shows it as the ticket's own. */
+async function focusAgent(core: Core, key: string): Promise<void> {
+  const ticket = core.ticket(key);
+  const run = core.deps.repo.runsFor(key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
+  const panes = run?.paneId ? await core.snapshot() ?? herdrDown() : [];
+  if (!run || !core.runPane(ticket, run, panes)) throw new EngineError('bad_state', `ticket ${key} has no agent pane`);
+  await core.deps.herdr.focusPane(run.paneId!);
+}
+
+/**
+ * A pane split off the ticket's first worktree's root pane that shows the open run's diff there: a diff
+ * plugin's first pane when herdr has one (`DIFF_PLUGINS`), else a shell started in the worktree (its
+ * path is herdr's, so it is passed as the pane's `cwd`, never typed) that runs `git --no-pager diff`
+ * against the run's recorded base tree, typed only once it is a plain tree id. Returns the new pane's id.
+ */
+async function diffPane(core: Core, key: string): Promise<string> {
+  const { repo, herdr } = core.deps;
+  const ticket = core.ticket(key);
+  const wt = ticket.config === null ? undefined : orderedWorktrees(repo, ticket)[0];
+  if (!wt) throw new EngineError('bad_state', `ticket ${key} has no worktree`);
+  const panes = await core.snapshot() ?? herdrDown();
+  if (!present(wt, panes)) throw new EngineError('bad_state', `the worktree for ${wt.repo} of ticket ${key} is not open in herdr`);
+  const plugin = (await herdr.plugins()).find(p => DIFF_PLUGINS.includes(p.pluginId) && p.panes.length > 0);
+  if (plugin) return herdr.openPluginPane(plugin.pluginId, plugin.panes[0]!, { targetPaneId: rootPane(core, ticket, panes), cwd: wt.path, placement: 'split' });
+  const run = openRun(repo, key);
+  const base = run === undefined ? null : baseTree(ticket, run, wt.repo);
+  if (base === null || !TREE_ID.test(base)) throw new EngineError('bad_state', `ticket ${key} has no recorded base to diff against`);
+  const paneId = await herdr.splitPane(rootPane(core, ticket, panes), { cwd: wt.path });
+  await herdr.runInPane(paneId, `git --no-pager diff ${base}`);
+  return paneId;
+}
+
 export function startServer(deps: ServerDeps, socket: string): Promise<{ close(): Promise<void> }> {
   const { engine, repo } = deps;
   // An empty key would let a request with `key: ''` pass as the human.
@@ -120,7 +168,7 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       return {
         ...budgetView(repo, ticket),
         ticket: view(ticket, p),
-        runs: repo.runsFor(ticket.key),
+        runs: repo.runsFor(ticket.key).map(r => ({ ...r, artifact: artifactOf(ticket.key, r) })),
         asks: repo.openAsks().filter(a => a.ticket === ticket.key),
         worktrees: repo.worktreesFor(ticket.key),
       };
@@ -132,9 +180,19 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     'ticket.cancel': async p => (await engine.cancelTicket(str(p, 'key')), ok),
     'ticket.move': async p => (await engine.moveTicket(str(p, 'key'), str(p, 'stage')), ok),
     'ticket.close': p => engine.closeTicket(str(p, 'key')),
-    inbox: () => repo.openAsks(),
-    // Failed tickets with why they failed (their last `stage.fail` or `ticket.fail`); failing also raises a `failed` ask.
-    failed: () => repo.ticketRows().filter(t => t.state === 'failed').map(t => ({
+    'ticket.focus': p => {
+      const key = str(p, 'key');
+      return engine.op(core => focusAgent(core, key)).then(() => ok);
+    },
+    'ticket.diff': p => {
+      const key = str(p, 'key');
+      return engine.op(core => diffPane(core, key)).then(paneId => ({ paneId }));
+    },
+    board: p => boardView(repo, optStr(p, 'project')),
+    inbox: p => inboxRows(repo, optStr(p, 'project')),
+    stats: p => stats(repo, optStr(p, 'project')),
+    // Failed tickets with why they failed (their last `stage.fail` or `ticket.fail`), but those whose `failed` ask is open: the inbox shows that one.
+    failed: () => repo.ticketRows().filter(t => t.state === 'failed' && !repo.openAsks().some(a => a.ticket === t.key && a.kind === 'failed')).map(t => ({
       key: t.key, stageId: repo.getTicket(t.key)!.stageId,
       reason: repo.logFor(t.key).filter(e => e.action === 'stage.fail' || e.action === 'ticket.fail').at(-1)?.reason ?? '',
     })),

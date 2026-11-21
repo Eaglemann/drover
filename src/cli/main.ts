@@ -11,7 +11,8 @@ import { InitRefused, initProject } from '../init/init';
 import { stateDir } from '../paths';
 import type { Ask } from '../types';
 import {
-  askLine, type CloseRow, closeText, type FailedRow, failedLine, logLine, plain, projectLine, showText, type TicketRow, ticketLine,
+  type CloseRow, closeText, type FailedRow, failedLine, type InboxLineRow, inboxLine, logLine, plain, projectLine, showText, type StatsData, statsText,
+  type TicketRow, ticketLine,
 } from './format';
 
 export interface IO { out(s: string): unknown; err(s: string): unknown; stdin?(): string | Promise<string> }
@@ -197,9 +198,16 @@ const commands: Record<string, Cmd> = {
   inbox: {
     usage: 'inbox', args: 0,
     run: async () => {
-      const asks = await call<Ask[]>('inbox', {});
+      const asks = await call<InboxLineRow[]>('inbox', {});
       const failed = await call<FailedRow[]>('failed', {});
-      return { data: { asks, failed }, text: [...asks.map(askLine), ...failed.map(failedLine)].join('\n') };
+      return { data: { asks, failed }, text: [...asks.map(inboxLine), ...failed.map(failedLine)].join('\n') };
+    },
+  },
+  stats: {
+    usage: 'stats [--project <p>]', args: 0, options: { project: { type: 'string' } },
+    run: async (_, v) => {
+      const s = await call<StatsData>('stats', { project: v.project });
+      return { data: s, text: statsText(s) };
     },
   },
   answer: {

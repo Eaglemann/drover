@@ -211,6 +211,15 @@ test('a version 2 store is migrated and keeps its rows', () => {
   expect(r.getMeta('herdr_session')).toBe('drover-test');
 });
 
+test('a version 2 store migrates to main_workspaces with terminal_id', () => {
+  const file = tmpFile(); seedV2(file);
+  const db = openDb(file);
+  expect((db.query('PRAGMA table_info(main_workspaces)').all() as { name: string }[]).map(c => c.name)).toEqual(['repo_path', 'workspace_id', 'terminal_id']);
+  const r = new Repo(db);
+  r.recordMainWorkspace('/r/api', 'w3', 'term_7');
+  expect(r.mainWorkspaces()).toEqual([{ repoPath: '/r/api', workspaceId: 'w3', terminalId: 'term_7' }]);
+});
+
 test('a failed version 2 migration leaves version 2 untouched', () => {
   const file = tmpFile(); seedV2(file);
   const db = new Database(file); db.run('ALTER TABLE tickets ADD COLUMN auto INTEGER'); db.close();
