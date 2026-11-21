@@ -31,7 +31,7 @@ export interface Clock { now(): number }
 export interface EngineDeps {
   repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runDir: string, ctl: string) => string; git: GitReader;
   onAsk?: (ask: Ask) => void; // called by insertAsk once the row is stored (the Telegram ping)
-  codexFeatures?:(home: string) => Promise<string[] | null>; // the Codex features that are on (launch.ts); the installed codex is asked when left out
+  codexFeatures?: (home: string) => Promise<string[] | null>; // the Codex features that are on (launch.ts); the installed codex is asked when left out
 }
 
 export { EngineError };

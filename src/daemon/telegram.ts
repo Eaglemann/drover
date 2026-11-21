@@ -53,9 +53,19 @@ function readToken(dir: string, env: Record<string, string | undefined>): string
   return first ? first : 'refused';
 }
 
+/** Never throws: a file that cannot be examined (EACCES, ENOTDIR, ...) turns the ping off with one line that names only the directory. */
 export function telegramPinger(
   dir: string, env: Record<string, string | undefined>, fetchFn: typeof fetch = fetch, log: (line: string) => void = () => {},
 ): Pinger | null {
+  try {
+    return pingerFor(dir, env, fetchFn, log);
+  } catch {
+    log(`drover: ${dir} could not be read for Telegram settings; no Telegram pings are sent`);
+    return null;
+  }
+}
+
+function pingerFor(dir: string, env: Record<string, string | undefined>, fetchFn: typeof fetch, log: (line: string) => void): Pinger | null {
   const config = readConfig(dir);
   if (config === null) return null;
   if (config === 'invalid') {

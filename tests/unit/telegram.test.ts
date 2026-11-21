@@ -2,6 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { daemonEnv } from '../../src/daemon/client';
 import { telegramPinger } from '../../src/daemon/telegram';
 import { ticketDir } from '../../src/paths';
 import { atStage, liveRun, teardown } from './helpers';
@@ -178,4 +179,23 @@ test('the token never reaches the decision log or a ticket file', async () => {
 test('every ask is stored through insertAsk', () => {
   const out = Bun.spawnSync(['grep', '-rln', 'repo.insertAsk(', 'src'], { cwd: join(import.meta.dir, '../..') });
   expect(out.stdout.toString().trim().split('\n').sort()).toEqual(['src/engine/asks.ts']);
+});
+
+test('a state directory that cannot be examined turns pings off with one line, without throwing', () => {
+  const dir = configure(null, { 'not-a-dir': 'x' });
+  const under = join(dir, 'not-a-dir'); // ENOTDIR on telegram.json
+  expect(telegramPinger(under, { DROVER_TELEGRAM_TOKEN: TOKEN }, fetch, log)).toBeNull();
+  const locked = configure(fake());
+  chmodSync(locked, 0o000);
+  try {
+    expect(telegramPinger(locked, { DROVER_TELEGRAM_TOKEN: TOKEN }, fetch, log)).toBeNull();
+  } finally {
+    chmodSync(locked, 0o700);
+  }
+  expect(lines).toEqual([under, locked].map(d => `drover: ${d} could not be read for Telegram settings; no Telegram pings are sent`));
+});
+
+test('the auto-started daemon does not inherit Bun verbose-fetch switches', () => {
+  const env = daemonEnv({ PATH: '/bin', BUN_CONFIG_VERBOSE_FETCH: 'curl', BUN_CONFIG_VERBOSE_X: '1', BUN_CONFIG_OTHER: 'k' }, '/state');
+  expect(env).toEqual({ PATH: '/bin', BUN_CONFIG_OTHER: 'k', DROVER_STATE_DIR: '/state' });
 });

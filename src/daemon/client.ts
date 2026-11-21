@@ -84,7 +84,7 @@ async function startDaemon(): Promise<void> {
   let exited = false;
   try {
     // In the state directory, with no `.env` and no `bunfig.toml` (a preload among them) read: the caller's directory may be a worktree.
-    child = spawn(process.execPath, ['--no-env-file', '--config=/dev/null', join(import.meta.dir, 'main.ts')], { cwd: dir, env: { ...process.env, DROVER_STATE_DIR: dir }, detached: true, stdio: ['ignore', log, log] });
+    child = spawn(process.execPath, ['--no-env-file', '--config=/dev/null', join(import.meta.dir, 'main.ts')], { cwd: dir, env: daemonEnv(process.env, dir), detached: true, stdio: ['ignore', log, log] });
   } finally {
     closeSync(log);
   }
@@ -103,6 +103,12 @@ async function startDaemon(): Promise<void> {
     }
   }
   throw unavailable();
+}
+
+/** The auto-started daemon's environment: Bun's verbose-fetch switches are dropped, since they print request URLs, the Telegram token's among them, to daemon.log. */
+export function daemonEnv(env: NodeJS.ProcessEnv, dir: string): NodeJS.ProcessEnv {
+  const kept = Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith('BUN_CONFIG_VERBOSE')));
+  return { ...kept, DROVER_STATE_DIR: dir };
 }
 
 export async function call<T = unknown>(method: string, params: object, opts: { autoStart?: boolean; timeoutMs?: number } = {}): Promise<T> {
