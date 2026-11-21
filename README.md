@@ -226,7 +226,7 @@ Run `drover plugin link` once. It asks herdr to link the plugin in this drover c
 - starts the daemon when its server starts (`drover daemon ensure`);
 - has drover's board pane (`board`), and the action "drover: board and inbox", which opens that pane beside the pane you are in (`drover board --open`, which you can also run from a shell in any herdr pane).
 
-herdr runs these commands with `bun` from its own `PATH`, in this checkout. The board itself is not built yet: for now the pane shows a usage line.
+herdr runs these commands with `bun` from its own `PATH`, in this checkout.
 
 To open the board with a key, bind the action in herdr's `config.toml` (any free key), then run `herdr server reload-config`:
 
@@ -236,6 +236,53 @@ key = "prefix+alt+d"
 type = "plugin_action"
 command = "drover.board"
 ```
+
+## The board
+
+The board shows every ticket on a board of its stages and every open ask in an inbox below it, and lets you answer from there. Open it in any of three ways:
+
+- the plugin's pane, `board`, or its action "drover: board and inbox" (see In herdr);
+- `drover board --open` from a shell in any herdr pane, which opens that pane beside it;
+- `drover board` in any pane or terminal, which runs it right there (`--project <p>` shows one project).
+
+It is a client of the daemon like any other command: it polls every second, starts the daemon if it is not running, and when the daemon is down or restarting it shows `drover daemon is not running; retrying (start it: drover daemon ensure)` and keeps trying. Every action goes through the daemon; the board itself never talks to herdr.
+
+```
++ BOARD - shop ---------------------------------------------- 3/5 active, 2/8 agents +
+| intake      spec        build       review      test        pr          watch      |
+|             SHOP-150 ^  SHOP-142 *  SHOP-139 ^  SHOP-131 ^              SHOP-120   |
+|                         SHOP-147 *                                                 |
++ INBOX (3) -------------------------------------------------------------------------+
+| ^ SHOP-131 task     Test checkout on a real iPhone                                 |
+| ^ SHOP-150 approve  Spec ready, 2 open questions                                   |
+| ^ SHOP-139 choice   Cache in Redis or in-process?  proposed: in-process            |
++------------------------------------------------------------------------------------+
+  * agent working   ^ waiting on you   ~ watching   = paused   ! failed
+```
+
+The header counts the project's active tickets and running agents against its limits, and says `auto` when autonomous mode is on for the project and `supervisor over budget` when its supervisor has spent its tokens. A ticket shows as `<key> <mark>` in the column of its stage. An inbox line is `<mark> <key> <type> <title>`, with the supervisor's proposal after it (`proposed (no source):` when its source was not found). The selected ticket or ask is in reverse video; the inbox scrolls to it. Under the legend are the keys that apply now and a status line, which shows a refused request's error for five seconds, or the line you are typing. Text from tickets and agents is shown with its control and invisible characters replaced by `?` and cut to fit.
+
+| Key | What it does |
+|---|---|
+| `up`/`k`, `down`/`j` | Move the selection (the board runs column by column). |
+| `tab` | Switch between the board and the inbox. |
+| `[`, `]` | The previous or next project. |
+| `enter` | On an ask: accept it (`drover accept`: approve, pass, or the supervisor's proposal). |
+| `a` | Answer the ask: type the answer, `enter` sends it. |
+| `e` | Edit the supervisor's proposal: the line starts with it. Sent unchanged, it is accepted (the agent reads it from a note, as with `enter`); changed, it is your answer. |
+| `r` | Reject an approve ask, or fail a task, with a note you type (it may be empty). |
+| `o`, `esc` | Open the selection, and back: an ask's whole body, options and proposal with its source; a ticket's runs with their proof and artifact, its last 20 log lines and its tokens. |
+| `g` | Go to the ticket's agent pane in herdr. |
+| `t` | Take over the ticket, or hand it back when it is taken over. |
+| `p` | Pause the ticket, or resume it when it is paused. |
+| `x` then `y` | Cancel the ticket; any other key after `x` keeps it. |
+| `m` | Move the ticket to the stage you type. |
+| `d` | Open a pane with the diff of the ticket's latest stage. |
+| `A` | Turn autonomous mode on or off for the project. |
+| `T` | Turn autonomous mode on or off for the ticket (from its own setting, else its project's). |
+| `q` | Quit. `ctrl-c` quits too. |
+
+The keys on a ticket act on the selected ticket on the board, or on the selected ask's ticket in the inbox. In a line you are typing, `backspace` deletes, `enter` sends and `esc` drops it. A key that does not apply does nothing. If the ask or ticket you are typing for goes away (answered from another terminal, say), or the proposal you are editing changes, the line is dropped and the status line says so.
 
 ## Commands
 
@@ -265,6 +312,7 @@ command = "drover.board"
 | `drover log <ticket>` | Show the ticket's event log. |
 | `drover stats [--project <p>]` | Per persona and stage: runs, passes, rejects, attempts (rounds), tokens and time; then per project its supervisor's turns, proposals, applied proposals and tokens. |
 | `drover plugin link` | Link drover's herdr plugin into herdr (see In herdr). |
+| `drover board [--project <p>]` | Run the board in this terminal (see The board); with `--project`, that project only. Starts the daemon if it is not running. |
 | `drover board --open` | Open drover's board pane beside the herdr pane you are in. Needs the plugin linked. |
 | `<run's drover> done --status pass\|reject (--summary <text> \| --summary-file <file>) [--artifact <path>]` | Used by agents: finish the current stage. |
 | `<run's drover> ask --type approve\|question\|task\|choice --title <t> [--body-file <f>] [--option <o>]...` | Used by agents: raise an ask. |
@@ -422,7 +470,6 @@ The stage's commit has the same exposure as a check. Your repository's commit ho
 
 ## Not built yet
 
-- The board and inbox pane inside herdr
 - Pull requests and the review panel
 - Loops
 - Drift guards

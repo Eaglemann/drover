@@ -94,7 +94,8 @@ export function runTrees(ticket: Ticket, run: StageRun, repo: string): { base: s
 /**
  * The tree of the worktree as it is now, taken as the run's snapshots are (its base's sparse entries
  * given), on an index file of its own so that no diff or check job of the run shares it; null when it
- * cannot be taken. In the queue, bounded like the base (BASE_MS).
+ * cannot be taken. Bounded like the base (BASE_MS). It does not enter the engine's queue itself: its
+ * caller runs it inside `engine.op`, as `ticket.diff` does.
  */
 export async function treeNow(core: Core, ticket: Ticket, run: StageRun, wt: Worktree): Promise<string | null> {
   const { git } = core.deps;

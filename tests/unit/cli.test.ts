@@ -573,7 +573,7 @@ test('plugin link prints the id and each warning; board --open opens the board p
   delete process.env.HERDR_PANE_ID;
   delete process.env.HERDR_WORKSPACE_ID;
   try {
-    expect(await run('board')).toMatchObject({ code: 2, err: expect.stringContaining('usage: drover board --open') });
+    expect(await run('board', 'x')).toMatchObject({ code: 2, err: expect.stringContaining('usage: drover board [--project <p>] | board --open') });
     expect(await run('board', '--open')).toMatchObject({ code: 1, err: 'error: the drover plugin is not linked to herdr; run drover plugin link\n' });
     expect(await run('plugin', 'link')).toEqual({ code: 0, out: 'drover plugin linked to herdr as drover\n', err: '' });
     expect(herdr.calls.find(c => c.method === 'linkPlugin')!.args).toEqual([resolve(import.meta.dir, '../..')]); // the drover checkout, where its manifest is

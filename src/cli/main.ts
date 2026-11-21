@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { type AgentMethod, agentCall } from '../agents/channel';
+import { boardOnTerminal } from '../board/app';
 import { call } from '../daemon/client';
 import { lockPath, readLockPid } from '../daemon/lock';
 import { RpcError } from '../daemon/protocol';
@@ -242,9 +243,9 @@ const commands: Record<string, Cmd> = {
     },
   },
   board: {
-    usage: 'board --open', args: 0, options: { open: { type: 'boolean' } },
+    usage: 'board [--project <p>] | board --open', args: 0, options: { open: { type: 'boolean' }, project: { type: 'string' } },
     run: async (_, v) => {
-      if (v.open !== true) throw new Usage('usage: drover board --open');
+      if (v.open !== true) return { data: { ok: true }, text: '', code: await boardOnTerminal(v.project) };
       // herdr sets both in its panes and in a plugin action's command
       await call('board.open', { pane: process.env.HERDR_PANE_ID || undefined, workspace: process.env.HERDR_WORKSPACE_ID || undefined });
       return { data: { ok: true }, text: 'board pane opened' };
