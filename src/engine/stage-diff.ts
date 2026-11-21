@@ -82,8 +82,33 @@ function readRec(ticket: Ticket, run: StageRun): Rec | null {
   return text === undefined ? null : JSON.parse(text);
 }
 
-/** The tree the run's diff in `repo`'s worktree is taken from, as recorded at its launch (`recordBase`); null when none was. */
-export const baseTree = (ticket: Ticket, run: StageRun, repo: string): string | null => readRec(ticket, run)?.base[repo]?.tree ?? null;
+/**
+ * The trees of the run's diff in `repo`'s worktree as its record holds them: the base recorded at its
+ * launch (`recordBase`) and the end judged and accepted, each null when none was recorded.
+ */
+export function runTrees(ticket: Ticket, run: StageRun, repo: string): { base: string | null; end: string | null } {
+  const rec = readRec(ticket, run);
+  return { base: rec?.base[repo]?.tree ?? null, end: rec?.end?.[repo]?.tree ?? null };
+}
+
+/**
+ * The tree of the worktree as it is now, taken as the run's snapshots are (its base's sparse entries
+ * given), on an index file of its own so that no diff or check job of the run shares it; null when it
+ * cannot be taken. In the queue, bounded like the base (BASE_MS).
+ */
+export async function treeNow(core: Core, ticket: Ticket, run: StageRun, wt: Worktree): Promise<string | null> {
+  const { git } = core.deps;
+  const gitDir = ownDir(wt.path) ? await git.gitDir(ticket.config!.repos[wt.repo]!, wt.path) : null;
+  if (gitDir === null) return null;
+  const index = `${named(ticket, run)}.${wt.repo}.now.index`;
+  mkdirSync(dirname(index), { recursive: true });
+  try {
+    const ctl = { signal: new AbortController().signal, until: Date.now() + BASE_MS };
+    return (await git.snapshot({ path: wt.path, gitDir, ...ctl }, index, { presentSkipAtBase: readRec(ticket, run)?.base[wt.repo]?.presentSkip }))?.tree ?? null;
+  } finally {
+    rmSync(index, { force: true });
+  }
+}
 
 const writeRec = (ticket: Ticket, run: StageRun, rec: Rec): void => keepFile(`${named(ticket, run)}.json`, `${JSON.stringify(rec)}\n`);
 

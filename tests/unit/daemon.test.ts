@@ -349,39 +349,74 @@ test('ticket.show gives each run its artifact', async () => {
   expect(show.ticket.takenOver).toBe(false);
 });
 
-test('ticket.diff types no path and refuses a base that is not a tree id', async () => {
+/** SHOP-1 started on a git whose snapshots give the tree `now()` names; `since` lists herdr's calls of a method after a point. */
+async function diffable(now: () => string) {
   const env = await serve();
-  const tree = 'ab12'.repeat(10);
   const snapshot = env.git.snapshot;
-  env.git.snapshot = async (co, ...rest) => ({ ...(await snapshot(co, ...rest))!, tree });
+  env.git.snapshot = async (co, ...rest) => ({ ...(await snapshot(co, ...rest))!, tree: now() });
   await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  const since = (n: number, method: string) => env.herdr.calls.slice(n).filter(c => c.method === method).map(c => c.args);
+  return { ...env, since };
+}
+
+const BASE = 'ab12'.repeat(10);
+const END = 'cd34'.repeat(16); // a sha256 id
+
+test('ticket.diff types no path: from the run\'s base tree to the worktree\'s tree now', async () => {
+  let tree = BASE;
+  const env = await diffable(() => tree);
   await expect(call('ticket.diff', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state' });
   await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  tree = END; // what the agent made of the worktree since its base
   const [api] = env.repo.worktreesFor('SHOP-1');
-  const since = (n: number, method: string) => env.herdr.calls.slice(n).filter(c => c.method === method).map(c => c.args);
-  const before = env.herdr.calls.length;
+  const before = env.herdr.calls.length, shots = env.git.calls.length;
   const { paneId } = await call<{ paneId: string }>('ticket.diff', { key: 'SHOP-1' }, noAuto);
-  expect(since(before, 'splitPane')).toEqual([[api!.rootPaneId, { cwd: api!.path }]]);
-  const typed = since(before, 'runInPane');
-  expect(typed).toEqual([[paneId, `git --no-pager diff ${tree}`]]);
+  expect(env.git.calls.slice(shots)).toEqual([`snapshot ${api!.path}`]);
+  expect(env.since(before, 'splitPane')).toEqual([[api!.rootPaneId, { cwd: api!.path }]]);
+  const typed = env.since(before, 'runInPane');
+  expect(typed).toEqual([[paneId, `git --no-pager diff --no-color --no-ext-diff --no-textconv ${BASE} ${END} | cat -v`]]);
   expect(typed[0]![1]).not.toContain('/');
 
-  // A diff plugin herdr has: its first pane opens in the first worktree, and nothing is typed.
+  // A diff plugin herdr has, by its id or by its name: its first pane opens in the first worktree, and nothing is typed.
   env.herdr.addPlugin('herdr-reviewr', ['review', 'other']);
   const plugin = await call<{ paneId: string }>('ticket.diff', { key: 'SHOP-1' }, noAuto);
-  expect(env.herdr.calls.filter(c => c.method === 'openPluginPane').map(c => c.args)).toEqual([
+  env.herdr.addPlugin('herdr-reviewr', []);
+  env.herdr.addPlugin('x.annotate', ['notes']);
+  const list = env.herdr.plugins.bind(env.herdr);
+  env.herdr.plugins = async () => (await list()).map(p => (p.pluginId === 'x.annotate' ? { ...p, name: 'herdr-annotate' } : p));
+  await call('ticket.diff', { key: 'SHOP-1' }, noAuto);
+  expect(env.since(before, 'openPluginPane')).toEqual([
     ['herdr-reviewr', 'review', { targetPaneId: api!.rootPaneId, cwd: api!.path, placement: 'split' }],
+    ['x.annotate', 'notes', { targetPaneId: api!.rootPaneId, cwd: api!.path, placement: 'split' }],
   ]);
   expect(plugin.paneId).not.toBe(paneId);
-  expect(since(before, 'runInPane')).toHaveLength(1);
+  expect(env.since(before, 'runInPane')).toHaveLength(1);
 });
 
-test('ticket.diff refuses a recorded base that is not a hex tree id, and types nothing', async () => {
-  const env = await serve(); // fakeGit's trees are named t0, t1, ...
-  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+test('ticket.diff takes the judged end the record holds, from the latest run whatever its state', async () => {
+  const env = await diffable(() => BASE);
   await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const run = liveRun(env.repo);
+  const file = join(stateDirOf(), 'tickets', 'SHOP-1', 'diffs', `01-${run.stageId}.json`);
+  const rec = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...rec, end: { api: { ...rec.base.api, tree: END } } }));
+  env.repo.setRunState(run.id, 'failed'); // a stopped or failed run is the one a human most wants to look at
+  const before = env.herdr.calls.length, shots = env.git.calls.length;
+  await call('ticket.diff', { key: 'SHOP-1' }, noAuto);
+  expect(env.since(before, 'runInPane').map(a => a[1])).toEqual([`git --no-pager diff --no-color --no-ext-diff --no-textconv ${BASE} ${END} | cat -v`]);
+  expect(env.git.calls.slice(shots).filter(c => c.startsWith('snapshot'))).toEqual([]); // the worktree's tree now was not needed
+});
+
+test.each([
+  ['a recorded base', 't0', BASE, 'ticket SHOP-1 has no recorded base to diff against'],
+  ['the tree now', BASE, 'zz', 'ticket SHOP-1: the worktree\'s tree to diff against could not be read'],
+])('ticket.diff refuses %s that is not a hex tree id, and splits and types nothing', async (_, base, now, message) => {
+  let tree = base;
+  const env = await diffable(() => tree);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  tree = now;
   const before = env.herdr.calls.length;
-  await expect(call('ticket.diff', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no recorded base to diff against' });
+  await expect(call('ticket.diff', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message });
   expect(env.herdr.calls.slice(before).filter(c => c.method === 'splitPane' || c.method === 'runInPane')).toEqual([]);
 });
 

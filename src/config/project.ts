@@ -12,6 +12,9 @@ const TOP_KEYS = ['name', 'repos', 'branch', 'limits', 'setup', 'never_auto', 'a
 const STAGE_KEYS = ['id', 'owner', 'owners', 'prompt', 'instructions', 'script', 'check', 'goal', 'judge',
   'gate', 'on_reject', 'max_attempts', 'timeout'];
 
+/** The spec's defaults for `limits.max_active_tickets` and `limits.max_agents` (section 8). */
+export const DEFAULT_LIMITS = { maxActiveTickets: 5, maxAgents: 8 } as const;
+
 const DEFAULT_ASK_FIRST: Record<string, string[]> = {
   data_model: ['**/migrations/**', '**/schema.*', '**/models/**', '**/entities/**'],
   dependencies: ['**/package.json', '**/Cargo.toml', '**/go.mod', '**/pyproject.toml'],
@@ -194,8 +197,8 @@ export function loadProject(rootArg: string): ProjectConfig {
   return {
     name: raw.name, root, repos, branch: raw.branch ?? 'feat/{key}-{slug}',
     limits: {
-      maxActiveTickets: lim.max_active_tickets ?? 5,
-      maxAgents: lim.max_agents ?? 8,
+      maxActiveTickets: lim.max_active_tickets ?? DEFAULT_LIMITS.maxActiveTickets,
+      maxAgents: lim.max_agents ?? DEFAULT_LIMITS.maxAgents,
       tokensPerTicket: lim.tokens_per_ticket ?? 2000000,
       supervisorTokens: lim.supervisor_tokens ?? 2000000,
     },

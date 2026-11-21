@@ -3,6 +3,7 @@
  * "Persona stats"), read from the store alone. Titles, bodies and proposals are agent-influenced text:
  * whatever prints them cleans them first (`plain`), and nothing here is typed into a pane.
  */
+import { DEFAULT_LIMITS } from '../config/project';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, Proof, Proposal, ProjectConfig, Ticket, TicketState } from '../types';
 import { supervisorCap, supervisorOver, supervisorUsage } from './budget';
@@ -20,8 +21,6 @@ export interface StatRow { persona: string; stage: string; runs: number; passes:
 export interface SupervisorStat { project: string; turns: number; proposals: number; applied: number; tokens: number | null }
 
 const OFF_BOARD: TicketState[] = ['new', 'done', 'cancelled'];
-/** The spec's defaults (config/project.ts), shown until a ticket of the project has started and has a config snapshot. */
-const DEFAULT_LIMITS = { maxActiveTickets: 5, maxAgents: 8 };
 
 export function ticketMark(repo: Repo, ticket: Ticket): Mark {
   if (ticket.state === 'failed') return '!';
@@ -53,14 +52,14 @@ function projectView(repo: Repo, project: { name: string; auto: boolean }): Proj
   const all = repo.listTickets(project.name);
   const started = byStart(repo, all);
   const latest = started.at(-1)?.config;
-  const limits = latest?.limits ?? DEFAULT_LIMITS;
-  const keys = new Set(all.map(t => t.key));
+  const limits = latest?.limits ?? DEFAULT_LIMITS; // until a ticket of the project has started
+  const active = new Set(all.filter(t => t.state === 'active').map(t => t.key));
   const onBoard = all.filter(t => !OFF_BOARD.includes(t.state)).sort((a, b) => (a.queuedSeq ?? Infinity) - (b.queuedSeq ?? Infinity));
   return {
     name: project.name,
-    active: all.filter(t => t.state === 'active').length,
+    active: active.size,
     maxActive: limits.maxActiveTickets,
-    agents: repo.liveRuns().filter(r => r.persona !== null && keys.has(r.ticket)).length,
+    agents: repo.liveRuns().filter(r => r.persona !== null && active.has(r.ticket)).length, // as `max_agents` is enforced (schedule.ts `slotFree`)
     maxAgents: limits.maxAgents,
     auto: project.auto,
     supervisor: {

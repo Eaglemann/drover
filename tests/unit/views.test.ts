@@ -2,7 +2,8 @@ import { afterEach, expect, test } from 'bun:test';
 import { call } from '../../src/daemon/client';
 import { loadProject } from '../../src/config/project';
 import { propose } from '../../src/engine/proposals';
-import { boardView, inboxRows, ticketMark } from '../../src/engine/views';
+import type { InboxLineRow, StatsData } from '../../src/cli/format';
+import { boardView, type InboxRow, inboxRows, stats, ticketMark } from '../../src/engine/views';
 import type { ProjectConfig, RunState, StageRun, Ticket, TicketState } from '../../src/types';
 import { atStage, liveRun, setup, teardown, withSupervisor } from './helpers';
 import { serve, stopServers } from './helpers-server';
@@ -99,6 +100,8 @@ test('header counts: 3/5 active, 2/8 agents; the supervisor working and its budg
   run('S-3', 'waiting_gate', { startedAt: 0, persona: null });
   ticket('S-4', 'queued');
   run('S-4', 'interrupted', { startedAt: 0, endedAt: 1 });
+  ticket('S-5', 'paused'); // its agent still works, but holds no slot: max_agents does not count it (schedule.ts slotFree)
+  run('S-5', 'working', { startedAt: 0 });
   repo.setSupervisorTokens('shop', 1000);
   repo.insertTurn({ project: 'shop', ticket: 'S-1', askId: 1, persona: 'dispatcher', paneId: null, terminalId: null, state: 'ended', outcome: 'declined',
     transcript: null, tokens: 400, cacheTokens: 0, startedAt: 0, endedAt: 1 });
@@ -128,4 +131,11 @@ test('done, cancelled and new tickets are not on the board', async () => {
   ticket('S-5', 'queued');
   repo.queueTicket('S-4'); // last in line now
   expect(boardView(repo).projects[0]!.tickets.map(t => [t.key, t.auto])).toEqual([['S-5', null], ['S-4', true]]);
+});
+
+test('the CLI\'s own row types take the views\' shapes', () => {
+  // format.ts declares them by hand (the CLI an agent runs loads no engine code); `bun run typecheck` fails here when the two part ways.
+  const rows = (r: InboxRow[]): InboxLineRow[] => r;
+  const data = (d: ReturnType<typeof stats>): StatsData => d;
+  expect([rows([]), data({ personas: [], supervisors: [] })]).toEqual([[], { personas: [], supervisors: [] }]);
 });

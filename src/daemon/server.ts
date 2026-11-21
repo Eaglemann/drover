@@ -5,14 +5,14 @@ import { dirname, resolve } from 'node:path';
 import { kindsOf, otherWorktrees, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
 import { ConfigError, loadProject, unsupportedFields } from '../config/project';
 import { budgetView } from '../engine/budget';
-import { openRun, takeOver } from '../engine/control';
+import { takeOver } from '../engine/control';
 import type { Core } from '../engine/core';
 import { EngineError } from '../engine/errors';
 import { readKept, resultFile } from '../engine/folder';
 import { present } from '../engine/ownership';
 import { accept, setAuto } from '../engine/proposals';
 import type { Engine } from '../engine/engine';
-import { baseTree } from '../engine/stage-diff';
+import { runTrees, treeNow } from '../engine/stage-diff';
 import { boardView, inboxRows, stats } from '../engine/views';
 import { orderedWorktrees, rootPane } from '../engine/worktrees';
 import { type HerdrDriver, HerdrError } from '../herdr/driver';
@@ -26,8 +26,17 @@ export interface ServerDeps { engine: Engine; repo: Repo; herdr: HerdrDriver; ke
 
 const DROVER_ROOT = resolve(import.meta.dir, '../..'); // this checkout of drover, where herdr-plugin.toml is
 const PLUGIN_ID = 'drover'; // the manifest's `id`
-const DIFF_PLUGINS = ['herdr-reviewr', 'herdr-annotate']; // herdr plugins that show a diff, by plugin id (spec section 17)
-const TREE_ID = /^[0-9a-f]{40,64}$/; // a git object id (sha1 or sha256): the only thing typed after `git --no-pager diff`
+const DIFF_PLUGINS = ['herdr-reviewr', 'herdr-annotate']; // herdr plugins that show a diff, by plugin id or name (spec section 17)
+const TREE_ID = /^[0-9a-f]{40,64}$/; // a git object id (sha1 or sha256)
+
+/**
+ * The one command typed into a diff pane, or null unless both trees are plain object ids. Tree against
+ * tree, so files the stage created show and files untracked at its base are not taken as deleted; no
+ * external diff or textconv driver runs, whatever the repository's config and the worktree's
+ * `.gitattributes` name; `cat -v` makes any control character a file holds visible instead of acting on the human's terminal.
+ */
+export const diffCommand = (base: string, end: string): string | null =>
+  (TREE_ID.test(base) && TREE_ID.test(end) ? `git --no-pager diff --no-color --no-ext-diff --no-textconv ${base} ${end} | cat -v` : null);
 
 const SOCKET_PATH_LIMIT = 100; // bytes; macOS allows 104, Linux 108
 
@@ -97,10 +106,12 @@ async function focusAgent(core: Core, key: string): Promise<void> {
 }
 
 /**
- * A pane split off the ticket's first worktree's root pane that shows the open run's diff there: a diff
- * plugin's first pane when herdr has one (`DIFF_PLUGINS`), else a shell started in the worktree (its
- * path is herdr's, so it is passed as the pane's `cwd`, never typed) that runs `git --no-pager diff`
- * against the run's recorded base tree, typed only once it is a plain tree id. Returns the new pane's id.
+ * A pane split off the ticket's first worktree's root pane that shows its latest run's diff there,
+ * whatever that run's state (a stopped or failed one too): a diff plugin's first pane when herdr has
+ * one (`DIFF_PLUGINS`), else a shell started in the worktree (its path is herdr's, so it is passed as
+ * the pane's `cwd`, never typed) that runs `diffCommand` from the run's recorded base tree to its
+ * judged end tree, or with none recorded to the worktree's tree now; both checked before anything is
+ * split. Returns the new pane's id.
  */
 async function diffPane(core: Core, key: string): Promise<string> {
   const { repo, herdr } = core.deps;
@@ -109,13 +120,16 @@ async function diffPane(core: Core, key: string): Promise<string> {
   if (!wt) throw new EngineError('bad_state', `ticket ${key} has no worktree`);
   const panes = await core.snapshot() ?? herdrDown();
   if (!present(wt, panes)) throw new EngineError('bad_state', `the worktree for ${wt.repo} of ticket ${key} is not open in herdr`);
-  const plugin = (await herdr.plugins()).find(p => DIFF_PLUGINS.includes(p.pluginId) && p.panes.length > 0);
+  const plugin = (await herdr.plugins()).find(p => (DIFF_PLUGINS.includes(p.pluginId) || DIFF_PLUGINS.includes(p.name)) && p.panes.length > 0);
   if (plugin) return herdr.openPluginPane(plugin.pluginId, plugin.panes[0]!, { targetPaneId: rootPane(core, ticket, panes), cwd: wt.path, placement: 'split' });
-  const run = openRun(repo, key);
-  const base = run === undefined ? null : baseTree(ticket, run, wt.repo);
-  if (base === null || !TREE_ID.test(base)) throw new EngineError('bad_state', `ticket ${key} has no recorded base to diff against`);
+  const run = repo.runsFor(key).at(-1);
+  const trees = run === undefined ? null : runTrees(ticket, run, wt.repo);
+  if (!run || trees?.base == null || !TREE_ID.test(trees.base)) throw new EngineError('bad_state', `ticket ${key} has no recorded base to diff against`);
+  const end = trees.end ?? await treeNow(core, ticket, run, wt);
+  const command = end === null ? null : diffCommand(trees.base, end);
+  if (command === null) throw new EngineError('bad_state', `ticket ${key}: the worktree's tree to diff against could not be read`);
   const paneId = await herdr.splitPane(rootPane(core, ticket, panes), { cwd: wt.path });
-  await herdr.runInPane(paneId, `git --no-pager diff ${base}`);
+  await herdr.runInPane(paneId, command);
   return paneId;
 }
 

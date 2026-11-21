@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { diffCommand } from '../../src/daemon/server';
 import { type Change, gitTooOld, realGit } from '../../src/engine/git';
 import { checkout, isolate, ran, repository, restore, sh, tmp, trap, worktree, write } from './helpers-git';
 
@@ -729,4 +730,46 @@ test('the daemon refuses a git older than 2.34, whatever the vendor adds to its 
     expect(await said(unreadable)).toBe('drover needs git 2.34 or later, and the version of git could not be read (git --version)');
   }
   expect(await gitTooOld()).toBeNull(); // the git these tests run
+});
+
+test('the diff pane\'s command shows what the stage made, base tree to end tree, with its control characters made visible', async () => {
+  const main = repository({ 'a.txt': 'a\n' });
+  const wt = worktree(main);
+  write(wt, { 'left.txt': 'untracked before the stage\n' }); // never added: in the base tree only through the snapshot
+  const co = await checkout(main, wt);
+  const base = (await realGit.snapshot(co, index()))!.tree;
+  write(wt, { 'a.txt': 'changed\n', 'new.txt': 'made by the stage \x1b[2J\n' }); // nothing is `git add`ed, as with an agent
+  const end = (await realGit.snapshot(co, index()))!.tree;
+  const r = Bun.spawnSync(['/bin/sh', '-c', diffCommand(base, end)!], { cwd: wt, env: { ...process.env } });
+  expect(r.exitCode).toBe(0);
+  const out = r.stdout.toString();
+  expect(out).toContain('+++ b/new.txt');
+  expect(out).toContain('+changed');
+  expect(out).not.toContain('left.txt'); // untracked at the base, unchanged: not shown as deleted
+  expect(out).not.toContain('deleted file');
+  expect(out).toContain('+made by the stage ^[[2J');
+  expect(out).not.toContain('\x1b');
+  expect(diffCommand(base, 'HEAD')).toBeNull();
+  expect(diffCommand(`${base};rm`, end)).toBeNull();
+});
+
+test('the diff pane\'s command runs no external diff or textconv driver the config and the worktree\'s attributes name', async () => {
+  const main = repository({ 'a.txt': 'a\n' });
+  const wt = worktree(main);
+  const marker = join(tmp('drover-git-marker-'), 'ran');
+  const spy = trap(join(tmp('drover-git-spy-'), 'spy.sh'), marker);
+  sh(main, 'config', 'diff.spy.textconv', spy);
+  sh(main, 'config', 'diff.spy.command', spy);
+  sh(main, 'config', 'diff.external', spy);
+  const co = await checkout(main, wt);
+  const base = (await realGit.snapshot(co, index()))!.tree;
+  write(wt, { '.gitattributes': '*.txt diff=spy\n', 'a.txt': 'changed\n' }); // the attribute an agent could write
+  const end = (await realGit.snapshot(co, index()))!.tree;
+  const r = Bun.spawnSync(['/bin/sh', '-c', diffCommand(base, end)!], { cwd: wt, env: { ...process.env } });
+  expect(r.exitCode).toBe(0);
+  expect(r.stdout.toString()).toContain('+changed');
+  expect(ran(marker)).toBe(false);
+  // The same diff without the two flags runs the driver: the trap is armed.
+  Bun.spawnSync(['/bin/sh', '-c', `git --no-pager diff --no-color ${base} ${end}`], { cwd: wt, env: { ...process.env } });
+  expect(ran(marker)).toBe(true);
 });
