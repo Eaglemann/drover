@@ -215,3 +215,12 @@ test('with opensMainCheckout, createWorktree also opens a workspace for the main
   expect(mains).toHaveLength(1);
   expect([a.workspaceId, b.workspaceId]).not.toContain(mains[0]!.workspaceId);
 });
+
+test('paneIdle says whether the pane runs only its shell (setBusy) and is recorded', async () => {
+  const w = await worktree();
+  expect(await h.paneIdle(w.rootPaneId)).toBe(true);
+  h.setBusy(w.rootPaneId);
+  expect(await h.paneIdle(w.rootPaneId)).toBe(false);
+  expect(h.calls.filter(c => c.method === 'paneIdle')).toHaveLength(2);
+  expect(await code(h.paneIdle('w9:p9'))).toBe('failed');
+});

@@ -84,9 +84,17 @@
  *   versions; no pid and no start time, so nothing there tells one server process from the next.
  * - `workspace close <workspace_id>` → `result.type: ok`; the checkout stays on disk. Unlike the other
  *   commands it prints its error on stdout (exit 1), so a failed command's error is read from stderr,
- *   else stdout. Unknown workspace: `workspace_not_found` → resolves. A main checkout's workspace with
- *   a worktree workspace still linked to it is refused (`workspace_group_close_required`, "use --group
- *   (close_group=true in the API) to close the group"): drover never closes a group.
+ *   else from stdout, except for a command whose stdout is text (`pane read`: pane output, never taken
+ *   as herdr's message). Unknown workspace: `workspace_not_found` → resolves. A main checkout's
+ *   workspace with a worktree workspace still linked to it is refused (`workspace_group_close_required`,
+ *   "use --group (close_group=true in the API) to close the group") → HerdrError('in_use'): drover never
+ *   closes a group.
+ * - `pane process-info --pane <id>` → `result.process_info` with `shell_pid`,
+ *   `foreground_process_group_id` and `foreground_processes[] {pid, name, argv, cmdline, cwd}`. A shell
+ *   at its prompt: the group and the one process are the shell (`-zsh`); with `sleep 300` typed in,
+ *   the foreground is that `sleep`'s group. Errors go to stderr (`pane_not_found`). `paneIdle` is true
+ *   only when the shell alone is in the foreground; a job sent to the background is not seen.
+ *   (Isolated `drover-test` server, 2026-11-21.)
  * - `pane focus` focuses only a neighbour (`--direction left|right|up|down`, `--pane`, `--current`):
  *   no CLI form takes a pane id (H5), so `focusPane` sends the socket request `pane.focus {pane_id}`
  *   (answer `pane_info`; unknown pane `pane_not_found`). (`herdr pane focus --help`, `herdr workspace
@@ -232,7 +240,8 @@ export class RealHerdr implements HerdrDriver {
     clearTimeout(timer);
     if (timedOut) throw new HerdrError('failed', `${label} timed out`);
     if (code !== 0) {
-      const body = (parse(err) ?? parse(out))?.error; // `workspace close` prints its error on stdout
+      // `workspace close` prints its error on stdout; a command whose stdout is text (pane output) never gives its error from there
+      const body = (parse(err) ?? (output === 'text' ? undefined : parse(out)))?.error;
       throw new CommandError(body?.code, body?.message ?? (err.trim() || `${label} exited with ${code}`));
     }
     if (output === 'text') return out;
@@ -393,8 +402,16 @@ export class RealHerdr implements HerdrDriver {
     try {
       await this.herdr(['workspace', 'close', workspaceId], 'none');
     } catch (e) {
+      if (isCode(e, 'workspace_group_close_required')) throw new HerdrError('in_use', (e as Error).message);
       if (!isCode(e, 'workspace_not_found')) throw e;
     }
+  }
+
+  async paneIdle(paneId: string): Promise<boolean> {
+    const info = (await this.herdr(['pane', 'process-info', '--pane', paneId], 'result')).process_info;
+    const fg: { pid?: unknown }[] | undefined = Array.isArray(info?.foreground_processes) ? info.foreground_processes : undefined;
+    if (typeof info?.shell_pid !== 'number' || !fg) throw new HerdrError('failed', 'herdr pane process-info returned an unexpected answer');
+    return fg.length > 0 && info.foreground_process_group_id === info.shell_pid && fg.every(p => p.pid === info.shell_pid);
   }
 
   async linkPlugin(dir: string): Promise<{ pluginId: string; warnings: string[] }> {

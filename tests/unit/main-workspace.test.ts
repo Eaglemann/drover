@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
 import { join } from 'node:path';
+import { HerdrError } from '../../src/herdr/driver';
 import { liveRun, setup, teardown } from './helpers';
 
 afterEach(teardown);
@@ -17,7 +18,7 @@ async function env() {
   const main = async (name: 'api' | 'web') => {
     const path = join(e.projectRoot, 'repos', name);
     const ws = (await e.herdr.snapshot()).find(p => p.workspacePath === path)!;
-    return { path, workspaceId: ws.workspaceId, paneId: ws.paneId };
+    return { path, workspaceId: ws.workspaceId, paneId: ws.paneId, terminalId: ws.terminalId! };
   };
   const closed = () => e.herdr.calls.filter(c => c.method === 'closeWorkspace').map(c => c.args[0]);
   const logged = (action: string) => e.repo.logFor(null).filter(l => l.action === action);
@@ -30,7 +31,9 @@ test('the main checkout workspace herdr opened for a ticket is closed when its l
   await e.engine.startTicket('S-1');
   const api = await e.main('api');
   const web = await e.main('web');
-  expect(e.repo.mainWorkspaces()).toEqual([{ repoPath: api.path, workspaceId: api.workspaceId }, { repoPath: web.path, workspaceId: web.workspaceId }]);
+  expect(e.repo.mainWorkspaces()).toEqual([
+    { repoPath: api.path, workspaceId: api.workspaceId, terminalId: api.terminalId }, { repoPath: web.path, workspaceId: web.workspaceId, terminalId: web.terminalId },
+  ]);
   await e.finish('S-1');
   expect(e.closed()).toEqual([]); // a done ticket keeps its worktrees until it is closed
   await e.engine.closeTicket('S-1');
@@ -46,7 +49,7 @@ test('one that was open before drover created the worktree is never recorded or 
   const before = await e.herdr.openWorktree(join(e.projectRoot, 'repos', 'api')); // the human had the api checkout open in herdr
   await e.engine.startTicket('S-1');
   const web = await e.main('web');
-  expect(e.repo.mainWorkspaces()).toEqual([{ repoPath: web.path, workspaceId: web.workspaceId }]);
+  expect(e.repo.mainWorkspaces()).toEqual([{ repoPath: web.path, workspaceId: web.workspaceId, terminalId: web.terminalId }]);
   await e.engine.cancelTicket('S-1');
   expect(e.closed()).toEqual([web.workspaceId]);
   expect((await e.herdr.snapshot()).some(p => p.workspaceId === before.workspaceId)).toBe(true);
@@ -101,4 +104,52 @@ test('a recorded one that is gone, or whose id now names another checkout, has i
   await e.engine.cancelTicket('S-1');
   expect(e.closed()).toEqual([]);
   expect(e.repo.mainWorkspaces()).toEqual([]);
+});
+
+test('after a herdr restart one that looks the same (same id, same checkout, one idle pane) is kept: its terminal is not the one recorded', async () => {
+  const e = await env();
+  await e.add('S-1');
+  await e.engine.startTicket('S-1');
+  const api = await e.main('api');
+  e.herdr.restart(); // every pane on a new terminal
+  e.herdr.recycleWorkspace(api.workspaceId, api.path); // the human opened that checkout again and got the same id
+  await e.engine.cancelTicket('S-1');
+  expect(e.closed()).not.toContain(api.workspaceId);
+  expect(e.repo.mainWorkspaces().map(m => m.workspaceId)).toContain(api.workspaceId);
+  expect(e.logged('workspace.keep').map(l => l.reason)).toContainEqual(expect.stringContaining(api.path));
+});
+
+test('one whose pane runs something besides its shell, or whose processes cannot be read, is kept', async () => {
+  const e = await env();
+  await e.add('S-1');
+  await e.engine.startTicket('S-1');
+  const api = await e.main('api');
+  const web = await e.main('web');
+  e.herdr.setBusy(api.paneId); // a dev server the human started in it
+  await e.finish('S-1');
+  const unreadable = e.herdr.paneIdle.bind(e.herdr);
+  e.herdr.paneIdle = async id => (id === web.paneId ? Promise.reject(new HerdrError('failed', 'process-info failed')) : unreadable(id));
+  await e.engine.closeTicket('S-1');
+  expect(e.closed()).toEqual([]);
+  expect(e.logged('workspace.keep').map(l => l.reason)).toEqual([expect.stringContaining(api.path), expect.stringContaining(web.path)]);
+  e.herdr.setBusy(api.paneId, false);
+  e.herdr.paneIdle = unreadable;
+  await e.engine.closeTicket('S-1');
+  expect(e.closed()).toEqual([api.workspaceId, web.workspaceId]);
+});
+
+test('herdr refusing to close it while another worktree workspace is linked to it is a keep, logged once, not an error', async () => {
+  const e = await env();
+  await e.add('S-1');
+  await e.engine.startTicket('S-1');
+  const api = await e.main('api');
+  await e.finish('S-1');
+  const refuse = () => e.herdr.failNext('closeWorkspace', new HerdrError('in_use', 'workspace has linked worktree workspaces; use --group (close_group=true in the API) to close the group'));
+  refuse();
+  await e.engine.closeTicket('S-1');
+  refuse();
+  await e.engine.closeTicket('S-1'); // the refusal is for the first one closed, api
+  expect(e.repo.mainWorkspaces().map(m => m.workspaceId)).toEqual([api.workspaceId]);
+  expect(e.logged('workspace.keep').map(l => l.reason)).toEqual([expect.stringContaining(api.path)]);
+  expect(e.logged('herdr.error')).toEqual([]);
 });

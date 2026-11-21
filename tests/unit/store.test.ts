@@ -147,10 +147,10 @@ test('a ticket keeps auto and takenOver', () => {
 
 test('main workspaces are recorded once per checkout', () => {
   const r = repo();
-  r.recordMainWorkspace('/repo/api', 'w1');
-  r.recordMainWorkspace('/repo/api', 'w2');
-  r.recordMainWorkspace('/repo/web', 'w3');
-  expect(r.mainWorkspaces()).toEqual([{ repoPath: '/repo/api', workspaceId: 'w2' }, { repoPath: '/repo/web', workspaceId: 'w3' }]);
+  r.recordMainWorkspace('/repo/api', 'w1', 'term_1');
+  r.recordMainWorkspace('/repo/api', 'w2', 'term_2');
+  r.recordMainWorkspace('/repo/web', 'w3', 'term_3');
+  expect(r.mainWorkspaces()).toEqual([{ repoPath: '/repo/api', workspaceId: 'w2', terminalId: 'term_2' }, { repoPath: '/repo/web', workspaceId: 'w3', terminalId: 'term_3' }]);
   r.dropMainWorkspace('/repo/api');
-  expect(r.mainWorkspaces()).toEqual([{ repoPath: '/repo/web', workspaceId: 'w3' }]);
+  expect(r.mainWorkspaces()).toEqual([{ repoPath: '/repo/web', workspaceId: 'w3', terminalId: 'term_3' }]);
 });

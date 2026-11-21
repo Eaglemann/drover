@@ -13,7 +13,7 @@ CREATE TABLE proposals (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ask_id INTEGER NOT NULL, turn_id INTEGER NOT NULL, answer TEXT NOT NULL,
   source TEXT NOT NULL, source_ok INTEGER NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL
 );
-CREATE TABLE main_workspaces (repo_path TEXT PRIMARY KEY, workspace_id TEXT NOT NULL);
+CREATE TABLE main_workspaces (repo_path TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, terminal_id TEXT NOT NULL);
 `;
 
 const SCHEMA = `

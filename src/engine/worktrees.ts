@@ -32,7 +32,7 @@ export async function createWorktrees({ repo, herdr }: Deps, ticket: Ticket): Pr
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${wt.path} on ${branch}` });
     const after = before && await snapshot();
     const opened = after?.find(p => p.workspacePath && samePath(p.workspacePath, path) && !before!.some(b => b.workspaceId === p.workspaceId));
-    if (opened) repo.recordMainWorkspace(path, opened.workspaceId);
+    if (opened?.terminalId) repo.recordMainWorkspace(path, opened.workspaceId, opened.terminalId);
   }
 }
 
@@ -41,13 +41,17 @@ const keptSaid = new WeakMap<Repo, Set<string>>(); // `<workspace> <path>` alrea
 /**
  * Closes the main-checkout workspaces drover had herdr open (`createWorktrees`) whose repo has no
  * worktree left in the store, for any ticket. One is closed only while `panes` shows it open for that
- * checkout with exactly one pane and no agent in it (`workspace.close`); with more, or an agent, the
- * record stays and that is logged once (`workspace.keep`); one that is gone, or whose id names
- * another checkout now, has its record dropped. A failed close is logged and the record stays.
+ * checkout with exactly one pane, the one recorded (same terminal: after a herdr restart every pane is
+ * on a new terminal, and a workspace with the same id and checkout may be the human's), no agent in it
+ * and nothing but its shell running (`paneIdle`) (`workspace.close`). Otherwise, also when herdr
+ * cannot tell what runs in it or refuses the close for a worktree workspace still linked to it, the
+ * record stays and that is logged once per daemon run (`workspace.keep`). One that is gone, or whose
+ * id names another checkout now, has its record dropped. Any other failed close is logged and the record stays.
  */
 export async function closeMainWorkspaces(core: Core, panes: PaneInfo[]): Promise<void> {
   const { repo, herdr } = core.deps;
   const inUse = repo.listTickets().flatMap(t => repo.worktreesFor(t.key).map(w => t.config?.repos[w.repo]));
+  const said = keptSaid.get(repo) ?? keptSaid.set(repo, new Set()).get(repo)!;
   for (const main of repo.mainWorkspaces()) {
     if (inUse.some(p => p !== undefined && samePath(p, main.repoPath))) continue;
     const own = panes.filter(p => p.workspaceId === main.workspaceId && p.workspacePath && samePath(p.workspacePath, main.repoPath));
@@ -55,19 +59,30 @@ export async function closeMainWorkspaces(core: Core, panes: PaneInfo[]): Promis
       repo.dropMainWorkspace(main.repoPath);
       continue;
     }
-    if (own.length > 1 || own[0]!.status !== 'none') {
-      const said = keptSaid.get(repo) ?? keptSaid.set(repo, new Set()).get(repo)!;
+    const keep = (why: string) => {
       const key = `${main.workspaceId} ${main.repoPath}`;
-      if (!said.has(key)) {
-        said.add(key);
-        repo.log({ ticket: null, actor: 'daemon', action: 'workspace.keep', reason: `${main.repoPath}: something else runs in its workspace ${main.workspaceId}` });
-      }
+      if (said.has(key)) return;
+      said.add(key);
+      repo.log({ ticket: null, actor: 'daemon', action: 'workspace.keep', reason: `${main.repoPath}: ${why} (workspace ${main.workspaceId})` });
+    };
+    const pane = own[0]!;
+    if (own.length > 1 || pane.status !== 'none') {
+      keep('something else runs in its workspace');
+      continue;
+    }
+    if (pane.terminalId !== main.terminalId) {
+      keep('its pane is not the one herdr opened for drover (herdr may have restarted)');
+      continue;
+    }
+    if (!(await herdr.paneIdle(pane.paneId).catch(() => false))) {
+      keep('its pane runs something besides its shell, or herdr cannot tell');
       continue;
     }
     try {
       await herdr.closeWorkspace(main.workspaceId);
     } catch (e) {
-      repo.log({ ticket: null, actor: 'daemon', action: 'herdr.error', reason: `close workspace ${main.workspaceId}: ${message(e)}` });
+      if (e instanceof HerdrError && e.code === 'in_use') keep('herdr keeps it while a worktree workspace is linked to it');
+      else repo.log({ ticket: null, actor: 'daemon', action: 'herdr.error', reason: `close workspace ${main.workspaceId}: ${message(e)}` });
       continue;
     }
     repo.dropMainWorkspace(main.repoPath);

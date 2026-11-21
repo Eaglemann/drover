@@ -399,6 +399,11 @@ describe.skipIf(Boolean(skip))('herdr driver: focus, workspaces and plugins', ()
     await h.focusPane(split);
     expect(JSON.parse(ih('pane', 'get', split)).result.pane.focused).toBe(true);
     await expect(h.focusPane('w999:p1')).rejects.toMatchObject({ code: 'failed', message: 'pane w999:p1 not found' });
+    // what runs in a pane: only its shell, then a program typed into it
+    await waitFor(() => h.paneIdle(split), 15000, 'the shell alone in the new pane');
+    await h.runInPane(split, 'sleep 60');
+    await waitFor(async () => !(await h.paneIdle(split)), 15000, 'sleep in the foreground');
+    await expect(h.paneIdle('w999:p1')).rejects.toMatchObject({ code: 'failed' });
 
     // drover's own manifest, as herdr reads it; linking runs none of its commands
     expect(await h.linkPlugin(resolve(import.meta.dir, '../..'))).toEqual({ pluginId: 'drover', warnings: [] });
@@ -421,7 +426,9 @@ describe.skipIf(Boolean(skip))('herdr driver: focus, workspaces and plugins', ()
     await expect(h.openPluginPane('nope', 'board', { placement: 'tab' })).rejects.toMatchObject({ code: 'failed', message: 'plugin not found' });
 
     // herdr keeps a main checkout's workspace while a worktree workspace is linked to it; drover never closes the group
-    await expect(h.closeWorkspace(main!.workspaceId)).rejects.toMatchObject({ code: 'failed', message: expect.stringContaining('linked worktree workspaces') });
+    expect(main!.terminalId).toBeTruthy(); // recorded with it by drover, checked again before a close
+    await waitFor(() => h.paneIdle(main!.paneId), 15000, 'the main checkout pane at its shell');
+    await expect(h.closeWorkspace(main!.workspaceId)).rejects.toMatchObject({ code: 'in_use', message: expect.stringContaining('linked worktree workspaces') });
     await h.removeWorktree(wt.workspaceId);
     await h.closeWorkspace(main!.workspaceId);
     expect((await h.snapshot()).some(p => p.workspaceId === main!.workspaceId)).toBe(false);

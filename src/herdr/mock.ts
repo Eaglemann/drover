@@ -19,6 +19,7 @@ export class MockHerdr implements HerdrDriver {
   private listeners: (() => void)[] = [];
   private failures = new Map<string, Error>();
   private pluginList: { pluginId: string; name: string; panes: string[] }[] = [];
+  private busy = new Set<string>(); // panes running something besides their shell
 
   private record(method: string, args: unknown[]) {
     this.calls.push({ method, args });
@@ -155,6 +156,12 @@ export class MockHerdr implements HerdrDriver {
     this.pane(paneId);
   }
 
+  async paneIdle(paneId: string): Promise<boolean> {
+    this.record('paneIdle', [paneId]);
+    this.pane(paneId);
+    return !this.busy.has(paneId);
+  }
+
   async closeWorkspace(workspaceId: string): Promise<void> {
     this.record('closeWorkspace', [workspaceId]);
     this.closeWorkspaceByUser(workspaceId);
@@ -186,6 +193,11 @@ export class MockHerdr implements HerdrDriver {
   opensMainCheckout = false;
   addPlugin(pluginId: string, panes: string[]) {
     this.pluginList = [...this.pluginList.filter(p => p.pluginId !== pluginId), { pluginId, name: pluginId, panes }];
+  }
+  /** The pane runs something besides its shell (a program the human started in it): `paneIdle` says false. */
+  setBusy(paneId: string, busy = true) {
+    if (busy) this.busy.add(paneId);
+    else this.busy.delete(paneId);
   }
   setStatus(paneId: string, status: AgentStatus) {
     this.pane(paneId).status = status;

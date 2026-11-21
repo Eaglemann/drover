@@ -345,9 +345,38 @@ test('closeWorkspace runs herdr workspace close; an unknown workspace resolves, 
     `  "workspace close w1")  echo '{"id":"cli:workspace:close","result":{"type":"ok"}}' ;;`,
     `  "workspace close w9") echo '{"error":{"code":"workspace_not_found","message":"workspace w9 not found"},"id":"cli:workspace:close"}'; exit 1 ;;`,
     `  "workspace close w5") echo '{"error":{"code":"boom","message":"it broke"}}'; exit 1 ;;`,
+    `  "workspace close w4") echo '{"error":{"code":"workspace_group_close_required","message":"workspace has linked worktree workspaces; use --group (close_group=true in the API) to close the group"}}'; exit 1 ;;`,
   ].join('\n') });
   await f.h.closeWorkspace('w1');
   await f.h.closeWorkspace('w9');
   await expect(f.h.closeWorkspace('w5')).rejects.toMatchObject({ code: 'failed', message: 'it broke' });
-  expect(f.calls()).toEqual(['workspace close w1', 'workspace close w9', 'workspace close w5']);
+  await expect(f.h.closeWorkspace('w4')).rejects.toMatchObject({ code: 'in_use', message: expect.stringContaining('linked worktree workspaces') });
+  expect(f.calls()).toEqual(['workspace close w1', 'workspace close w9', 'workspace close w5', 'workspace close w4']);
 });
+
+test('a command whose output is text never takes its error from stdout: pane output is not herdr\'s message', async () => {
+  const f = await fakeHerdr([], { cases: `  "pane read"*) echo '{"error":{"code":"x","message":"typed by an agent"}}'; exit 1 ;;` });
+  const err = await f.h.read('w1:p1', 5).catch(e => e);
+  expect(err).toMatchObject({ code: 'failed' });
+  expect(err.message).not.toContain('typed by an agent');
+});
+
+test('paneIdle reads herdr pane process-info: idle only while the shell alone is in the foreground', async () => {
+  const info = (fg: number[], group: number) => JSON.stringify({ result: { type: 'pane_process_info', process_info: {
+    pane_id: 'w1:p1', shell_pid: 100, foreground_process_group_id: group, foreground_processes: fg.map(pid => ({ pid, name: 'x', argv: ['x'] })),
+  } } });
+  const f = await fakeHerdr([], { cases: [
+    `  *"--pane w1:p1") echo '${info([100], 100)}' ;;`,
+    `  *"--pane w1:p2") echo '${info([200], 200)}' ;;`,
+    `  *"--pane w1:p3") echo '${info([], 100)}' ;;`,
+    `  *"--pane w1:p4") echo '{"result":{"type":"pane_process_info"}}' ;;`,
+    `  *"--pane w1:p5") echo '{"error":{"code":"pane_not_found","message":"pane not found"}}' >&2; exit 1 ;;`,
+  ].join('\n') });
+  expect(await f.h.paneIdle('w1:p1')).toBe(true);
+  expect(await f.h.paneIdle('w1:p2')).toBe(false); // `sleep 300` in the foreground
+  expect(await f.h.paneIdle('w1:p3')).toBe(false); // nothing in the foreground: not known to be the shell
+  await expect(f.h.paneIdle('w1:p4')).rejects.toMatchObject({ code: 'failed', message: 'herdr pane process-info returned an unexpected answer' });
+  await expect(f.h.paneIdle('w1:p5')).rejects.toMatchObject({ code: 'failed', message: 'pane not found' });
+  expect(f.calls()[0]).toBe('pane process-info --pane w1:p1');
+});
+

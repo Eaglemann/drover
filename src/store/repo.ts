@@ -278,13 +278,14 @@ export class Repo {
     this.patch('proposals', 'id', id, PROPOSAL_COLS, patch);
   }
 
-  /** The workspace herdr opened for a repo's main checkout, remembered so it can be closed later. */
-  recordMainWorkspace(repoPath: string, workspaceId: string): void {
-    this.db.query('INSERT INTO main_workspaces (repo_path, workspace_id) VALUES (?, ?) ON CONFLICT(repo_path) DO UPDATE SET workspace_id = excluded.workspace_id')
-      .run(repoPath, workspaceId);
+  /** The workspace herdr opened for a repo's main checkout, with the terminal of its one pane then, remembered so it can be closed later. */
+  recordMainWorkspace(repoPath: string, workspaceId: string, terminalId: string): void {
+    this.db.query(`INSERT INTO main_workspaces (repo_path, workspace_id, terminal_id) VALUES (?, ?, ?)
+      ON CONFLICT(repo_path) DO UPDATE SET workspace_id = excluded.workspace_id, terminal_id = excluded.terminal_id`).run(repoPath, workspaceId, terminalId);
   }
-  mainWorkspaces(): { repoPath: string; workspaceId: string }[] {
-    return this.all('SELECT repo_path AS repoPath, workspace_id AS workspaceId FROM main_workspaces ORDER BY repo_path') as { repoPath: string; workspaceId: string }[];
+  mainWorkspaces(): { repoPath: string; workspaceId: string; terminalId: string }[] {
+    return this.all('SELECT repo_path AS repoPath, workspace_id AS workspaceId, terminal_id AS terminalId FROM main_workspaces ORDER BY repo_path') as
+      { repoPath: string; workspaceId: string; terminalId: string }[];
   }
   dropMainWorkspace(repoPath: string): void {
     this.db.query('DELETE FROM main_workspaces WHERE repo_path = ?').run(repoPath);
