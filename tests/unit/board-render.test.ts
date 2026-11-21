@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { BoardView } from '../../src/board/keys';
 import type * as Board from '../../src/board/keys';
-import { fit, render, type TicketDetail } from '../../src/board/render';
+import { detailMax, fit, proposalFits, render, type TicketDetail } from '../../src/board/render';
 import type * as Views from '../../src/engine/views';
 import { ask, project, sketch, ticket, ui } from './helpers-board';
 
@@ -171,6 +171,50 @@ test('detail of an ask shows its body; of a ticket its runs, artifacts, log and 
   clean(t);
   for (const l of t) expect(width(l)).toBe(80);
   expect(render(v, ui({ row: 0, mode: 'detail' }), 80, 24, detail).some(l => l.includes('loading'))).toBe(true); // a detail of another ticket
+});
+
+test('an input that fits shows no …', () => {
+  const v = sketch();
+  const label = 'answer ask 1: ';
+  const text = 'x'.repeat(80 - label.length);
+  expect(render(v, ui({ focus: 'inbox', mode: { input: 'answer', text } }), 80, 24).at(-1)).toBe(label + text);
+  expect(render(v, ui({ focus: 'inbox', mode: { input: 'answer', text: `${text}y` } }), 80, 24).at(-1)).toBe(`${label}…${text.slice(2)}y`);
+});
+
+test('the detail wraps long lines and scrolls; past its end it shows its last lines', () => {
+  const v = sketch();
+  const a = v.projects[0]!.inbox[2]!;
+  a.proposal!.answer = `${'p'.repeat(150)}END`;
+  a.body = Array.from({ length: 40 }, (_, i) => `body line ${i}`).join('\n');
+  const u = ui({ focus: 'inbox', row: 2, mode: 'detail' });
+  const top = render(v, u, 60, 20);
+  expect(top.join('\n')).toContain('proposed: ppp');
+  expect(top.map(l => l.slice(2, -1).trimEnd()).join('')).toContain(`proposed: ${'p'.repeat(150)}END (source: notes/cache.md)`); // whole, wrapped
+  expect(top.some(l => l.includes('body line 39'))).toBe(false);
+  const max = detailMax(v, u, 60, 20);
+  expect(max).toBeGreaterThan(20);
+  const end = render(v, { ...u, scroll: max }, 60, 20);
+  expect(end.some(l => l.includes('body line 39'))).toBe(true);
+  expect(render(v, { ...u, scroll: max + 50 }, 60, 20)).toEqual(end);
+  expect(render(v, { ...u, scroll: 5 }, 60, 20)[1]).toBe(top[6]);
+  for (const l of [...top, ...end]) expect(width(l)).toBe(60);
+  expect(render(v, { ...u, scroll: max }, 60, 20)).toHaveLength(20);
+});
+
+test('whether a row shows its proposal whole', () => {
+  const a = sketch().projects[0]!.inbox[2]!;
+  const line = ' ^ SHOP-139 choice   Cache in Redis or in-process?  proposed: in-process';
+  expect(proposalFits(a, line.length + 2)).toBe(true);
+  expect(proposalFits(a, line.length + 1)).toBe(false);
+});
+
+test('a stale input or detail says why and that nothing was sent', () => {
+  const v = sketch();
+  const typing = ui({ focus: 'inbox', mode: { input: 'answer', text: 'hi' }, stale: 'ask 1 is no longer open' });
+  expect(render(v, typing, 80, 24).at(-1)).toBe('ask 1 is no longer open: nothing was sent; esc drops what you typed'.padEnd(80));
+  const reading = render(v, ui({ focus: 'inbox', mode: 'detail', stale: 'the daemon was away' }), 80, 24);
+  expect(reading[0]).toStartWith('+ DETAIL -');
+  expect(reading[1]).toContain('the daemon was away: esc goes back');
 });
 
 test('no projects: the board says how to add one', () => {

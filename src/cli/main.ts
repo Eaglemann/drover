@@ -219,10 +219,11 @@ const commands: Record<string, Cmd> = {
     },
   },
   accept: {
-    usage: 'accept <ask-id>', args: 1,
-    run: async ([id]) => {
+    // A question or choice needs the proposal's id (`drover inbox` shows it): only the proposal the human read is accepted.
+    usage: 'accept <ask-id> [<proposal-id>]', args: 2, optionalArg: true,
+    run: async ([id, proposal]) => {
       const n = num(id!, 'ask-id');
-      await call('ask.accept', { id: n });
+      await call('ask.accept', proposal === undefined ? { id: n } : { id: n, proposal: num(proposal, 'proposal-id') });
       return { data: { ok: true }, text: `ask ${n} answered` };
     },
   },
@@ -334,7 +335,7 @@ export async function main(argv: string[], io: IO = defaultIO): Promise<number> 
     } catch (e) {
       throw new Usage(`${(e as Error).message}\nusage: drover ${cmd.usage}`);
     }
-    if (parsed.positionals.length !== cmd.args && !(cmd.optionalArg && parsed.positionals.length === 0)) throw new Usage(`usage: drover ${cmd.usage}`);
+    if (parsed.positionals.length !== cmd.args && !(cmd.optionalArg && parsed.positionals.length === cmd.args - 1)) throw new Usage(`usage: drover ${cmd.usage}`);
     const r = await cmd.run(parsed.positionals, parsed.values, io);
     if (parsed.values.json) io.out(`${JSON.stringify(r.data)}\n`);
     else if (r.text) io.out(`${r.text}\n`);

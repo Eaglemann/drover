@@ -1,6 +1,8 @@
 import { afterEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { main } from '../../src/cli/main';
+import { call } from '../../src/daemon/client';
+import { PROPOSAL_NEEDED } from '../../src/daemon/server';
 import { accept, propose } from '../../src/engine/proposals';
 import { stopStage } from '../../src/engine/rounds';
 import { atStage, liveRun, openAsk, teardown, withSupervisor } from './helpers';
@@ -114,10 +116,12 @@ test('drover accept goes through the daemon: a proposal, approve, or a refusal',
   expect((await run('ticket', 'add', 'SHOP-1', '--project', 'shop', '--title', 'Fix')).code).toBe(0);
   expect((await run('ticket', 'start', 'SHOP-1')).code).toBe(0);
   const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
-  expect(await run('accept', String(ask.id))).toEqual({ code: 1, out: '', err: `error: ask ${ask.id} has no proposal to accept\n` });
+  expect(await run('accept', String(ask.id))).toEqual({ code: 1, out: '', err: `error: ${PROPOSAL_NEEDED}\n` });
   const turn = env.repo.liveTurns()[0]!;
-  await env.engine.op(core => propose(core, turn.id, { askId: ask.id, answer: 'the job queue', source: 'ticket.md' }));
-  expect(await run('accept', String(ask.id))).toEqual({ code: 0, out: `ask ${ask.id} answered\n`, err: '' });
+  const p = await env.engine.op(core => propose(core, turn.id, { askId: ask.id, answer: 'the job queue', source: 'ticket.md' }));
+  expect(await run('accept', String(ask.id))).toEqual({ code: 1, out: '', err: `error: ${PROPOSAL_NEEDED}\n` }); // the proposal is not named
+  expect(env.repo.getAsk(ask.id)!.state).toBe('open');
+  expect(await run('accept', String(ask.id), String(p!.id))).toEqual({ code: 0, out: `ask ${ask.id} answered\n`, err: '' });
   expect(env.repo.getAsk(ask.id)!.answer).toBe('the job queue');
 });
 
@@ -133,4 +137,27 @@ test('auto needs exactly one target', async () => {
   expect(await run('auto', 'off', '--ticket', 'SHOP-1')).toEqual({ code: 0, out: 'autonomous mode off for ticket SHOP-1\n', err: '' });
   expect(env.repo.getTicket('SHOP-1')!.auto).toBe(false);
   expect(await run('auto', 'off', '--project', 'nope')).toMatchObject({ code: 1, err: 'error: unknown project: nope\n' });
+});
+
+test('ask.accept names the proposal the human saw: another one, or none open, is refused and nothing changes', async () => {
+  const env = await serve(withSupervisor());
+  expect((await run('ticket', 'add', 'SHOP-1', '--project', 'shop', '--title', 'Fix')).code).toBe(0);
+  expect((await run('ticket', 'start', 'SHOP-1')).code).toBe(0);
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  const turn = env.repo.liveTurns()[0]!;
+  const p = await env.engine.op(core => propose(core, turn.id, { askId: ask.id, answer: 'the job queue', source: 'ticket.md' }));
+  const refused = `the proposal for ask ${ask.id} is not the one you were shown; look at it again`;
+  await expect(env.engine.op(core => accept(core, ask.id, p!.id + 1))).rejects.toMatchObject({ code: 'bad_state', message: refused });
+  await expect(call('ask.accept', { id: ask.id, proposal: p!.id + 1 })).rejects.toMatchObject({ code: 'bad_state', message: refused });
+  await expect(call('ask.accept', { id: ask.id, proposal: 'x' })).rejects.toMatchObject({ code: 'bad_params' });
+  await expect(call('ask.accept', { id: ask.id })).rejects.toMatchObject({ code: 'bad_params', message: PROPOSAL_NEEDED }); // a question or choice names it
+  expect(env.repo.getAsk(ask.id)!.state).toBe('open');
+  expect(env.repo.proposalFor(ask.id)!.state).toBe('open');
+  // `drover accept <ask> <proposal>` accepts exactly the proposal the human read in `drover inbox`.
+  expect((await run('inbox')).out).toContain(`proposed #${p!.id}: the job queue`);
+  expect(await run('accept', String(ask.id), String(p!.id + 1))).toMatchObject({ code: 1, err: `error: ${refused}\n` });
+  expect(await run('accept', String(ask.id), String(p!.id))).toEqual({ code: 0, out: `ask ${ask.id} answered\n`, err: '' });
+  expect(env.repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'the job queue' });
+  expect(env.repo.proposalFor(ask.id)).toMatchObject({ id: p!.id, state: 'applied' });
+  await expect(call('ask.accept', { id: ask.id, proposal: p!.id })).rejects.toMatchObject({ code: 'bad_state' }); // applied: no longer the open one
 });

@@ -47,11 +47,28 @@ export function fit(text: string, width: number): string {
 
 /** The end of `text` in `width` cells, a cut starting with `…`: an input line shows what is being typed. */
 function tail(text: string, width: number): string {
+  if (Bun.stringWidth(plain(text)) <= width) return fit(text, width);
   const all = [...graphemes.segment(plain(text))].map(g => g.segment);
   let used = 0;
   let from = all.length;
   while (from > 0 && used + Bun.stringWidth(all[from - 1]!) <= width - 1) used += Bun.stringWidth(all[--from]!);
   return from === 0 ? fit(text, width) : `…${all.slice(from).join('')}${' '.repeat(width - 1 - used)}`;
+}
+
+/** `text` cleaned and cut into lines of at most `width` cells, between whole characters; an empty text is one empty line. */
+function wrap(text: string, width: number): string[] {
+  const lines = [''];
+  let used = 0;
+  for (const { segment } of graphemes.segment(plain(text))) {
+    const w = Bun.stringWidth(segment);
+    if (used + w > width && used > 0) {
+      lines.push('');
+      used = 0;
+    }
+    lines[lines.length - 1] += segment;
+    used += w;
+  }
+  return lines;
 }
 
 /** `left`, a run of `-`, then `right`, in `cols` cells; when they do not fit, both cut together. */
@@ -73,6 +90,9 @@ function header(p: BoardProject, cols: number): string {
   const counts = `${p.active}/${p.maxActive} active, ${p.agents}/${p.maxAgents} agents${p.auto ? ', auto' : ''}${p.supervisor.over ? ', supervisor over budget' : ''}`;
   return rule(`+ BOARD - ${p.name} `, ` ${counts} +`, cols);
 }
+
+/** Whether the ask's inbox line shows its proposal whole at this width; `enter` on a row that does not opens its detail instead. */
+export const proposalFits = (a: BoardAsk, cols: number): boolean => Bun.stringWidth(plain(` ${inboxText(a)}`)) <= cols - 2;
 
 function inboxText(a: BoardAsk): string {
   const p = a.proposal;
@@ -98,8 +118,9 @@ function boardLines(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols
 }
 
 function keyHint(ui: Ui): string {
+  if (ui.stale !== undefined) return '  esc close   nothing here can be sent';
   if (typeof ui.mode === 'object') return 'input' in ui.mode ? '  enter send   esc drop' : '  y cancel the ticket   any other key keeps it';
-  if (ui.mode === 'detail') return '  esc back   g go to its pane   q quit';
+  if (ui.mode === 'detail') return ui.focus === 'inbox' ? '  j/k scroll  esc back  enter accept  a answer  e edit proposal  r reject/fail  q quit' : '  j/k scroll  esc back  g go to its pane  q quit';
   return ui.focus === 'board'
     ? '  j/k move  tab inbox  [ ] project  o open  g go to  t take over/hand back  p pause/resume  x cancel  m move  d diff  A auto project  T auto ticket  q quit'
     : '  j/k move  tab board  enter accept  a answer  e edit proposal  r reject/fail  o open  g go to  q quit';
@@ -110,6 +131,7 @@ function statusLine(view: BoardView, ui: Ui, cols: number): string {
   const mode = ui.mode;
   if (typeof mode === 'object' && 'confirm' in mode) return fit(`cancel ${ticket?.key}? y to cancel it, any other key to keep it`, cols);
   if (typeof mode !== 'object') return fit(ui.status ?? '', cols);
+  if (ui.stale !== undefined) return fit(`${ui.stale}: nothing was sent; esc drops what you typed`, cols);
   const label = {
     answer: `answer ask ${ask?.id}: `,
     edit: `edit the proposal for ask ${ask?.id}: `,
@@ -121,6 +143,7 @@ function statusLine(view: BoardView, ui: Ui, cols: number): string {
 }
 
 function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { title: string; lines: string[] } {
+  if (ui.stale !== undefined) return { title: '+ DETAIL ', lines: [`${ui.stale}: esc goes back`] };
   const { ask, ticket } = selection(view, ui);
   if (ui.focus === 'inbox' && ask) {
     const p = ask.proposal;
@@ -153,9 +176,16 @@ function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { 
   };
 }
 
+/** The last first line the detail can scroll to: its lines, wrapped to the pane, less the rows it has. */
+export function detailMax(view: BoardView, ui: Ui, cols: number, rows: number, detail?: unknown): number {
+  const lines = detailOf(view, ui, detail as TicketDetail | undefined).lines.flatMap(l => wrap(l, cols - 3)).length;
+  return Math.max(0, lines - Math.max(0, rows - 5));
+}
+
 export function render(view: BoardView | null, ui: Ui, cols: number, rows: number, detail?: unknown): string[] {
   if (rows <= 0 || cols <= 0) return [];
-  if (view === null) return [fit(NO_DAEMON, cols)];
+  // No view: the daemon is away, unless an error of the board's own came before any view (app.ts clears the status while the daemon is away).
+  if (view === null) return [fit(ui.status ?? NO_DAEMON, cols)];
   if (cols < 4) return [fit('', cols)];
   const bottom = `+${'-'.repeat(cols - 2)}+`;
   const footer = [bottom, fit(LEGEND, cols), fit(keyHint(ui), cols), statusLine(view, ui, cols)];
@@ -163,7 +193,10 @@ export function render(view: BoardView | null, ui: Ui, cols: number, rows: numbe
   if (!project) return [rule('+ BOARD ', '+', cols), boxed('no project yet: drover project add <path>', cols), ...footer].slice(0, rows);
   if (ui.mode === 'detail') {
     const d = detailOf(view, ui, detail as TicketDetail | undefined);
-    return [rule(d.title, '+', cols), ...d.lines.slice(0, Math.max(0, rows - 5)).map(l => boxed(l, cols)), ...footer].slice(0, rows);
+    const lines = d.lines.flatMap(l => wrap(l, cols - 3));
+    const room = Math.max(0, rows - 5);
+    const from = Math.min(ui.scroll ?? 0, Math.max(0, lines.length - room));
+    return [rule(d.title, '+', cols), ...lines.slice(from, from + room).map(l => boxed(l, cols)), ...footer].slice(0, rows);
   }
   // Seven lines are fixed: the header, the column ids, the inbox's title and the footer. The rest goes to the board, then the inbox, each at least half when both want more.
   const room = Math.max(0, rows - 7);

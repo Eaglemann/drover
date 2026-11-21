@@ -160,13 +160,13 @@ DEMO-1 closed
 
 ## When a ticket needs you
 
-`drover inbox` lists what waits for you, one open ask per line in id order: `^` for an ask, `!` for a failed ticket's ask. When the supervisor has proposed an answer, it follows the title (cut to 60 characters), as `proposed (no source):` when its source was not found.
+`drover inbox` lists what waits for you, one open ask per line in id order: `^` for an ask, `!` for a failed ticket's ask. When the supervisor has proposed an answer, it follows the title with the proposal's id (cut to 60 characters), as `proposed #<id> (no source):` when its source was not found.
 
 ```
 $ drover inbox
-^ #4  DEMO-2  choice  build stopped: rounds used up  proposed: more rounds
+^ #4  DEMO-2  choice  build stopped: rounds used up  proposed #2: more rounds
 ^ #5  DEMO-3  approve  worktree for api is missing
-^ #6  DEMO-5  question  Which queue?  proposed: the job queue
+^ #6  DEMO-5  question  Which queue?  proposed #3: the job queue
 ! #7  DEMO-4  choice  DEMO-4 failed
 ```
 
@@ -200,7 +200,7 @@ A project whose `drover.yaml` names a `supervisor:` persona (the template's is `
 
 **`propose` and its source.** The turn ends with `<its drover> propose <ask-id> --answer "<text>" --source "<file>"`, or `--none`. The answer must be one line of at most 2000 characters, and for a choice one of its options. The source is the one file that supports the answer: drover checks only that it is a regular file in the ticket folder, one of its worktrees or the project folder, that the supervisor may read and that holds nobody's own word on the ask (not the ask, the asking run's directory, drover's records of what agents said, or the turn's own directory). It does not check that the file supports the answer.
 
-**`accept`.** `drover accept <ask-id>` applies the proposal as your answer; `drover answer` with anything else replaces it. An accepted answer on an agent's ask is not typed into its pane: the agent is told the path of a note in `notes/` that holds it, as data to read. On a stopped stage, a reject limit or a failed ticket the proposal is one of the ask's options and is carried out as if you had typed it. The log records every applied answer with its proposal and source.
+**`accept`.** `drover accept <ask-id> <proposal-id>` applies the proposal as your answer, the id being the one `drover inbox` shows after `proposed #`. Only that proposal is accepted: if the supervisor's proposal for the ask is another one by then, or none is open, the accept is refused and nothing changes. Without the proposal id, a question or choice is refused too. `drover answer` with anything else replaces the proposal. An accepted answer on an agent's ask is not typed into its pane: the agent is told the path of a note in `notes/` that holds it, as data to read. On a stopped stage, a reject limit or a failed ticket the proposal is one of the ask's options and is carried out as if you had typed it. The log records every applied answer with its proposal and source.
 
 **Autonomous mode.** `drover auto on --project <p>` (or `--ticket <k>`, which wins over its project's setting) applies a proposal the moment it is made, as the supervisor's answer, when it is on an agent's own `question` or `choice`, its source was found, and the ticket is waiting on that ask and not taken over. Everything else waits for you, and the log says why (`proposal.hold`): autonomous mode is off, the ask is one of the daemon's (applying `more rounds` alone would let a stage run without bound), the source was not found, or the ticket is not waiting on the ask. Turning it on applies nothing already open.
 
@@ -264,10 +264,10 @@ The header counts the project's active tickets and running agents against its li
 
 | Key | What it does |
 |---|---|
-| `up`/`k`, `down`/`j` | Move the selection (the board runs column by column). |
+| `up`/`k`, `down`/`j` | Move the selection (the board runs column by column); in an open ask or ticket, scroll. |
 | `tab` | Switch between the board and the inbox. |
 | `[`, `]` | The previous or next project. |
-| `enter` | On an ask: accept it (`drover accept`: approve, pass, or the supervisor's proposal). |
+| `enter` | On an ask: accept it (`drover accept`: approve, pass, or the supervisor's proposal). A proposal cut off on its row opens the ask first, so you read all of it; `enter` there accepts. The proposal accepted is the one you were shown: if the supervisor's proposal was replaced meanwhile, the daemon refuses and you look again. |
 | `a` | Answer the ask: type the answer, `enter` sends it. |
 | `e` | Edit the supervisor's proposal: the line starts with it. Sent unchanged, it is accepted (the agent reads it from a note, as with `enter`); changed, it is your answer. |
 | `r` | Reject an approve ask, or fail a task, with a note you type (it may be empty). |
@@ -282,7 +282,7 @@ The header counts the project's active tickets and running agents against its li
 | `T` | Turn autonomous mode on or off for the ticket (from its own setting, else its project's). |
 | `q` | Quit. `ctrl-c` quits too. |
 
-The keys on a ticket act on the selected ticket on the board, or on the selected ask's ticket in the inbox. In a line you are typing, `backspace` deletes, `enter` sends and `esc` drops it. A key that does not apply does nothing. If the ask or ticket you are typing for goes away (answered from another terminal, say), or the proposal you are editing changes, the line is dropped and the status line says so.
+The keys on a ticket act on the selected ticket on the board, or on the selected ask's ticket in the inbox. In a line you are typing, `backspace` deletes, `enter` sends and `esc` drops it; pasted text goes into the line (its line breaks as spaces), and a paste anywhere else does nothing; a paste that has not ended after two seconds is dropped and the status line says so. A key that does not apply does nothing. When the selected ask or ticket goes away (answered from another terminal, say), the status line says so. If you were typing for it or reading it, or the proposal you are editing was replaced, or the daemon went away meanwhile, the line or the open ask stays on screen but can no longer send anything; `esc` closes it.
 
 ## Commands
 
@@ -307,7 +307,7 @@ The keys on a ticket act on the selected ticket on the board, or on the selected
 | `drover ticket close <key>` | For a done or cancelled ticket: remove its clean worktrees, keep and name the dirty ones. Branches and the ticket's state stay. |
 | `drover inbox` | List open asks (`^`, or `!` for a failed ticket's ask), each with the supervisor's proposal if it has one, then failed tickets without an open ask. With `--json`: `{"asks": [...], "failed": [...]}`. |
 | `drover answer <ask-id> <answer> [--note <text>]` | Answer an ask. Valid answers: `approve` or `reject` (approve), `pass` or `fail` (task), one of the options (choice), any text (question). |
-| `drover accept <ask-id>` | Answer `approve` on an approve ask, `pass` on a task ask, or the supervisor's proposal on a question or choice. |
+| `drover accept <ask-id> [<proposal-id>]` | Answer `approve` on an approve ask, `pass` on a task ask, or on a question or choice the supervisor's proposal whose id `drover inbox` shows (`proposed #<id>`); refused when that proposal is not the ask's open one. |
 | `drover auto on\|off (--project <p> \| --ticket <k>)` | Turn autonomous mode on or off for a project, or for one ticket over its project. |
 | `drover log <ticket>` | Show the ticket's event log. |
 | `drover stats [--project <p>]` | Per persona and stage: runs, passes, rejects, attempts (rounds), tokens and time; then per project its supervisor's turns, proposals, applied proposals and tokens. |

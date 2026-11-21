@@ -40,6 +40,9 @@ export const diffCommand = (base: string, end: string): string | null =>
 
 const SOCKET_PATH_LIMIT = 100; // bytes; macOS allows 104, Linux 108
 
+/** Accepting a question or choice names the proposal accepted, so that only one the human was shown is. */
+export const PROPOSAL_NEEDED = 'a question or choice is accepted with the id of its proposal, as drover inbox shows it: drover accept <ask-id> <proposal-id>';
+
 export class BadParams extends Error {}
 export type Params = Record<string, unknown>;
 
@@ -211,7 +214,14 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       reason: repo.logFor(t.key).filter(e => e.action === 'stage.fail' || e.action === 'ticket.fail').at(-1)?.reason ?? '',
     })),
     'ask.answer': async p => (await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note') }), ok),
-    'ask.accept': async p => (await engine.op(core => accept(core, int(p, 'id'))), ok),
+    // `proposal`: the id of the proposal the human was shown, needed for a question or choice; another one open is refused (proposals.ts `accept`).
+    'ask.accept': async p => {
+      const id = int(p, 'id');
+      const type = repo.getAsk(id)?.type;
+      if ((type === 'question' || type === 'choice') && p.proposal === undefined) throw new BadParams(PROPOSAL_NEEDED);
+      await engine.op(core => accept(core, id, p.proposal === undefined ? undefined : int(p, 'proposal')));
+      return ok;
+    },
     'auto.set': async p => {
       const project = optStr(p, 'project'), ticket = optStr(p, 'ticket');
       if ((project === undefined) === (ticket === undefined)) throw new BadParams('give project or ticket, one of them');

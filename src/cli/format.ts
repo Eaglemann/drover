@@ -19,13 +19,16 @@ export const askLine = (a: Ask): string => plain(`#${a.id}  ${a.ticket}  ${a.typ
 const PROPOSAL_CAP = 60;
 
 /** What an inbox line shows of a row (engine/views.ts `InboxRow`; the CLI an agent runs loads no engine code). */
-export type InboxLineRow = Pick<Ask, 'id' | 'ticket' | 'type' | 'title'> & { mark: string; proposal: { answer: string; sourceOk: boolean } | null };
+export type InboxLineRow = Pick<Ask, 'id' | 'ticket' | 'type' | 'title'> & { mark: string; proposal: { id: number; answer: string; sourceOk: boolean } | null };
 
-/** An inbox row: its mark, the ask, and the supervisor's open proposal cut to PROPOSAL_CAP characters, said when its source was not found. */
+/**
+ * An inbox row: its mark, the ask, and the supervisor's open proposal with its id (what `drover accept`
+ * takes) cut to PROPOSAL_CAP characters, said when its source was not found.
+ */
 export function inboxLine(r: InboxLineRow): string {
   const p = r.proposal;
   const answer = p === null ? '' : [...p.answer].length > PROPOSAL_CAP ? `${[...p.answer].slice(0, PROPOSAL_CAP - 1).join('')}…` : p.answer;
-  return plain(`${r.mark} #${r.id}  ${r.ticket}  ${r.type}  ${r.title}${p === null ? '' : `  proposed${p.sourceOk ? '' : ' (no source)'}: ${answer}`}`);
+  return plain(`${r.mark} #${r.id}  ${r.ticket}  ${r.type}  ${r.title}${p === null ? '' : `  proposed #${p.id}${p.sourceOk ? '' : ' (no source)'}: ${answer}`}`);
 }
 
 export interface FailedRow { key: string; stageId: string | null; reason: string }

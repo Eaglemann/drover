@@ -38,7 +38,7 @@ const keys = (start: Ui, view: BoardView, ...ks: string[]) => {
 };
 
 test.each([
-  ['enter', inboxOn('question with proposal'), { method: 'ask.accept', params: { id: 3 } }],
+  ['enter', inboxOn('question with proposal'), { method: 'ask.accept', params: { id: 3, proposal: 1 } }],
   ['enter', inboxOn('approve'), { method: 'ask.accept', params: { id: 4 } }],
   ['enter', inboxOn('task'), { method: 'ask.accept', params: { id: 5 } }],
   ['g', boardOn('SHOP-142'), { method: 'ticket.focus', params: { key: 'SHOP-142' } }],
@@ -88,8 +88,8 @@ test('e prefills the proposal; enter sends ask.answer with the edited text', () 
 
 test('e then enter with the proposal unchanged sends ask.accept, not ask.answer', () => {
   const [u, v] = inboxOn('question with proposal');
-  expect(keys(u, v, 'e', 'enter').send).toEqual({ method: 'ask.accept', params: { id: 3 } });
-  expect(keys(u, v, 'e', 'x', 'backspace', 'enter').send).toEqual({ method: 'ask.accept', params: { id: 3 } }); // edited back to it
+  expect(keys(u, v, 'e', 'enter').send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 1 } });
+  expect(keys(u, v, 'e', 'x', 'backspace', 'enter').send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 1 } }); // edited back to it
 });
 
 test('T toggles the ticket from its own auto, else its project\'s', () => {
@@ -133,7 +133,7 @@ test('o opens the detail of the selection, esc goes back, q quits', () => {
   const [u, v] = boardOn('SHOP-142');
   const open = press(u, 'o', v);
   expect(open.ui.mode).toBe('detail');
-  expect(press(open.ui, 'down', v).ui).toEqual(open.ui); // the detail is of the selection: it does not move
+  expect(press(open.ui, 'down', v).ui).toEqual({ ...open.ui, scroll: 1 }); // the detail scrolls; its selection does not move
   expect(press(open.ui, 'esc', v).ui.mode).toBe('list');
   expect(press(open.ui, 'g', v).send).toEqual({ method: 'ticket.focus', params: { key: 'SHOP-142' } });
   expect(press(open.ui, 'q', v).quit).toBe(true);
@@ -164,20 +164,48 @@ test('a poll keeps the selection on the same ask or ticket as rows come and go',
   expect(follow(ui({ row: 1 }), before, two)).toEqual(ui({ project: 1, row: 2 }));
 });
 
-test('an input, a confirm or a detail whose ask or ticket is gone, or whose proposal changed, is dropped with a word', () => {
+test('when the selected ask or ticket goes, the status line says so; an input or detail on it goes stale, a confirm closes', () => {
   const before = sketch();
   const gone = sketch();
   gone.projects[0]!.inbox.pop();
-  expect(follow(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'Re' } }), before, gone))
-    .toEqual(ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open' }));
-  expect(follow(ui({ focus: 'inbox', row: 2, mode: 'detail' }), before, gone).mode).toBe('list');
-  expect(follow(ui({ focus: 'inbox', row: 2, mode: 'list' }), before, gone)).toEqual(ui({ focus: 'inbox', row: 2 })); // a list just shows what is there
+  const typing = follow(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'Re' } }), before, gone);
+  expect(typing).toEqual(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'Re' }, stale: 'ask 3 is no longer open', status: 'ask 3 is no longer open' }));
+  // A stale input sends nothing and takes no keys, so what was being typed runs no command; esc closes it.
+  for (const k of ['enter', 'x', 'y', 'q', 'A', 'paste:hello']) expect(press(typing, k, gone)).toEqual({ ui: typing });
+  expect(press(typing, 'esc', gone)).toEqual({ ui: ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open' }) });
+  const reading = follow(ui({ focus: 'inbox', row: 2, mode: 'detail', scroll: 3 }), before, gone);
+  expect(reading).toMatchObject({ mode: 'detail', stale: 'ask 3 is no longer open' });
+  expect(press(reading, 'enter', gone).send).toBeUndefined();
+  expect(press(reading, 'q', gone).quit).toBe(true);
+  expect(press(reading, 'esc', gone).ui).toEqual(ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open' }));
+  expect(follow(typing, gone, sketch())).toEqual(typing); // stale stays stale, even if it comes back
+  // A list just says so: the next row slid under the selection.
+  expect(follow(ui({ focus: 'inbox', row: 2 }), before, gone)).toEqual(ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open' }));
   const changed = sketch();
-  changed.projects[0]!.inbox[2]!.proposal = { id: 10, answer: 'Redis', source: 'x', sourceOk: true };
+  changed.projects[0]!.inbox[2]!.proposal = { id: 10, answer: 'in-process', source: 'x', sourceOk: true }; // the same text, another proposal
   expect(follow(ui({ focus: 'inbox', row: 2, mode: { input: 'edit', text: 'in-process' } }), before, changed))
-    .toEqual(ui({ focus: 'inbox', row: 2, status: 'the proposal for ask 3 changed' }));
-  expect(follow(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'x' } }), before, changed).mode).toEqual({ input: 'answer', text: 'x' });
+    .toMatchObject({ stale: 'the proposal for ask 3 changed', status: 'the proposal for ask 3 changed' });
+  expect(follow(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'x' } }), before, changed)).toEqual(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'x' } }));
   const off = sketch();
   off.projects[0]!.tickets.splice(1, 1); // SHOP-142 done
   expect(follow(ui({ row: 1, mode: { confirm: 'cancel' } }), before, off)).toEqual(ui({ row: 1, status: 'SHOP-142 is no longer on the board' }));
+});
+
+test('a paste is text in an input and nothing anywhere else', () => {
+  const [u, v] = inboxOn('choice without proposal');
+  expect(keys(u, v, 'a', 'paste:looks fine\r\nxy\ry\x1b[2J\u202e').ui.mode).toEqual({ input: 'answer', text: 'looks fine xy y[2J' });
+  for (const k of ['paste:y', 'paste:x', 'paste:\r', 'paste:A']) {
+    expect(press(u, k, v)).toEqual({ ui: u });
+    expect(press(ui({ row: 2, mode: { confirm: 'cancel' } }), k, v)).toEqual({ ui: ui({ row: 2 }) }); // a confirm takes only y
+  }
+});
+
+test('the detail scrolls with up and down, and enter accepts from the detail of an ask', () => {
+  const [u, v] = inboxOn('question with proposal');
+  const open = press(u, 'o', v).ui;
+  expect(open).toEqual(ui({ focus: 'inbox', mode: 'detail', scroll: 0 }));
+  expect(keys(open, v, 'down', 'j', 'down', 'k').ui).toEqual({ ...open, scroll: 2 });
+  expect(keys(open, v, 'up').ui.scroll).toBe(0);
+  expect(press(open, 'enter', v)).toEqual({ ui: open, send: { method: 'ask.accept', params: { id: 3, proposal: 1 } } });
+  expect(press({ ...open, scroll: 4 }, 'esc', v).ui).toEqual(ui({ focus: 'inbox' }));
 });

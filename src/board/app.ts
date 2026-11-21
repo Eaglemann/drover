@@ -10,46 +10,97 @@
 import { call } from '../daemon/client';
 import { RpcError } from '../daemon/protocol';
 import type { LogEntry } from '../types';
-import { type BoardView, follow, press, selection, type Ui } from './keys';
-import { render, type TicketDetail } from './render';
+import { type BoardView, follow, PASTE, press, selection, staled, type Ui } from './keys';
+import { detailMax, proposalFits, render, type TicketDetail } from './render';
 
 export interface BoardIO { call<T>(method: string, params: object): Promise<T>; out(s: string): void; keys: AsyncIterable<string>; size(): { cols: number; rows: number } }
 
 const STATUS_MS = 5000;
+const ESC_MS = 30; // a lone ESC this long with nothing after it is the esc key, not the start of a sequence split across reads
+const PASTE_MS = 2000; // a bracketed paste not ended this long after it began is dropped
+/** The key boardOnTerminal makes of a paste that did not end. */
+export const PASTE_DROPPED = 'paste-dropped';
 const NO_PROJECTS: BoardView = { projects: [] };
 const HIDE_CURSOR = '\x1b[?25l';
 const SHOW_CURSOR = '\x1b[?25h';
+const PASTE_ON = '\x1b[?2004h';
+const PASTE_OFF = '\x1b[?2004l';
+const PASTE_START = '\x1b[200~';
+const PASTE_END = '\x1b[201~';
 const CLEAR = '\x1b[2J';
 const HOME = '\x1b[H';
+const CLEAR_LINE = '\x1b[K';
+/** What gives the terminal back: the screen cleared, the cursor shown, bracketed paste off. */
+export const RESTORE = CLEAR + HOME + SHOW_CURSOR + PASTE_OFF;
 
 const NAMED: Record<string, string> = { '[A': 'up', '[B': 'down', '[C': 'right', '[D': 'left', OA: 'up', OB: 'down', OC: 'right', OD: 'left' };
+const CONTROLS: Record<string, string> = { '\x1b': 'esc', '\r': 'enter', '\n': 'enter', '\t': 'tab', '\x7f': 'backspace', '\x08': 'backspace', '\x03': 'ctrl-c' };
+const SEQUENCE = /^\x1b(\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|O[\x40-\x7e])/;
+const UNFINISHED = /^\x1b(\[[\x30-\x3f]*[\x20-\x2f]*|O)?$/;
 
-/** The keys in what the terminal sent: arrows, enter, tab, backspace, esc and ctrl-c by name, printable characters as themselves; any other sequence or control is dropped. */
-export function keyNames(chunk: string): string[] {
-  const keys: string[] = [];
-  for (let i = 0; i < chunk.length;) {
-    const rest = chunk.slice(i);
-    const seq = /^\x1b(\[[0-9;?]*[\x20-\x2f]*[\x40-\x7e]|O[A-Z])/.exec(rest);
-    if (seq) {
-      if (NAMED[seq[1]!]) keys.push(NAMED[seq[1]!]!);
-      i += seq[0].length;
-      continue;
+/**
+ * Reads the keys out of what the terminal sends, read by read: arrows, enter, tab, backspace, esc and
+ * ctrl-c by name, printable characters as themselves; any other sequence or control is dropped. A
+ * bracketed paste is one key, `PASTE` and its text, whatever reads it spans. A sequence cut by the end
+ * of a read waits for the next (`waiting`); `flush` ends the wait, a lone ESC then being esc. Nothing
+ * after an `enter` in one read is a key: a multi-line paste into a terminal without bracketed paste
+ * sends its first line and runs none of the rest as commands. A paste whose end never comes is
+ * dropped by `dropPaste`, and what follows is read as keys again.
+ */
+export function keyReader(): { feed(chunk: string): string[]; flush(): string[]; waiting(): boolean; pasting(): boolean; dropPaste(): void } {
+  let pending = '';
+  let paste: string | null = null;
+  const feed = (chunk: string): string[] => {
+    let s = pending + chunk;
+    pending = '';
+    const keys: string[] = [];
+    while (s.length) {
+      if (paste !== null) {
+        paste += s;
+        s = '';
+        const end = paste.indexOf(PASTE_END);
+        if (end < 0) break;
+        keys.push(PASTE + paste.slice(0, end));
+        s = paste.slice(end + PASTE_END.length);
+        paste = null;
+        continue;
+      }
+      const seq = SEQUENCE.exec(s);
+      if (seq) {
+        if (seq[0] === PASTE_START) paste = '';
+        else if (NAMED[seq[1]!]) keys.push(NAMED[seq[1]!]!);
+        s = s.slice(seq[0].length);
+        continue;
+      }
+      if (UNFINISHED.test(s)) {
+        pending = s;
+        break;
+      }
+      const c = String.fromCodePoint(s.codePointAt(0)!);
+      s = s.slice(c.length);
+      if (CONTROLS[c]) keys.push(CONTROLS[c]!);
+      else if (!/[\x00-\x1f\x7f-\x9f]/.test(c)) keys.push(c);
     }
-    const c = String.fromCodePoint(rest.codePointAt(0)!);
-    i += c.length;
-    const named = ({ '\x1b': 'esc', '\r': 'enter', '\n': 'enter', '\t': 'tab', '\x7f': 'backspace', '\x08': 'backspace', '\x03': 'ctrl-c' } as Record<string, string>)[c];
-    if (named) keys.push(named);
-    else if (!/[\x00-\x1f\x7f-\x9f]/.test(c)) keys.push(c);
-  }
-  return keys;
+    const enter = keys.indexOf('enter');
+    return enter < 0 ? keys : keys.slice(0, enter + 1);
+  };
+  const flush = (): string[] => {
+    const lone = pending === '\x1b';
+    pending = ''; // an unfinished sequence is dropped
+    return lone ? ['esc'] : [];
+  };
+  return { feed, flush, waiting: () => pending !== '', pasting: () => paste !== null, dropPaste: () => { paste = null; } };
 }
 
-/** The daemon is not there to answer (down, starting, restarting): the board shows the retry line. */
-const unreachable = (e: unknown) => !(e instanceof RpcError) || ['daemon_unavailable', 'timeout', 'bad_response'].includes(e.code);
-const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/** Errors that mean the daemon is not there to answer (down, starting, restarting): the board shows the retry line. */
+const GONE_CODES = ['daemon_unavailable', 'timeout', 'bad_response', 'ECONNREFUSED', 'ENOENT', 'ECONNRESET', 'EPIPE'];
+const unreachable = (e: unknown) => GONE_CODES.includes((e as { code?: unknown })?.code as string);
+/** A daemon's refusal as it said it; anything else is the board's own error, said as one. */
+const message = (e: unknown) => (e instanceof RpcError ? e.message : `the board hit an error: ${e instanceof Error ? e.message : String(e)}`);
 
 export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs?: number } = {}): Promise<number> {
   let view: BoardView | null = null;
+  let seen: BoardView | null = null; // the last view drawn, kept while the daemon is away
   let detail: TicketDetail | undefined;
   let ui: Ui = { project: 0, focus: 'board', row: 0, mode: 'list', status: null };
   let statusUntil = 0;
@@ -68,23 +119,26 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
     if (ui.status !== null && Date.now() >= statusUntil) ui = { ...ui, status: null };
     const { cols, rows } = io.size();
     const lines = render(view, ui, cols, rows, detail);
-    // Each line is the pane's full width, so nothing of an earlier frame is left on it; below the last, the screen is cleared.
-    io.out(HOME + lines.join('\r\n') + (lines.length < rows ? '\r\n\x1b[J' : ''));
+    // Each line is cleared before it is written (after it, a full-width line would lose its last cell); below the last, the screen is cleared.
+    io.out(HOME + lines.map(l => CLEAR_LINE + l).join('\r\n') + (lines.length < rows ? '\r\n\x1b[J' : ''));
   };
 
   const fetch = async () => {
     try {
       const next = await io.call<BoardView>('board', opts.project === undefined ? {} : { project: opts.project });
-      if (view !== null) set(follow(ui, view, next));
-      view = next;
+      if (seen !== null) set(follow(ui, seen, next));
+      view = seen = next;
       const ticket = ui.mode === 'detail' && ui.focus === 'board' ? selection(next, ui).ticket : undefined;
       if (ticket) {
         const show = await io.call<TicketDetail['show']>('ticket.show', { key: ticket.key });
         detail = { show, log: await io.call<LogEntry[]>('log', { ticket: ticket.key }) };
       }
     } catch (e) {
-      if (unreachable(e)) view = null;
-      else say(e);
+      if (!unreachable(e)) return say(e);
+      view = null;
+      // Nothing typed or confirmed before the daemon went away is sent once it is back: it was for what the human saw then.
+      if (ui.mode !== 'list' && ui.stale === undefined) ui = staled(ui, 'the daemon was away');
+      ui = { ...ui, status: null }; // the retry line says it
     }
   };
   // One poll at a time; one asked for while another runs follows it.
@@ -115,17 +169,27 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
     await poll();
   };
 
-  io.out(CLEAR + HIDE_CURSOR);
-  draw();
-  void poll();
-  const timer = setInterval(() => void poll(), opts.intervalMs ?? 1000);
+  let timer: ReturnType<typeof setInterval> | undefined;
   try {
-    for await (const key of io.keys) {
-      if (key === 'ctrl-c') break;
-      if (key === 'resize') io.out(CLEAR);
+    io.out(CLEAR + HIDE_CURSOR + PASTE_ON);
+    draw();
+    void poll();
+    timer = setInterval(() => void poll(), opts.intervalMs ?? 1000);
+    for await (const typed of io.keys) {
+      if (typed === 'ctrl-c') break;
+      if (typed === PASTE_DROPPED) {
+        set({ ...ui, status: `a paste did not end within ${PASTE_MS / 1000} s; it was dropped` });
+        draw();
+        continue;
+      }
+      if (typed === 'resize') io.out(CLEAR);
+      const { cols, rows } = io.size();
+      const { ask } = view ? selection(view, ui) : {};
+      // `enter` accepts only a proposal the human could read: one cut off on its row is shown whole first.
+      const key = typed === 'enter' && ui.mode === 'list' && ui.focus === 'inbox' && ask?.proposal && !proposalFits(ask, cols) ? 'o' : typed;
       const opened = ui.mode !== 'detail';
       const r = press(ui, key, view ?? NO_PROJECTS);
-      set(r.ui);
+      set(r.ui.mode === 'detail' && view ? { ...r.ui, scroll: Math.min(r.ui.scroll ?? 0, detailMax(view, r.ui, cols, rows, detail)) } : r.ui);
       draw();
       if (r.quit) break;
       if (r.send) void send(r.send.method, r.send.params);
@@ -134,18 +198,28 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
   } finally {
     done = true;
     clearInterval(timer);
-    io.out(CLEAR + HOME + SHOW_CURSOR);
+    io.out(RESTORE);
   }
   return 0;
 }
 
+/** What `boardOnTerminal` uses of the process: its terminal, its signals and its exit. */
+export interface Terminal {
+  stdin: Pick<NodeJS.ReadStream, 'isTTY' | 'setRawMode' | 'setEncoding' | 'on' | 'off' | 'pause'>;
+  stdout: Pick<NodeJS.WriteStream, 'write' | 'columns' | 'rows' | 'on' | 'off'>;
+  process: Pick<NodeJS.Process, 'on' | 'off' | 'exit'>;
+  call: BoardIO['call'];
+}
+
+const realTerminal = (): Terminal => ({ stdin: process.stdin, stdout: process.stdout, process, call: (method, params) => call(method, params) });
+
 /**
  * `drover board`: the loop on this process's terminal, stdin in raw mode. The terminal is given back
- * (raw mode off, cursor shown, screen cleared) when the loop ends, on SIGINT, SIGTERM or SIGHUP, and on
- * an uncaught error.
+ * (raw mode off, cursor shown, bracketed paste off, screen cleared) when the loop ends, on SIGINT,
+ * SIGTERM or SIGHUP, and on an uncaught error.
  */
-export async function boardOnTerminal(project?: string): Promise<number> {
-  const { stdin, stdout } = process;
+export async function boardOnTerminal(project?: string, term: Terminal = realTerminal()): Promise<number> {
+  const { stdin, stdout } = term;
   const queue: (string | null)[] = [];
   let wake: (() => void) | null = null;
   const push = (k: string | null) => {
@@ -161,46 +235,61 @@ export async function boardOnTerminal(project?: string): Promise<number> {
       yield k;
     }
   } };
-  const onData = (s: string) => keyNames(s).forEach(push);
+  const reader = keyReader();
+  let escTimer: ReturnType<typeof setTimeout> | undefined;
+  let pasteTimer: ReturnType<typeof setTimeout> | undefined;
+  const onData = (s: string) => {
+    clearTimeout(escTimer);
+    reader.feed(s).forEach(push);
+    if (reader.waiting()) escTimer = setTimeout(() => reader.flush().forEach(push), ESC_MS);
+    if (!reader.pasting()) {
+      clearTimeout(pasteTimer);
+      pasteTimer = undefined;
+    } else if (pasteTimer === undefined) {
+      pasteTimer = setTimeout(() => {
+        pasteTimer = undefined;
+        reader.dropPaste();
+        push(PASTE_DROPPED);
+      }, PASTE_MS);
+    }
+  };
   const onEnd = () => push(null);
   const onResize = () => push('resize');
   const restore = () => {
     if (stdin.isTTY) stdin.setRawMode(false);
-    stdout.write(CLEAR + HOME + SHOW_CURSOR);
+    stdout.write(RESTORE);
   };
   const signals = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
   const onSignal = (sig: NodeJS.Signals) => {
     restore();
-    process.exit(signals[sig as keyof typeof signals]);
+    term.process.exit(signals[sig as keyof typeof signals]);
   };
   const onCrash = (e: unknown) => {
     restore();
     console.error(e instanceof Error ? e.stack : e);
-    process.exit(1);
+    term.process.exit(1);
   };
-  for (const sig of Object.keys(signals)) process.on(sig, onSignal);
-  process.on('uncaughtException', onCrash);
-  process.on('unhandledRejection', onCrash);
+  for (const sig of Object.keys(signals)) term.process.on(sig, onSignal);
+  term.process.on('uncaughtException', onCrash);
+  term.process.on('unhandledRejection', onCrash);
   if (stdin.isTTY) stdin.setRawMode(true);
   stdin.setEncoding('utf8');
   stdin.on('data', onData);
   stdin.on('end', onEnd);
   stdout.on('resize', onResize);
   try {
-    return await runBoard({
-      call: (method, params) => call(method, params),
-      out: s => void stdout.write(s),
-      keys,
-      size: () => ({ cols: stdout.columns || 80, rows: stdout.rows || 24 }),
-    }, { project });
+    return await runBoard({ call: term.call, out: s => void stdout.write(s), keys, size: () => ({ cols: stdout.columns || 80, rows: stdout.rows || 24 }) }, { project });
   } finally {
+    clearTimeout(escTimer);
+    clearTimeout(pasteTimer);
     if (stdin.isTTY) stdin.setRawMode(false);
+    stdout.write(PASTE_OFF + SHOW_CURSOR);
     stdin.off('data', onData);
     stdin.off('end', onEnd);
     stdin.pause();
     stdout.off('resize', onResize);
-    for (const sig of Object.keys(signals)) process.off(sig, onSignal);
-    process.off('uncaughtException', onCrash);
-    process.off('unhandledRejection', onCrash);
+    for (const sig of Object.keys(signals)) term.process.off(sig, onSignal);
+    term.process.off('uncaughtException', onCrash);
+    term.process.off('unhandledRejection', onCrash);
   }
 }

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { dirname, join, resolve } from 'node:path';
 import { ctlDir, prepareRun, turnCtl, turnDir } from '../../src/agents/channel';
 import { main } from '../../src/cli/main';
+import { PROPOSAL_NEEDED } from '../../src/daemon/server';
 import { ticketDir } from '../../src/paths';
 import { inboxLine, plain, showText, ticketLine } from '../../src/cli/format';
 import { propose } from '../../src/engine/proposals';
@@ -244,11 +245,14 @@ test('accept approves an approve ask', async () => {
   expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'approve' });
 });
 
-test('accept on a question ask with no proposal exits 1', async () => {
+test('accept on a question ask needs a proposal id, and with one and no proposal open exits 1', async () => {
   const { repo } = await withStartedTicket();
   await agent(repo, 'ask', '--type', 'question', '--title', 'Q?');
   const id = openAsk(repo, 'SHOP-1').id;
-  expect(await run('accept', String(id))).toMatchObject({ code: 1, err: `error: ask ${id} has no proposal to accept\n` });
+  expect(await run('accept', String(id))).toMatchObject({ code: 1, err: `error: ${PROPOSAL_NEEDED}\n` });
+  expect(await run('accept', String(id), '1')).toMatchObject({ code: 1, err: `error: the proposal for ask ${id} is not the one you were shown; look at it again\n` });
+  expect(await run('accept', String(id), 'x')).toMatchObject({ code: 2, err: 'error: proposal-id must be a number\n' });
+  expect(await run('accept', String(id), '1', '2')).toMatchObject({ code: 2, err: expect.stringContaining('usage: drover accept <ask-id> [<proposal-id>]') });
   expect(repo.getAsk(id)!.state).toBe('open');
 });
 
@@ -487,16 +491,17 @@ test('inbox prints marks and proposals', async () => {
   const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
   const turn = env.repo.liveTurns()[0]!;
   await env.engine.op(core => propose(core, turn.id, { askId: ask.id, answer: 'the job queue', source: 'ticket.md' }));
-  expect((await run('inbox')).out).toContain(`^ #${ask.id}  S-1  question  Which queue?  proposed: the job queue`);
-  expect(JSON.parse((await run('inbox', '--json')).out).asks[0]).toMatchObject({ id: ask.id, mark: '^', proposal: { answer: 'the job queue', sourceOk: true } });
+  const p = env.repo.proposalFor(ask.id)!;
+  expect((await run('inbox')).out).toContain(`^ #${ask.id}  S-1  question  Which queue?  proposed #${p.id}: the job queue`);
+  expect(JSON.parse((await run('inbox', '--json')).out).asks[0]).toMatchObject({ id: ask.id, mark: '^', proposal: { id: p.id, answer: 'the job queue', sourceOk: true } });
 });
 
 test('an inbox line cuts a proposal to 60 characters and says when its source was not found', () => {
   const row = { id: 3, ticket: 'S-1', type: 'question', title: 'Which \x1b[31mqueue?', mark: '^' } as const;
   const long = 'x'.repeat(70);
-  expect(inboxLine({ ...row, proposal: { answer: long, sourceOk: false } }))
-    .toBe(`^ #3  S-1  question  Which ?[31mqueue?  proposed (no source): ${'x'.repeat(59)}…`);
-  expect(inboxLine({ ...row, proposal: { answer: 'x'.repeat(60), sourceOk: true } })).toBe(`^ #3  S-1  question  Which ?[31mqueue?  proposed: ${'x'.repeat(60)}`);
+  expect(inboxLine({ ...row, proposal: { id: 8, answer: long, sourceOk: false } }))
+    .toBe(`^ #3  S-1  question  Which ?[31mqueue?  proposed #8 (no source): ${'x'.repeat(59)}…`);
+  expect(inboxLine({ ...row, proposal: { id: 9, answer: 'x'.repeat(60), sourceOk: true } })).toBe(`^ #3  S-1  question  Which ?[31mqueue?  proposed #9: ${'x'.repeat(60)}`);
   expect(inboxLine({ ...row, proposal: null })).toBe('^ #3  S-1  question  Which ?[31mqueue?');
 });
 

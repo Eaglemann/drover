@@ -136,14 +136,18 @@ async function applyAlone(core: Core, proposal: Proposal, ask: Ask): Promise<voi
 /**
  * The human's one key on an ask: `approve` on an approve ask, `pass` on a task ask, and on a question
  * or choice its open proposal, applied as the human's answer (the log names the proposal as its
- * source). A question or choice with no open proposal is refused.
+ * source). A question or choice with no open proposal is refused. `seen`, the proposal the human was
+ * shown, must be the open one: a proposal replaced since is never accepted unseen.
  */
-export async function accept(core: Core, askId: number): Promise<void> {
+export async function accept(core: Core, askId: number, seen?: number): Promise<void> {
   const { repo } = core.deps;
   const ask = repo.getAsk(askId);
   if (!ask) throw new EngineError('unknown_ask', `unknown ask: ${askId}`);
   if (ask.type === 'approve' || ask.type === 'task') return answer(core, askId, { answer: ask.type === 'approve' ? 'approve' : 'pass' });
   const proposal = repo.proposalFor(askId);
+  if (seen !== undefined && (proposal?.state !== 'open' || proposal.id !== seen)) {
+    throw new EngineError('bad_state', `the proposal for ask ${askId} is not the one you were shown; look at it again`);
+  }
   if (proposal?.state !== 'open') throw new EngineError('bad_ask', `ask ${askId} has no proposal to accept`);
   return answer(core, askId, { answer: proposal.answer }, proposal);
 }
