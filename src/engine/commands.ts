@@ -8,7 +8,7 @@ import { CHECK_PGID, type CheckRunner } from './check';
 import { endRun } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
-import { createTicketFolder, note, validKey } from './folder';
+import { createTicketFolder, note, ownDir, validKey } from './folder';
 import { type CheckOutcome, type CheckStep, runCheckSteps, setupSteps } from './loop';
 import { notReconciled } from './recovery'; // a cycle (recovery.ts reaches this file through control.ts): used only when called
 import { park } from './schedule';
@@ -120,7 +120,8 @@ export async function applySetup(
  * act, and waiting for a slot like any other. Refused, as starting any ticket is, while the engine has not read herdr. A key that is
  * invalid or exists is refused, the second by name; `vet` may then refuse the config, by throwing; nothing is written before both.
  * `fill` writes what the ticket's folder must hold before the ticket can run (a loop's scope): when it throws, the folder is removed and
- * there is no ticket.
+ * there is no ticket. A folder that is there for a key no ticket has is what a daemon that died between the folder and the row left: it
+ * is removed first, when it is a folder of its own in drover's tickets directory (not a link, not a file), so the key is not lost for good.
  */
 export async function openTicket(core: Core, o: {
   key: string; project: string; title: string; body: string; kind: TicketKind; config: ProjectConfig; dry: boolean;
@@ -131,6 +132,7 @@ export async function openTicket(core: Core, o: {
   if (!validKey(o.key)) throw new EngineError('invalid_key', `invalid ticket key: ${o.key}`);
   if (repo.getTicket(o.key)) throw new EngineError('duplicate_ticket', `ticket ${o.key} already exists`);
   await o.vet?.(o.config);
+  if (ownDir(ticketDir(o.key))) rmSync(ticketDir(o.key), { recursive: true });
   createTicketFolder(o.key, o.title, o.body);
   try {
     o.fill?.(o.key);

@@ -306,6 +306,7 @@ The keys on a ticket act on the selected ticket on the board, or on the selected
 | `drover ticket move <key> <stage>` | Move a ticket to a stage, on a fresh run. Also the way out of `failed`. |
 | `drover ticket close <key>` | For a done or cancelled ticket: remove its clean worktrees, keep and name the dirty ones. Branches and the ticket's state stay. |
 | `drover loop "<goal>" [--until <command>] [--judge <persona>] --persona <p> --repo <r> [--project <p>] [--paths <a,b>] [--rounds <n>] [--dry]` | Start a one-off loop on one repo (see Loops, "One-off loops"). |
+| `drover review <pr-url>` | Review someone else's pull request: a panel reads it and you get a brief (see Reviewing someone's pull request). Nothing is written to the pull request. |
 | `drover inbox` | List open asks (`^`, or `!` for a failed ticket's ask), each with the supervisor's proposal if it has one, then failed tickets without an open ask. With `--json`: `{"asks": [...], "failed": [...]}`. |
 | `drover answer <ask-id> <answer> [--note <text>]` | Answer an ask. Valid answers: `approve` or `reject` (approve), `pass` or `fail` (task), one of the options (choice), any text (question). |
 | `drover accept <ask-id> [<proposal-id>]` | Answer `approve` on an approve ask, `pass` on a task ask, or on a question or choice the supervisor's proposal whose id `drover inbox` shows (`proposed #<id>`); refused when that proposal is not the ask's open one. |
@@ -494,7 +495,7 @@ A stage with the id `watch`, after `pr`, watches the ticket's pull requests. It 
 
 This is the third thing that differs from the design spec (the other two are under How it works): `watch` is drover's own stage id, beside `spec` and `pr`, and takes no script. The spec's section 8 names two fixed ids and shows `watch` with a script (`scripts/watch-pr.ts`).
 
-`drover review` is not built yet. The rules of the one driver all of them use:
+The rules of the one driver that a push, a draft pull request, the watch and `drover review` all use:
 
 - Everything that reaches a git remote or GitHub goes through one driver, which runs `git` and `gh` (the GitHub CLI, any 2.x) as the daemon's own child processes. `gh` is needed only by a flow with a `pr` or `watch` stage and by `drover review`.
 - The driver can push one commit, named by its id, to the ticket's branch, open a draft pull request, and read. It cannot comment on, review, approve, ready, merge, edit or close a pull request, force a push, or delete a remote branch: there is no code for any of it.
@@ -505,6 +506,40 @@ This is the third thing that differs from the design spec (the other two are und
 - A push runs your repository's `pre-push` hook, in the daemon and outside any sandbox, as the stage's commit runs your commit hooks.
 - No push or fetch goes into submodules. A fetch goes into a ref of drover's own (`refs/drover-fetch/<id>`), read and removed at once; your checkout's `FETCH_HEAD` and your remote-tracking branches are neither read nor moved. A ref left by a daemon that was killed during a fetch is removed when the daemon next starts, in every repository of every registered project. That start does not know another daemon's fetch from a stray one: two daemons with different state directories working on the same repository can remove each other's ref mid-fetch, and the fetch that lost it fails and can be tried again.
 - Of a pull request drover reads its comments and its reviews (a review counts even with an empty body): the newest 200, 8 KiB of each. Inline review comments, the ones on a line of the diff, are not read: they are on the pull request.
+
+## Reviewing someone's pull request
+
+```
+drover review https://github.com/<owner>/<repo>/pull/<number>
+```
+
+A panel of reviewers reads a pull request somebody else wrote, and you get a brief in your inbox. You then write on the pull request yourself: drover never does. It has no code that comments on, reviews, approves, edits, merges or closes a pull request, and a review pushes nothing.
+
+It needs a `review` block in the project's `drover.yaml`:
+
+```yaml
+review:
+  owners: [security, skeptic]        # the panel: 1 to 8 personas that run claude, codex or fake
+  prompt: prompts/review.md          # optional: the reviewers' stage prompt
+  brief: scribe                      # the persona that writes the brief
+  brief_prompt: prompts/review-brief.md   # optional
+```
+
+What happens:
+
+- The link must be exactly `https://github.com/<owner>/<repo>/pull/<number>`; anything else is refused before any program runs (`bad_pr_url`). The repo must be one of a registered project's repos: drover compares `<owner>/<repo>` with each repo's `origin`, without regard to case, and only an `origin` on github.com counts (`unknown_repo` otherwise; `no_review_flow` when that project has no `review` block). When several projects have that repo, the first by name that has a `review` block is taken.
+- The daemon reads the pull request with `gh pr view`, under your own `gh` login (see the driver's rules above), and fetches its head from `origin`'s own ref for it (`refs/pull/<number>/head`). That works for a pull request from a fork too: no remote is added for the fork, and the pull request's branch name is never used as a local name. Agents get no credentials.
+- The ticket is `<repo>-pr-<number>` (`<project>-<repo>-pr-<number>` when two registered projects have a repo of that name), of kind `review`, titled `<repo>#<number>: <the pull request's title>`. The command prints `<key> started: reviewing <owner>/<repo>#<number> at <commit>`. `drover review` has no `--dry`.
+- drover sets one local branch, `drover/review/<key>`, at the pull request's head, and herdr makes the ticket's worktree on it. The branch stays when the review ends, as every branch does; delete it yourself when you no longer want it. A review that was refused after the fetch can leave that branch without a ticket.
+- **Nothing of the pull request is run.** The review's config has no `setup`, no `check` and no script, whatever the project has: reviewers read tests, they do not run them. Nobody may write the worktree: every persona of a review holds `read_code` alone, reviewers are seats in their own directories (see Real agents, "Reviewers and judges"), and the brief's agent is started in its own run directory, the one place its sandbox may write, not in the worktree.
+- **A pull request that changes a file an agent or a shell would load is refused** (`unsafe_pr`, `... changes files an agent or a shell would load (<paths>): review it by hand`), before the branch is made. Those are drover's agent and config files anywhere in the tree (`CLAUDE.md`, `AGENTS.md`, `.claude/`, `.codex/`, `.mcp.json`, `.envrc`, `.mise.toml`, `.tool-versions`, hook managers' files, `.gitattributes`, `.gitmodules` and the rest of that list) and `.env` or `.env.local` at the top. The reason: in a worktree at the pull request's head those files are its author's, and an agent's program, or the shell of a pane opened there (direnv, mise), would load them. drover reads what the pull request changes with git, from its merge base with the base branch to its head, not from GitHub's file list, which is capped. When there is no merge base, or git cannot list the changes, it is refused the same way (`drover cannot tell what ... changes`).
+- The pull request's title, description, comments and file names are its author's and other people's text. They are never typed into a pane and never run. Agents get them as files drover writes into the ticket folder: `ticket.md` (the title and the description), `notes/pr-comments.md` (each comment and review with its author and time, every line of a body marked `| `; inline comments on the diff are not read, the note gives the link), `notes/pr-stats.json` (files, lines added and deleted, the changed migrations and dependency files, and the `ask_first` categories touched) and `notes/pr-base.txt` (the merge base). Your project's `review` prompts should point the personas at those files. Control characters are replaced where the text is shown.
+- The panel runs as in The review panel, with two differences. What a reviewer is given as "what changed" is the pull request's change: from the merge base to its head. And a blocking finding sends nothing back, since there is no builder: the stage passes as `judged` and the findings go into the brief.
+- The `brief` persona then writes `brief.md` in its run directory (at most 256 KiB; a `done` without it is refused, `bad_brief`). drover keeps the text it read at that `done` and writes `<ticket folder>/brief.md` from it: first `## Findings as checked by drover`, with every blocking and `raise` finding that points at a file and line that exist, as `<severity> <repo>:<file>:<line> (<reviewer>): <text>` (at most 50, each text cut to 300 characters) and the number of nits; then `## The reviewer's brief` and the agent's text. drover's list comes first so that nothing the agent wrote can pass for it.
+- The brief lands in your inbox as a task, `Review brief: <repo>#<number>`, with that file as its body. Marking it done (`pass`) ends the review and removes the worktree; `fail` raises the task again.
+- **Rounds.** Running `drover review` again on the same pull request is refused while a review of it is open (`review_open`), and when its head is still the commit the last finished round reviewed (`nothing_new`). After new commits it starts a new ticket, `<key>-r2`, then `-r3`: its `notes/` also hold `previous-findings.json` (the last finished round's checked findings, by reviewer) and `previous-head.txt`, for the brief to say what changed and which findings are resolved.
+- A review counts against `max_agents` and has its own token budget, like any ticket. It does not count against `max_active_tickets`: it starts when the project's ticket slots are full, and takes none.
+- A review with real agents is preflighted as `ticket start` is (see Real agents). That check asks for Claude Code's trust in the repository even though no agent of a review starts in a worktree.
 
 ## Things to know
 
@@ -652,7 +687,6 @@ The stage's commit has the same exposure as a check. Your repository's commit ho
 
 ## Not built yet
 
-- `drover review`
 - Drift guards
 - Vault keeping
 

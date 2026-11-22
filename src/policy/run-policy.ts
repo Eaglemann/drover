@@ -9,11 +9,18 @@ import type { RunPolicy } from './evaluate';
 import { readApproved } from './scope';
 
 /**
+ * Whether a stage run's agent of the ticket is started in its run directory, the one place it may write, and not in the first worktree:
+ * in a review of someone else's pull request, whose worktree holds its author's files (engine/launching.ts, engine/prreview.ts).
+ */
+export const inRunDir = (ticket: Ticket): boolean => ticket.kind === 'review';
+
+/**
  * The policy of one persona run, from the store and the ticket's approved scope. A ticket without
  * one (no spec stage, or none passed yet) is fenced to the whole of each worktree; only important
  * changes the human approved count as approved, each exactly its one file. A panel's run (no persona,
  * a stage with `owners`) has no agent of its own and its reviewers only read: it holds `read_code`
  * alone, so whatever changed in a worktree while it ran is held against that by its diff check.
+ * An agent works in the first worktree, or in its run directory when it was started there (`inRunDir`).
  */
 export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, overBudget: boolean): RunPolicy {
   const config = ticket.config!;
@@ -22,7 +29,7 @@ export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, o
   const worktrees = orderedWorktrees(deps.repo, ticket).map(w => ({ repo: w.repo, path: w.path }));
   const scope = readApproved(ticket.key);
   return {
-    agent: persona.agent, can: persona.can, cli: cliPath(run.id), cwd: worktrees[0]!.path,
+    agent: persona.agent, can: persona.can, cli: cliPath(run.id), cwd: inRunDir(ticket) ? runPath(ticket.key, run.n, run.stageId) : worktrees[0]!.path,
     stateDir: stateDir(), ticketDir: ticketDir(ticket.key), runDir: runPath(ticket.key, run.n, run.stageId), projectRoot: config.root,
     worktrees,
     fence: scope?.fence ?? Object.fromEntries(worktrees.map(w => [w.repo, ['.']])),

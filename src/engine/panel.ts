@@ -28,6 +28,7 @@ import { insertAsk, logApplied } from './asks';
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { keepFile, ownDir, readKept, readRegular, realInside, runPath } from './folder';
+import { reviewBase } from './prreview';
 import { park, slotFree } from './schedule';
 import { type Settler, settlers, type Vetter, vetters } from './seat-roles';
 import { current, keptOf, MAX_TRIES, openSeats } from './seats';
@@ -118,8 +119,13 @@ export const vetFindings: Vetter = (core, ticket, seat) => {
 
 const baseNote = (ticket: Ticket, run: StageRun): string => join(ticketDir(ticket.key), 'notes', `${String(run.n).padStart(2, '0')}-review-base.txt`);
 
-/** The base tree, in `name`'s worktree, of the ticket's earliest run that recorded one: where the ticket's work started. */
+/**
+ * The base tree, in `name`'s worktree, of the ticket's earliest run that recorded one: where the ticket's work started. For a review of
+ * someone else's pull request the work is the pull request's: it starts at its merge base, a commit (prreview.ts), since the worktree
+ * was made at its head and no run of the ticket changes it.
+ */
 export function firstBase(repo: Repo, ticket: Ticket, name: string): string {
+  if (ticket.kind === 'review') return reviewBase(ticket.key) ?? 'unknown';
   for (const run of repo.runsFor(ticket.key)) {
     const { base } = runTrees(ticket, run, name);
     if (base !== null) return base;

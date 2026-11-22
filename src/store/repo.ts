@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { Actor, Ask, Grant, LimitHold, LimitKind, LogEntry, ProjectConfig, Proposal, PrRow, RunState, Seat, SeatState, Stage, StageRun, SupervisorRun, Ticket, TicketState, TurnState, Worktree } from '../types';
+import type { Actor, Ask, Grant, LimitHold, LimitKind, LogEntry, ProjectConfig, Proposal, PrRow, RunState, Seat, SeatState, Stage, StageRun, SupervisorRun, Ticket, TicketKind, TicketState, TurnState, Worktree } from '../types';
 
 type Row = Record<string, any>;
 type Project = { name: string; path: string; auto: boolean; supervisorTokens: number | null };
@@ -154,13 +154,13 @@ export class Repo {
       : this.all('SELECT * FROM tickets WHERE project = ? ORDER BY created_at, key', project);
     return rows.map(toTicket);
   }
-  /** Every ticket's key, project, state and queue place, oldest first, without parsing its config snapshot: for the scheduler's frequent reads. */
-  ticketRows(project?: string): { key: string; project: string; state: TicketState; queuedSeq: number | null }[] {
-    const cols = 'key, project, state, queued_seq AS queuedSeq';
+  /** Every ticket's key, project, state, kind and queue place, oldest first, without parsing its config snapshot: for the scheduler's frequent reads. */
+  ticketRows(project?: string): { key: string; project: string; state: TicketState; kind: TicketKind; queuedSeq: number | null }[] {
+    const cols = 'key, project, state, kind, queued_seq AS queuedSeq';
     const rows = project === undefined
       ? this.all(`SELECT ${cols} FROM tickets ORDER BY created_at, key`)
       : this.all(`SELECT ${cols} FROM tickets WHERE project = ? ORDER BY created_at, key`, project);
-    return rows as { key: string; project: string; state: TicketState; queuedSeq: number | null }[];
+    return rows as { key: string; project: string; state: TicketState; kind: TicketKind; queuedSeq: number | null }[];
   }
   updateTicket(key: string, patch: Omit<Partial<Ticket>, 'state'>): void {
     refuseState(patch);

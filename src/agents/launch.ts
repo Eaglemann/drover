@@ -98,7 +98,7 @@ const TICKET_FILES = ['scope.json', 'repos.json', 'worktrees.txt', 'setup.sh', '
  * reads before that. The hook asks about a write to any of them by a file tool; this is the same for
  * the shell. `.env` and `.env.local` are here and not on the launch's drift list: `setup` writes them.
  */
-const LOADED = ['.codex', '.agents', '.claude', '.cursor', '.opencode', '.mcp.json', 'AGENTS.md', 'AGENTS.override.md', 'CLAUDE.md', 'CLAUDE.local.md', '.husky',
+export const LOADED = ['.codex', '.agents', '.claude', '.cursor', '.opencode', '.mcp.json', 'AGENTS.md', 'AGENTS.override.md', 'CLAUDE.md', 'CLAUDE.local.md', '.husky',
   '.envrc', '.mise.toml', 'mise.toml', 'mise.local.toml', '.mise', '.tool-versions', '.nvmrc', '.node-version', '.python-version', '.ruby-version', '.rvmrc', '.env', '.env.local'];
 /**
  * `LOADED` as paths in `worktrees`. On macOS all of them. Elsewhere only those that exist: on Linux

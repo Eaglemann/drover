@@ -12,6 +12,7 @@ import { EngineError } from '../engine/errors';
 import { readKept, resultFile } from '../engine/folder';
 import { present } from '../engine/ownership';
 import { type LoopInput, LOOP_ROUNDS, loopPlan, startLoop } from '../engine/oneoff';
+import { openReview, prepareReview } from '../engine/prreview';
 import { accept, setAuto } from '../engine/proposals';
 import type { Engine } from '../engine/engine';
 import { runTrees, treeNow } from '../engine/stage-diff';
@@ -82,11 +83,16 @@ async function vetRealAgents(probe: Probe, repo: Repo, key: string): Promise<str
  */
 async function vetLoop(probe: Probe, repo: Repo, input: LoopInput): Promise<{ project: string; vetted: string }> {
   const { project, config } = loopPlan(repo, input);
+  await vetConfig(probe, repo, config);
+  return { project, vetted: JSON.stringify(config) };
+}
+
+/** The preflight of a config that has no ticket yet (a one-off loop's, a review's), asked outside the engine's queue as `vetRealAgents` is. */
+async function vetConfig(probe: Probe, repo: Repo, config: ProjectConfig): Promise<void> {
   const homes = prepareHomes(kindsOf(config));
   if (homes.removed.length) repo.log({ ticket: null, actor: 'daemon', action: 'home.clean', reason: homes.removed.join(', ') });
   const problems = await preflight(config, probe, stateDir(), homes, otherWorktrees(repo, ''));
   if (problems.length) throw new EngineError('preflight_failed', problems.join('; '));
-  return { project, vetted: JSON.stringify(config) };
 }
 
 /** What `loop.start` was sent, each field of its type; what the values may be is `loopPlan`'s to say. */
@@ -216,6 +222,16 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
         if (JSON.stringify(config) !== checked.vetted) throw new EngineError('preflight_failed', 'the project changed while it was being checked; start the loop again');
       })));
       return { key: t.key, repo: input.repo, rounds: input.rounds ?? LOOP_ROUNDS };
+    },
+    // A review of someone else's pull request (prreview.ts): read and fetched outside the engine's queue, preflighted as a loop is on the
+    // review's own config, which is the one the ticket is opened with, then opened in the queue. Nothing is ever written to the pull request.
+    'review.start': async p => {
+      const url = str(p, 'url');
+      const { pr, git } = await engine.op(core => core.deps);
+      const prepared = await prepareReview({ repo, pr, git }, url);
+      await vetConfig(deps.probe ?? realProbe, repo, prepared.config);
+      const t = await engine.op(core => openReview(core, prepared));
+      return { key: t.key, pr: url.slice('https://github.com/'.length).replace('/pull/', '#'), head: prepared.pr.head };
     },
     'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length, ...budgetView(repo, t) })),
     'ticket.show': p => {

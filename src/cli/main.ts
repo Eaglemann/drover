@@ -212,6 +212,14 @@ const commands: Record<string, Cmd> = {
       return { data: r, text: plain(`${r.key} started: looping on ${r.repo} for at most ${r.rounds} rounds`) };
     },
   },
+  review: {
+    usage: 'review <pr-url>', args: 1, options: { dry: { type: 'boolean' } },
+    run: async ([url], v) => {
+      if (v.dry === true) throw new Usage('drover review has no dry form');
+      const r = await call<{ key: string; pr: string; head: string }>('review.start', { url });
+      return { data: r, text: plain(`${r.key} started: reviewing ${r.pr} at ${r.head.slice(0, 12)}`) };
+    },
+  },
   inbox: {
     usage: 'inbox', args: 0,
     run: async () => {

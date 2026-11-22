@@ -66,12 +66,12 @@ function cut(v: unknown, bytes: number): string {
   const b = Buffer.from(str(v));
   return b.length <= bytes ? str(v) : b.subarray(0, bytes).toString().replace(/\uFFFD$/, '');
 }
-const local = (url: string): boolean => url.startsWith('/') || url.startsWith('file://');
+export const local = (url: string): boolean => url.startsWith('/') || url.startsWith('file://');
 /**
  * Whether a remote URL is on github.com: one of the forms listed (https with an optional user, ssh and its short form as `git@`), nothing
  * else. A host is not picked out of the URL: git and a URL parser do not agree on every spelling.
  */
-const onGithub = (url: string): boolean => /^https:\/\/([^@/:\\]+@)?github\.com(:443)?\//i.test(url) || /^(ssh:\/\/)?git@github\.com(:22)?[:/]/i.test(url);
+export const onGithub = (url: string): boolean => /^https:\/\/([^@/:\\]+@)?github\.com(:443)?\//i.test(url) || /^(ssh:\/\/)?git@github\.com(:22)?[:/]/i.test(url);
 
 /**
  * Check runs carry `name`, `status` and `conclusion`; commit statuses `context` and `state`. Failing

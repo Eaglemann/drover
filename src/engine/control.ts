@@ -7,9 +7,10 @@ import type { Actor, Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, Tick
 import { answersAsFeedback, applyGateAnswer, FAILED_OPTIONS, insertAsk, logApplied, unappliedGate, undeliveredAnswers } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
-import { realInside, resultFile, runPath, writeResult } from './folder';
+import { branchName, realInside, resultFile, runPath, writeResult } from './folder';
 import { isOwnerless, startOwnerless } from './ownerless';
 import { ours } from './ownership';
+import { keepBrief } from './prreview'; // a cycle (prreview.ts reaches this file through commands.ts): used only when called
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
 import { cancelSeats, closeSeatPane, reseat, restamp } from './seats'; // a cycle, as with supervisor.ts below
@@ -59,12 +60,14 @@ export function recordResult(core: Core, ticket: Ticket, run: StageRun, r: { sta
  * Refuses a `done` the run's persona may not send, before anything changes: a reject without
  * `reject_stage`, or an artifact whose real path is not inside the run directory or one of the
  * ticket's worktrees (a relative path is taken from the run directory). The artifact is then kept
- * for its result, in place of the one an earlier `done` of the run named.
+ * for its result, in place of the one an earlier `done` of the run named. A pass of a review's `brief`
+ * stage is refused without its `brief.md`, whose text is kept as read here (prreview.ts `keepBrief`).
  */
 export function vetReport(core: Core, ticket: Ticket, run: StageRun, r: { status: 'pass' | 'reject'; artifact?: string }): void {
   if (r.status === 'reject' && !ticket.config!.personas[run.persona!]?.can.includes('reject_stage')) {
     throw new EngineError('not_permitted', `persona ${run.persona} may not reject a stage; pass, or ask a human`);
   }
+  if (ticket.kind === 'review' && run.stageId === 'brief' && r.status === 'pass') keepBrief(ticket, run);
   const dir = runPath(ticket.key, run.n, run.stageId);
   const roots = [dir, ...core.deps.repo.worktreesFor(ticket.key).map(w => w.path)];
   const artifact = r.artifact === undefined ? undefined : realInside(r.artifact, dir, roots);
@@ -404,13 +407,15 @@ export async function finishTicket(core: Core, key: string): Promise<void> {
   // A one-off loop leaves a note for the inbox, raised in the step that ended it, before anything is waited for: it never ends silently.
   if (ticket.kind === 'loop') {
     const { owner } = ticket.config!.stages[0]!;
-    const wt = repo.worktreesFor(key)[0];
+    const wt = repo.worktreesFor(key)[0]; // none when its record is gone (its workspace was gone from herdr, or it was removed before)
+    const branch = wt?.branch ?? branchName(ticket.config!.branch, key, ticket.title);
     const committed = ticket.config!.personas[owner!]!.can.includes('commit'); // the daemon commits a passing stage for a persona that holds it
     insertAsk(core, {
       ticket: key, runId: null, type: 'task', options: [], kind: 'note', subject: null,
-      title: committed ? `${key} finished on branch ${wt?.branch}` : `${key} finished: its changes are not committed`,
+      title: committed ? `${key} finished on branch ${branch}` : `${key} finished: its changes are not committed`,
       body: [ticket.title, committed ? 'What it changed is committed on that branch.'
-        : `${owner} holds no commit: what it changed is uncommitted in ${wt?.path} (branch ${wt?.branch}), which is kept while it has uncommitted changes.`,
+        : wt ? `${owner} holds no commit: what it changed is uncommitted in ${wt.path} (branch ${branch}), which is kept while it has uncommitted changes.`
+          : `${owner} holds no commit: what it changed was never committed on branch ${branch}, and drover has no record of its worktree any more.`,
       'Nothing was pushed.'].join('\n'),
     }, 'daemon');
   }

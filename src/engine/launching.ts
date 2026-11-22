@@ -7,9 +7,10 @@
  * once the agent's program is up and before it is told anything (`startReal`).
  */
 import { cliPath, ctlDir, quote } from '../agents/channel';
-import { agentHomes, otherWorktrees, prepareHomes, prepareLaunch, realProbe } from '../agents/launch';
+import { agentHomes, otherWorktrees, prepareHomes, prepareLaunch, realProbe, trustTurnDir } from '../agents/launch';
 import type { PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
+import { inRunDir } from '../policy/run-policy';
 import type { AgentKind, Stage, StageRun, Ticket, Worktree } from '../types';
 import { agentFileDrift, driftError, dropCcWrites } from './agent-files';
 import { closePane } from './control';
@@ -114,6 +115,10 @@ export function lookFirst(
  * The agent's pane, in its first worktree with drover's home for it in the environment, the agent
  * with the arguments of launch.ts, the second look, then its prompt. An agent that opened on a dialog
  * stays `starting`, its prompt waiting (pending.ts); timers run, so a block ask shows the dialog.
+ *
+ * In a review of someone else's pull request (`inRunDir`) the agent starts in its run directory instead, as a seat does in its own
+ * (launch.ts): the one place its sandbox may write, so no worktree is its working directory, and Codex reads no project layer from the
+ * author's files. That directory is drover's own and empty: for Claude Code it is marked trusted in drover's home (`trustTurnDir`).
  */
 export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
   stage: Stage; dir: string; root: string; worktrees: Worktree[]; worktreesFile: string; feedback?: string; features: string[];
@@ -121,8 +126,11 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
   const { repo, herdr, git } = core.deps;
   const config = ticket.config!;
   const persona = config.personas[o.stage.owner!]!;
-  const plan = await prepareLaunch({ persona, ctl: ctlDir(run.id), runDir: o.dir, ticketDir: ticketDir(ticket.key), worktrees: o.worktrees, mains: config.repos, others: otherWorktrees(repo, ticket.key), git, features: o.features });
+  const own = inRunDir(ticket);
+  const plan = await prepareLaunch({ persona, ctl: ctlDir(run.id), runDir: o.dir, ticketDir: ticketDir(ticket.key), worktrees: o.worktrees, mains: config.repos, others: otherWorktrees(repo, ticket.key), git, features: o.features, inRunDir: own });
   cleaned(core, ticket, plan.removed);
+  const unmarked = own && persona.agent === 'claude' ? trustTurnDir(o.dir) : null;
+  if (unmarked) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'launch.trust', reason: `run ${run.id}: no trust mark: ${unmarked}` });
   const paneId = await herdr.splitPane(o.root, { cwd: plan.cwd, env: plan.env });
   repo.updateRun(run.id, { paneId });
   // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
@@ -147,9 +155,9 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
       const fed = o.feedback === undefined ? undefined : feedbackFile(ticket.key, run.n, o.stage.id); // written by `startStage`
       // Nothing is typed into a dialog, nor before the agent's input box is up: the prompt's Enter would answer a dialog. Looked at once more now.
       const why = waited ?? await notReady(core, paneId, persona.agent);
-      if (why === TRUST_REFUSED) throw new Error(`${TRUST_REFUSED}: run CLAUDE_CONFIG_DIR=${quote(agentHomes().claude)} claude in ${o.worktrees[0]!.path} once and accept it, then retry`);
+      if (why === TRUST_REFUSED) throw new Error(`${TRUST_REFUSED}: run CLAUDE_CONFIG_DIR=${quote(agentHomes().claude)} claude in ${own ? o.dir : o.worktrees[0]!.path} once and accept it, then retry`);
       if (why) throw new Error(why);
-      const text = buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: o.dir, worktreesFile: o.worktreesFile, cli: cliPath(run.id), feedbackFile: fed });
+      const text = buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: o.dir, worktreesFile: o.worktreesFile, cli: cliPath(run.id), feedbackFile: fed, inRunDir: own });
       if (await sendLaunch(core, at.ticket, at.run, text)) runTo(repo, run.id, 'working');
       core.startTimer(run.id);
     } catch (e) {

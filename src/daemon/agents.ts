@@ -16,7 +16,7 @@ import { orderedWorktrees } from '../engine/worktrees';
 import { ticketDir } from '../paths';
 import { realNearest } from '../policy/actions';
 import type { RunPolicy } from '../policy/evaluate';
-import { policyFor } from '../policy/run-policy';
+import { inRunDir, policyFor } from '../policy/run-policy';
 import { widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { AgentKind, Seat, StageRun, SupervisorRun, Ticket } from '../types';
@@ -176,7 +176,8 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     void deps.engine.failAgent(called.id, reason).catch(e => console.error(`drover: failing run ${called.id} failed: ${message(e)}`));
     return denied(`${reason}. The action is denied.`, `run ${called.id}`, source);
   };
-  const s = screen(at.persona.agent, repo.worktreesFor(at.ticket.key).map(w => w.path), params);
+  // Where drover started it: in one of the ticket's worktrees, or, for a review of someone else's pull request, in its run directory.
+  const s = screen(at.persona.agent, inRunDir(at.ticket) ? [runPath(at.ticket.key, at.run.n, at.run.stageId)] : repo.worktreesFor(at.ticket.key).map(w => w.path), params);
   if ('unreadable' in s) return denied(UNREADABLE, `run ${called.id}`, 'request');
   if ('misfit' in s) return misfit(s.misfit, s.source);
   const { tool } = s;

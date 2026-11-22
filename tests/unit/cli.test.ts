@@ -655,6 +655,60 @@ test('a loop with a real agent starts only when the preflight finds nothing, on 
   expect((await run('loop', 'x', '--until', 'true', '--persona', 'builder', '--repo', 'api', '--dry')).out).toBe('LOOP-2 started: looping on api for at most 10 rounds\n');
 });
 
+test('review --dry is a usage error', async () => {
+  const { repo, pr } = await serve();
+  const r = await run('review', 'https://github.com/acme/api/pull/17', '--dry');
+  expect(r).toMatchObject({ code: 2, out: '' });
+  expect(r.err).toContain('drover review has no dry form');
+  expect(pr.calls).toEqual([]); // the daemon was not asked for anything
+  expect(repo.listTickets()).toEqual([]);
+  expect((await run('review')).code).toBe(2);
+});
+
+const PR_URL = 'https://github.com/acme/api/pull/17';
+
+/** A served engine whose shop project has a `review` block (`brief`: the persona that writes it), its api origin `acme/api`, and pull request 17 open there. */
+async function reviewable(brief = 'planner') {
+  const env = await serve();
+  const file = join(env.projectRoot, 'drover.yaml');
+  writeFileSync(`${env.projectRoot}/personas/scribe.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou write briefs.\n');
+  writeFileSync(file, `${readFileSync(file, 'utf8')}review:\n  owners: [skeptic]\n  brief: ${brief}\n`);
+  const main = join(env.projectRoot, 'repos/api');
+  env.pr.remotes[main] = 'https://github.com/acme/api.git';
+  env.pr.prs[PR_URL] = {
+    url: PR_URL, number: 17, state: 'open', draft: false, title: 'Add cart', body: '', head: 'a1b2c3d4e5f6'.padEnd(40, '0'), headRef: 'feat/cart', baseRef: 'main',
+    checks: 'none', failing: [], comments: [], additions: 1, deletions: 0, files: [],
+  };
+  const changes = env.git.changes;
+  env.git.changes = async (co, from, to) => (co.path === main ? [{ path: 'src/cart.ts', status: 'M' }] : changes(co, from, to));
+  return env;
+}
+
+test('review prints the key, the pull request and its head; what the daemon refuses is an error with its code', async () => {
+  const { repo, pr } = await reviewable();
+  expect(await run('review', PR_URL)).toEqual({ code: 0, out: 'api-pr-17 started: reviewing acme/api#17 at a1b2c3d4e5f6\n', err: '' });
+  expect(repo.getTicket('api-pr-17')).toMatchObject({ kind: 'review', dry: false, title: 'api#17: Add cart' });
+  expect(pr.calls.map(c => c.method).filter(m => m !== 'remoteUrl')).toEqual(['view', 'fetchHead', 'mergeBase', 'branchAt']);
+  for (const [link, code] of [[PR_URL, 'review_open'], ['https://github.com/other/thing/pull/1', 'unknown_repo'], ['https://github.com/acme/api/pull/17/files', 'bad_pr_url']] as const) {
+    const r = await run('review', link, '--json');
+    expect(r.code).toBe(1);
+    expect(JSON.parse(r.out).error.code).toBe(code);
+  }
+  expect(repo.listTickets().map(t => t.key)).toEqual(['api-pr-17']);
+});
+
+test('a review with a real agent starts only when the preflight finds nothing', async () => {
+  const { repo, projectRoot } = await reviewable('scribe'); // the brief's persona runs Claude Code, which the stand-in machine has not trusted there
+  const r = await run('review', PR_URL, '--json');
+  expect(r.code).toBe(1);
+  const { error } = JSON.parse(r.out);
+  expect(error.code).toBe('preflight_failed');
+  expect(error.message).toContain(`Claude Code has not been trusted in ${projectRoot}/repos/api for drover`);
+  expect(error.message).not.toContain('repos/web'); // the review's one repo
+  expect(repo.listTickets()).toEqual([]);
+  expect(existsSync(ticketDir('api-pr-17'))).toBe(false);
+});
+
 test('a loop reads each registered project once to find its repo, and its own project once more when it starts', async () => {
   const { engine, repo } = await serve();
   const other = tempProject({ name: 'other', repos: { docs: 'repos/docs' }, stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });

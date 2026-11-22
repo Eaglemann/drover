@@ -33,12 +33,13 @@ const PENDING_LIMIT = 8 * 1024 * 1024; // more than a request can carry (channel
  * Whether the project has room for `ticket` to be active with a live agent; its own slot and agent are not counted.
  * `agent` false: for a ticket whose stage starts no agent (a script-only stage), only the ticket slot is asked for.
  * An agent slot owed to another ticket's panel, whose reviewers all still wait, is not free (`panelsOwed`, seats.ts).
+ * A review of someone else's pull request (kind `review`) neither needs a ticket slot nor uses one: only its agents count (spec section 10).
  */
 export function slotFree(repo: Repo, ticket: Ticket, agent = true): boolean {
   const { maxActiveTickets, maxAgents } = ticket.config!.limits;
-  const others = repo.ticketRows(ticket.project).filter(t => t.state === 'active' && t.key !== ticket.key).length;
+  const others = repo.ticketRows(ticket.project).filter(t => t.state === 'active' && t.key !== ticket.key && t.kind !== 'review').length;
   const own = repo.runsFor(ticket.key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1)?.id;
-  return others < maxActiveTickets && (!agent || agentsLive(repo, ticket.project, own) + panelsOwed(repo, ticket.project, ticket.key) < maxAgents);
+  return (ticket.kind === 'review' || others < maxActiveTickets) && (!agent || agentsLive(repo, ticket.project, own) + panelsOwed(repo, ticket.project, ticket.key) < maxAgents);
 }
 
 /** The ticket waits for a slot, at `stageId` when given; its state and its place in line are written together. */
@@ -133,7 +134,8 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
 
 /**
  * Continues queued tickets while their project has room, lowest `queuedSeq` first; a project
- * that is full stops taking tickets, the others go on. One that cannot be continued fails alone,
+ * that is full stops taking tickets, the others go on; a review, which needs no ticket slot, is neither held back by a full project nor
+ * makes one full. One that cannot be continued fails alone,
  * unless it has ended meanwhile, which keeps its state. Then the passes that start work outside the
  * queue, each on its own (`runPass`): the watch's poll (watch.ts), and the seats' (seats.ts).
  */
@@ -143,13 +145,13 @@ export async function schedule(core: Core): Promise<void> {
   const queued = repo.ticketRows().filter(t => t.state === 'queued').sort((a, b) => (a.queuedSeq ?? 0) - (b.queuedSeq ?? 0));
   const full = new Set<string>();
   for (const t of queued) {
-    if (full.has(t.project)) continue;
+    if (full.has(t.project) && t.kind !== 'review') continue;
     const ticket = core.ticket(t.key);
     try {
       // A ticket at a stage that starts no agent (a script-only stage) waits for a ticket slot only.
       const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
       if (!slotFree(repo, ticket, needsAgent(stage))) {
-        full.add(ticket.project);
+        if (t.kind !== 'review') full.add(ticket.project);
         continue;
       }
       await proceed(core, ticket);

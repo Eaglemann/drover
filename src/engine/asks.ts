@@ -12,6 +12,7 @@ import { applyGrant, marked, requestLine, unasked } from './grants';
 import { answerReviewer } from './panel';
 import { sendPrompt, sendWaiting } from './pending';
 import { answerPr } from './pr';
+import { briefTask } from './prreview';
 import { answerDiff, finishStage, judged } from './stage-diff';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { hasOpenAsk, interrupt, notReconciled } from './recovery';
@@ -185,13 +186,17 @@ export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Sta
   insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body, options: [], kind: 'gate', subject: judged(ticket, run) }, 'daemon');
 }
 
-/** An `owner: human` stage: no pane, a task ask with the stage's instructions; its gate, if any, is moot. */
+/**
+ * An `owner: human` stage: no pane, a task ask with the stage's instructions; its gate, if any, is moot. In a review of someone else's
+ * pull request the task is the brief, written to the ticket folder first (prreview.ts `briefTask`).
+ */
 export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage: Stage): void {
   const { repo } = core.deps;
-  const body = stage.instructions === undefined ? '' : ticket.config!.prompts[stage.instructions]!;
+  const task = ticket.kind === 'review' ? briefTask(repo, ticket)
+    : { title: `${stage.id} to do`, body: stage.instructions === undefined ? '' : ticket.config!.prompts[stage.instructions]! };
   runTo(repo, run.id, 'waiting_gate');
   ticketTo(repo, ticket.key, 'waiting_human');
-  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'task', title: `${stage.id} to do`, body, options: [], kind: 'human_stage', subject: null }, 'daemon');
+  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'task', ...task, options: [], kind: 'human_stage', subject: null }, 'daemon');
 }
 
 /**
