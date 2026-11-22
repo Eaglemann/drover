@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:te
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { clearFetchRefs, prDriver } from '../../src/daemon/main';
+import { killRecordedCheck } from '../../src/engine/check';
 import { dropFetchRefs } from '../../src/engine/git';
 import type { PrDriver } from '../../src/pr/driver';
 import { FakePr } from '../../src/pr/fake';
@@ -479,6 +480,31 @@ test('a remote whose URL could not be read in time is a failure, not "no such re
   writeFileSync(join(slow, 'git'), '#!/bin/sh\nsleep 20\n', { mode: 0o755 });
   process.env.PATH = `${slow}:/usr/bin:/bin`;
   await expect(realPr({ test: true, timeoutMs: 300 }).remoteUrl(work, 'origin')).rejects.toMatchObject({ code: 'failed', message: 'the URL of origin could not be read in time' });
+});
+
+test('a push and a gh run record their process group while they run, so a later daemon can end them', async () => { // Task 4 review, Minor 4
+  const file = join(r.root, 'ctl', 'check.pgid');
+  const recorded = async () => {
+    for (let i = 0; i < 500 && !existsSync(file); i++) await Bun.sleep(10);
+    expect(readFileSync(file, 'utf8')).toMatch(/^\d+ \S/);
+  };
+  writeFileSync(join(work, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsleep 20\n', { mode: 0o755 });
+  const pushing = pr.push(work, 'origin', 'feat/S-1-x', bare, file).catch(e => e);
+  await recorded();
+  killRecordedCheck(file);
+  expect(await pushing).toMatchObject({ code: 'rejected' });
+  expect(existsSync(file)).toBe(false);
+  expect(sh(['git', '--git-dir', bare, 'for-each-ref', '--format=%(refname)'])).toBe('refs/heads/main'); // it had not arrived
+  const slow = join(r.root, 'slow-gh');
+  writeFileSync(slow, '#!/bin/sh\nsleep 20\n', { mode: 0o755 });
+  const looking = realPr({ gh: slow, test: true }).find(work, 'feat/S-1-x', file).catch(e => e);
+  await recorded();
+  killRecordedCheck(file);
+  expect(await looking).toMatchObject({ code: 'failed' });
+  const creating = realPr({ gh: slow, test: true }).createDraft(work, { branch: 'feat/S-1-x', title: 't', bodyFile, pgidFile: file }).catch(e => e);
+  await recorded();
+  killRecordedCheck(file);
+  expect(await creating).toMatchObject({ code: 'failed' });
 });
 
 test('a remote is a name the repository has, never a path or a URL', async () => { // ruling 4

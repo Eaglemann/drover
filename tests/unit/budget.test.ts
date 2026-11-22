@@ -282,15 +282,15 @@ test('a daemon restart after a budget answer carries it out once', async () => {
 test('project add warns about agents with unknown usage', async () => {
   const env = await serve();
   writeFileSync(`${env.projectRoot}/personas/skeptic.md`, '---\nagent: opencode\ncan: [read_code, comment, reject_stage]\n---\nBugs.\n');
-  writeFileSync(`${env.projectRoot}/personas/planner.md`, '---\nagent: cursor\ncan: [read_code]\n---\nPlans.\n');
+  writeFileSync(`${env.projectRoot}/personas/dispatcher.md`, '---\nagent: cursor\ncan: [read_code]\n---\nPlans.\n'); // not the planner: the pr stage's owner runs claude, codex or fake
   writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE());
   const warn = (name: string, agent: string) =>
     `persona ${name} (${agent}): token usage is unknown, so the token budget does not apply to its stages; its model and effort settings are not passed on`;
   const added = await call<{ warnings: string[] }>('project.add', { path: env.projectRoot });
-  expect(added.warnings.sort()).toEqual([warn('planner', 'cursor'), warn('skeptic', 'opencode')]);
+  expect(added.warnings.sort()).toEqual([warn('dispatcher', 'cursor'), warn('skeptic', 'opencode')]);
   const out: string[] = [];
   await main(['project', 'add', env.projectRoot], { out: t => void out.push(t), err: () => {} });
-  expect(out.join('').trimEnd().split('\n').slice(1).sort()).toEqual([warn('planner', 'cursor'), warn('skeptic', 'opencode')]);
+  expect(out.join('').trimEnd().split('\n').slice(1).sort()).toEqual([warn('dispatcher', 'cursor'), warn('skeptic', 'opencode')]);
 });
 
 test('a claude persona run counts against max_agents', async () => {

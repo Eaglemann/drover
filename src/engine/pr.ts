@@ -1,22 +1,28 @@
 import { basename, join } from 'node:path';
+import { ctlDir } from '../agents/channel';
 import { ticketDir } from '../paths';
 import { PrError } from '../pr/driver';
 import type { Ask, PrRow, Stage, StageRun, Ticket } from '../types';
 import { applyGateAnswer, insertAsk, logApplied, unappliedGate } from './asks';
+import { CHECK_PGID } from './check';
 import { cancel, openRun } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { keepFile, ownDir, readKept, readRegular, runPath } from './folder';
+import type { Ahead, Checkout } from './git';
 import { marked } from './grants';
-import { approval, finishStage } from './stage-diff';
+import { SUMMARY_HEADING } from './heading';
+import { approval, finishStage, judged } from './stage-diff';
 import { ticketTo } from './transitions';
 import { orderedWorktrees } from './worktrees';
 
 /*
  * The `pr` stage: after its gate the daemon pushes each repo's branch to `origin` and opens a draft
- * pull request, through the one `PrDriver`. What is pushed where, and the pull request's title and
- * body, are kept by the daemon when the stage's agent reports (`holdPr`), shown whole in the gate
- * (`prText`), and nothing but that kept copy is used afterwards: the agent's `pr.md` is never read again.
+ * pull request, through the one `PrDriver`. What is pushed where (the branch, origin's URL, the commit
+ * the branch is at), and the pull request's title and body, are kept by the daemon when the stage's
+ * agent reports (`holdPr`), shown whole in the gate (`prText`), and nothing but that kept copy is used
+ * afterwards: the agent's `pr.md` is never read again. What is pushed is that commit, or the daemon's
+ * commit of the stage on top of it, and only while it holds the tree the gate approved (`mayPush`).
  *
  * Each repo has a row (`prs`) that says how far it got: `new`, `pushing`, `pushed`, `opening`, `open`.
  * A row is written inside the queue before its command starts outside it, so a command the daemon
@@ -36,7 +42,8 @@ const BAD_TEXT = `the pr stage must write pr.md, a regular file of at most ${MAX
 const NOT_KEPT = 'No pull request text was kept for this gate: approving it pushes nothing. Move the ticket back to pr to be shown what would be pushed.';
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
-interface Target { repo: string; branch: string; remoteUrl: string | null }
+/** `commit`: the branch's commit at the report, and `ahead`: what it has that the main checkout's HEAD has not; both null for a repo that is not pushed. */
+interface Target { repo: string; branch: string; remoteUrl: string | null; commit: string | null; ahead: Ahead | null }
 interface Kept { title: string; body: string; repos: Target[] }
 /** One pass through `pushAndOpen`: the run, what its gate showed, and what follows the last repo. */
 interface Pass { core: Core; key: string; runId: number; stage: Stage; kept: Kept; then: () => Promise<void> }
@@ -48,17 +55,25 @@ const prFile = (ticket: Ticket, run: StageRun, ext: string): string =>
 /**
  * The agent of a pr run reported a pass: its `pr.md` is read from the run's own directory, as a
  * regular file of at most 64 KiB (the refusal is a fixed text), and kept with the title and with where
- * each worktree's branch would go: origin's URL as the main checkout has it now. Nothing else changes.
+ * each worktree's branch would go: origin's URL as the main checkout has it now, and for a repo that
+ * has one the commit the branch is at with what it holds beyond the main checkout's HEAD, all read by
+ * the daemon. An origin or a commit that cannot be read refuses the report: it is not "no remote".
+ * Nothing else changes.
  */
 export async function holdPr(core: Core, ticket: Ticket, run: StageRun): Promise<void> {
-  const { repo, pr } = core.deps;
+  const { repo, pr, git } = core.deps;
   const dir = runPath(ticket.key, run.n, run.stageId);
   const body = ownDir(dir) ? readRegular(join(dir, 'pr.md'), MAX_PR_TEXT) : null;
   if (body === null) throw new EngineError('bad_pr_text', BAD_TEXT);
   const repos: Target[] = [];
   for (const w of orderedWorktrees(repo, ticket)) {
     try {
-      repos.push({ repo: w.repo, branch: w.branch, remoteUrl: await pr.remoteUrl(ticket.config!.repos[w.repo]!, REMOTE) });
+      const main = ticket.config!.repos[w.repo]!;
+      const remoteUrl = await pr.remoteUrl(main, REMOTE);
+      const at = remoteUrl === null ? null : await localHead(core, ticket.key, w.repo, w.branch, main);
+      const mainDir = at && await git.gitDir(main, main);
+      const base = mainDir ? (await git.facts({ path: main, gitDir: mainDir }))?.head : null;
+      repos.push({ repo: w.repo, branch: w.branch, remoteUrl, commit: at?.head ?? null, ahead: at && base ? await git.ahead(at.co, base, at.head) : null });
     } catch (e) {
       if (!(e instanceof PrError)) throw e;
       throw new EngineError('pr_remote', `${w.repo}: ${e.message}; report again once it can be read`);
@@ -74,12 +89,20 @@ export function keptPr(ticket: Ticket, run: StageRun): Kept | null {
   return text === undefined ? null : JSON.parse(text);
 }
 
-/** What the pr gate shows: where each branch goes, the title, and the body, each of its lines marked (an agent wrote it). */
+/**
+ * What the pr gate shows: where each branch goes and the commit it is at with what that changes (as the
+ * daemon read them at the report), the title, and the body, each of its lines marked (an agent wrote it).
+ */
 export function prText(ticket: Ticket, run: StageRun): string {
   const kept = keptPr(ticket, run);
   if (!kept) return NOT_KEPT;
-  const lines = kept.repos.map(r => (r.remoteUrl === null ? `${r.repo}: no remote named ${REMOTE}; nothing is pushed`
-    : `${r.repo}: push ${r.branch} to ${r.remoteUrl} and open a draft pull request`));
+  const n = (count: number, what: string): string => `${count} ${what}${count === 1 ? '' : 's'}`;
+  const commits = run.persona !== null && ticket.config!.personas[run.persona]?.can.includes('commit');
+  const lines = kept.repos.flatMap(r => (r.remoteUrl === null ? [`${r.repo}: no remote named ${REMOTE}; nothing is pushed`] : [
+    `${r.repo}: push ${r.branch} to ${r.remoteUrl} and open a draft pull request`,
+    `${r.repo}: commit ${String(r.commit).slice(0, 12)}, ${r.ahead ? `${n(r.ahead.commits, 'commit')} ahead of the main checkout, ${n(r.ahead.files, 'file')} changed (+${r.ahead.added} -${r.ahead.deleted})`
+      : 'what it changes could not be read'}${commits ? '; what this stage changed is committed on top of it before the push' : ''}`,
+  ]));
   return [...(ticket.dry ? ['Dry run: nothing is pushed and no pull request is opened.'] : []), ...lines, `Title: ${kept.title}`, marked(kept.body)].join('\n');
 }
 
@@ -95,26 +118,52 @@ export function prText(ticket: Ticket, run: StageRun): string {
 export async function pushAndOpen(core: Core, ticket: Ticket, run: StageRun, stage: Stage, then: () => Promise<void>): Promise<void> {
   const { repo } = core.deps;
   if (core.hasCheck(run.id)) return; // a step of it is in flight: it goes on when that ends
-  const gate = approval(core, run) ?? unappliedGate(repo, run);
-  const approved = gate?.kind === 'gate' && gate.answer === 'approve' && run.gateAt !== null;
+  const gate = standing(core, run);
   const kept = keptPr(ticket, run);
-  const skip = ticket.dry ? 'dry run' : !approved ? 'no approved gate for this run'
-    : !kept || !gate.body.includes(prText(ticket, run)) ? 'this gate showed no pull request text' : null;
+  // What drover itself showed ends where the agent's summary starts: the summary is not taken for it.
+  const skip = ticket.dry ? 'dry run' : !gate ? 'no approved gate for this run'
+    : !kept || !gate.body.split(`\n\n${SUMMARY_HEADING}\n`)[0]!.endsWith(prText(ticket, run)) ? 'this gate showed no pull request text' : null;
   if (skip === null) return nextRepo({ core, key: ticket.key, runId: run.id, stage, kept: kept!, then }, 0);
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'pr.skip', reason: skip });
   return then();
 }
 
+/** The gate approval a push stands on: carried out (`approval`), or the run's approve being carried out now; the run has not worked since that gate. */
+function standing(core: Core, run: StageRun): Ask | undefined {
+  const gate = approval(core, run) ?? unappliedGate(core.deps.repo, run);
+  return gate?.kind === 'gate' && gate.answer === 'approve' && run.gateAt !== null ? gate : undefined;
+}
+
 const rowOf = (p: Pass, t: Target): PrRow | undefined => p.core.deps.repo.prsFor(p.key).find(r => r.repo === t.repo);
+const pgidOf = (p: Pass): string => join(ctlDir(p.runId), CHECK_PGID); // where a restarted daemon finds a command to end (recovery.ts)
+
+/**
+ * Inside the queue, before a row becomes `pushing`: what would be sent must be what the gate showed and
+ * approved, each read now. The trees the run's diff check judged are still the ones the approved ask
+ * carries (as `applyDiff` requires before the commit); the branch is at the commit the gate named, or
+ * at one commit on top of it (the daemon's commit of this stage); and that commit's tree is the judged
+ * tree of the repo. Else a `PrError` whose fixed text says what differs, and nothing is pushed.
+ */
+function mayPush(p: Pass, t: Target, head: string, info: { parents: string[]; tree: string } | null): void {
+  const { repo } = p.core.deps;
+  const run = repo.getRun(p.runId)!;
+  const trees = judged(p.core.ticket(p.key), run);
+  if (trees === null || standing(p.core, run)?.subject !== trees) throw new PrError('failed', 'the worktrees are not what the gate approved');
+  if (head !== t.commit && !(info?.parents.length === 1 && info.parents[0] === t.commit)) throw new PrError('failed', 'the branch is not at the commit the gate showed');
+  const tree = (JSON.parse(trees) as [string, string][]).find(([name]) => name === t.repo)?.[1];
+  if (!info || info.tree !== tree) throw new PrError('failed', 'the branch does not hold what the gate approved: this stage\'s approved changes are not committed');
+}
 
 /**
  * Inside the queue: goes on with the `i`th repo from what its row says; after the last, `then`. A
- * row left `pushing` or `opening` with nothing in flight is `unsure`. Else the local branch's commit
- * and origin's URL are read: an `open` row at that commit is done; an origin that is not the one the
- * gate showed is refused; a `pushed` row at that commit goes on to its pull request.
+ * row left `pushing` or `opening` with nothing in flight is `unsure`; an `open` or `pushed` row of
+ * another origin than the gate showed says nothing about this one, and counts as none. Else the local
+ * branch's commit and origin's URL are read: an `open` row at that commit is done; an origin that is
+ * not the one the gate showed is refused; a `pushed` row at that commit goes on to its pull request;
+ * anything else is pushed, when it is what the gate approved (`mayPush`).
  */
 async function nextRepo(p: Pass, i: number): Promise<void> {
-  const { repo, pr } = p.core.deps;
+  const { repo, pr, git } = p.core.deps;
   const t = p.kept.repos[i];
   if (!t) return p.then();
   if (t.remoteUrl === null) {
@@ -122,21 +171,27 @@ async function nextRepo(p: Pass, i: number): Promise<void> {
     return nextRepo(p, i + 1);
   }
   const main = p.core.ticket(p.key).config!.repos[t.repo]!;
-  const was = rowOf(p, t);
+  const stored = rowOf(p, t);
+  const was = stored && (stored.state === 'open' || stored.state === 'pushed') && stored.remoteUrl !== t.remoteUrl ? undefined : stored;
   const row: PrRow = was ?? { ticket: p.key, repo: t.repo, branch: t.branch, remote: REMOTE, remoteUrl: t.remoteUrl, state: 'new', url: null, number: null, head: null, seen: { comments: [], failedHead: null } };
   if (row.state === 'pushing' || row.state === 'opening') {
     row.state = 'unsure';
     repo.upsertPr(row);
   }
   if (row.state === 'unsure') return lookAt(p, i, row, main);
-  prJob(p, i, row, async () => ({ head: await localHead(p, t, main), url: await pr.remoteUrl(main, REMOTE) }), ({ head, url }) => {
+  const read = async () => {
+    const { co, head } = await localHead(p.core, p.key, t.repo, t.branch, main);
+    return { head, info: await git.commitInfo(co, head), url: await pr.remoteUrl(main, REMOTE) };
+  };
+  prJob(p, i, row, read, ({ head, info, url }) => {
     if (row.state === 'open' && row.head === head) return nextRepo(p, i + 1);
     if (url !== t.remoteUrl) throw new PrError('failed', `${REMOTE} is not the remote the gate showed`);
     if (row.state === 'pushed' && row.head === head) return openPull(p, i, row, main);
+    mayPush(p, t, head, info);
     const pushing: PrRow = { ...row, branch: t.branch, remoteUrl: t.remoteUrl, state: 'pushing', head };
     repo.upsertPr(pushing);
     // The URL goes to the driver exactly as the gate showed it: it pushes nowhere else.
-    prJob(p, i, row, () => pr.push(main, REMOTE, t.branch, t.remoteUrl!), () => {
+    prJob(p, i, row, () => pr.push(main, REMOTE, t.branch, t.remoteUrl!, pgidOf(p)), () => {
       const pushed: PrRow = { ...pushing, state: 'pushed' };
       repo.upsertPr(pushed);
       repo.log({ ticket: p.key, actor: 'daemon', action: 'pr.push', reason: `${t.repo} ${t.branch} -> ${t.remoteUrl} ${head.slice(0, 12)}` });
@@ -146,29 +201,35 @@ async function nextRepo(p: Pass, i: number): Promise<void> {
 }
 
 /** The commit of the repo's branch, read in its worktree, which must still be a folder of its own on that branch. */
-async function localHead(p: Pass, t: Target, main: string): Promise<string> {
-  const { repo, git } = p.core.deps;
-  const wt = repo.worktreesFor(p.key).find(w => w.repo === t.repo);
+async function localHead(core: Core, key: string, name: string, branch: string, main: string): Promise<{ co: Checkout; head: string }> {
+  const { repo, git } = core.deps;
+  const wt = repo.worktreesFor(key).find(w => w.repo === name);
   const gitDir = wt && ownDir(wt.path) ? await git.gitDir(main, wt.path) : null;
-  const facts = gitDir ? await git.facts({ path: wt!.path, gitDir }) : null;
-  if (!facts?.head || facts.branch !== t.branch) throw new PrError('failed', `the commit of ${t.branch} could not be read in its worktree`);
-  return facts.head;
+  const co = gitDir ? { path: wt!.path, gitDir } : null;
+  const facts = co ? await git.facts(co) : null;
+  if (!co || !facts?.head || facts.branch !== branch) throw new PrError('failed', `the commit of ${branch} could not be read in its worktree`);
+  return { co, head: facts.head };
 }
 
-/** The pull request of a pushed branch: the open one it has, else a new draft with the kept title and body (from a file of the daemon's). */
+/**
+ * The pull request of a pushed branch: the open one it has, else a new draft with the kept title and
+ * body (from a file of the daemon's). Two commands, two jobs: the draft is created only from the
+ * queue, where the run and the ticket were just seen live, so none is created after a cancel or a pause.
+ */
 function openPull(p: Pass, i: number, row: PrRow, main: string): void {
   const { repo, pr } = p.core.deps;
   const t = p.kept.repos[i]!;
   const bodyFile = prFile(p.core.ticket(p.key), repo.getRun(p.runId)!, 'md');
   keepFile(bodyFile, p.kept.body);
   repo.upsertPr({ ...row, state: 'opening' });
-  prJob(p, i, row, async () => {
-    const found = await pr.find(main, t.branch);
-    return { found: found !== null, ref: found ?? await pr.createDraft(main, { branch: t.branch, title: p.kept.title, bodyFile }) };
-  }, ({ found, ref }) => {
+  const opened = (ref: { url: string; number: number }, how: string): Promise<void> => {
     repo.upsertPr({ ...row, state: 'open', url: ref.url, number: ref.number });
-    repo.log({ ticket: p.key, actor: 'daemon', action: 'pr.open', reason: `${t.repo} ${ref.url} (${found ? 'already open' : 'draft'})` });
+    repo.log({ ticket: p.key, actor: 'daemon', action: 'pr.open', reason: `${t.repo} ${ref.url} (${how})` });
     return nextRepo(p, i + 1);
+  };
+  prJob(p, i, row, () => pr.find(main, t.branch, pgidOf(p)), found => {
+    if (found) return opened(found, 'already open');
+    prJob(p, i, row, () => pr.createDraft(main, { branch: t.branch, title: p.kept.title, bodyFile, pgidFile: pgidOf(p) }), ref => opened(ref, 'draft'));
   });
 }
 
@@ -182,7 +243,7 @@ function lookAt(p: Pass, i: number, row: PrRow, main: string, why = 'the daemon 
   const t = p.kept.repos[i]!;
   const tried = <T>(read: Promise<T>): Promise<T | PrError> => read.catch((e: unknown) => (e instanceof PrError ? e : Promise.reject(e)));
   prJob(p, i, row, async () => ({
-    local: await localHead(p, t, main), remote: await tried(pr.remoteHead(main, REMOTE, t.branch)), found: await tried(pr.find(main, t.branch)),
+    local: (await localHead(p.core, p.key, t.repo, t.branch, main)).head, remote: await tried(pr.remoteHead(main, REMOTE, t.branch)), found: await tried(pr.find(main, t.branch, pgidOf(p))),
   }), ({ local, remote, found }) => {
     const at = remote instanceof PrError ? `unknown (${remote.message})` : remote ?? 'nothing';
     const body = `the branch on ${REMOTE} is at ${at}; the local branch is at ${local}\n${
@@ -196,9 +257,10 @@ function lookAt(p: Pass, i: number, row: PrRow, main: string, why = 'the daemon 
 
 /**
  * Runs `work` outside the queue as the run's one job, and `apply` with what it gave inside the queue.
- * Nothing here can end a command that was started (a push cannot be taken back): a job ended
- * meanwhile (a pause, a cancel) is not applied, its row stays as written, and the stage is entered
- * again if the ticket is active by then. Discarded too when the run or the ticket moved on.
+ * Nothing here ends a command that was started (a push cannot be taken back): a job ended meanwhile
+ * (a pause, a cancel) is not applied, its row stays as written, and the stage is entered again if the
+ * ticket is active by then. Discarded too when the run or the ticket moved on. A push or `gh` records
+ * its process group (`pgidOf`), so a daemon started after this one was killed ends it before it looks.
  *
  * A `PrError`: a push that may have arrived (`unsure`) is looked at and asked about; any other puts
  * the row back to `back`, its state before the step, and raises one ask with the output. Whatever

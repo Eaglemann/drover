@@ -103,6 +103,24 @@ test('facts: head, branch, a detached head, the hooks path; merges are counted',
   expect(await realGit.facts(co)).toEqual({ head: merged, branch: null, hooksPath: '.husky/_' });
 });
 
+test('ahead counts the commits a head has that a base has not, and what they change', async () => {
+  const main = repository({ 'a.txt': 'a\nb\n', 'gone.txt': 'x\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const base = sh(main, 'rev-parse', 'HEAD').trim();
+  expect(await realGit.ahead(co, base, base)).toEqual({ commits: 0, files: 0, added: 0, deleted: 0 });
+  write(wt, { 'a.txt': 'a\nc\nd\n', 'new.txt': 'n\n' });
+  sh(wt, 'add', '-A');
+  sh(wt, 'commit', '-q', '-m', 'one');
+  rmSync(join(wt, 'gone.txt'));
+  sh(wt, 'add', '-A');
+  sh(wt, 'commit', '-q', '-m', 'two');
+  sh(main, 'commit', '-q', '--allow-empty', '-m', 'the base moved on'); // not counted against the branch
+  const head = sh(wt, 'rev-parse', 'HEAD').trim();
+  expect(await realGit.ahead(co, sh(main, 'rev-parse', 'HEAD').trim(), head)).toEqual({ commits: 2, files: 3, added: 3, deleted: 2 });
+  expect(await realGit.ahead(co, 'nope', head)).toBeNull();
+});
+
 test('a path that is not a repository gives null', async () => {
   const dir = tmp('drover-git-plain-');
   const co = { path: dir, gitDir: join(dir, '.git') };

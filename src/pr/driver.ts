@@ -52,11 +52,15 @@ export interface PrDriver {
   remoteUrl(repoPath: string, remote: string): Promise<string | null>;
   /** The commit of the branch on the remote, null when it has no such branch. */
   remoteHead(repoPath: string, remote: string, branch: string): Promise<string | null>;
-  /** Sends the branch to the branch of the same name, and nothing else, when the remote's one URL is `expectUrl` (the one a human was shown). */
-  push(repoPath: string, remote: string, branch: string, expectUrl: string): Promise<void>;
+  /**
+   * Sends the branch to the branch of the same name, and nothing else, when the remote's one URL is `expectUrl` (the one a human was shown).
+   * `pgidFile` (here and below): where the command's process group is recorded while it runs, so that a daemon started after this one was
+   * killed can end it (check.ts `recordCheck`).
+   */
+  push(repoPath: string, remote: string, branch: string, expectUrl: string, pgidFile?: string): Promise<void>;
   /** The open pull request of origin's repository for the branch, else null: a closed or merged one is never returned. */
-  find(repoPath: string, branch: string): Promise<PrRef | null>;
-  createDraft(repoPath: string, o: { branch: string; title: string; bodyFile: string }): Promise<PrRef>;
+  find(repoPath: string, branch: string, pgidFile?: string): Promise<PrRef | null>;
+  createDraft(repoPath: string, o: { branch: string; title: string; bodyFile: string; pgidFile?: string }): Promise<PrRef>;
   view(repoPath: string, url: string): Promise<PrState>;
   /** Fetches the pull request's head; its commit. */
   fetchHead(repoPath: string, remote: string, number: number): Promise<string>;

@@ -32,6 +32,8 @@ export type Committed = { ok: true; sha: string | null; tree: string; committed?
  * process is started anywhere else in the daemon, and none finds its repository through a worktree's
  * `.git` (see `run`).
  */
+export interface Ahead { commits: number; files: number; added: number; deleted: number }
+
 export interface GitReader {
   /** The branch checked out at `path`, a worktree of the repository whose main checkout is `main`; null when it is none, its HEAD is detached, or git fails. */
   branch(path: string, main: string): Promise<string | null>;
@@ -53,6 +55,8 @@ export interface GitReader {
   addedLines(co: Checkout, from: string, to: string, files: string[]): Promise<string[] | null>;
   /** How many merge commits `toHead` has that `fromHead` has not. */
   merges(co: Checkout, fromHead: string, toHead: string): Promise<number | null>;
+  /** The commits `head` has that `base` has not, and what they change from where the two parted: files, lines added, lines deleted. Null when git fails. */
+  ahead(co: Checkout, base: string, head: string): Promise<Ahead | null>;
   /** The top-level entries of a tree. */
   tops(co: Checkout, tree: string): Promise<string[] | null>;
   /** Which of `paths` (from the top, no trailing slash) a tree holds, as a file or as a folder with something in it. */
@@ -468,6 +472,14 @@ export const realGit: GitReader = {
   async merges(co, fromHead, toHead) {
     const out = await text(co, ['rev-list', '--count', '--merges', `${fromHead}..${toHead}`]);
     return out === null ? null : Number(out.trim());
+  },
+
+  async ahead(co, base, head) {
+    const count = await text(co, ['rev-list', '--count', `${base}..${head}`]);
+    const stat = await text(co, ['diff', '--shortstat', '--no-ext-diff', '--no-textconv', `${base}...${head}`]);
+    if (count === null || stat === null) return null;
+    const n = (what: RegExp): number => Number(what.exec(stat)?.[1] ?? 0); // git leaves out what is zero
+    return { commits: Number(count.trim()), files: n(/(\d+) files? changed/), added: n(/(\d+) insertions?\(\+\)/), deleted: n(/(\d+) deletions?\(-\)/) };
   },
 
   async tops(co, tree) {

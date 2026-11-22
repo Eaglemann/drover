@@ -52,7 +52,7 @@ export interface FakeGit extends GitReader {
 /**
  * A git that answers, for a path, the branch recorded for the worktree at that path (null for any
  * other), and for the diff check a worktree nothing changed in: one tree, one head, no ignored file.
- * `edit`, `revert`, `refuse` and `presentSkip` script it; `overrides` replace methods. `commitInfo` knows the commits it made.
+ * `edit`, `revert`, `refuse` and `presentSkip` script it; `overrides` replace methods. `commitInfo` knows the commits it made and each worktree's head.
  */
 export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit {
   const trees = new Map<string, { id: string; changes: Change[]; added: string[] }[]>(); // per worktree: its trees, oldest first
@@ -94,6 +94,7 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     changes: async (co, from, to) => between(co.path, from === 'h0' ? 't0' : from === head(co.path).sha ? head(co.path).tree : from, to).flatMap(t => t.changes),
     addedLines: async (co, from, to) => between(co.path, from, to).flatMap(t => t.added),
     merges: async () => 0,
+    ahead: async () => ({ commits: 0, files: 0, added: 0, deleted: 0 }),
     tops: async () => ['src', 'lib', 'docs', 'package.json', 'README.md', 'fixed.txt'],
     holds: async () => [],
     commit: async (co, message, tree, _branch, _index, _pgid, before) => {
@@ -109,7 +110,8 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
       heads.set(co.path, { sha, tree });
       return { ok: true, sha, tree };
     },
-    commitInfo: async (_co, sha) => made.get(sha) ?? null,
+    // A commit it made, or the head a worktree is at (the one it started with has the first tree).
+    commitInfo: async (co, sha) => made.get(sha) ?? (sha === head(co.path).sha ? { parents: [], subject: '', tree: head(co.path).tree } : null),
     ...overrides,
   };
   return git;

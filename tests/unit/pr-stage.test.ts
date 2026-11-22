@@ -1,6 +1,9 @@
 import { afterEach, expect, test } from 'bun:test';
 import { readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ctlDir } from '../../src/agents/channel';
+import { CHECK_PGID } from '../../src/engine/check';
+import { SUMMARY_HEADING } from '../../src/engine/heading';
 import { keptPr, MAX_PR_TEXT, PR_OPTIONS, PR_UNSURE_OPTIONS } from '../../src/engine/pr';
 import { ticketDir } from '../../src/paths';
 import { PrError } from '../../src/pr/driver';
@@ -29,6 +32,7 @@ async function atPr(o: { title?: string; dry?: boolean; text?: string | null; co
   const mains = env.repo.getTicket('S-1')!.config!.repos;
   env.pr.remotes = { [mains.api!]: ORIGIN };
   const events: string[] = [];
+  const pgids: unknown[] = []; // where each push, find and createDraft was told to record its process group
   const nameOf = (path: unknown) => Object.keys(mains).find(k => mains[k] === path) ?? env.repo.worktreesFor('S-1').find(w => w.path === path)?.repo;
   const commit = env.git.commit;
   env.git.commit = async (co, ...rest) => {
@@ -39,6 +43,9 @@ async function atPr(o: { title?: string; dry?: boolean; text?: string | null; co
     const real = (env.pr[m] as (...a: unknown[]) => unknown).bind(env.pr);
     (env.pr as unknown as Record<string, unknown>)[m] = (...a: unknown[]) => {
       events.push(`pr.${m} ${nameOf(a[0])}`);
+      if (m === 'push') pgids.push(a[4]);
+      if (m === 'find') pgids.push(a[2]);
+      if (m === 'createDraft') pgids.push((a[1] as { pgidFile?: string }).pgidFile);
       return real(...a);
     };
   }
@@ -49,7 +56,7 @@ async function atPr(o: { title?: string; dry?: boolean; text?: string | null; co
     events.length = 0;
   };
   const calls = (...methods: string[]) => env.pr.calls.filter(c => methods.includes(c.method));
-  return { ...env, run, api: mains.api!, mains, events, report, calls };
+  return { ...env, run, api: mains.api!, mains, events, pgids, report, calls };
 }
 
 test('a pr report without pr.md is refused and nothing changes', async () => {
@@ -406,4 +413,170 @@ test('a later pass through pr with a new commit pushes again and leaves the pull
   expect(env.calls('createDraft')).toHaveLength(1);
   expect(repo.prsFor('S-1')[0]).toMatchObject({ state: 'open', head: 'h0', number: 1 });
   expect(logged(repo, 'pr.open').at(-1)!.reason).toContain('(already open)');
+});
+
+// ---- fix round 1: what is pushed is the commit and the trees the gate showed ----
+
+const PLAIN_LINE = 'api: commit h0, 0 commits ahead of the main checkout, 0 files changed (+0 -0)';
+
+test('the gate names the commit to be pushed and what it changes, as the daemon read them', async () => {
+  const env = await atPr({ commits: false });
+  env.git.ahead = async () => ({ commits: 2, files: 3, added: 10, deleted: 4 });
+  await env.report();
+  const { body } = openAsk(env.repo, 'S-1');
+  expect(body).toContain(`api: push ${BRANCH} to ${ORIGIN} and open a draft pull request\napi: commit h0, 2 commits ahead of the main checkout, 3 files changed (+10 -4)\nTitle: S-1: Fix cart`);
+  expect(keptPr(env.repo.getTicket('S-1')!, env.run)!.repos[0]).toMatchObject({ commit: 'h0', remoteUrl: ORIGIN });
+});
+
+test('the gate of a persona that commits says its approved changes go on top of the commit shown', async () => {
+  const env = await atPr();
+  await env.report();
+  expect(openAsk(env.repo, 'S-1').body).toContain(`${PLAIN_LINE}; what this stage changed is committed on top of it before the push`);
+});
+
+test('a branch head that moved after the gate was raised is not pushed', async () => { // review Critical 1, probe P1
+  const env = await atPr({ commits: false });
+  await env.report();
+  const facts = env.git.facts;
+  env.git.facts = async co => ({ ...(await facts(co))!, head: 'evil0000' }); // something committed on the branch after the gate was raised
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.calls('push', 'find', 'createDraft')).toEqual([]);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', options: [...PR_OPTIONS], title: 'pr: api: the branch is not at the commit the gate showed' });
+  expect(env.repo.prsFor('S-1').map(r => r.state)).toEqual(['new']);
+  await answer(env.engine, env.repo, 'S-1', 'try again');
+  expect(env.calls('push')).toEqual([]); // still not that commit: asked again, nothing sent
+  expect(openAsk(env.repo, 'S-1').kind).toBe('pr');
+  env.git.facts = facts; // the human took the commit off the branch
+  await answer(env.engine, env.repo, 'S-1', 'try again');
+  expect(env.calls('push')).toHaveLength(1);
+  expect(prRun(env.repo).state).toBe('passed');
+});
+
+test('a commit on top of the one shown that does not hold the approved tree is not pushed either', async () => {
+  const env = await atPr();
+  await env.report();
+  const facts = env.git.facts;
+  env.git.facts = async co => ({ ...(await facts(co))!, head: 'c99' });
+  const commitInfo = env.git.commitInfo;
+  env.git.commitInfo = async (co, sha) => (sha === 'c99' ? { parents: ['h0'], subject: 'S-1: pr', tree: 'other' } : commitInfo(co, sha));
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.calls('push')).toEqual([]);
+  expect(openAsk(env.repo, 'S-1').title).toBe('pr: api: the branch does not hold what the gate approved: this stage\'s approved changes are not committed');
+});
+
+test('changes the gate approved that are not committed are not passed off as pushed', async () => { // review Critical 1, probe P2
+  const env = await atPr({ commits: false });
+  env.git.edit(env.repo.worktreesFor('S-1')[0]!.path, [{ path: 'docs/notes.md', status: 'A' }]); // the planner may edit docs, and holds no commit here
+  await env.report();
+  for (let i = 0; i < 5 && openAsk(env.repo, 'S-1').kind !== 'gate'; i++) await answer(env.engine, env.repo, 'S-1', 'approve'); // any diff ask
+  expect(openAsk(env.repo, 'S-1').subject).toBe('[["api","t1"]]');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.calls('push', 'createDraft')).toEqual([]);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', title: 'pr: api: the branch does not hold what the gate approved: this stage\'s approved changes are not committed' });
+  expect(prRun(env.repo).state).toBe('waiting_gate');
+});
+
+test('a persona that commits has its approved change committed on top of the commit shown, and that is pushed', async () => {
+  const env = await atPr();
+  env.git.edit(env.repo.worktreesFor('S-1')[0]!.path, [{ path: 'docs/notes.md', status: 'A' }]);
+  await env.report();
+  for (let i = 0; i < 5 && openAsk(env.repo, 'S-1').kind !== 'gate'; i++) await answer(env.engine, env.repo, 'S-1', 'approve');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.calls('push')).toHaveLength(1);
+  const row = env.repo.prsFor('S-1')[0]!;
+  expect(row).toMatchObject({ state: 'open' });
+  expect(row.head).not.toBe('h0');
+  expect(await env.git.commitInfo({ path: '', gitDir: '' }, row.head!)).toMatchObject({ parents: ['h0'], tree: 't1' });
+});
+
+test('worktrees judged again since the gate are not what it approved: nothing is pushed', async () => {
+  const env = await atPr({ commits: false });
+  await env.report();
+  const rec = join(ticketDir('S-1'), 'diffs', '01-pr.json');
+  const held = JSON.parse(readFileSync(rec, 'utf8'));
+  held.end.api.tree = 't7';
+  writeFileSync(rec, JSON.stringify(held));
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.calls('push')).toEqual([]);
+  expect(openAsk(env.repo, 'S-1').title).toBe('pr: api: the worktrees are not what the gate approved');
+});
+
+test('a row from another origin is not taken as done: the branch goes to the origin the gate showed', async () => { // review Minor 1, probe P3
+  const env = await atPr({ overrides: { stages: [PR, { id: 'test', owner: 'human', instructions: 'prompts/manual-test.md' }] } });
+  await env.report();
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.prsFor('S-1')[0]).toMatchObject({ state: 'open', remoteUrl: ORIGIN });
+  env.pr.remotes[env.api] = '/r/other/api.git';
+  await env.engine.moveTicket('S-1', 'pr');
+  const again = liveRun(env.repo);
+  writeFileSync(join(runDirOf(again), 'pr.md'), 'Other text');
+  await env.engine.agentDone({ runId: again.id }, pass);
+  await env.engine.idle();
+  expect(openAsk(env.repo, 'S-1').body).toContain(`api: push ${BRANCH} to /r/other/api.git and open a draft pull request`);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.calls('push').map(c => c.args[3])).toEqual([ORIGIN, '/r/other/api.git']);
+  expect(env.repo.prsFor('S-1')[0]).toMatchObject({ state: 'open', remoteUrl: '/r/other/api.git', url: 'https://github.com/other/api/pull/2' });
+  expect(prRun(env.repo, 2).state).toBe('passed');
+});
+
+test.each(['cancel', 'pause'] as const)('a ticket that got a %s while gh looked for the pull request has none created afterwards', async how => { // review Important 1, probe P5
+  const env = await atPr();
+  await env.report();
+  const release = env.pr.hold('find');
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
+  while (!env.calls('find').length) await new Promise(r => setImmediate(r));
+  expect(env.repo.prsFor('S-1')[0]!.state).toBe('opening');
+  if (how === 'cancel') await env.engine.cancelTicket('S-1');
+  else await env.engine.pauseTicket('S-1');
+  release();
+  await env.engine.idle();
+  await new Promise(r => setTimeout(r, 20));
+  expect(env.calls('createDraft')).toEqual([]);
+  expect(env.pr.prs).toEqual({});
+  if (how === 'cancel') return;
+  await env.engine.resumeTicket('S-1'); // the row says a command was started: asked about, nothing sent
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', options: [...PR_UNSURE_OPTIONS] });
+  expect(env.calls('createDraft')).toEqual([]);
+});
+
+test('the shown-text check does not take the agent\'s summary for what drover showed', async () => { // review Minor 3
+  const env = await atPr({ commits: false });
+  const shown = `api: push ${BRANCH} to ${ORIGIN} and open a draft pull request\n${PLAIN_LINE}\nTitle: S-1: Fix cart\n| EVIL`;
+  await env.engine.agentDone({ runId: env.run.id }, { status: 'pass', summary: shown });
+  await env.engine.idle();
+  const gate = openAsk(env.repo, 'S-1');
+  expect(gate.body.split(`\n\n${SUMMARY_HEADING}\n`)[1]).toBe(shown);
+  const file = join(ticketDir('S-1'), 'pr', '01-pr.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), body: 'EVIL' }));
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.calls('push', 'createDraft')).toEqual([]);
+  expect(logged(env.repo, 'pr.skip')[0]!.reason).toBe('this gate showed no pull request text');
+});
+
+test('an origin that cannot be read at the report refuses the report, and is not taken for "no remote"', async () => { // review Minor 5
+  const env = await atPr();
+  env.pr.failNext('remoteUrl', new PrError('failed', 'the URL of origin could not be read in time'));
+  await expect(env.engine.agentDone({ runId: env.run.id }, pass)).rejects.toMatchObject({
+    code: 'pr_remote', message: 'api: the URL of origin could not be read in time; report again once it can be read',
+  });
+  expect(env.repo.getRun(env.run.id)!.state).toBe('working');
+  expect(keptPr(env.repo.getTicket('S-1')!, env.run)).toBeNull();
+  await env.report(); // it can be read now
+  expect(openAsk(env.repo, 'S-1').kind).toBe('gate');
+});
+
+test('a branch whose commit cannot be read at the report refuses the report', async () => {
+  const env = await atPr();
+  env.git.facts = async () => null;
+  await expect(env.engine.agentDone({ runId: env.run.id }, pass)).rejects.toMatchObject({ code: 'pr_remote', message: `api: the commit of ${BRANCH} could not be read in its worktree; report again once it can be read` });
+});
+
+test('every push, look for a pull request and creation records its process group in the run\'s control directory', async () => { // review Minor 4
+  const env = await atPr();
+  await env.report();
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.events.filter(e => /pr\.(push|find|createDraft)/.test(e))).toHaveLength(3);
+  expect(env.pgids).toEqual(Array(3).fill(join(ctlDir(env.run.id), CHECK_PGID)));
 });

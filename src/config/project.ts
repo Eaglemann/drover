@@ -212,6 +212,7 @@ export function loadProject(rootArg: string): ProjectConfig {
       if (s.id === 'pr' && (s.gate !== 'human' || s.owner === undefined || s.owner === 'human')) {
         say(`${label}: needs gate: human and a persona owner (drover pushes only after you approve)`);
       }
+      if (s.id === 'pr') seatAgent(`${prefix}${label}: owner`, s.owner); // nothing holds an OpenCode or Cursor agent off the branch that is pushed
       if (s.on_reject !== undefined && !ids.includes(s.on_reject)) {
         say(`${label}: on_reject names unknown stage ${s.on_reject}`);
       }

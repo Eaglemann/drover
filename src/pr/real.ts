@@ -108,10 +108,10 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
     if (lstatSync(git, { throwIfNoEntry: false })?.isDirectory() !== true || lstatSync(join(git, 'HEAD'), { throwIfNoEntry: false })?.isFile() !== true) throw new PrError('failed', NOT_MAIN);
   }
 
-  async function git(repoPath: string, args: string[], timeoutMs = limit): Promise<GroupResult> {
+  async function git(repoPath: string, args: string[], timeoutMs = limit, pgidFile?: string): Promise<GroupResult> {
     mainCheckout(repoPath);
     try {
-      return await runGroup(['git', ...args], repoPath, env(), timeoutMs).result;
+      return await runGroup(['git', ...args], repoPath, env(), timeoutMs, pgidFile).result;
     } catch (e) {
       throw new PrError('failed', `git could not be run: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -135,12 +135,12 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
     }
   }
 
-  async function gh(repoPath: string, args: string[]): Promise<GroupResult> {
+  async function gh(repoPath: string, args: string[], pgidFile?: string): Promise<GroupResult> {
     mainCheckout(repoPath);
     const bin = o.gh ?? 'gh';
     const vars = env();
     try {
-      return await runGroup([bin, ...args], repoPath, vars, limit, undefined, GH_OUTPUT_LIMIT).result;
+      return await runGroup([bin, ...args], repoPath, vars, limit, pgidFile, GH_OUTPUT_LIMIT).result;
     } catch (e) {
       if (Bun.which(bin, { PATH: vars.PATH ?? '' }) === null) throw new PrError('no_gh', 'gh (the GitHub CLI) was not found');
       throw new PrError('failed', `gh could not be run: ${e instanceof Error ? e.message : String(e)}`);
@@ -194,20 +194,20 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
       return out.split('\n').map(l => l.split('\t')).find(([sha, name]) => name === ref && SHA.test(sha!))?.[0] ?? null;
     },
 
-    async push(repoPath, remote, branch, expectUrl) {
+    async push(repoPath, remote, branch, expectUrl, pgidFile) {
       const { fetch, push } = await reach(repoPath, remote, branch);
       if (fetch.length !== 1 || push.length !== 1 || fetch[0] !== push[0]) throw new PrError('remote_changed', 'the remote pushes somewhere else than it fetches from');
       if (fetch[0] !== expectUrl) throw new PrError('remote_changed', 'the remote is not the one that was approved');
-      const r = await git(repoPath, ['push', '--no-recurse-submodules', '--no-follow-tags', remote, `refs/heads/${branch}:refs/heads/${branch}`]);
+      const r = await git(repoPath, ['push', '--no-recurse-submodules', '--no-follow-tags', remote, `refs/heads/${branch}:refs/heads/${branch}`], limit, pgidFile);
       if (r.timedOut) throw new PrError('unsure', `git push to ${remote} did not end in time`, r.output); // it may have arrived
       if (r.code !== 0) throw new PrError('rejected', `git push to ${remote} failed`, r.output);
     },
 
-    async find(repoPath, branch) {
+    async find(repoPath, branch, pgidFile) {
       ghAllowed();
       named(branch);
       const repo = await slug(repoPath);
-      const r = await gh(repoPath, ['pr', 'list', '--repo', repo, '--head', branch, '--state', 'open', '--json', 'url,number,state,isDraft']);
+      const r = await gh(repoPath, ['pr', 'list', '--repo', repo, '--head', branch, '--state', 'open', '--json', 'url,number,state,isDraft'], pgidFile);
       if (r.code !== 0) throw new PrError('failed', 'gh pr list failed', r.output);
       let found: unknown;
       try {
@@ -222,11 +222,11 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
       return { url: str(first.url), number: parsed.number };
     },
 
-    async createDraft(repoPath, { branch, title, bodyFile }) {
+    async createDraft(repoPath, { branch, title, bodyFile, pgidFile }) {
       ghAllowed();
       named(branch);
       const repo = await slug(repoPath);
-      const r = await gh(repoPath, ['pr', 'create', '--repo', repo, '--draft', '--head', branch, '--title', title, '--body-file', bodyFile]);
+      const r = await gh(repoPath, ['pr', 'create', '--repo', repo, '--draft', '--head', branch, '--title', title, '--body-file', bodyFile], pgidFile);
       if (r.code !== 0) throw new PrError('failed', 'gh pr create failed', r.output);
       const url = r.stdout.trim().split('\n').at(-1)!;
       const parsed = parsePrUrl(url);

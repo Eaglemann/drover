@@ -2055,3 +2055,22 @@ test('"go on" recorded and not carried out when the daemon stopped is carried ou
   await engine.idle();
   expect(env.calls('push')).toHaveLength(2);
 });
+
+test('a push or gh command a killed daemon left running is killed before the remote is looked at', async () => { // review Minor 4
+  const env = await atPrGate();
+  env.pr.hold('push');
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
+  while (!env.calls('push').length) await new Promise(r => setImmediate(r));
+  const left = Bun.spawn(['sh', '-c', 'sleep 47.3'], { detached: true, stdout: 'ignore', stderr: 'ignore' });
+  const file = join(ctlDir(env.run.id), CHECK_PGID);
+  try {
+    recordCheck(file, left.pid); // as the dead daemon's driver did for its `git push`
+    await env.restart();
+    await left.exited;
+    expect(existsSync(file)).toBe(false);
+    expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', options: ['go on', 'cancel'] });
+    expect(env.calls('push')).toHaveLength(1);
+  } finally {
+    try { process.kill(-left.pid, 'SIGKILL'); } catch { /* gone */ }
+  }
+});

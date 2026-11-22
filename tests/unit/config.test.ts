@@ -238,6 +238,7 @@ test.each<[string, RegExp, () => string]>([
   ['owners: [cursor-reader] (agent cursor, read-only)', /^stage review: owners: persona cursor-reader runs cursor, which drover cannot hold to its own directory; use claude, codex or fake$/, () => project(panel(['cursor-reader']), 'cursor')],
   ['judge: opencode-reader', /^stage build: judge: persona opencode-reader runs opencode, which drover cannot hold to its own directory; use claude, codex or fake$/, () => project(build({ goal: 'g', judge: 'opencode-reader' }), 'opencode')],
   ['review.brief: cursor-reader', /^review\.brief: persona cursor-reader runs cursor, which drover cannot hold to its own directory; use claude, codex or fake$/, () => project({ review: { owners: ['skeptic'], brief: 'cursor-reader' } }, 'cursor')],
+  ['pr owner: cursor-reader', /^stage pr: owner: persona cursor-reader runs cursor, which drover cannot hold to its own directory; use claude, codex or fake$/, () => project(withStage('pr', s => ({ ...s, owner: 'cursor-reader' })), 'cursor')],
   ['pr without gate', /^stage pr: needs gate: human and a persona owner \(drover pushes only after you approve\)$/, () => project(withStage('pr', ({ gate: _gate, ...s }) => s))],
   ['watch with owner', /^stage watch: is drover's own: it takes on_reject and nothing else$/, () => project({ stages: [...six(), { ...WATCH, owner: 'planner' }] })],
   ['watch without on_reject', /^stage watch: needs on_reject$/, () => project({ stages: [...six(), { id: 'watch' }] })],
