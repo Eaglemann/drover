@@ -6,7 +6,7 @@
  * its ticket active. The files are looked at twice: before the pane is made (`lookFirst`), and again
  * once the agent's program is up and before it is told anything (`startReal`).
  */
-import { cliPath, ctlDir } from '../agents/channel';
+import { cliPath, ctlDir, quote } from '../agents/channel';
 import { agentHomes, otherWorktrees, prepareHomes, prepareLaunch, realProbe } from '../agents/launch';
 import type { PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
@@ -20,6 +20,20 @@ import { sendLaunch } from './pending';
 import { buildPrompt } from './prompt';
 import { runTo } from './transitions';
 import { orderedWorktrees } from './worktrees';
+
+/**
+ * What Claude Code 2.1 prints in its trust dialog, with every space and line break taken out: herdr
+ * wraps a narrow pane anywhere, mid-word too. The second is the wording of earlier versions.
+ */
+const TRUST_DIALOG = ['Yes,Itrustthisfolder', 'Doyoutrustthefilesinthisfolder'];
+/** Why a launch typed nothing: herdr calls the agent ready while it shows its trust dialog, whose default answer exits. */
+export const TRUST_REFUSED = 'Claude Code asks whether to trust the folder it started in, and drover types nothing into a dialog';
+
+/** Whether Claude Code's trust dialog is on the pane's screen. The screen is the pane's text: it is only matched, never kept or logged. */
+export async function trustDialogShown(core: Core, paneId: string): Promise<boolean> {
+  const screen = (await core.deps.herdr.read(paneId, 60)).replace(/\s+/g, '');
+  return TRUST_DIALOG.some(t => screen.includes(t));
+}
 
 type Found<T> = { ok: T } | { error: unknown };
 const found = <T>(work: Promise<T>): { outcome: Promise<Found<T>>; kill(): void } => ({ outcome: work.then(ok => ({ ok }), error => ({ error })), kill() {} });
@@ -101,6 +115,10 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
       }
       const stagePrompt = o.stage.prompt === undefined ? '' : config.prompts[o.stage.prompt]!;
       const fed = o.feedback === undefined ? undefined : feedbackFile(ticket.key, run.n, o.stage.id); // written by `startStage`
+      // Nothing is typed into a dialog: the prompt's Enter would answer it.
+      if (persona.agent === 'claude' && await trustDialogShown(core, paneId)) {
+        throw new Error(`${TRUST_REFUSED}: run CLAUDE_CONFIG_DIR=${quote(agentHomes().claude)} claude in ${o.worktrees[0]!.path} once and accept it, then retry`);
+      }
       const text = buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: o.dir, worktreesFile: o.worktreesFile, cli: cliPath(run.id), feedbackFile: fed });
       if (await sendLaunch(core, at.ticket, at.run, text)) runTo(repo, run.id, 'working');
       core.startTimer(run.id);

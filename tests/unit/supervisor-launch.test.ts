@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { turnCli, turnCtl, turnDir } from '../../src/agents/channel';
 import { kindsOf, preflight, prepareHomes, type Probe } from '../../src/agents/launch';
 import { loadProject } from '../../src/config/project';
@@ -286,4 +286,78 @@ test('the read rule and the Codex mark pruning know a turn\'s directory by one s
     prepareHomes(['codex']);
     expect([name, config().includes(JSON.stringify(realpathSync(dir)))]).toEqual([name, id === null]);
   }
+});
+
+// ---- task 12a: Claude Code's trust dialog, and an agent that exited ----
+
+const DIALOG = ' Accessing workspace:\n Quick safety check: Is\n this a project you\n created or one you trust?\n ❯ No, exit\n   Yes, I trust this\n   folder\n Enter to confirm · Esc to\n cancel';
+
+test('a claude turn whose pane shows the trust dialog ends failed, and nothing is typed', async () => {
+  const env = await realSupervisor();
+  const start = env.herdr.startAgent.bind(env.herdr);
+  env.herdr.startAgent = async (pane, kind, args) => {
+    await start(pane, kind, args);
+    env.herdr.show(pane, DIALOG); // herdr calls the agent ready while its dialog is on screen
+  };
+  const ask = await env.raise();
+  const turn = env.repo.turnsForAsk(ask.id)[0]!;
+  expect(turn).toMatchObject({ state: 'ended', outcome: 'failed' });
+  expect(env.repo.logFor('S-1').find(e => e.action === 'supervisor.end')!.reason)
+    .toBe('failed: Claude Code asks whether to trust the folder it started in, and drover types nothing into a dialog; the ask is left to you');
+  expect(env.herdr.calls.slice(env.before).filter(c => c.method === 'prompt')).toEqual([]);
+  expect(env.repo.logFor('S-1').some(e => e.action === 'supervisor.start')).toBe(false);
+  expect(env.repo.logFor('S-1').some(e => /safety|Accessing/.test(e.reason ?? ''))).toBe(false); // the screen is matched, never logged
+  expect(env.repo.getAsk(ask.id)!.state).toBe('open');
+});
+
+test('a claude turn\'s directory is marked trusted in drover\'s own Claude Code record, the rest kept', async () => {
+  const env = await realSupervisor();
+  const file = join(stateDir(), 'claude-home', '.claude.json');
+  const gone = join(realpathSync(stateDir()), 'tickets', 'S-9', 'sup-99'); // a turn whose control directory is gone
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, JSON.stringify({ numStartups: 3, oauthAccount: { id: 'x' }, projects: { '/x/repo': { hasTrustDialogAccepted: true, lastCost: 1 }, [gone]: { hasTrustDialogAccepted: true } } }));
+  let atStart: unknown;
+  const start = env.herdr.startAgent.bind(env.herdr);
+  env.herdr.startAgent = async (pane, kind, args) => {
+    atStart = JSON.parse(readFileSync(file, 'utf8'));
+    return start(pane, kind, args);
+  };
+  const ask = await env.raise();
+  const turn = env.repo.turnsForAsk(ask.id)[0]!;
+  expect(turn.state).toBe('working');
+  const own = realpathSync(turnDir('S-1', turn.id));
+  expect(atStart).toEqual({ numStartups: 3, oauthAccount: { id: 'x' }, projects: { '/x/repo': { hasTrustDialogAccepted: true, lastCost: 1 }, [own]: { hasTrustDialogAccepted: true } } });
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+test('no record of drover\'s Claude Code folder yet: none is made, and the turn starts', async () => {
+  const env = await realSupervisor();
+  const ask = await env.raise();
+  expect(env.repo.turnsForAsk(ask.id)[0]!.state).toBe('working');
+  expect(existsSync(join(stateDir(), 'claude-home', '.claude.json'))).toBe(false);
+});
+
+test('a real turn whose pane no longer runs its agent ends interrupted, and its ask gets its second turn', async () => {
+  const env = await realSupervisor();
+  const ask = await env.raise();
+  const [turn] = env.repo.turnsForAsk(ask.id);
+  env.herdr.setStatus(turn!.paneId!, 'none'); // herdr sees no agent: the shell came back
+  env.herdr.setBusy(turn!.paneId!); // but something runs in the foreground: nothing is concluded
+  await env.engine.tick();
+  expect(env.repo.getTurn(turn!.id)!.state).toBe('working');
+  env.herdr.setBusy(turn!.paneId!, false);
+  await env.engine.tick();
+  expect(env.repo.getTurn(turn!.id)).toMatchObject({ state: 'ended', outcome: 'interrupted' });
+  expect(env.repo.logFor('S-1').find(e => e.action === 'supervisor.end')!.reason).toBe('interrupted: its agent exited');
+  expect(env.repo.turnsForAsk(ask.id)).toMatchObject([{ outcome: 'interrupted' }, { state: 'working' }]);
+});
+
+test('a fake turn\'s pane, which herdr never shows an agent in, keeps its turn', async () => {
+  ownHome();
+  const env = await setup({ ...withSupervisor(), stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  await env.engine.tick();
+  expect(env.repo.turnsForAsk(ask.id)).toMatchObject([{ state: 'working' }]);
 });

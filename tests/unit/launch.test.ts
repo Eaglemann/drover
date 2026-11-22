@@ -10,7 +10,7 @@ import { agentHandlers, ASTRAY, decide, REWRAPPED } from '../../src/daemon/agent
 import { startJudge } from '../../src/daemon/judge';
 import { agentFileDrift, CC_WRITES } from '../../src/engine/agent-files';
 import { Engine } from '../../src/engine/engine';
-import { PANE_TO_CLOSE } from '../../src/engine/launching';
+import { PANE_TO_CLOSE, TRUST_REFUSED } from '../../src/engine/launching';
 import { type GitReader, realGit } from '../../src/engine/git';
 import { stateDir, ticketDir } from '../../src/paths';
 import { secretsOf } from '../../src/daemon/secrets';
@@ -1018,6 +1018,21 @@ test('a real agent is split in its worktree, started with its arguments, then pr
   expect(s.sandbox.filesystem.allowWrite).toEqual([real(join(ticketDir('S-1'), '01-build')), real(api!.path), real(web!.path)]);
   expect(s.hooks.PreToolUse[0].hooks[0].args.at(-1)).toBe('claude');
   expect(run.state).toBe('working');
+});
+
+test('a claude stage whose pane shows the trust dialog fails, and nothing is typed into the dialog', async () => {
+  const env = await claudeBuild(e => {
+    const start = e.herdr.startAgent.bind(e.herdr);
+    e.herdr.startAgent = async (pane, kind, args) => {
+      await start(pane, kind, args); // herdr calls it ready, with the dialog on screen (a narrow pane wraps it mid-word)
+      e.herdr.show(pane, ' Quick safety check: Is\n this a project you\n created or one you trust?\n ❯ No, exit\n   Yes, I tr\n ust this folder\n Enter to confirm · Esc to\n cancel');
+    };
+  });
+  expect(env.herdr.calls.filter(c => c.method === 'prompt')).toEqual([]);
+  expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+  const api = env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!;
+  expect(openAsk(env.repo, 'S-1').body).toBe(`${TRUST_REFUSED}: run CLAUDE_CONFIG_DIR='${join(stateDir(), 'claude-home')}' claude in ${api.path} once and accept it, then retry`);
+  expect(env.repo.logFor('S-1').some(e => /safety|trust\?/.test(e.reason ?? ''))).toBe(false); // the screen itself is in no log line
 });
 
 test('a claude agent that does not come up fails the ticket and says where to look', async () => {

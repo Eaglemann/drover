@@ -10,14 +10,15 @@
  * Every live turn is looked at after each queued operation (`supervise`), from the store and one
  * snapshot: it ends when its ask is no longer open, its ticket is taken over, cancelled or done, its
  * project's supervisor is at its token cap (budget.ts), it ran for `TURN_TIMEOUT_MS`, or its pane is
- * gone (closed, no longer the ticket's own, or on another terminal). A daemon restart ends every live
+ * gone (closed, no longer the ticket's own, or on another terminal), or a real agent's pane no longer
+ * runs it (`agentGone`). A daemon restart ends every live
  * turn (`reconcileTurns`). An ended turn's pane is closed then, or, when herdr could not be read or
  * refused, by a later `supervise` or the ticket's end. An ask gets a second turn only after an
  * interrupted first, so a turn that declined, timed out or failed costs no second agent.
  */
 import { realpathSync, statSync } from 'node:fs';
 import { prepareTurn, turnCli, turnCtl, turnDir } from '../agents/channel';
-import { agentHomes, otherWorktrees, prepareLaunch, realProbe } from '../agents/launch';
+import { agentHomes, otherWorktrees, prepareLaunch, realProbe, trustTurnDir } from '../agents/launch';
 import { tokenCount } from '../cli/format';
 import type { PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
@@ -29,7 +30,7 @@ import type { Core } from './core';
 import { agentFileDrift, driftError } from './agent-files';
 import { message } from './errors';
 import { askFile, writeAskFile } from './folder';
-import { cleaned } from './launching';
+import { cleaned, TRUST_REFUSED, trustDialogShown } from './launching';
 import { ours, present } from './ownership';
 import { turnTo } from './transitions';
 import { orderedWorktrees, rootPane } from './worktrees';
@@ -99,6 +100,21 @@ function endsWhy(core: Core, turn: SupervisorRun, panes: PaneInfo[] | null): [Tu
 }
 
 /**
+ * A real turn whose pane is still its own but shows no agent, and runs nothing but its shell: its agent
+ * exited (it quit at a dialog, say). Ended `interrupted`, so its ask may get its second turn. While herdr
+ * cannot tell, nothing is concluded.
+ */
+async function agentGone(core: Core, turn: SupervisorRun, panes: PaneInfo[] | null): Promise<[TurnOutcome, string] | null> {
+  const pane = panes && turnPane(core, turn, panes);
+  if (!pane || pane.status !== 'none' || fakeRun(core.ticket(turn.ticket), turn.persona)) return null;
+  try {
+    return (await core.deps.herdr.paneIdle(pane.paneId)) ? ['interrupted', 'its agent exited'] : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * After every queued operation (engine.ts): closes what ended turns left open, ends the live turns that
  * must end, then starts, in each project without a live turn and under its supervisor's cap, the turn of
  * its eligible ask with the lowest id. Reads the store, never the log; takes a snapshot only when there
@@ -114,7 +130,7 @@ export async function supervise(core: Core): Promise<void> {
   for (const turn of left!) if (await closeTurnPane(core, turn, panes)) panes = await core.snapshot();
   for (const project of new Set([...live!.map(t => t.project), ...repo.openAsks().map(a => repo.getTicket(a.ticket)!.project)])) sayOver(core, project);
   for (const turn of live!) {
-    const why = endsWhy(core, turn, panes);
+    const why = endsWhy(core, turn, panes) ?? (await agentGone(core, turn, panes));
     if (why && (await endTurn(core, turn, ...why, panes))) panes = await core.snapshot();
   }
   const busy = new Set(repo.liveTurns().map(t => t.project));
@@ -251,8 +267,11 @@ async function startReal(core: Core, ticket: Ticket, ask: Ask, turn: SupervisorR
     others: otherWorktrees(repo, ticket.key), git, features, inRunDir: true,
   });
   cleaned(core, ticket, plan.removed);
+  if (kind === 'claude') trustTurnDir(turnDir(ticket.key, turn.id)); // the turn directory is drover's own: no dialog for it
   const paneId = await splitTurn(core, turn, root, { cwd: plan.cwd, env: plan.env });
   await herdr.startAgent(paneId, kind, plan.args);
+  // A dialog on screen all the same (the mark was lost to a live session's rewrite, say): nothing is typed, the prompt's Enter would answer it.
+  if (kind === 'claude' && await trustDialogShown(core, paneId)) throw new Error(`${TRUST_REFUSED}; the ask is left to you`);
   turnTo(repo, turn.id, 'working'); // before its prompt: the agent's first tool call may come before herdr says the prompt went in
   await herdr.prompt(paneId, turnPrompt(persona, {
     ask, run: ask.runId === null ? null : repo.getRun(ask.runId), askFile: askFile(ticket.key, ask.id), ticketDir: dir, worktreesFile: `${dir}/worktrees.txt`, projectRoot: config.root, cli: turnCli(turn.id),

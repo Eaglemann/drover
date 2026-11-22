@@ -445,6 +445,40 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
   return { ...homes, removed };
 }
 
+/** Claude Code's own record in drover's folder for it: its login state, trust records and more, which Claude Code itself rewrites. */
+const CLAUDE_STATE_MAX = 16 * 1024 * 1024;
+
+/**
+ * Records in drover's Claude Code folder (`<state>/claude-home/.claude.json`, never the user's own) that
+ * Claude Code may trust the supervisor turn directory `dir` (its real path), as accepting its trust
+ * dialog there would: `projects[<dir>].hasTrustDialogAccepted = true`. The folder holds only drover's
+ * files, so trusting it is drover's call, unlike a repository's. The marks of turns that are gone (their
+ * control directory removed) are taken out at the same write. Read, changed and written whole (a new
+ * file renamed into place) in one synchronous step, so no other write of the daemon comes between.
+ * Nothing is written when the file is not there yet or is no regular JSON file of an object: Claude
+ * Code then shows its dialog, which the launch finds on screen and refuses (`trustDialogShown`). A
+ * Claude Code session that rewrites the file meanwhile may drop the mark the same way.
+ */
+export function trustTurnDir(dir: string, state: string = stateDir()): void {
+  const file = join(agentHomes(state).claude, '.claude.json');
+  const found = readRegular(file, CLAUDE_STATE_MAX);
+  let had: unknown;
+  try {
+    had = found === null ? null : JSON.parse(found);
+  } catch {
+    return;
+  }
+  if (!isTable(had)) return;
+  const tickets = join(realpathSync(state), 'tickets');
+  const projects = Object.fromEntries(Object.entries(isTable(had.projects) ? had.projects : {}).filter(([p]) => {
+    const n = turnIdOf(p);
+    return n === null || dirname(dirname(p)) !== tickets || existsSync(turnCtl(n, state));
+  }));
+  const real = realpathSync(dir);
+  projects[real] = { ...(isTable(projects[real]) ? projects[real] : {}), hasTrustDialogAccepted: true };
+  writeAtomic(file, `${JSON.stringify({ ...had, projects }, null, 2)}\n`, 0o600);
+}
+
 const NO_CODEX_LOGIN = (home: string): string => `codex is not logged in for drover, which reads your Codex login from the file ~/.codex/auth.json through a link in ${home}: run codex login. `
   + 'If `codex login status` already says you are logged in, your login is kept in the system keyring: set cli_auth_credentials_store = "file" in ~/.codex/config.toml and run codex login again';
 
