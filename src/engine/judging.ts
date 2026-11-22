@@ -8,8 +8,9 @@
  * for (`vetVerdict`), and what was read is kept where no agent can write (`keptOf`). Everything later
  * reads that copy, never the judge's file.
  *
- * A verdict is taken once, by `settleJudge` (logged `judge.verdict`), and only for a report this engine
- * remembers: what the builder reported is kept in memory from `conditionMet` until then. Then the
+ * A verdict is taken once, by `settleJudge` (logged `judge.verdict`), and only for a report that waits
+ * for it: what the builder reported is kept on disk from `conditionMet` until then (`Judging`), so a
+ * daemon restart loses neither it nor the two tries a judge has. Then the
  * stage's diff is read, always and before the verdict does anything: whatever changed in the worktrees
  * needs approval under the builder's own powers first. Only on a diff that was accepted `judgeHolds`
  * (from stage-diff.ts) applies the verdict, and only when the trees that diff accepted are the trees
@@ -28,11 +29,11 @@
 import { join } from 'node:path';
 import { cliPath } from '../agents/channel';
 import { plain } from '../cli/format';
-import { seatCtl, seatDir, ticketDir } from '../paths';
+import { seatDir, ticketDir } from '../paths';
 import type { Proof, Seat, Stage, StageRun, Ticket, Worktree } from '../types';
 import type { Core } from './core';
 import { EngineError } from './errors';
-import { keepFile, note, ownDir, readKept, readRegular } from './folder';
+import { keepFile, note, ownDir, readKept, readRegular, resultFile } from './folder';
 import { checkFindings } from './panel';
 import { failedRound, stopStage } from './rounds';
 import { type Settler, settlers, type Vetter, vetters } from './seat-roles';
@@ -53,6 +54,10 @@ const MAX_LOGGED = 200;
 const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u; // what `plain` cleans
 const SHAPE = 'verdict.json must hold a JSON object with met, reasons and evidence';
 const UNFINISHED = 'the judge did not finish';
+const DROPPED = 'An earlier verdict of this round was dropped: the worktree had changed while its judge read. ';
+const UNREAD = 'the worktrees could not be read to seat its judge';
+const UNREAD_BODY = 'Twice drover could not take the trees of the ticket\'s worktrees when it was about to start the judge, so no judge was started: '
+  + 'a verdict is about the trees its judge was seated on. See daemon.log, then choose more rounds.';
 const STALE = 'the worktree changed while its judge read';
 const STALE_BODY = 'Twice in a row the worktree was not what the stage\'s judge was seated on when the diff was read after its verdict: the stage\'s agent, '
   + 'or something else, kept changing files while the judge read. Neither verdict was used. Choose more rounds once the worktree is quiet.';
@@ -129,10 +134,16 @@ export const vetVerdict: Vetter = (core, ticket, seat) => {
   return JSON.stringify(v);
 };
 
-/** What the builder's report came with, by run, from `conditionMet` until its judge's verdict is taken; per engine, in memory only. */
-interface Reported { proof: Proof; summary: string; checked?: string | null }
-const reports = new WeakMap<Core, Map<number, Reported>>();
-const reported = (core: Core): Map<number, Reported> => reports.get(core) ?? reports.set(core, new Map()).get(core)!;
+/**
+ * What the daemon keeps on disk about a run's judging, beside its result (`<NN-stage>-judging.json` in the ticket's `results/`), so that
+ * no bound of the loop depends on a daemon's memory. `report`: what the builder's report came with (`conditionMet`'s arguments), until
+ * its judge's verdict is taken or the run is no longer `checking`. `stale`: the round in which the run's last verdict was dropped as
+ * stale, until a verdict is applied or the stage stops. `met`: the seat whose verdict of met was applied and said (`judge.met`).
+ */
+interface Judging { report?: { proof: Proof; summary: string; checked?: string | null }; stale?: number; met?: number }
+const judgingFile = (run: StageRun, suffix = 'judging'): string => resultFile(run.ticket, run.n, run.stageId).replace(/\.json$/, `-${suffix}.json`);
+const judgingOf = (run: StageRun): Judging => JSON.parse(readKept(judgingFile(run)) ?? '{}');
+const keepJudging = (run: StageRun, rec: Judging): void => keepFile(judgingFile(run), `${JSON.stringify(rec)}\n`);
 
 /** The run's judge seat of its present round, the latest one. */
 const judgeSeat = (core: Core, run: StageRun): Seat | undefined => current(core.deps.repo, run, 'judge')[0];
@@ -157,51 +168,60 @@ function keptVerdict(core: Core, run: StageRun): Verdict | null {
 /**
  * The stage's condition as far as the engine can tell holds (`diffCheck`'s arguments: its agent reported
  * a pass, its check passed or it has none). Without a judge, or for a run that has its proof (its
- * verdict was taken), that is `diffCheck`. Else the judge decides: what was reported is remembered, the
+ * verdict was taken), that is `diffCheck`. Else the judge decides: what was reported is kept on disk, the
  * agent's summary goes to a note, and one judge seat is queued, unless one is queued or at work. A seat
  * that ended earlier in this round is never asked again and never used: each report gets a judge of its own.
  */
 export function conditionMet(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, checked?: string | null): void {
   if (!stage.judge || core.deps.repo.getRun(run.id)!.proof !== null) return diffCheck(core, ticket, run, stage, proof, summary, checked);
-  reported(core).set(run.id, { proof, summary, checked });
-  if (judging(core, run)) return;
-  note(ticket.key, run.n, 'builder-summary', summary);
-  openSeats(core, ticket, run, 'judge', [stage.judge]);
+  if (!judging(core, run)) {
+    note(ticket.key, run.n, 'builder-summary', summary);
+    openSeats(core, ticket, run, 'judge', [stage.judge]);
+  }
+  // Last: a report is never on disk with an older seat as the latest of its round (a daemon that stops before this seats a judge again).
+  keepJudging(run, { ...judgingOf(run), report: { proof, summary, checked } });
 }
 
 /**
  * Once the judge seats of the run's round have all ended (seats.ts `seatsPass`: the ticket is active and
- * the run has no proof). Only for a run that is `checking` and a report this engine remembers, which is
- * forgotten here: a verdict is taken once. A seat that is the latest of its round again after the run's
- * rounds were reset (`restamp`), or whose builder's report a daemon that is gone knew, is passed over;
- * the next review evaluates the condition again (`conditionMet`), and a fresh judge decides.
+ * the run has no proof). A run that is not `checking` has no verdict to take: its kept report is dropped.
  *
- * With a kept verdict (`judge.verdict`) the stage's diff is read, the verdict's outcome waiting for it
- * (`judgeHolds`). A verdict of met gives the run the proof the report earned; one of not met gives it
- * `reported`, which claims nothing. Without one (both tries ended without `done`, or the kept copy is
- * gone) the stage stops.
+ * The latest seat ended without a verdict to read: when it did not end `done`, it was its last try (an
+ * earlier one has its successor queued as it ends), so the stage stops, whatever is kept and whichever
+ * daemon started it: the two tries are the store's. When it ended `done` and the kept copy is gone,
+ * the stage stops if a report waits for it. Both tries failing at their start because the worktrees'
+ * trees could not be taken (`seatedOn` empty) stops with that as its cause.
+ *
+ * With a kept verdict and a kept report, the report is dropped first: a verdict is taken once (logged
+ * `judge.verdict`). A seat that is the latest of its round again after the run's rounds were reset
+ * (`restamp`) finds no report and is passed over; the next review evaluates the condition again
+ * (`conditionMet`), and a fresh judge decides. Then the stage's diff is read, the verdict's outcome
+ * waiting for it (`judgeHolds`). A verdict of met gives the run the proof the report earned; one of
+ * not met gives it `reported`, which claims nothing.
  */
 export const settleJudge: Settler = async (core, run) => {
   const { repo } = core.deps;
-  const told = reported(core).get(run.id);
+  const rec = judgingOf(run);
+  const { report: told, ...rest } = rec;
   const seat = judgeSeat(core, run);
-  if (run.state !== 'checking' || !told || !seat) return;
-  reported(core).delete(run.id);
+  if (!seat) return;
+  if (run.state !== 'checking') return told ? keepJudging(run, rest) : undefined;
   const ticket = core.ticket(run.ticket);
   const stage = core.stage(ticket, run.stageId);
   const v = keptVerdict(core, run);
-  if (!v) {
-    const tries = repo.seatsForRun(run.id).filter(s => s.role === 'judge' && s.round === run.round)
-      .map(s => `try ${s.try} ${s.outcome}${s.outcome === 'done' ? ', but the verdict drover kept is gone' : ''}`);
-    return stopStage(core, ticket, run, stage, UNFINISHED, `Judge ${seat.persona} did not give a verdict: ${tries.join(', ')}.`);
+  if (!v && (told || seat.outcome !== 'done')) {
+    const tries = repo.seatsForRun(run.id).filter(s => s.role === 'judge' && s.round === run.round).slice(-seat.try); // the latest seat and the tries before it
+    keepJudging(run, { met: rec.met });
+    if (tries.every(s => seatedOn(s) === '')) return stopStage(core, ticket, run, stage, UNREAD, UNREAD_BODY);
+    const said = tries.map(s => `try ${s.try} ${s.outcome}${s.outcome === 'done' ? ', but the verdict drover kept is gone' : ''}`);
+    return stopStage(core, ticket, run, stage, UNFINISHED, `${rec.stale === run.round ? DROPPED : ''}Judge ${seat.persona} did not give a verdict: ${said.join(', ')}.`);
   }
+  if (!v || !told) return;
+  keepJudging(run, rest);
   repo.log({ ticket: ticket.key, actor: `persona:${seat.persona}`, action: 'judge.verdict', reason: v.met ? 'met' : 'not met' });
   if (v.met) diffCheck(core, ticket, run, stage, told.proof === 'verified' ? 'verified' : 'judged', told.summary, told.checked);
   else diffCheck(core, ticket, run, stage, 'reported', told.summary);
 };
-
-/** By run, per engine: the round in which the run's last verdict was dropped as stale, until a verdict is applied. */
-const dropped = new WeakMap<Core, Map<number, number>>();
 
 /**
  * Once the diff of a run of a judged stage was read and accepted (stage-diff.ts `applyDiff`): whether
@@ -212,8 +232,11 @@ const dropped = new WeakMap<Core, Map<number, number>>();
  * - Other trees than the judge was seated on (the stage's agent, or anything else, wrote meanwhile):
  *   the verdict, met or not, is dropped (`judge.stale`), the proof cleared, and the next review
  *   evaluates the condition again, with a fresh judge. The second time in a row in one round the
- *   stage stops for the human, as a check that keeps going stale does: it cannot go on for ever.
- * - Met: logged `judge.met` and written to the ticket's `results/`, once per seat, and the run goes on.
+ *   stage stops for the human, as a check that keeps going stale does: it cannot go on for ever. The
+ *   count is on disk (`Judging.stale`), and is cleared when a verdict is applied or the stage stops.
+ * - Met: written to the ticket's `results/` and logged `judge.met`, once per seat (`Judging.met`, kept
+ *   before the line: this is read again for the same verdict at a gate, the commit or a restart, and a
+ *   daemon that stops in between never says it twice), and the run goes on.
  * - Not met: logged `judge.unmet`, the reasons go to a note and the same agent starts another round,
  *   or the stage stops (`failedRound`).
  */
@@ -227,28 +250,27 @@ export async function judgeHolds(core: Core, ticket: Ticket, run: StageRun, stag
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'judge.void', reason: `run ${run.id}: no kept verdict stands behind its proof; it is judged again` });
     return true;
   }
-  const stale = dropped.get(core) ?? dropped.set(core, new Map()).get(core)!;
+  const { stale, ...rec } = judgingOf(run);
   if (!seatedOn(seat) || seatedOn(seat) !== judged(ticket, run)) {
-    if (stale.get(run.id) === run.round) {
-      stale.delete(run.id);
+    if (stale === run.round) {
+      keepJudging(run, rec);
       stopStage(core, ticket, run, stage, STALE, STALE_BODY);
       return true;
     }
-    stale.set(run.id, run.round);
+    keepJudging(run, { ...rec, stale: run.round });
     repo.updateRun(run.id, { proof: null });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'judge.stale', reason: `run ${run.id}: the worktree is not what its judge was seated on; the verdict is dropped and a fresh judge decides` });
     return true;
   }
-  stale.delete(run.id);
   const reason = [...plain(v.reasons)].slice(0, MAX_LOGGED).join('');
   if (v.met) {
-    const applied = join(seatCtl(seat.id), 'applied'); // this is read again for the same verdict (a gate, the commit, a restart): said once
-    if (readKept(applied) !== undefined) return false;
-    keepFile(join(ticketDir(ticket.key), 'results', `${String(run.n).padStart(2, '0')}-${run.stageId}-verdict-${run.round}.json`), `${JSON.stringify(v, null, 2)}\n`);
-    repo.log({ ticket: ticket.key, actor: `persona:${seat.persona}`, action: 'judge.met', reason });
-    keepFile(applied, '');
+    if (rec.met === seat.id && stale === undefined) return false;
+    keepFile(judgingFile(run, `verdict-${run.round}`), `${JSON.stringify(v, null, 2)}\n`);
+    keepJudging(run, { ...rec, met: seat.id });
+    if (rec.met !== seat.id) repo.log({ ticket: ticket.key, actor: `persona:${seat.persona}`, action: 'judge.met', reason });
     return false;
   }
+  keepJudging(run, rec);
   repo.log({ ticket: ticket.key, actor: `persona:${seat.persona}`, action: 'judge.unmet', reason });
   await failedRound(core, ticket, run, stage, {
     key: 'judge', output: v.reasons, name: 'judge-reasons',

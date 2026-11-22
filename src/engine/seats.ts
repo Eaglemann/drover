@@ -221,7 +221,11 @@ async function startSeat(core: Core, ticket: Ticket, seat: Seat, panes: PaneInfo
     const dir = seatDir(ticket.key, seat.id);
     prepareSeat(seat.id, dir);
     writeWorktreeList(repo, ticket); // what its `context` names
-    if (seat.role === 'judge') keepFile(join(seatCtl(seat.id), 'trees.json'), (await treesNow(core, ticket, repo.getRun(seat.runId)!)) ?? ''); // what it judges
+    if (seat.role === 'judge') { // what it judges; without it no agent is started
+      const trees = await treesNow(core, ticket, repo.getRun(seat.runId)!);
+      keepFile(join(seatCtl(seat.id), 'trees.json'), trees ?? '');
+      if (trees === null) throw new Error('the worktrees could not be read to seat the judge on');
+    }
     const paneId = await herdr.splitPane(rootPane(core, ticket, panes));
     const seen = await core.snapshot();
     repo.updateSeat(seat.id, { paneId, terminalId: seen?.find(p => p.paneId === paneId)?.terminalId ?? null });

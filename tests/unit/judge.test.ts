@@ -6,7 +6,9 @@ import { seatHandlers } from '../../src/daemon/seats';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { judgeHolds } from '../../src/engine/judging';
+import { settlers } from '../../src/engine/seat-roles';
 import { JUDGE_TIMEOUT_MS, keptOf, seatDone, seatedOn } from '../../src/engine/seats';
+import { runTo } from '../../src/engine/transitions';
 import { seatCtl, seatDir, ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { Seat, StageRun } from '../../src/types';
@@ -28,6 +30,8 @@ const buildRun = (env: Env): StageRun => env.repo.runsFor('S-1').findLast(r => r
 const judges = (env: Env): Seat[] => env.repo.seatsForTicket('S-1').filter(s => s.role === 'judge');
 const atWork = (env: Env): Seat => judges(env).find(s => s.state === 'working')!;
 const logged = (env: Env, action: string) => env.repo.logFor('S-1').filter(e => e.action === action);
+/** What the daemon keeps on disk about the build run's judging: the report its judge decides on, its stale count, the seat whose met was said. */
+const judgingRec = (n = '01'): { report?: object; stale?: number; met?: number } => JSON.parse(readFileSync(join(ticketDir('S-1'), 'results', `${n}-build-judging.json`), 'utf8'));
 const notes = (name: string): string[] => readdirSync(join(ticketDir('S-1'), 'notes')).filter(f => f.endsWith(`-${name}.txt`)).sort();
 const restarted = (env: Env, runCheck: CheckRunner = checks()): Engine =>
   new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: env.git, pr: new FakePr() });
@@ -320,18 +324,86 @@ test('a daemon restart while the judge works judges again and passes once', asyn
   expect(judges(env).map(s => [s.try, s.state, s.outcome])).toEqual([[1, 'ended', 'interrupted'], [2, 'working', null]]);
   for (let i = 0; i < 3; i++) await tick(env, again);
   expect(judges(env)).toHaveLength(2); // nothing is seated beside the retry
-  // The new daemon does not know what the builder reported: the retry's verdict passes nothing by itself...
-  await verdict(env, MET, again);
-  expect(buildRun(env)).toMatchObject({ state: 'checking', proof: null });
-  expect(logged(env, 'judge.met')).toEqual([]);
-  // ...the next review evaluates the condition again, and a judge seated by this daemon decides.
-  await tick(env, again);
-  expect(judges(env).map(s => [s.try, s.state])).toEqual([[1, 'ended'], [2, 'ended'], [1, 'working']]);
+  // What the builder reported is on disk, so the new daemon uses the retry's verdict: no judge run is thrown away.
   await verdict(env, MET, again);
   for (let i = 0; i < 3; i++) await tick(env, again);
+  expect(judges(env)).toHaveLength(2);
   expect(repo.runsFor('S-1').filter(r => r.stageId === 'build' && r.state === 'passed')).toHaveLength(1);
   expect(repo.logFor('S-1').filter(e => e.action === 'judge.met')).toHaveLength(1);
   expect(buildRun(env).proof).toBe('judged');
+});
+
+// Review Focus 4: the two-try limit holds whatever the daemon does
+test('six daemon restarts with a judge at work seat it twice and no more: then the stage stops', async () => {
+  const env = await judged();
+  const { repo } = env;
+  await pass(env);
+  for (let i = 0; i < 6; i++) {
+    const engine = restarted(env);
+    await engine.reconcile();
+    await engine.idle();
+    for (let k = 0; k < 3; k++) await tick(env, engine);
+  }
+  expect(judges(env).map(s => [s.try, s.state, s.outcome])).toEqual([[1, 'ended', 'interrupted'], [2, 'ended', 'interrupted']]);
+  expect(repo.openAsks().map(a => [a.title, a.body])).toEqual([['build stopped: the judge did not finish', 'Judge skeptic did not give a verdict: try 1 interrupted, try 2 interrupted.']]);
+  expect(buildRun(env)).toMatchObject({ state: 'working', round: 1, stops: 1, proof: null });
+  expect(logged(env, 'stage.stop')).toHaveLength(1);
+  expect(notes('builder-summary')).toHaveLength(1);
+});
+
+test('the latest judge seat ended its last try without done and nothing is remembered: the stage still stops', async () => {
+  const env = await judged();
+  const { repo, clock } = env;
+  await pass(env);
+  rmSync(join(ticketDir('S-1'), 'results', '01-build-judging.json'));
+  clock.t += JUDGE_TIMEOUT_MS;
+  await tick(env);
+  expect(repo.openAsks()).toEqual([]);
+  clock.t += JUDGE_TIMEOUT_MS;
+  await tick(env);
+  expect(openAsk(repo, 'S-1').title).toBe('build stopped: the judge did not finish');
+  expect(judges(env)).toHaveLength(2);
+});
+
+test('a daemon that stops between the retry\'s done and the settle has its verdict applied by the next one', async () => {
+  const env = await judged();
+  await pass(env);
+  const again = restarted(env);
+  await again.reconcile();
+  await again.idle();
+  expect(atWork(env).try).toBe(2);
+  const settle = settlers.judge!;
+  settlers.judge = async () => {}; // the daemon stops right after the done: its verdict is kept and never taken
+  try {
+    await verdict(env, MET, again);
+  } finally {
+    settlers.judge = settle;
+  }
+  expect(buildRun(env)).toMatchObject({ state: 'checking', proof: null });
+  expect(logged(env, 'judge.verdict')).toEqual([]);
+  const third = restarted(env);
+  await third.reconcile();
+  await third.idle();
+  await tick(env, third);
+  expect(buildRun(env)).toMatchObject({ state: 'passed', proof: 'judged' });
+  expect(judges(env).map(s => [s.try, s.outcome])).toEqual([[1, 'interrupted'], [2, 'done']]);
+  expect(logged(env, 'judge.met')).toHaveLength(1);
+});
+
+test('the report a judge decides on is kept on disk until its verdict is taken, and dropped when its run is no longer checking', async () => {
+  const env = await judged();
+  const { repo } = env;
+  await pass(env);
+  expect(judgingRec().report).toEqual({ proof: 'reported', summary: 'built' });
+  await verdict(env, unmet('no'));
+  expect(judgingRec().report).toBeUndefined(); // taken
+  await pass(env);
+  expect(judgingRec().report).toEqual({ proof: 'reported', summary: 'built' });
+  runTo(repo, buildRun(env).id, 'working'); // the run left `checking` while its judge read
+  await verdict(env, MET);
+  expect(judgingRec().report).toBeUndefined();
+  expect(logged(env, 'judge.verdict')).toHaveLength(1); // the first one only: this verdict is not taken
+  expect(buildRun(env)).toMatchObject({ state: 'working', round: 2, proof: null });
 });
 
 test('a daemon that stops after a verdict was taken and before its diff was read goes on from the kept verdict, judging nothing again', async () => {
@@ -608,21 +680,108 @@ test('a stale verdict followed by one that is applied starts the count again', a
   expect(buildRun(env)).toMatchObject({ state: 'passed', proof: 'judged', round: 2 });
 });
 
-test('a judge whose trees could not be taken at its start gives no verdict that is used', async () => {
+test('a judge whose kept trees are empty gives no verdict that is used', async () => {
   const env = await fenced();
-  const snapshot = env.git.snapshot;
   await pass(env);
   const seat = atWork(env);
   expect(seatedOn(seat)).toBeTruthy();
-  writeFileSync(join(seatCtl(seat.id), 'trees.json'), ''); // as kept when a snapshot fails
+  writeFileSync(join(seatCtl(seat.id), 'trees.json'), '');
   await verdict(env, MET);
   expect(logged(env, 'judge.stale')).toHaveLength(1);
+  expect(logged(env, 'judge.met')).toEqual([]);
   expect(buildRun(env)).toMatchObject({ state: 'checking', proof: null });
-  // And a snapshot that fails at the seat's start keeps the empty text.
+});
+
+test('worktrees that cannot be read when the judge is seated start no judge: twice, and the stage stops saying so', async () => {
+  const env = await judged();
+  const { repo, herdr } = env;
+  const snapshot = env.git.snapshot;
+  const splits = (): number => herdr.calls.filter(c => c.method === 'splitPane').length;
+  const before = splits();
   env.git.snapshot = async () => null;
+  await pass(env);
   await tick(env);
-  expect(seatedOn(atWork(env))).toBe('');
   env.git.snapshot = snapshot;
+  expect(judges(env).map(s => [s.try, s.state, s.outcome, seatedOn(s)])).toEqual([[1, 'ended', 'failed', ''], [2, 'ended', 'failed', '']]);
+  expect(splits()).toBe(before); // no agent was started to judge a tree nobody could name
+  expect(logged(env, 'seat.end').map(e => e.reason)).toEqual(Array(2).fill('judge skeptic: failed: the worktrees could not be read to seat the judge on'));
+  expect(openAsk(repo, 'S-1')).toMatchObject({
+    kind: 'stopped_stage', title: 'build stopped: the worktrees could not be read to seat its judge',
+    body: 'Twice drover could not take the trees of the ticket\'s worktrees when it was about to start the judge, so no judge was started: a verdict is about the trees its judge was seated on. See daemon.log, then choose more rounds.',
+  });
+  expect(logged(env, 'judge.stale')).toEqual([]);
+  expect(buildRun(env)).toMatchObject({ state: 'working', proof: null, stops: 1 });
+});
+
+test('the stale count is on disk: a daemon restart between two stale verdicts does not start it again', async () => {
+  const env = await fenced();
+  const { repo } = env;
+  await pass(env);
+  env.git.edit(pathOf(env, 'api'), [{ path: 'src/x.ts', status: 'A' }]);
+  await verdict(env, MET);
+  expect(judgingRec('02').stale).toBe(1);
+  const again = restarted(env);
+  await again.reconcile();
+  await again.idle();
+  await tick(env, again);
+  expect(judges(env).map(s => s.state)).toEqual(['ended', 'working']);
+  env.git.edit(pathOf(env, 'api'), [{ path: 'src/y.ts', status: 'A' }]);
+  await verdict(env, MET, again);
+  expect(openAsk(repo, 'S-1').title).toBe('build stopped: the worktree changed while its judge read');
+  expect(judgingRec('02').stale).toBeUndefined();
+  expect(logged(env, 'judge.stale')).toHaveLength(1);
+});
+
+test('after a verdict dropped as stale, a judge that does not finish stops the stage, and the ask says what became of the first verdict', async () => {
+  const env = await fenced();
+  const { repo, clock } = env;
+  await pass(env);
+  env.git.edit(pathOf(env, 'api'), [{ path: 'src/x.ts', status: 'A' }]);
+  await verdict(env, MET); // dropped
+  await tick(env);
+  clock.t += JUDGE_TIMEOUT_MS;
+  await tick(env);
+  clock.t += JUDGE_TIMEOUT_MS;
+  await tick(env);
+  expect(judges(env).map(s => [s.try, s.outcome])).toEqual([[1, 'done'], [1, 'timed_out'], [2, 'timed_out']]);
+  expect(openAsk(repo, 'S-1')).toMatchObject({
+    title: 'build stopped: the judge did not finish',
+    body: 'An earlier verdict of this round was dropped: the worktree had changed while its judge read. Judge skeptic did not give a verdict: try 1 timed_out, try 2 timed_out.',
+  });
+  expect(judgingRec('02').stale).toBeUndefined(); // the stop starts the count again
+});
+
+test('an applied verdict clears the stale count: a tree that changes after the gate, before the commit, is judged again and not stopped', async () => {
+  const env = await fenced({ ...BUILD, gate: 'human' });
+  const { repo, engine, herdr } = env;
+  await pass(env);
+  env.git.edit(pathOf(env, 'api'), [{ path: 'src/x.ts', status: 'A' }]);
+  await verdict(env, MET); // stale: the first of its round
+  await tick(env);
+  await verdict(env, MET); // applied
+  expect(openAsk(repo, 'S-1').kind).toBe('gate');
+  expect(judgingRec('02').stale).toBeUndefined();
+  // Approved, but the builder's pane cannot be confirmed closed for the commit, and its agent writes on.
+  const close = herdr.closePane.bind(herdr);
+  herdr.closePane = async () => {
+    throw new Error('herdr says no');
+  };
+  await answer(engine, repo, 'S-1', 'approve');
+  expect(repo.logFor('S-1').at(-1)).toMatchObject({ action: 'commit.wait' });
+  env.git.edit(pathOf(env, 'api'), [{ path: 'src/y.ts', status: 'A' }]);
+  herdr.closePane = close;
+  await tick(env);
+  // The tree is no longer the one judged: the verdict is dropped, the first of its round again, and the stage is not stopped.
+  expect(logged(env, 'judge.stale')).toHaveLength(2);
+  expect(repo.openAsks()).toEqual([]);
+  expect(buildRun(env)).toMatchObject({ state: 'checking', proof: null, stops: 0 });
+  await tick(env);
+  expect(atWork(env)).toMatchObject({ try: 1 });
+  await verdict(env, MET);
+  expect(openAsk(repo, 'S-1').kind).toBe('gate'); // asked again, for the tree as it is
+  await answer(engine, repo, 'S-1', 'approve');
+  expect(buildRun(env)).toMatchObject({ state: 'passed', proof: 'judged' });
+  expect(logged(env, 'judge.met')).toHaveLength(2); // one per seat whose verdict was applied
 });
 
 test('a judged stage with a gate reaches it only after a verdict of met', async () => {
