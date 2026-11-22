@@ -26,7 +26,7 @@ test('the fake records every call and answers from what it holds', async () => {
   expect(await pr.remoteUrl('/web', 'origin')).toBeNull();
   expect(await pr.remoteHead('/api', 'origin', 'feat/x')).toBe('H1');
   expect(await pr.remoteHead('/api', 'origin', 'other')).toBeNull();
-  await pr.push('/api', 'origin', 'feat/x');
+  await pr.push('/api', 'origin', 'feat/x', '/r/acme/api.git');
   expect(await pr.find('/api', 'feat/x')).toBeNull();
   const made = await pr.createDraft('/api', { branch: 'feat/x', title: 'S-1: x', bodyFile: '/b.md' });
   expect(made).toEqual({ url: 'https://github.com/acme/api/pull/1', number: 1 });
@@ -38,7 +38,7 @@ test('the fake records every call and answers from what it holds', async () => {
   expect(await pr.mergeBase('/api', 'origin', 'main', 'H1')).toBeNull();
   await pr.branchAt('/api', 'drover/review/api-pr-1', 'H1');
   expect(pr.calls.map(c => c.method)).toEqual(['remoteUrl', 'remoteUrl', 'remoteHead', 'remoteHead', 'push', 'find', 'createDraft', 'find', 'view', 'fetchHead', 'mergeBase', 'mergeBase', 'branchAt']);
-  expect(pr.calls[4]!.args).toEqual(['/api', 'origin', 'feat/x']);
+  expect(pr.calls[4]!.args).toEqual(['/api', 'origin', 'feat/x', '/r/acme/api.git']);
   expect(pr.calls[6]!.args).toEqual(['/api', { branch: 'feat/x', title: 'S-1: x', bodyFile: '/b.md' }]);
   expect(pr.calls.at(-1)!.args).toEqual(['/api', 'drover/review/api-pr-1', 'H1']);
 });
@@ -69,18 +69,20 @@ test('what the fake gives of a pull request is a copy', async () => {
 
 test('failNext fails the next call of that method only, and the call is still recorded', async () => {
   const pr = new FakePr();
+  pr.remotes = { '/api': '/r' };
   pr.failNext('push', new PrError('rejected', 'git push to origin failed', '! [rejected] (non-fast-forward)'));
   await pr.remoteHead('/api', 'origin', 'main');
-  await expect(pr.push('/api', 'origin', 'main')).rejects.toMatchObject({ code: 'rejected', output: '! [rejected] (non-fast-forward)' });
-  await pr.push('/api', 'origin', 'main');
+  await expect(pr.push('/api', 'origin', 'main', '/r')).rejects.toMatchObject({ code: 'rejected', output: '! [rejected] (non-fast-forward)' });
+  await pr.push('/api', 'origin', 'main', '/r');
   expect(pr.calls.filter(c => c.method === 'push')).toHaveLength(2);
 });
 
 test('hold makes the next call of that method wait until it is released', async () => {
   const pr = new FakePr();
+  pr.remotes = { '/api': '/r' };
   const release = pr.hold('push');
   let ended = false;
-  const pushing = pr.push('/api', 'origin', 'main').then(() => (ended = true));
+  const pushing = pr.push('/api', 'origin', 'main', '/r').then(() => (ended = true));
   await pr.remoteHead('/api', 'origin', 'main'); // another method goes through
   await new Promise(r => setTimeout(r, 20));
   expect(ended).toBe(false);
@@ -88,5 +90,16 @@ test('hold makes the next call of that method wait until it is released', async 
   release();
   await pushing;
   expect(ended).toBe(true);
-  await pr.push('/api', 'origin', 'main'); // only the one call was held
+  await pr.push('/api', 'origin', 'main', '/r'); // only the one call was held
+});
+
+test('the fake refuses a push when origin is not the URL expected, and numbers a new pull request past the ones it holds', async () => {
+  const pr = new FakePr();
+  pr.remotes = { '/api': '/r/evil/api.git', '/none': null };
+  await expect(pr.push('/api', 'origin', 'feat/x', '/r/acme/api.git')).rejects.toMatchObject({ code: 'remote_changed' });
+  await expect(pr.push('/none', 'origin', 'feat/x', '/r/acme/api.git')).rejects.toMatchObject({ code: 'remote_changed' });
+  expect(pr.calls.filter(c => c.method === 'push')).toHaveLength(2);
+  const held = 'https://github.com/evil/api/pull/7';
+  pr.prs[held] = open(held, 7);
+  expect(await pr.createDraft('/api', { branch: 'feat/y', title: 't', bodyFile: '/b.md' })).toEqual({ url: 'https://github.com/evil/api/pull/8', number: 8 });
 });

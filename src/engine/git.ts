@@ -201,6 +201,20 @@ async function driverKeys(co: Checkout): Promise<string[] | null> {
 const filterNames = (keys: string[], vars = OFF): string[] =>
   [...new Set(keys.filter(k => k.startsWith('filter.') && vars.includes(k.slice(k.lastIndexOf('.') + 1))).map(k => k.slice('filter.'.length, k.lastIndexOf('.'))))];
 
+/** Where the pull request driver fetches into (src/pr/real.ts): one ref per fetch, removed once read. Not under `refs/drover/`. */
+export const FETCH_REFS = 'refs/drover-fetch/';
+
+/**
+ * Removes every ref under `FETCH_REFS` of the repository whose main checkout is `main`: what a daemon
+ * killed during a fetch left. Run with the safe settings, so no hook; false when git failed.
+ */
+export async function dropFetchRefs(main: string): Promise<boolean> {
+  const co = { path: main, gitDir: '' };
+  const refs = (await text(co, ['for-each-ref', '--format=%(refname)', FETCH_REFS]))?.split('\n').filter(r => r.startsWith(FETCH_REFS));
+  if (!refs) return false;
+  return !refs.length || (await run(co, ['update-ref', '--stdin'], { stdin: refs.map(r => `delete ${r}\n`).join('') })).code === 0;
+}
+
 /** The oldest git drover runs with: `add --sparse` (`stage`) came in 2.34.0, and older git refuses the option, so every snapshot would fail. */
 const GIT_FLOOR = [2, 34] as const;
 

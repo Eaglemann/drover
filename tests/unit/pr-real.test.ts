@@ -1,10 +1,13 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { prDriver } from '../../src/daemon/main';
+import { clearFetchRefs, prDriver } from '../../src/daemon/main';
+import { dropFetchRefs } from '../../src/engine/git';
 import type { PrDriver } from '../../src/pr/driver';
 import { FakePr } from '../../src/pr/fake';
 import { realPr } from '../../src/pr/real';
+import type { Repo } from '../../src/store/repo';
+import { removeTempProjects, writeTempProject } from './helpers-config';
 import { isolate, restore } from './helpers-git';
 import { ghStub, type PrRepos, prRepos, recorders, sh } from './helpers-pr';
 
@@ -15,7 +18,9 @@ import { ghStub, type PrRepos, prRepos, recorders, sh } from './helpers-pr';
  */
 
 const url = 'https://github.com/acme/api/pull/17';
+const H1 = 'a1'.repeat(20);
 const savedPath = process.env.PATH;
+const savedAws = process.env.AWS_SECRET_ACCESS_KEY;
 let r: PrRepos;
 let work: string, bare: string, head: string, mainBefore: string, bodyFile: string;
 let stub: ReturnType<typeof ghStub>;
@@ -38,38 +43,39 @@ beforeEach(() => {
 });
 afterEach(() => {
   process.env.PATH = savedPath;
-  delete process.env.AWS_SECRET_ACCESS_KEY;
+  if (savedAws === undefined) delete process.env.AWS_SECRET_ACCESS_KEY;
+  else process.env.AWS_SECRET_ACCESS_KEY = savedAws;
 });
 
 test('push sends the branch and nothing else, without force', async () => {
-  await pr.push(work, 'origin', 'feat/S-1-x');
+  await pr.push(work, 'origin', 'feat/S-1-x', bare);
   expect(sh(['git', '--git-dir', bare, 'rev-parse', 'refs/heads/feat/S-1-x'])).toBe(head);
   expect(sh(['git', '--git-dir', bare, 'for-each-ref', '--format=%(refname)'])).toBe('refs/heads/feat/S-1-x\nrefs/heads/main');
 });
 
-test('push runs exactly git push --no-recurse-submodules <remote> refs/heads/<b>:refs/heads/<b>', async () => {
+test('push runs exactly git push --no-recurse-submodules --no-follow-tags <remote> refs/heads/<b>:refs/heads/<b>', async () => {
   record();
-  await pr.push(work, 'origin', 'feat/S-1-x');
-  expect(rec.gitCalls().filter(c => c[0] !== 'remote')).toEqual([['push', '--no-recurse-submodules', 'origin', 'refs/heads/feat/S-1-x:refs/heads/feat/S-1-x']]);
+  await pr.push(work, 'origin', 'feat/S-1-x', bare);
+  expect(rec.gitCalls().filter(c => c[0] !== 'remote')).toEqual([['push', '--no-recurse-submodules', '--no-follow-tags', 'origin', 'refs/heads/feat/S-1-x:refs/heads/feat/S-1-x']]);
 });
 
 test('a non-fast-forward push is rejected with git\'s output and the remote is unchanged', async () => {
   const theirs = r.foreign();
   sh(['git', '--git-dir', bare, 'update-ref', 'refs/heads/feat/S-1-x', theirs]);
-  await expect(pr.push(work, 'origin', 'feat/S-1-x')).rejects.toMatchObject({ code: 'rejected', message: 'git push to origin failed', output: expect.stringContaining('rejected') });
+  await expect(pr.push(work, 'origin', 'feat/S-1-x', bare)).rejects.toMatchObject({ code: 'rejected', message: 'git push to origin failed', output: expect.stringContaining('rejected') });
   expect(sh(['git', '--git-dir', bare, 'rev-parse', 'refs/heads/feat/S-1-x'])).toBe(theirs);
 });
 
 test('a branch name starting with a dash never reaches git', async () => {
   record();
-  await expect(pr.push(work, 'origin', '--mirror')).rejects.toMatchObject({ code: 'failed' });
-  await expect(pr.push(work, '-o', 'main')).rejects.toMatchObject({ code: 'failed' });
+  await expect(pr.push(work, 'origin', '--mirror', bare)).rejects.toMatchObject({ code: 'failed' });
+  await expect(pr.push(work, '-o', 'main', bare)).rejects.toMatchObject({ code: 'failed' });
   expect(rec.gitCalls()).toEqual([]);
 });
 
 test.each(['-x', 'a b', 'a:b', '+main', 'a~1', 'a^', 'a*', 'a\nb', 'a;b', '$(id)', ''])('the name %p never reaches git or gh', async name => {
   record();
-  for (const call of [() => pr.push(work, 'origin', name), () => pr.push(work, name, 'main'), () => pr.remoteHead(work, 'origin', name), () => pr.remoteUrl(work, name),
+  for (const call of [() => pr.push(work, 'origin', name, bare), () => pr.push(work, name, 'main', bare), () => pr.remoteHead(work, 'origin', name), () => pr.remoteUrl(work, name),
     () => pr.fetchHead(work, name, 1), () => pr.mergeBase(work, 'origin', name, head),
     () => pr.find(work, name), () => pr.createDraft(work, { branch: name, title: 't', bodyFile })]) {
     await expect(call()).rejects.toMatchObject({ code: 'failed' });
@@ -83,7 +89,7 @@ test.each(['-x', 'a b', 'a:b', '+main', 'a~1', 'a^', 'a*', 'a\nb', 'a;b', '$(id)
 test('in a test, a remote that is not local is refused before git runs', async () => {
   sh(['git', '-C', work, 'remote', 'set-url', 'origin', 'https://github.com/acme/api.git']);
   record();
-  for (const call of [() => pr.push(work, 'origin', 'main'), () => pr.remoteHead(work, 'origin', 'main'), () => pr.fetchHead(work, 'origin', 1), () => pr.mergeBase(work, 'origin', 'main', head)]) {
+  for (const call of [() => pr.push(work, 'origin', 'main', bare), () => pr.remoteHead(work, 'origin', 'main'), () => pr.fetchHead(work, 'origin', 1), () => pr.mergeBase(work, 'origin', 'main', head)]) {
     await expect(call()).rejects.toMatchObject({ code: 'test_remote', message: 'in a test, drover reaches only local repositories' });
   }
   expect(rec.gitCalls().length).toBeGreaterThan(0);
@@ -93,14 +99,14 @@ test('in a test, a remote that is not local is refused before git runs', async (
 test('in a test, a remote that only pushes somewhere not local is refused too', async () => {
   sh(['git', '-C', work, 'remote', 'set-url', '--push', 'origin', 'git@github.com:acme/api.git']);
   record();
-  await expect(pr.push(work, 'origin', 'main')).rejects.toMatchObject({ code: 'test_remote' });
+  await expect(pr.push(work, 'origin', 'main', bare)).rejects.toMatchObject({ code: 'test_remote' });
   expect(rec.gitCalls().filter(c => c[0] !== 'remote')).toEqual([]);
 });
 
 test('in a test, a file:// remote is local, and a remote that does not exist is no_remote', async () => {
   sh(['git', '-C', work, 'remote', 'set-url', 'origin', `file://${bare}`]);
   expect(await pr.remoteHead(work, 'origin', 'main')).toBe(mainBefore);
-  await expect(pr.push(work, 'upstream', 'main')).rejects.toMatchObject({ code: 'no_remote', message: 'no remote named upstream' });
+  await expect(pr.push(work, 'upstream', 'main', bare)).rejects.toMatchObject({ code: 'no_remote', message: 'no remote named upstream' });
 });
 
 test('in a test without DROVER_GH, gh is never started', async () => { // C4
@@ -123,7 +129,8 @@ test('the daemon\'s driver takes gh from DROVER_GH, and the fake, only with DROV
   expect(prDriver({ DROVER_TEST: '1', DROVER_PR: 'fake' })).toBeInstanceOf(FakePr);
   expect(prDriver({ DROVER_PR: 'fake' })).not.toBeInstanceOf(FakePr);
   // Without DROVER_TEST=1, DROVER_GH is not honoured: the gh of PATH runs (here the recorder, which prints nothing).
-  await expect(prDriver({ DROVER_GH: stub.path }).find(work, 'main')).rejects.toMatchObject({ code: 'failed' });
+  sh(['git', '-C', work, 'remote', 'set-url', 'origin', 'https://github.com/acme/api.git']); // read, never reached: the recorder is the only gh
+  await expect(prDriver({ DROVER_GH: stub.path }).find(work, 'main')).rejects.toMatchObject({ code: 'failed', message: 'gh pr list gave no JSON' });
   expect(stub.argv()).toEqual([]);
   expect(rec.ghCalls()).toHaveLength(1);
 });
@@ -146,6 +153,12 @@ test('a gh that exits non-zero fails with its output', async () => {
   }
   stub.answer('GraphQL: Could not resolve to a PullRequest with the number of 17. (repository.pullRequest)\n', 1);
   await expect(pr.view(work, url)).rejects.toMatchObject({ code: 'not_found' });
+  stub.answer("GraphQL: Could not resolve to a Repository with the name 'acme/api'. (repository)\n", 1);
+  await expect(pr.view(work, url)).rejects.toMatchObject({ code: 'not_found' });
+  for (const other of ['release not found\n', 'HTTP 404: Not Found (https://api.github.com/graphql)\n', 'could not resolve to a host\n']) {
+    stub.answer(other, 1);
+    await expect(pr.view(work, url)).rejects.toMatchObject({ code: 'failed' });
+  }
 });
 
 test('find asks for the open pull request of origin\'s repo and gives null when there is none', async () => { // m6, m7
@@ -171,7 +184,7 @@ test('find and createDraft without a remote named origin are no_remote, and gh i
 });
 
 const viewed = (over: Record<string, unknown> = {}) => JSON.stringify({
-  url, number: 17, state: 'OPEN', isDraft: true, title: 'Add cart', body: 'text', headRefOid: 'H1', headRefName: 'feat/cart', baseRefName: 'main',
+  url, number: 17, state: 'OPEN', isDraft: true, title: 'Add cart', body: 'text', headRefOid: H1, headRefName: 'feat/cart', baseRefName: 'main',
   statusCheckRollup: [{ __typename: 'CheckRun', name: 'ci / test', status: 'COMPLETED', conclusion: 'FAILURE' }],
   comments: [{ id: 'IC_1', author: { login: 'ann' }, body: 'please rename', createdAt: '2026-11-20T10:00:00Z' }],
   reviews: [{ id: 'PRR_2', author: { login: 'bob' }, body: '', submittedAt: '2026-11-21T10:00:00Z', state: 'APPROVED' }],
@@ -180,7 +193,7 @@ const viewed = (over: Record<string, unknown> = {}) => JSON.stringify({
 
 test('view reads state, head, checks and comments', async () => {
   stub.answer(viewed());
-  expect(await pr.view(work, url)).toMatchObject({ state: 'open', head: 'H1', checks: 'failing', failing: ['ci / test'],
+  expect(await pr.view(work, url)).toMatchObject({ state: 'open', head: H1, checks: 'failing', failing: ['ci / test'],
     comments: [{ id: 'IC_1', body: 'please rename' }, { id: 'PRR_2', body: '' }] });
   expect(Object.keys((await pr.view(work, url)).comments[0]!).sort()).toEqual(['at', 'author', 'body', 'id']); // no path, no line (C6)
 });
@@ -188,7 +201,7 @@ test('view reads state, head, checks and comments', async () => {
 test('view asks gh for the fields by the link, and gives every field of the state', async () => {
   stub.answer(viewed());
   expect(await pr.view(work, url)).toEqual({
-    url, number: 17, state: 'open', draft: true, title: 'Add cart', body: 'text', head: 'H1', headRef: 'feat/cart', baseRef: 'main', checks: 'failing', failing: ['ci / test'],
+    url, number: 17, state: 'open', draft: true, title: 'Add cart', body: 'text', head: H1, headRef: 'feat/cart', baseRef: 'main', checks: 'failing', failing: ['ci / test'],
     comments: [{ id: 'IC_1', author: 'ann', at: '2026-11-20T10:00:00Z', body: 'please rename' }, { id: 'PRR_2', author: 'bob', at: '2026-11-21T10:00:00Z', body: '' }],
     additions: 12, deletions: 3, files: ['src/cart.ts'],
   });
@@ -219,14 +232,52 @@ test('view lower-cases the state and refuses one it does not know', async () => 
   }
 });
 
-test('view keeps at most 200 comments and 8 KiB of each body', async () => {
-  const comments = Array.from({ length: 150 }, (_, i) => ({ id: `IC_${i}`, author: { login: 'ann' }, body: i === 0 ? 'x'.repeat(10_000) : 'c', createdAt: 't' }));
-  const reviews = Array.from({ length: 150 }, (_, i) => ({ id: `PRR_${i}`, author: null, body: '', submittedAt: 't' }));
-  stub.answer(viewed({ comments: [...comments, { author: { login: 'no id' }, body: 'dropped' }], reviews }));
+test('view keeps the newest 200 comments and reviews, in the order of their times, and 8 KiB of each body', async () => {
+  const at = (i: number) => `2026-11-${String(1 + Math.floor(i / 24)).padStart(2, '0')}T${String(i % 24).padStart(2, '0')}:00:00Z`;
+  // 150 comments at the even hours, 150 reviews at the odd ones, each list given newest first.
+  const comments = Array.from({ length: 150 }, (_, i) => ({ id: `IC_${i}`, author: { login: 'ann' }, body: i === 149 ? 'é'.repeat(5000) : 'c', createdAt: at(2 * i) })).reverse();
+  const reviews = Array.from({ length: 150 }, (_, i) => ({ id: `PRR_${i}`, author: null, body: '', submittedAt: at(2 * i + 1) })).reverse();
+  stub.answer(viewed({ comments: [...comments, { author: { login: 'no id' }, body: 'dropped', createdAt: at(299) }], reviews }));
   const got = (await pr.view(work, url)).comments;
   expect(got).toHaveLength(200);
-  expect(got[0]!.body).toBe('x'.repeat(8192));
-  expect(got[150]).toEqual({ id: 'PRR_0', author: '', at: 't', body: '' });
+  expect(got.map(c => c.id).slice(0, 3)).toEqual(['IC_50', 'PRR_50', 'IC_51']); // the 100 oldest are left out
+  expect(got.at(-1)).toEqual({ id: 'PRR_149', author: '', at: at(299), body: '' });
+  expect(got.at(-2)!.body).toBe('é'.repeat(4096)); // 8192 bytes, cut between characters
+  expect([...got].sort((a, b) => (a.at < b.at ? -1 : 1))).toEqual(got);
+});
+
+test('view caps everything it keeps of a pull request', async () => {
+  const long = 'x'.repeat(100_000);
+  stub.answer(viewed({
+    title: long, body: long, headRefName: long, baseRefName: long,
+    statusCheckRollup: [...Array.from({ length: 150 }, (_, i) => ({ name: `${i}-${long}`, status: 'COMPLETED', conclusion: 'FAILURE' })), { status: 'COMPLETED', conclusion: 'FAILURE' }],
+    comments: [{ id: long, author: { login: long }, body: 'b', createdAt: long }], reviews: [],
+    files: [...Array.from({ length: 3500 }, (_, i) => ({ path: `f${i}` })), { path: long }],
+  }));
+  const got = await pr.view(work, url);
+  expect([got.title.length, got.body.length, got.headRef.length, got.baseRef.length]).toEqual([1024, 65536, 255, 255]);
+  expect(got.checks).toBe('failing');
+  expect(got.failing).toHaveLength(100);
+  expect(got.failing[0]).toHaveLength(200);
+  expect(got.comments[0]).toMatchObject({ id: 'x'.repeat(100), author: 'x'.repeat(100), at: 'x'.repeat(100) });
+  expect(got.files).toHaveLength(3000);
+  stub.answer(viewed({ files: [{ path: long }] }));
+  expect((await pr.view(work, url)).files[0]).toHaveLength(4096);
+});
+
+test('a check that failed without a name still fails the checks', async () => {
+  stub.answer(viewed({ statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'FAILURE' }] }));
+  expect(await pr.view(work, url)).toMatchObject({ checks: 'failing', failing: [] });
+});
+
+test.each(['H1', '', 'a'.repeat(39), 'a'.repeat(65), 'A'.repeat(40), `${'a'.repeat(40)}\n`, '--upload-pack=x'])('view refuses the head %p', async headRefOid => {
+  stub.answer(viewed({ headRefOid }));
+  await expect(pr.view(work, url)).rejects.toMatchObject({ code: 'failed', message: 'gh pr view gave no head commit' });
+});
+
+test('view takes a 64 character head', async () => {
+  stub.answer(viewed({ headRefOid: 'b'.repeat(64) }));
+  expect((await pr.view(work, url)).head).toBe('b'.repeat(64));
 });
 
 test.each(['http://github.com/acme/api/pull/17', 'https://github.com/acme/api/pull/17/files', '--web', 'https://github.com/acme/api/pull/17\n'])('view of %p is refused before gh runs', async u => {
@@ -235,6 +286,7 @@ test.each(['http://github.com/acme/api/pull/17', 'https://github.com/acme/api/pu
 });
 
 test('gh missing is no_gh', async () => {
+  sh(['git', '-C', work, 'remote', 'set-url', 'origin', 'https://github.com/acme/api.git']); // outside a test origin must be on github.com; nothing reaches it
   await expect(realPr({ gh: '/nonexistent/gh' }).view(work, url)).rejects.toMatchObject({ code: 'no_gh' });
 });
 
@@ -245,7 +297,7 @@ test('gh and git see PR_ENV only', async () => {
   expect(stub.envNames()).not.toContain('AWS_SECRET_ACCESS_KEY');
   expect(stub.envNames()).toEqual(expect.arrayContaining(['HOME', 'PATH', 'GH_PROMPT_DISABLED', 'GIT_TERMINAL_PROMPT']));
   record();
-  await pr.push(work, 'origin', 'feat/S-1-x'); // G5: a push to a local bare repository works with this environment
+  await pr.push(work, 'origin', 'feat/S-1-x', bare); // G5: a push to a local bare repository works with this environment
   expect(rec.gitEnvNames()).not.toContain('AWS_SECRET_ACCESS_KEY');
   expect(rec.gitEnvNames()).toEqual(expect.arrayContaining(['HOME', 'PATH', 'GH_NO_UPDATE_NOTIFIER', 'GIT_TERMINAL_PROMPT']));
   expect(rec.gitEnvNames().filter(n => n.startsWith('GIT_CONFIG') || n.startsWith('GITHUB') || n.startsWith('GH_TOKEN'))).toEqual([]);
@@ -316,7 +368,7 @@ test('what gh prints on its standard error with exit 0 is not read as its answer
   stub.answer('[]', 0, WARNING);
   expect(await pr.find(work, 'feat/S-1-x')).toBeNull();
   stub.answer(viewed(), 0, WARNING);
-  expect(await pr.view(work, url)).toMatchObject({ state: 'open', head: 'H1', checks: 'failing' });
+  expect(await pr.view(work, url)).toMatchObject({ state: 'open', head: H1, checks: 'failing' });
   stub.answer('https://github.com/acme/api/pull/3\n', 0, WARNING);
   expect(await pr.createDraft(work, { branch: 'feat/S-1-x', title: 't', bodyFile })).toEqual({ url: 'https://github.com/acme/api/pull/3', number: 3 });
 });
@@ -330,9 +382,10 @@ test('a failed gh still gives both of its outputs', async () => {
 });
 
 test('view reads an answer larger than a check\'s output limit', async () => {
-  const files = Array.from({ length: 5000 }, (_, i) => ({ path: `src/a-long-folder-name/file-number-${i}.ts`, additions: 1, deletions: 0 }));
+  const files = Array.from({ length: 3000 }, (_, i) => ({ path: `src/a-long-folder-name/file-number-${i}.ts`, additions: 1, deletions: 0 }));
   stub.answer(viewed({ files }));
-  expect((await pr.view(work, url)).files).toHaveLength(5000);
+  expect(JSON.stringify(files).length).toBeGreaterThan(3 * 65536);
+  expect((await pr.view(work, url)).files).toHaveLength(3000);
 });
 
 const refs = (dir: string) => sh(['git', '-C', dir, 'for-each-ref', '--format=%(refname)']).split('\n');
@@ -349,8 +402,8 @@ test('fetchHead does not read FETCH_HEAD, leaves no ref behind and fetches no ta
   expect(readFileSync(join(work, '.git', 'FETCH_HEAD'), 'utf8')).toBe(fetchHeadFile);
   expect(refs(work)).toEqual(before);
   const fetch = rec.gitCalls().find(c => c[0] === 'fetch')!;
-  expect(fetch.slice(0, 5)).toEqual(['fetch', '--no-recurse-submodules', '--no-tags', '--no-write-fetch-head', 'origin']);
-  expect(fetch[5]).toMatch(/^refs\/pull\/1\/head:refs\/drover\/fetch\/[0-9a-f-]{36}$/);
+  expect(fetch.slice(0, 6)).toEqual(['fetch', '--no-recurse-submodules', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin']);
+  expect(fetch[6]).toMatch(/^refs\/pull\/1\/head:refs\/drover-fetch\/[0-9a-f-]{36}$/);
   expect(rec.gitCalls().flat().join(' ')).not.toContain('FETCH_HEAD');
 });
 
@@ -365,8 +418,8 @@ test('mergeBase does not read FETCH_HEAD and leaves no ref behind', async () => 
   expect(await pr.mergeBase(work, 'origin', 'main', head)).toBe(mainBefore);
   expect(refs(work)).toEqual(before);
   const fetch = rec.gitCalls().find(c => c[0] === 'fetch')!;
-  expect(fetch.slice(0, 5)).toEqual(['fetch', '--no-recurse-submodules', '--no-tags', '--no-write-fetch-head', 'origin']);
-  expect(fetch[5]).toMatch(/^refs\/heads\/main:refs\/drover\/fetch\/[0-9a-f-]{36}$/);
+  expect(fetch.slice(0, 6)).toEqual(['fetch', '--no-recurse-submodules', '--no-tags', '--no-write-fetch-head', '--refmap=', 'origin']);
+  expect(fetch[6]).toMatch(/^refs\/heads\/main:refs\/drover-fetch\/[0-9a-f-]{36}$/);
   expect(rec.gitCalls().flat().join(' ')).not.toContain('FETCH_HEAD');
 });
 
@@ -375,4 +428,150 @@ test('a fetch that fails leaves no ref behind either', async () => {
   await expect(pr.fetchHead(work, 'origin', 2)).rejects.toMatchObject({ code: 'failed' });
   await expect(pr.mergeBase(work, 'origin', 'gone', head)).rejects.toMatchObject({ code: 'failed' });
   expect(refs(work)).toEqual(before);
+});
+
+// ---- fix round 1 ----
+
+test('push takes no tag along, whatever push.followTags says', async () => { // I1
+  sh(['git', '-C', work, 'config', 'push.followTags', 'true']);
+  sh(['git', '-C', work, 'tag', '-a', 'v9', '-m', 'v9', head]);
+  await pr.push(work, 'origin', 'feat/S-1-x', bare);
+  expect(sh(['git', '--git-dir', bare, 'for-each-ref', '--format=%(refname)'])).toBe('refs/heads/feat/S-1-x\nrefs/heads/main');
+});
+
+test.each([
+  ['a push URL of its own', (other: string) => [['remote', 'set-url', '--push', 'origin', other]]],
+  ['a second URL', (other: string) => [['remote', 'set-url', '--add', 'origin', other]]],
+  ['a pushInsteadOf rewrite', (other: string) => [['config', `url.${other}.pushInsteadOf`, bare]]],
+] as const)('a remote with %s is refused and nothing is sent', async (_what, config) => { // I2
+  const other = join(r.root, 'other.git');
+  sh(['git', 'init', '-q', '--bare', '-b', 'main', other]);
+  for (const args of config(other)) sh(['git', '-C', work, ...args]);
+  expect(await pr.remoteUrl(work, 'origin')).toBe(bare); // what a gate would have shown
+  record();
+  await expect(pr.push(work, 'origin', 'feat/S-1-x', bare)).rejects.toMatchObject({ code: 'remote_changed', message: 'the remote pushes somewhere else than it fetches from' });
+  expect(rec.gitCalls().filter(c => c[0] !== 'remote')).toEqual([]);
+  expect(sh(['git', '--git-dir', other, 'for-each-ref'])).toBe('');
+  expect(sh(['git', '--git-dir', bare, 'for-each-ref', '--format=%(refname)'])).toBe('refs/heads/main');
+});
+
+test('push refuses a remote whose URL is not the one expected, and sends nothing', async () => { // I2, m10
+  const other = join(r.root, 'other.git');
+  sh(['git', 'init', '-q', '--bare', '-b', 'main', other]);
+  sh(['git', '-C', work, 'remote', 'set-url', 'origin', other]); // changed since the gate
+  record();
+  for (const expected of [bare, '', `${other}/`]) {
+    await expect(pr.push(work, 'origin', 'feat/S-1-x', expected)).rejects.toMatchObject({ code: 'remote_changed', message: 'the remote is not the one that was approved' });
+  }
+  expect(rec.gitCalls().filter(c => c[0] !== 'remote')).toEqual([]);
+  expect(sh(['git', '--git-dir', other, 'for-each-ref'])).toBe('');
+});
+
+test('a push that does not end in time is unsure, not rejected', async () => { // ruling 10
+  writeFileSync(join(work, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsleep 20\n', { mode: 0o755 });
+  const quick = realPr({ gh: stub.path, test: true, timeoutMs: 500 });
+  await expect(quick.push(work, 'origin', 'feat/S-1-x', bare)).rejects.toMatchObject({ code: 'unsure', message: 'git push to origin did not end in time', output: expect.stringContaining('[check timed out]') });
+});
+
+test('a remote is a name the repository has, never a path or a URL', async () => { // ruling 4
+  record();
+  const path = '../acme/api.git'; // the bare repository, as git would take it
+  for (const call of [() => pr.push(work, path, 'feat/S-1-x', bare), () => pr.remoteHead(work, path, 'main'), () => pr.fetchHead(work, path, 1), () => pr.mergeBase(work, path, 'main', head)]) {
+    await expect(call()).rejects.toMatchObject({ code: 'no_remote', message: `no remote named ${path}` });
+  }
+  expect(rec.gitCalls().filter(c => c.join(' ') !== 'remote')).toEqual([]); // only the list of remotes was read
+  expect(sh(['git', '--git-dir', bare, 'for-each-ref', '--format=%(refname)'])).toBe('refs/heads/main');
+});
+
+test('a linked worktree, or any folder that is not a main checkout, is refused before anything runs', async () => { // ruling 5
+  const linked = join(r.root, 'linked');
+  sh(['git', '-C', work, 'worktree', 'add', '-q', '-b', 'feat/other', linked]);
+  mkdirSync(join(work, 'sub'));
+  record();
+  for (const dir of [linked, join(work, 'sub'), bare, join(r.root, 'nothing')]) {
+    for (const call of [() => pr.remoteUrl(dir, 'origin'), () => pr.remoteHead(dir, 'origin', 'main'), () => pr.push(dir, 'origin', 'feat/other', bare), () => pr.fetchHead(dir, 'origin', 1),
+      () => pr.mergeBase(dir, 'origin', 'main', head), () => pr.branchAt(dir, 'drover/review/x', head), () => pr.find(dir, 'main'), () => pr.view(dir, url),
+      () => pr.createDraft(dir, { branch: 'main', title: 't', bodyFile })]) {
+      await expect(call()).rejects.toMatchObject({ code: 'failed', message: 'not the main checkout of a repository' });
+    }
+  }
+  expect(rec.gitCalls()).toEqual([]);
+  expect(stub.argv()).toEqual([]);
+});
+
+const NOT_GITHUB = 'origin is not on github.com: pull requests on another host are not supported yet';
+
+test.each(['https://gitlab.com/acme/api.git', 'git@github.example.com:acme/api.git', 'https://github.com.evil.io/acme/api.git', 'https://github.com@evil.io/acme/api.git',
+  'ssh://git@ghe.corp:22/acme/api.git'])('an origin at %p is refused for gh, which is not started', async origin => { // ruling 6
+  sh(['git', '-C', work, 'remote', 'set-url', 'origin', origin]);
+  for (const call of [() => pr.find(work, 'main'), () => pr.view(work, url), () => pr.createDraft(work, { branch: 'main', title: 't', bodyFile })]) {
+    await expect(call()).rejects.toMatchObject({ code: 'failed', message: NOT_GITHUB });
+  }
+  expect(stub.argv()).toEqual([]);
+});
+
+test('outside a test a local origin is not github.com either', async () => {
+  await expect(realPr({ gh: stub.path }).find(work, 'main')).rejects.toMatchObject({ code: 'failed', message: NOT_GITHUB });
+  expect(stub.argv()).toEqual([]);
+});
+
+test.each(['https://github.com/acme/api.git', 'git@github.com:acme/api.git', 'ssh://git@github.com/acme/api.git', 'https://GitHub.com/acme/api', 'https://user@github.com:443/acme/api.git'])(
+  'an origin at %p is on github.com', async origin => {
+    sh(['git', '-C', work, 'remote', 'set-url', 'origin', origin]);
+    stub.answer('[]');
+    expect(await realPr({ gh: stub.path }).find(work, 'main')).toBeNull(); // the stand-in gh; nothing is reached
+    expect(stub.argv().slice(0, 4)).toEqual(['pr', 'list', '--repo', 'acme/api']);
+  });
+
+test('a fetch does not move the human\'s tracking refs', async () => { // I3, --refmap=
+  expect(sh(['git', '-C', work, 'rev-parse', 'refs/remotes/origin/main'])).toBe(mainBefore);
+  sh(['git', '--git-dir', bare, 'update-ref', 'refs/heads/main', r.foreign()]);
+  expect(await pr.mergeBase(work, 'origin', 'main', head)).toBe(mainBefore);
+  expect(sh(['git', '-C', work, 'rev-parse', 'refs/remotes/origin/main'])).toBe(mainBefore);
+});
+
+test('stray fetch refs are removed at a daemon\'s start, without a hook, and nothing else is', async () => { // I3
+  sh(['git', '-C', work, 'update-ref', 'refs/drover-fetch/11111111-1111-4111-8111-111111111111', head]);
+  sh(['git', '-C', work, 'update-ref', 'refs/drover-fetch/22222222-2222-4222-8222-222222222222', mainBefore]);
+  sh(['git', '-C', work, 'update-ref', 'refs/drover/S-1/03-build/1', head]);
+  const marker = join(r.root, 'hook-ran');
+  writeFileSync(join(work, '.git', 'hooks', 'reference-transaction'), `#!/bin/sh\necho ran >> '${marker}'\n`, { mode: 0o755 });
+  expect(await dropFetchRefs(work)).toBe(true);
+  expect(existsSync(marker)).toBe(false);
+  expect(refs(work)).toEqual(['refs/drover/S-1/03-build/1', 'refs/heads/feat/S-1-x', 'refs/heads/main', 'refs/remotes/origin/main']);
+  expect(await dropFetchRefs(work)).toBe(true); // none left: nothing to do
+  expect(await dropFetchRefs(join(r.root, 'nothing'))).toBe(false);
+});
+
+test('the start clears every repository of every registered project, and a failure is logged, never thrown', async () => {
+  const good = writeTempProject({});
+  const broken = join(r.root, 'no-config');
+  const repo = { listProjects: () => [{ name: 'shop', path: good }, { name: 'gone', path: broken }] } as unknown as Repo;
+  const asked: string[] = [];
+  const logged: string[] = [];
+  await clearFetchRefs(repo, async main => {
+    asked.push(main);
+    if (main.endsWith('/web')) throw new Error('boom');
+    return !main.endsWith('/api');
+  }, line => logged.push(line));
+  expect(asked).toEqual([join(good, 'repos/api'), join(good, 'repos/web')]);
+  expect(logged).toHaveLength(3);
+  expect(logged[0]).toBe(`warning: refs/drover-fetch/* could not be cleared in ${asked[0]}`);
+  expect(logged[1]).toBe('warning: refs/drover-fetch/* could not be cleared for project shop: boom');
+  expect(logged[2]).toStartWith('warning: refs/drover-fetch/* could not be cleared for project gone: ');
+  removeTempProjects();
+});
+
+test('only the driver starts gh', () => { // ruling 11
+  const STARTS = /Bun\.spawn|spawnSync|runGroup\(|child_process|Bun\.\$|\bexec(Sync|File|FileSync)\(/; // what starts a process
+  const files = [...new Bun.Glob('**/*.ts').scanSync('src')].map(f => ({ f, text: readFileSync(`src/${f}`, 'utf8') }));
+  // gh as a program is the word as a whole string. The policy's list of tools an agent may not run names it too, and starts nothing.
+  expect(files.filter(x => /['"]gh['"]/.test(x.text)).map(x => x.f).sort()).toEqual(['policy/never.ts', 'pr/real.ts']);
+  expect(files.find(x => x.f === 'policy/never.ts')!.text).not.toMatch(STARTS);
+  // And nowhere is gh the first word of a program list or of a command given as text.
+  expect(files.filter(x => x.text.split('\n').some(l => STARTS.test(l) && /[[(`]\s*['"`]gh\b/.test(l))).map(x => x.f)).toEqual([]);
+  const source = files.find(x => x.f === 'pr/real.ts')!.text.split('\n');
+  expect(source.filter(l => /['"]gh['"]/.test(l))).toEqual(["    const bin = o.gh ?? 'gh';"]);
+  expect(source.filter(l => l.includes('runGroup(['))).toHaveLength(2); // one for git, one for gh
+  expect(source.filter(l => /Bun\.spawn|spawnSync|child_process/.test(l))).toEqual([]);
 });

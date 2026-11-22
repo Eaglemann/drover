@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
 import { type GroupResult, runGroup } from '../engine/check';
+import { FETCH_REFS } from '../engine/git';
 import { parsePrUrl, PR_ENV, PR_TIMEOUT_MS, type PrComment, type PrDriver, PrError, type PrState, REMOTE_URL_TIMEOUT_MS, slugOf } from './driver';
 
 /*
@@ -8,21 +11,41 @@ import { parsePrUrl, PR_ENV, PR_TIMEOUT_MS, type PrComment, type PrDriver, PrErr
  * environment and no prompt. Nothing here writes on a pull request, moves a remote branch backwards
  * or removes one. An answer is read from the command's standard output alone: what it warns about
  * on its standard error is kept for the output of a failure only. No fetch or push goes into
- * submodules, and a fetch goes into a ref of its own under `refs/drover/fetch/`, removed once
- * read, never through the checkout's shared FETCH_HEAD.
+ * submodules or takes tags along, and a fetch goes into a ref of its own under `refs/drover-fetch/`
+ * (`FETCH_REFS`), removed once read: never through the checkout's shared FETCH_HEAD, and without
+ * moving a tracking ref (`--refmap=`). A ref a killed daemon left is removed at the next start
+ * (`dropFetchRefs`, git.ts).
+ *
+ * Every command runs in the main checkout of a repository, never in a linked worktree (whose files
+ * an agent wrote, and where git could find hooks). A remote is one the repository has by that name,
+ * never a path or a URL. A push goes only to a remote with one URL, the same to fetch from and to
+ * push to, and only when that URL is the one the caller expects.
  *
  * `test`: every method that takes a remote refuses one whose URL is not a local path, and without
  * `gh` given no `gh` is started at all, so a test reaches neither the network nor the `gh` on PATH.
+ * `timeoutMs`: the time limit of a command, for a test of it.
  */
 
 const NAME = /^[A-Za-z0-9._/][A-Za-z0-9._/-]*$/; // a branch or remote name: no leading dash, nothing git or a refspec reads specially
 const SHA = /^[0-9a-f]{40}$/;
+const HEAD = /^[0-9a-f]{40,64}$/; // a pull request's head as GitHub names it (sha1 or sha256)
 const VIEW_FIELDS = 'url,number,state,isDraft,title,body,headRefOid,headRefName,baseRefName,statusCheckRollup,comments,reviews,additions,deletions,files';
-const MAX_COMMENTS = 200;
-const MAX_BODY = 8192;
+// What is kept of a pull request, all of it text someone else wrote. Sizes are bytes.
+const MAX_COMMENTS = 200; // the newest
+const MAX_BODY = 8192; // of a comment
+const MAX_TITLE = 1024;
+const MAX_PR_BODY = 65536;
+const MAX_AUTHOR = 100; // also of an id and a time
+const MAX_REF = 255;
+const MAX_FAILING = 100;
+const MAX_CHECK_NAME = 200;
+const MAX_FILES = 3000;
+const MAX_PATH = 4096;
 const GH_OUTPUT_LIMIT = 16 * 1024 * 1024; // of a pull request's JSON; a longer answer does not parse and fails
 const FAILED_CONCLUSIONS = ['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED'];
 const LOCAL_ONLY = 'in a test, drover reaches only local repositories';
+const NOT_GITHUB = 'origin is not on github.com: pull requests on another host are not supported yet';
+const NOT_MAIN = 'not the main checkout of a repository';
 
 function env(): Record<string, string> {
   const env: Record<string, string> = { GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' };
@@ -38,6 +61,14 @@ type Json = Record<string, unknown>;
 const list = (v: unknown): Json[] => (Array.isArray(v) ? v.filter((e): e is Json => typeof e === 'object' && e !== null) : []);
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 const num = (v: unknown): number => (typeof v === 'number' ? v : 0);
+/** `v` as text of at most `bytes` bytes, cut between characters. */
+function cut(v: unknown, bytes: number): string {
+  const b = Buffer.from(str(v));
+  return b.length <= bytes ? str(v) : b.subarray(0, bytes).toString().replace(/\uFFFD$/, '');
+}
+const local = (url: string): boolean => url.startsWith('/') || url.startsWith('file://');
+/** The host of a remote URL in its `scheme://[user@]host[:port]/` and `[user@]host:path` forms, lower-cased. */
+const hostOf = (url: string): string | undefined => /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]+@)?([^:/]+)[:/]/i.exec(url)?.[1]?.toLowerCase();
 
 /**
  * Check runs carry `name`, `status` and `conclusion`; commit statuses `context` and `state`. Failing
@@ -45,21 +76,36 @@ const num = (v: unknown): number => (typeof v === 'number' ? v : 0);
  */
 function checksOf(rollup: unknown): Pick<PrState, 'checks' | 'failing'> {
   const entries = list(rollup);
-  const failing = entries.filter(e => FAILED_CONCLUSIONS.includes(str(e.conclusion)) || ['FAILURE', 'ERROR'].includes(str(e.state))).map(e => str(e.name) || str(e.context));
+  const bad = entries.filter(e => FAILED_CONCLUSIONS.includes(str(e.conclusion)) || ['FAILURE', 'ERROR'].includes(str(e.state)));
   const ended = (e: Json) => (typeof e.state === 'string' ? e.state === 'SUCCESS' : e.status === 'COMPLETED');
-  return { checks: failing.length ? 'failing' : !entries.length ? 'none' : entries.every(ended) ? 'passing' : 'pending', failing };
+  return {
+    checks: bad.length ? 'failing' : !entries.length ? 'none' : entries.every(ended) ? 'passing' : 'pending',
+    failing: bad.map(e => cut(str(e.name) || e.context, MAX_CHECK_NAME)).filter(Boolean).slice(0, MAX_FAILING),
+  };
 }
 
-/** The pull request's comments, then its reviews (one with an empty body too), each under its id. */
+/**
+ * The pull request's comments and its reviews (one with an empty body too), each under its id, in
+ * the order of their times: the newest `MAX_COMMENTS` of them.
+ */
 function commentsOf(comments: unknown, reviews: unknown): PrComment[] {
   const one = (e: Json, at: unknown): PrComment => ({
-    id: str(e.id), author: str((e.author as Json | null)?.login), at: str(at), body: Buffer.from(str(e.body)).subarray(0, MAX_BODY).toString(),
+    id: cut(e.id, MAX_AUTHOR), author: cut((e.author as Json | null)?.login, MAX_AUTHOR), at: cut(at, MAX_AUTHOR), body: cut(e.body, MAX_BODY),
   });
-  return [...list(comments).map(c => one(c, c.createdAt)), ...list(reviews).map(r => one(r, r.submittedAt))].filter(c => c.id !== '').slice(0, MAX_COMMENTS);
+  return [...list(comments).map(c => one(c, c.createdAt)), ...list(reviews).map(r => one(r, r.submittedAt))]
+    .filter(c => c.id !== '').sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0)).slice(-MAX_COMMENTS);
 }
 
-export function realPr(o: { gh?: string; test?: boolean } = {}): PrDriver {
-  async function git(repoPath: string, args: string[], timeoutMs = PR_TIMEOUT_MS): Promise<GroupResult> {
+export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = {}): PrDriver {
+  const limit = o.timeoutMs ?? PR_TIMEOUT_MS;
+
+  /** A linked worktree has a `.git` file, a main checkout a `.git` folder of its own. */
+  function mainCheckout(repoPath: string): void {
+    if (lstatSync(join(repoPath, '.git'), { throwIfNoEntry: false })?.isDirectory() !== true) throw new PrError('failed', NOT_MAIN);
+  }
+
+  async function git(repoPath: string, args: string[], timeoutMs = limit): Promise<GroupResult> {
+    mainCheckout(repoPath);
     try {
       return await runGroup(['git', ...args], repoPath, env(), timeoutMs).result;
     } catch (e) {
@@ -68,28 +114,29 @@ export function realPr(o: { gh?: string; test?: boolean } = {}): PrDriver {
   }
 
   /** What the command printed, or `failed` with its output. */
-  async function gitOut(repoPath: string, args: string[], what: string): Promise<string> {
-    const r = await git(repoPath, args);
+  async function gitOut(repoPath: string, args: string[], what: string, timeoutMs = limit): Promise<string> {
+    const r = await git(repoPath, args, timeoutMs);
     if (r.code !== 0) throw new PrError('failed', what, r.output);
     return r.stdout.trim();
   }
 
   /** Fetches `ref` of the remote into a ref of its own, gives `read` that ref, and removes it. */
   async function fetched<T>(repoPath: string, remote: string, ref: string, read: (own: string) => Promise<T>): Promise<T> {
-    const own = `refs/drover/fetch/${randomUUID()}`;
+    const own = `${FETCH_REFS}${randomUUID()}`;
     try {
-      await gitOut(repoPath, ['fetch', '--no-recurse-submodules', '--no-tags', '--no-write-fetch-head', remote, `${ref}:${own}`], `git fetch from ${remote} failed`);
+      await gitOut(repoPath, ['fetch', '--no-recurse-submodules', '--no-tags', '--no-write-fetch-head', '--refmap=', remote, `${ref}:${own}`], `git fetch from ${remote} failed`);
       return await read(own);
     } finally {
-      await git(repoPath, ['update-ref', '-d', own]);
+      await git(repoPath, ['update-ref', '-d', own]).catch(() => {}); // what the try threw is what the caller gets
     }
   }
 
   async function gh(repoPath: string, args: string[]): Promise<GroupResult> {
+    mainCheckout(repoPath);
     const bin = o.gh ?? 'gh';
     const vars = env();
     try {
-      return await runGroup([bin, ...args], repoPath, vars, PR_TIMEOUT_MS, undefined, GH_OUTPUT_LIMIT).result;
+      return await runGroup([bin, ...args], repoPath, vars, limit, undefined, GH_OUTPUT_LIMIT).result;
     } catch (e) {
       if (Bun.which(bin, { PATH: vars.PATH ?? '' }) === null) throw new PrError('no_gh', 'gh (the GitHub CLI) was not found');
       throw new PrError('failed', `gh could not be run: ${e instanceof Error ? e.message : String(e)}`);
@@ -107,21 +154,28 @@ export function realPr(o: { gh?: string; test?: boolean } = {}): PrDriver {
     return r.code === 0 ? r.stdout.trim() : null;
   };
 
-  /** Checks the names, and in a test that every URL of the remote, to fetch from and to push to, is local. */
-  async function reach(repoPath: string, remote: string, ...names: string[]): Promise<void> {
+  /**
+   * Checks the names and that the repository has a remote of that name (a path or a URL is none), and
+   * gives every URL it fetches from and pushes to, as git would use them (`insteadOf` and
+   * `pushInsteadOf` applied). In a test all of them must be local.
+   */
+  async function reach(repoPath: string, remote: string, ...names: string[]): Promise<{ fetch: string[]; push: string[] }> {
     named(remote, ...names);
-    if (!o.test) return;
-    for (const which of [['--all'], ['--push', '--all']]) {
-      const r = await git(repoPath, ['remote', 'get-url', ...which, remote], REMOTE_URL_TIMEOUT_MS);
-      if (r.code !== 0) throw new PrError('no_remote', `no remote named ${remote}`);
-      if (!r.stdout.trim().split('\n').every(u => u.startsWith('/') || u.startsWith('file://'))) throw new PrError('test_remote', LOCAL_ONLY);
-    }
+    const urls = async (...which: string[]) =>
+      (await gitOut(repoPath, ['remote', 'get-url', ...which, '--all', remote], `the URL of ${remote} could not be read`, REMOTE_URL_TIMEOUT_MS)).split('\n').filter(Boolean);
+    if (!(await gitOut(repoPath, ['remote'], 'the remotes could not be listed', REMOTE_URL_TIMEOUT_MS)).split('\n').includes(remote)) throw new PrError('no_remote', `no remote named ${remote}`);
+    const fetch = await urls();
+    const push = await urls('--push');
+    if (o.test && ![...fetch, ...push].every(local)) throw new PrError('test_remote', LOCAL_ONLY);
+    return { fetch, push };
   }
 
+  /** `owner/repo` of origin, which must be on github.com (in a test a local repository stands in for it). */
   async function slug(repoPath: string): Promise<string> {
     const url = await remoteUrl(repoPath, 'origin');
     const s = url === null ? null : slugOf(url);
-    if (s === null) throw new PrError('no_remote', 'no remote named origin');
+    if (url === null || s === null) throw new PrError('no_remote', 'no remote named origin');
+    if (!(o.test && local(url)) && hostOf(url) !== 'github.com') throw new PrError('failed', NOT_GITHUB);
     return s;
   }
 
@@ -135,9 +189,12 @@ export function realPr(o: { gh?: string; test?: boolean } = {}): PrDriver {
       return out.split('\n').map(l => l.split('\t')).find(([sha, name]) => name === ref && SHA.test(sha!))?.[0] ?? null;
     },
 
-    async push(repoPath, remote, branch) {
-      await reach(repoPath, remote, branch);
-      const r = await git(repoPath, ['push', '--no-recurse-submodules', remote, `refs/heads/${branch}:refs/heads/${branch}`]);
+    async push(repoPath, remote, branch, expectUrl) {
+      const { fetch, push } = await reach(repoPath, remote, branch);
+      if (fetch.length !== 1 || push.length !== 1 || fetch[0] !== push[0]) throw new PrError('remote_changed', 'the remote pushes somewhere else than it fetches from');
+      if (fetch[0] !== expectUrl) throw new PrError('remote_changed', 'the remote is not the one that was approved');
+      const r = await git(repoPath, ['push', '--no-recurse-submodules', '--no-follow-tags', remote, `refs/heads/${branch}:refs/heads/${branch}`]);
+      if (r.timedOut) throw new PrError('unsure', `git push to ${remote} did not end in time`, r.output); // it may have arrived
       if (r.code !== 0) throw new PrError('rejected', `git push to ${remote} failed`, r.output);
     },
 
@@ -176,8 +233,9 @@ export function realPr(o: { gh?: string; test?: boolean } = {}): PrDriver {
       ghAllowed();
       const parsed = parsePrUrl(url);
       if (!parsed) throw new PrError('failed', 'not a pull request link');
+      await slug(repoPath);
       const r = await gh(repoPath, ['pr', 'view', url, '--json', VIEW_FIELDS]);
-      if (r.code !== 0) throw new PrError(/could not resolve to a|not found/i.test(r.output) ? 'not_found' : 'failed', 'gh pr view failed', r.output);
+      if (r.code !== 0) throw new PrError(/Could not resolve to a (PullRequest|Repository) with the /.test(r.output) ? 'not_found' : 'failed', 'gh pr view failed', r.output);
       let pr: Json;
       try {
         pr = JSON.parse(r.stdout);
@@ -186,11 +244,13 @@ export function realPr(o: { gh?: string; test?: boolean } = {}): PrDriver {
       }
       const state = str(pr?.state).toLowerCase();
       if (state !== 'open' && state !== 'merged' && state !== 'closed') throw new PrError('failed', 'gh pr view gave no state', r.output);
+      const head = str(pr.headRefOid);
+      if (!HEAD.test(head)) throw new PrError('failed', 'gh pr view gave no head commit', r.output);
       return {
-        url, number: parsed.number, state, draft: pr.isDraft === true, title: str(pr.title), body: str(pr.body),
-        head: str(pr.headRefOid), headRef: str(pr.headRefName), baseRef: str(pr.baseRefName),
+        url, number: parsed.number, state, draft: pr.isDraft === true, title: cut(pr.title, MAX_TITLE), body: cut(pr.body, MAX_PR_BODY),
+        head, headRef: cut(pr.headRefName, MAX_REF), baseRef: cut(pr.baseRefName, MAX_REF),
         ...checksOf(pr.statusCheckRollup), comments: commentsOf(pr.comments, pr.reviews),
-        additions: num(pr.additions), deletions: num(pr.deletions), files: list(pr.files).map(f => str(f.path)).filter(Boolean),
+        additions: num(pr.additions), deletions: num(pr.deletions), files: list(pr.files).map(f => cut(f.path, MAX_PATH)).filter(Boolean).slice(0, MAX_FILES),
       };
     },
 

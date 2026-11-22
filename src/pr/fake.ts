@@ -52,8 +52,9 @@ export class FakePr implements PrDriver {
     return this.heads[branch] ?? null;
   }
 
-  async push(repoPath: string, remote: string, branch: string): Promise<void> {
-    await this.record('push', [repoPath, remote, branch]);
+  async push(repoPath: string, remote: string, branch: string, expectUrl: string): Promise<void> {
+    await this.record('push', [repoPath, remote, branch, expectUrl]);
+    if (this.remotes[repoPath] !== expectUrl) throw new PrError('remote_changed', 'the remote is not the one that was approved');
   }
 
   async find(repoPath: string, branch: string): Promise<PrRef | null> {
@@ -65,7 +66,7 @@ export class FakePr implements PrDriver {
 
   async createDraft(repoPath: string, o: { branch: string; title: string; bodyFile: string }): Promise<PrRef> {
     await this.record('createDraft', [repoPath, o]);
-    const number = Object.keys(this.prs).length + 1;
+    const number = Math.max(0, ...Object.values(this.prs).map(p => p.number)) + 1;
     const url = `https://github.com/${this.slug(repoPath)}/pull/${number}`;
     this.prs[url] = {
       url, number, state: 'open', draft: true, title: o.title, body: '', head: this.heads[o.branch] ?? '', headRef: o.branch, baseRef: 'main',

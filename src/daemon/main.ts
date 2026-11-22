@@ -1,10 +1,11 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { BUN_OPTIONS, quote } from '../agents/channel';
+import { loadProject } from '../config/project';
 import { budgetReader } from '../engine/budget';
 import { runCheck } from '../engine/check';
 import { Engine } from '../engine/engine';
-import { gitTooOld, realGit } from '../engine/git';
+import { dropFetchRefs, FETCH_REFS, gitTooOld, realGit } from '../engine/git';
 import { type HerdrDriver, HerdrError } from '../herdr/driver';
 import { createHerdr } from '../herdr/index';
 import { socketPath, stateDir } from '../paths';
@@ -41,6 +42,22 @@ export function prDriver(env: Record<string, string | undefined> = process.env):
   const test = env.DROVER_TEST === '1';
   if (test && env.DROVER_PR === 'fake') return new FakePr();
   return realPr({ gh: test ? env.DROVER_GH : undefined, test });
+}
+
+/**
+ * Removes, in the main checkout of every repository of every registered project, the refs a daemon
+ * killed during a fetch left (src/pr/real.ts). A repository where that fails is logged and left.
+ */
+export async function clearFetchRefs(repo: Repo, drop = dropFetchRefs, log: (line: string) => void = console.error): Promise<void> {
+  for (const project of repo.listProjects()) {
+    try {
+      for (const main of Object.values(loadProject(project.path).repos)) {
+        if (!(await drop(main))) log(`warning: ${FETCH_REFS}* could not be cleared in ${main}`);
+      }
+    } catch (e) {
+      log(`warning: ${FETCH_REFS}* could not be cleared for project ${project.name}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
 }
 
 /** The state directory holds ids of one herdr session's panes and workspaces: it cannot be used with another. */
@@ -87,6 +104,7 @@ async function main(): Promise<void> {
     const herdr = createHerdr();
     await herdr.ensureReady();
     await bindSession(repo, herdr); // before anything is reconciled against this session
+    await clearFetchRefs(repo); // before anything can fetch
     const pinger = telegramPinger(dir, process.env, fetch, line => console.error(line));
     const engine = new Engine({
       repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: (runDir, ctl) => fakeAgentCommand(runDir, ctl), git: realGit, pr: prDriver(),

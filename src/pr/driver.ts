@@ -29,8 +29,12 @@ export const PR_ENV = [...KEEP_ENV, 'SSH_AUTH_SOCK'];
 export const PR_TIMEOUT_MS = 120_000;
 export const REMOTE_URL_TIMEOUT_MS = 5000; // `git remote get-url` is local
 
+/**
+ * `rejected`: the remote refused the push, nothing was sent. `unsure`: the push did not end in time and may have arrived.
+ * `remote_changed`: the remote is not one URL, the same to fetch from and to push to, and the one expected; nothing was sent.
+ */
 export class PrError extends Error {
-  constructor(public code: 'no_remote' | 'rejected' | 'no_gh' | 'not_found' | 'test_remote' | 'failed', message: string, public output = '') {
+  constructor(public code: 'no_remote' | 'rejected' | 'no_gh' | 'not_found' | 'test_remote' | 'remote_changed' | 'unsure' | 'failed', message: string, public output = '') {
     super(message);
   }
 }
@@ -48,8 +52,8 @@ export interface PrDriver {
   remoteUrl(repoPath: string, remote: string): Promise<string | null>;
   /** The commit of the branch on the remote, null when it has no such branch. */
   remoteHead(repoPath: string, remote: string, branch: string): Promise<string | null>;
-  /** Sends the branch to the branch of the same name, and nothing else. */
-  push(repoPath: string, remote: string, branch: string): Promise<void>;
+  /** Sends the branch to the branch of the same name, and nothing else, when the remote's one URL is `expectUrl` (the one a human was shown). */
+  push(repoPath: string, remote: string, branch: string, expectUrl: string): Promise<void>;
   /** The open pull request of origin's repository for the branch, else null: a closed or merged one is never returned. */
   find(repoPath: string, branch: string): Promise<PrRef | null>;
   createDraft(repoPath: string, o: { branch: string; title: string; bodyFile: string }): Promise<PrRef>;
