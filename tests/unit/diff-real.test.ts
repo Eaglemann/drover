@@ -1060,7 +1060,9 @@ test('a real reviewer is given the builder\'s change as a file the daemon wrote,
     writeFileSync(join(personas, 'minimalist.md'), '---\nagent: fake\ncan: [read_code, edit_code]\n---\nSmall.\n'); // no `commit`: its work stays in the worktree
     writeFileSync(join(personas, 'skeptic.md'), '---\nagent: claude\ncan: [read_code, comment, reject_stage]\n---\nYou review.\n');
   }, { stages });
-  write(env.api, { 'src/cart.js': 'export const total = (a, tax) => a - tax;\n', 'src/a.ts': 'export const a = 2;\n' });
+  const started = sh(env.api, 'rev-parse', 'HEAD^{tree}').trim(); // where the ticket's work started: a file of that name must not blank the note
+  write(env.api, { 'src/cart.js': 'export const total = (a, tax) => a - tax;\n', 'src/a.ts': 'export const a = 2;\n', [`src/${started}`]: '' });
+  writeFileSync(join(env.api, started), '');
   expect(sh(env.api, 'status', '--porcelain')).toContain('?? src/cart.js'); // untracked: `git diff <base>` would not show it
   await done(env);
   const seat = env.repo.seatsForTicket('S-1')[0]!;
@@ -1071,7 +1073,7 @@ test('a real reviewer is given the builder\'s change as a file the daemon wrote,
   expect(typed).not.toMatch(/\bgit\b/);
   const text = readFileSync(file, 'utf8');
   const [api, web] = text.split(`== web ${env.web} ==\n`);
-  expect(api).toStartWith(`== api ${env.api} ==\nM src/a.ts\nA src/cart.js\n\ndiff --git a/src/a.ts b/src/a.ts\n`);
+  expect(api).toStartWith(`== api ${env.api} ==\nA ${started}\nM src/a.ts\nA src/cart.js\nA src/${started}\n\ndiff --git `);
   expect(api).toContain('+++ b/src/cart.js\n@@ -0,0 +1 @@\n+export const total = (a, tax) => a - tax;\n');
   expect(api).toContain('-export const a = 1;\n+export const a = 2;\n');
   expect(web).toBe('(no change)\n\n');

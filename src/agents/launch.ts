@@ -74,9 +74,10 @@ const HOOK = resolve(import.meta.dir, 'hook.ts');
  * list` shows on; `envNames`: the names of the variables in the daemon's environment. `inRunDir`:
  * the agent starts in its run directory, the one place its sandbox may write, not in the first
  * worktree (a supervisor turn, a reviewer's or a judge's seat: it may write no worktree, whatever its kind).
+ * `seats`: the ticket's other seat directories, read-denied to a seat (each reviewer finds by itself).
  */
 export interface LaunchInput {
-  persona: Persona; runDir: string; ctl: string; stateDir: string; ticketDir: string; home: string; agentHome: string; inRunDir?: boolean;
+  persona: Persona; runDir: string; ctl: string; stateDir: string; ticketDir: string; home: string; agentHome: string; inRunDir?: boolean; seats?: string[];
   worktrees: Pick<Worktree, 'repo' | 'path'>[]; gitDirs: string[]; mains: string[]; others: string[]; loaded: string[]; features: string[]; envNames: string[]; bun: string; hook: string;
 }
 /** `env`: set on the agent's pane before the agent starts. */
@@ -200,7 +201,8 @@ function secretPaths(i: LaunchInput): { deny: string[]; allow: string[] } {
 
 function claude(i: LaunchInput, writable: boolean): Launch {
   const state = i.stateDir;
-  const odd = oddPath([...knownPaths(i), i.runDir, i.ctl, i.ticketDir, ...i.worktrees.map(w => w.path), ...i.gitDirs, ...i.loaded]);
+  const seats = i.seats ?? [];
+  const odd = oddPath([...knownPaths(i), i.runDir, i.ctl, i.ticketDir, ...i.worktrees.map(w => w.path), ...i.gitDirs, ...i.loaded, ...seats]);
   if (odd !== undefined) throw new Error(ODD(odd));
   // Left out of the read denials it could not be written into, that worktree would be readable: refused, as `ticket start` refuses it.
   const other = oddPath(i.others);
@@ -217,7 +219,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
       deny: [
         'WebFetch', 'WebSearch', 'mcp__*',
         ...['human.key', 'drover.db*', 'daemon.log', 'claude-home/**', 'codex-home/**'].map(f => rule('Read', `${state}/${f}`)),
-        rule('Read', `${i.ticketDir}/scopes/**`), rule('Read', `${i.ticketDir}/diffs/**`), rule('Read', `${i.home}/.claude/**`), rule('Read', `${i.home}/.codex/**`),
+        rule('Read', `${i.ticketDir}/scopes/**`), rule('Read', `${i.ticketDir}/diffs/**`), rule('Read', `${i.home}/.claude/**`), rule('Read', `${i.home}/.codex/**`), ...seats.map(dir => rule('Read', `${dir}/**`)),
         ...secrets.deny.map(p => rule('Read', p)),
         rule('Edit', `${state}/human.key`), rule('Edit', `${state}/drover.db*`), rule('Edit', `${state}/runs/**`), rule('Edit', `${state}/supervisor/**`), rule('Edit', `${state}/seats/**`),
         ...TICKET_FILES.map(f => rule('Edit', `${state}/tickets/*/${f}`)),
@@ -230,7 +232,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
         disabled: false,
         allowWrite: [i.runDir, ...(writable ? worktrees : [])],
         denyWrite: [...(writable ? [] : worktrees), ...i.gitDirs, ...i.loaded],
-        denyRead: [state, `${i.ticketDir}/scopes`, `${i.ticketDir}/diffs`, `${i.home}/.claude`, `${i.home}/.codex`, ...i.others, ...secrets.deny],
+        denyRead: [state, `${i.ticketDir}/scopes`, `${i.ticketDir}/diffs`, `${i.home}/.claude`, `${i.home}/.codex`, ...i.others, ...seats, ...secrets.deny],
         // The narrower path wins: this run's control directory and this ticket's folder, inside the state directory.
         allowRead: [i.ctl, i.ticketDir, ...secrets.allow],
       },
@@ -498,12 +500,12 @@ const NO_CODEX_LOGIN = (home: string): string => `codex is not logged in for dro
  * `launch` for a stage run, a supervisor turn or a seat on this machine, every path by its real path, its files
  * written into its control directory `ctl` (daemon-only: `ctlDir` of a run, `turnCtl` of a turn, `seatCtl` of a seat).
  * `features`: as `codex features list` gave them just before.
- * `removed`: what `prepareHomes` took out of the agent's home. `inRunDir`: a supervisor turn's or a seat's
- * (`LaunchInput`).
+ * `removed`: what `prepareHomes` took out of the agent's home. `inRunDir`: a supervisor turn's or a seat's;
+ * `seats`: the ticket's other seat directories, for a seat (`LaunchInput`).
  */
 export async function prepareLaunch(o: {
   persona: Persona; ctl: string; runDir: string; ticketDir: string; worktrees: Worktree[]; mains: Record<string, string>; others: string[]; git: GitReader; features: string[];
-  inRunDir?: boolean;
+  inRunDir?: boolean; seats?: string[];
 }): Promise<Launch & { removed: string[] }> {
   const kind = o.persona.agent;
   const worktrees = o.worktrees.map(w => ({ repo: w.repo, path: realpathSync(w.path) }));
@@ -531,6 +533,9 @@ export async function prepareLaunch(o: {
     worktrees, gitDirs: [...new Set(gitDirs)], loaded: loadedPaths(worktrees.map(w => w.path)),
     mains: Object.values(o.mains).map(m => realpathSync(m)), others: o.others.flatMap(p => (existsSync(p) ? [realpathSync(p)] : [])),
     features: o.features, envNames: Object.keys(process.env), bun: process.execPath, hook: HOOK,
+    // Each in the ticket folder under its own name, whether it is there yet (a queued seat's is made when it starts) or not. Off macOS only
+    // those that exist, as for `loadedPaths`: a denial of a missing path leaves a file behind there.
+    seats: (o.seats ?? []).map(dir => join(realpathSync(o.ticketDir), basename(dir))).filter(dir => process.platform === 'darwin' || existsSync(dir)),
   });
   for (const f of made.files) {
     writeAtomic(f.path, f.text, 0o600);

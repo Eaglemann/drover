@@ -17,6 +17,7 @@ import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { seatCli } from '../agents/channel';
 import { otherWorktrees, prepareLaunch, trustTurnDir } from '../agents/launch';
+import { plain } from '../cli/format';
 import { seatCtl, seatDir, ticketDir } from '../paths';
 import type { AgentKind, Persona, Seat, StageRun, Ticket } from '../types';
 import { agentFileDrift, driftError } from './agent-files';
@@ -68,7 +69,10 @@ export function judgePrompt(i: { persona: Persona; goal: string; summaryFile: st
 /** The note that holds what the judged run's agent said in its latest `done` (judging.ts `conditionMet` writes one per report). */
 function summaryNote(ticket: Ticket, run: StageRun): string {
   const dir = join(ticketDir(ticket.key), 'notes');
-  const mine = readdirSync(dir).filter(f => f.startsWith(`${String(run.n).padStart(2, '0')}-`) && f.endsWith('-builder-summary.txt')).sort();
+  const prefix = `${String(run.n).padStart(2, '0')}-`;
+  // By the note's number, not its name: the hundredth (`01-100-...`) comes after `01-99-...`.
+  const nth = (f: string): number => Number(f.slice(prefix.length).split('-')[0]);
+  const mine = readdirSync(dir).filter(f => f.startsWith(prefix) && f.endsWith('-builder-summary.txt')).sort((a, b) => nth(a) - nth(b));
   if (!mine.length) throw new Error(`run ${run.id} has no summary note for its judge to read`);
   return join(dir, mine.at(-1)!);
 }
@@ -82,8 +86,10 @@ const CHANGE_MS = 30_000;
  * (`firstBase`) to the tree the seat is seated on, a judge's kept trees (`seatedOn`) or the base its
  * panel's run recorded at its start. Per repo: its name and path, the changed paths, and the diff,
  * cut at `MAX_CHANGE` with a line that says so. Tree against tree (`diffTrees`): nothing of the
- * worktree or its index is read, so a new file nobody staged is in it. A repo whose trees or diff
- * cannot be read says so in its part; the seat still has the worktree's files.
+ * worktree or its index is read, so a new file nobody staged is in it. A changed path is written as
+ * one line, cleaned (`plain`): a file's name can hold a line feed, and must not pass for a line of
+ * drover's. When the trees or the diff of any repo cannot be read, nothing is written and this
+ * throws, with a fixed reason: no reviewer or judge is started without the change.
  */
 async function changeNote(core: Core, ticket: Ticket, run: StageRun, seat: Seat): Promise<string> {
   const { repo, git } = core.deps;
@@ -97,8 +103,8 @@ async function changeNote(core: Core, ticket: Ticket, run: StageRun, seat: Seat)
     const co = { path: wt.path, gitDir: gitDir ?? '', until };
     const changes = gitDir === null || !to || from === 'unknown' ? null : await git.changes(co, from, to);
     const diff = changes && await git.diffTrees(co, from, to!, MAX_CHANGE);
-    parts.push(`== ${wt.repo} ${wt.path} ==\n${!changes || !diff ? '(drover could not read the change here)\n'
-      : `${changes.map(c => `${c.status} ${c.path}\n`).join('') || '(no change)\n'}\n${diff.text}${diff.cut ? `\n(cut at ${MAX_CHANGE / 1024} KiB)\n` : ''}`}`);
+    if (!changes || !diff) throw new Error(`drover could not read what changed in ${wt.repo}, and no reviewer or judge is started without it`);
+    parts.push(`== ${wt.repo} ${wt.path} ==\n${changes.map(c => `${c.status} ${plain(c.path)}\n`).join('') || '(no change)\n'}\n${diff.text}${diff.cut ? `\n(cut at ${MAX_CHANGE / 1024} KiB)\n` : ''}`);
   }
   return note(ticket.key, run.n, 'change', parts.join('\n'));
 }
@@ -107,8 +113,8 @@ async function changeNote(core: Core, ticket: Ticket, run: StageRun, seat: Seat)
  * Starts the real agent of a seat that `startSeat` (seats.ts) made ready: `starting`, its directories
  * there, a judge's trees kept. In the queue, as a supervisor turn's launch: the worktrees' agent and
  * config files must be as committed (`agentFileDrift`), Codex's features are read (the shared cache),
- * the change is written for it to read (`changeNote`), the launch is prepared with `read_code` alone, in the seat directory, which for Claude Code is marked
- * trusted in drover's own home; then the pane is split from `root` and the agent started. Whatever
+ * the change is written for it to read (`changeNote`: no change, no agent), the launch is prepared with `read_code` alone, in the seat directory, which for Claude Code is marked
+ * trusted in drover's own home, the ticket's other seat directories read-denied to its sandbox; then the pane is split from `root` and the agent started. Whatever
  * fails here throws, and `startSeat` ends the seat `failed`.
  *
  * Then, outside the queue, the screen is watched for the agent's input box (`notReady`), and what that
@@ -138,6 +144,7 @@ export async function startRealSeat(core: Core, ticket: Ticket, run: StageRun, s
   const plan = await prepareLaunch({
     persona: { ...persona, can: ['read_code'] }, ctl: seatCtl(seat.id), runDir: dir, ticketDir: paths.ticketDir, worktrees: orderedWorktrees(repo, ticket), mains: config.repos,
     others: otherWorktrees(repo, ticket.key), git, features, inRunDir: true,
+    seats: repo.seatsForTicket(ticket.key).filter(s => s.id !== seat.id).map(s => seatDir(ticket.key, s.id)),
   });
   cleaned(core, ticket, plan.removed);
   const unmarked = kind === 'claude' ? trustTurnDir(dir) : null; // the seat directory is drover's own: no dialog for it

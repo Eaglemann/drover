@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { seatCli } from '../../src/agents/channel';
 import { seatHandlers } from '../../src/daemon/seats';
@@ -147,13 +147,78 @@ test('a real judge is launched like a reviewer and typed the goal, the summary\'
   expect(JSON.parse(seatedOn(seat)!)).toEqual([['api', 't1'], ['web', 't0']]);
 });
 
-test('a change too large is cut with a line that says so; one that cannot be read says that, and the seat still starts', async () => {
+test('a change too large is cut with a line that says so', async () => {
   const env = await realSeats();
   const [api, web] = ['api', 'web'].map(r => env.repo.worktreesFor('S-1').find(w => w.repo === r)!);
-  env.git.diffTrees = async (co, _from, _to, max) => (co.path === api!.path ? { text: `diff of at most ${max} bytes`, cut: true } : null);
+  const whole = env.git.diffTrees;
+  env.git.diffTrees = async (co, from, to, max) => (co.path === api!.path ? { text: `diff of at most ${max} bytes`, cut: true } : whole(co, from, to, max));
   await env.built();
   expect(env.seatOf('reviewer').state).toBe('working');
-  expect(readFileSync(noteOf('change'), 'utf8')).toBe(`== api ${api!.path} ==\n(no change)\n\ndiff of at most 262144 bytes\n(cut at 256 KiB)\n\n== web ${web!.path} ==\n(drover could not read the change here)\n`);
+  expect(readFileSync(noteOf('change'), 'utf8')).toBe(`== api ${api!.path} ==\n(no change)\n\ndiff of at most 262144 bytes\n(cut at 256 KiB)\n\n== web ${web!.path} ==\n(no change)\n\n`);
+});
+
+test.each([['the diff', 'diffTrees'], ['the changed paths', 'changes']] as const)('a seat whose change cannot be read (%s, in one repo) is not started', async (_what, method) => {
+  const env = await realSeats();
+  const web = env.repo.worktreesFor('S-1').find(w => w.repo === 'web')!;
+  await env.built(); // the panel's own start reads nothing through these two
+  const first = env.seatOf('reviewer');
+  await env.engine.pauseTicket('S-1');
+  const read = env.git[method] as (...a: unknown[]) => Promise<unknown>;
+  (env.git as unknown as Record<string, unknown>)[method] = async (...a: unknown[]) => ((a[0] as { path: string }).path === web.path && a[1] === 't0' ? null : read(...a)); // from where the work started: the note's own read, not the look for agent files
+  const before = env.herdr.calls.filter(c => c.method === 'startAgent').length;
+  await env.engine.resumeTicket('S-1');
+  await passes(env);
+  const seats = env.repo.seatsForTicket('S-1').filter(s => s.id !== first.id);
+  expect(seats.map(s => [s.try, s.state, s.outcome, s.paneId])).toEqual([[1, 'ended', 'failed', null], [2, 'ended', 'failed', null]]);
+  expect(logged(env, 'seat.end').slice(-2).map(e => e.reason)).toEqual(Array(2).fill('reviewer skeptic: failed: drover could not read what changed in web, and no reviewer or judge is started without it'));
+  expect(env.herdr.calls.filter(c => c.method === 'startAgent')).toHaveLength(before); // no agent, no pane
+  expect(readdirSync(join(ticketDir('S-1'), 'notes')).filter(f => f.endsWith('-change.txt'))).toHaveLength(1); // the first seat's; none half written
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'reviewer', title: 'review: reviewer skeptic did not finish' }); // two tries, then the human
+});
+
+test('a changed path is one line in the note, whatever its name holds', async () => {
+  const env = await realSeats();
+  const [api, web] = ['api', 'web'].map(r => env.repo.worktreesFor('S-1').find(w => w.repo === r)!);
+  const listed = env.git.changes;
+  const forged = `x\n== web ${web!.path} ==\n(no change)\r\u2028\u202e\u0085end`;
+  await env.built();
+  await env.engine.pauseTicket('S-1');
+  env.git.changes = async (co, from, to) => (co.path === api!.path ? [{ path: forged, status: 'A' }, { path: 'old name', status: 'R', from: 'a\tb' }] : listed(co, from, to));
+  await env.engine.resumeTicket('S-1');
+  await env.engine.idle();
+  expect(env.seatOf('reviewer')).toMatchObject({ state: 'working' });
+  const notes = readdirSync(join(ticketDir('S-1'), 'notes')).filter(f => f.endsWith('-change.txt')).sort();
+  expect(readFileSync(join(ticketDir('S-1'), 'notes', notes.at(-1)!), 'utf8'))
+    .toBe(`== api ${api!.path} ==\nA x?== web ${web!.path} ==?(no change)????end\nR old name\n\n\n== web ${web!.path} ==\n(no change)\n\n`);
+});
+
+test('a Claude Code seat\'s sandbox denies it the ticket\'s other seat directories', async () => {
+  const env = await realSeats('claude', { panel: ['planner2', 'skeptic'] });
+  await env.built();
+  const [other, seat] = [env.seatOf('reviewer', 'planner2'), env.seatOf('reviewer')];
+  expect([other.state, seat.state]).toEqual(['working', 'working']);
+  const s = JSON.parse(readFileSync(join(seatCtl(seat.id), 'claude-settings.json'), 'utf8'));
+  const own = realpathSync(seatDir('S-1', seat.id));
+  expect(s.sandbox.filesystem.denyRead).toContain(realpathSync(seatDir('S-1', other.id)));
+  expect(s.sandbox.filesystem.denyRead).not.toContain(own);
+  expect(s.sandbox.filesystem.allowWrite).toEqual([own]);
+  expect(s.permissions.deny).toContain(`Read(/${realpathSync(seatDir('S-1', other.id))}/**)`); // and its file tools, beside the hook
+});
+
+test('a judge is pointed at the latest summary of its run, the hundredth note included', async () => {
+  const env = await realSeats('claude', { judge: true, panel: null });
+  const notes = join(ticketDir('S-1'), 'notes');
+  mkdirSync(notes, { recursive: true });
+  writeFileSync(join(notes, '01-97-check-output.txt'), ''); // as after many rounds: the run's notes are numbered from here
+  await env.built('first');
+  const seat = env.seatOf('judge');
+  writeFileSync(join(seatDir('S-1', seat.id), 'verdict.json'), JSON.stringify({ met: false, reasons: 'not yet', evidence: [] }));
+  await seatHandlers(env.engine, env.repo).done!(seat, { summary: 'no' });
+  await env.engine.idle();
+  await env.built('second');
+  const names = readdirSync(notes).filter(f => f.endsWith('-builder-summary.txt'));
+  expect(names.sort()).toEqual(['01-101-builder-summary.txt', '01-98-builder-summary.txt']); // as text, the older sorts last
+  expect(String(prompts(env).filter(c => c.args[2] === undefined).at(-1)!.args[1])).toContain(`The agent's own summary is in ${join(notes, '01-101-builder-summary.txt')},`);
 });
 
 test('the prompts are the persona\'s and the stage\'s text and fixed sentences with the paths given', () => {

@@ -151,6 +151,7 @@ function withConfig(env: Record<string, string>, pairs: [string, string][]): Rec
 }
 
 /** `magic`: the command does not take `--literal-pathspecs` (`check-ignore`); a name it reads as pathspec magic makes it fail. */
+/** `cut`: with `max`, more output than that is no failure: its first `max` bytes are returned, marked `cut`. */
 interface Opts { index?: string; filters?: string[]; stdin?: string | Buffer; plain?: boolean; max?: number; magic?: boolean; cut?: boolean }
 
 const base = (co: Checkout, magic = false): string[] => ['git', '--no-pager', ...(magic ? [] : ['--literal-pathspecs']), ...(co.gitDir ? [`--git-dir=${co.gitDir}`, `--work-tree=${co.path}`] : [])];
@@ -158,6 +159,7 @@ const base = (co: Checkout, magic = false): string[] => ['git', '--no-pager', ..
 /** One git command on the checkout; `code` is -1 when it could not run, was killed, ran out of time or printed more than `max` (with `cut`, that is no failure: its first `max` bytes are returned, marked `cut`). */
 async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: number; out: Buffer; cut?: boolean }> {
   const failed = { code: -1, out: Buffer.alloc(0) };
+  if (o.cut && o.max === undefined) throw new Error('git output can only be cut at a limit: `cut` needs `max`');
   const timeout = co.until === undefined ? TIMEOUT_MS : co.until - Date.now();
   if (timeout <= 0 || co.signal?.aborted) return failed;
   if (co.gitDir && !ownDir(co.path)) return failed; // a worktree that became a link, a file or nothing: git is not run there
@@ -177,8 +179,8 @@ async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: 
       size += chunk.length;
       if (size > (o.max ?? MAX_OUTPUT)) {
         proc.kill();
-        if (!o.cut) return failed;
-        return { code: 0, out: Buffer.concat([...chunks, chunk.subarray(0, chunk.length - (size - o.max!))]), cut: true };
+        if (!o.cut || o.max === undefined) return failed;
+        return { code: 0, out: Buffer.concat([...chunks, chunk.subarray(0, chunk.length - (size - o.max))]), cut: true };
       }
       chunks.push(chunk);
     }
@@ -188,6 +190,14 @@ async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: 
     return failed; // git cannot be run, or the folder is gone
   }
 }
+
+/**
+ * Around the tree and commit ids a command is given: `--end-of-options` before them (nothing after it is an option) and `--` after them
+ * (nothing before it is a path). Without the `--`, git refuses an id that is also the name of a file in the worktree as ambiguous, and
+ * an agent can make such a file inside its fence; every call that names a revision goes through here, but `ls-tree`: its first argument
+ * is always the tree and the rest are paths (after `--end-of-options` it would list a `--` as one), so it takes `--end-of-options` alone.
+ */
+const revs = (...ids: string[]): string[] => ['--end-of-options', ...ids, '--'];
 
 const text = async (co: Checkout, args: string[], o?: Opts): Promise<string | null> => {
   const r = await run(co, args, o);
@@ -433,7 +443,7 @@ export const realGit: GitReader = {
 
   // Tree against tree: the working tree and the index are not read, and nothing is converted.
   async changes(co, from, to) {
-    const out = await text(co, ['diff-tree', '-r', '-z', '-M', '--raw', '--no-abbrev', '--no-ext-diff', '--no-textconv', from, to]);
+    const out = await text(co, ['diff-tree', '-r', '-z', '-M', '--raw', '--no-abbrev', '--no-ext-diff', '--no-textconv', ...revs(from, to)]);
     if (out === null || out.includes('�')) return null; // a name that is not UTF-8 cannot be judged by its name
     const parts = out.split('\0');
     const changes: Change[] = [];
@@ -455,9 +465,9 @@ export const realGit: GitReader = {
     return changes;
   },
 
-  // Tree against tree, as text for an agent to read: no external diff program, no conversion, no colour.
+  // Tree against tree, as text for an agent to read: no external diff program, no conversion, no colour. `--text`: as for `addedLines` below.
   async diffTrees(co, from, to, max) {
-    const r = await run(co, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', from, to], { max, cut: true });
+    const r = await run(co, ['diff', '--text', '--no-color', '--no-ext-diff', '--no-textconv', ...revs(from, to)], { max, cut: true });
     return r.code === 0 ? { text: r.out.toString('utf8'), cut: r.cut === true } : null;
   },
 
@@ -465,7 +475,7 @@ export const realGit: GitReader = {
   async addedLines(co, from, to, files) {
     const added: string[] = [];
     for (let at = 0; at < files.length; at += MAX_FILES) {
-      const out = await text(co, ['diff-tree', '-r', '-p', '-U0', '-M', '--text', '--no-ext-diff', '--no-textconv', '--no-color', from, to, '--', ...files.slice(at, at + MAX_FILES)],
+      const out = await text(co, ['diff-tree', '-r', '-p', '-U0', '-M', '--text', '--no-ext-diff', '--no-textconv', '--no-color', ...revs(from, to), ...files.slice(at, at + MAX_FILES)],
         { max: 8 * 1024 * 1024 });
       if (out === null) return null;
       let hunk = false; // the lines before a file's first `@@` are its headers, `+++ b/...` among them
@@ -479,26 +489,26 @@ export const realGit: GitReader = {
   },
 
   async merges(co, fromHead, toHead) {
-    const out = await text(co, ['rev-list', '--count', '--merges', `${fromHead}..${toHead}`]);
+    const out = await text(co, ['rev-list', '--count', '--merges', ...revs(`${fromHead}..${toHead}`)]);
     return out === null ? null : Number(out.trim());
   },
 
   async ahead(co, base, head) {
-    const count = await text(co, ['rev-list', '--count', `${base}..${head}`]);
-    const stat = await text(co, ['diff', '--shortstat', '--no-ext-diff', '--no-textconv', `${base}...${head}`]);
+    const count = await text(co, ['rev-list', '--count', ...revs(`${base}..${head}`)]);
+    const stat = await text(co, ['diff', '--shortstat', '--no-ext-diff', '--no-textconv', ...revs(`${base}...${head}`)]);
     if (count === null || stat === null) return null;
     const n = (what: RegExp): number => Number(what.exec(stat)?.[1] ?? 0); // git leaves out what is zero
     return { commits: Number(count.trim()), files: n(/(\d+) files? changed/), added: n(/(\d+) insertions?\(\+\)/), deleted: n(/(\d+) deletions?\(-\)/) };
   },
 
   async tops(co, tree) {
-    const out = await text(co, ['ls-tree', '-z', '--name-only', tree]);
+    const out = await text(co, ['ls-tree', '-z', '--name-only', '--end-of-options', tree]);
     return out === null ? null : list(out);
   },
 
   async holds(co, tree, paths) {
     if (!paths.length) return [];
-    const out = await text(co, ['ls-tree', '-z', '--name-only', tree, '--', ...paths]);
+    const out = await text(co, ['ls-tree', '-z', '--name-only', '--end-of-options', tree, ...paths]);
     if (out === null) return null;
     const entries = list(out); // a path itself, or, when another of the paths lies inside it, what it holds
     return paths.filter(p => entries.some(e => e === p || e.startsWith(`${p}/`)));
@@ -536,7 +546,7 @@ export const realGit: GitReader = {
       let commits = tree;
       const cleaners = filterNames(staged.keys, ['clean', 'process']);
       if (cleaners.length) {
-        const raw = await text(co, ['diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-renames', head, tree]);
+        const raw = await text(co, ['diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-renames', ...revs(head, tree)]);
         if (raw === null) return refused('the changes could not be read');
         const parts = raw.split('\0');
         const files: { path: string; mode: string; sha: string }[] = [];
@@ -564,7 +574,7 @@ export const realGit: GitReader = {
       const ours = readText(join(co.gitDir, OURS));
       if (staged.was === null) return refused('the worktree\'s index holds entries that are not merged; nothing was committed');
       if (![head, ours, commits].includes(staged.was)) {
-        const differs = async (from: string, to: string) => list(await text(co, ['diff-tree', '-r', '-z', '--name-only', '--no-renames', from, to]) ?? '\0?');
+        const differs = async (from: string, to: string) => list(await text(co, ['diff-tree', '-r', '-z', '--name-only', '--no-renames', ...revs(from, to)]) ?? '\0?');
         const mine = new Set(await differs(staged.was, head));
         const lost = (await differs(staged.was, commits)).find(path => mine.has(path));
         if (lost !== undefined) return refused(`something is staged in this worktree that drover did not stage (${lost.slice(0, 200)}); committing would drop it, so nothing was committed. Commit or unstage it by hand.`);
@@ -616,7 +626,7 @@ export const realGit: GitReader = {
 
   // `--no-show-signature`: a configured `log.showSignature` would run the signing program.
   async commitInfo(co, sha) {
-    const out = await text(co, ['log', '-1', '--no-show-signature', '--format=%P%x00%s%x00%T', sha]);
+    const out = await text(co, ['log', '-1', '--no-show-signature', '--format=%P%x00%s%x00%T', ...revs(sha)]);
     const [parents, subject, tree] = out?.replace(/\n$/, '').split('\0') ?? [];
     return tree ? { parents: parents!.split(' ').filter(Boolean), subject: subject!, tree } : null;
   },

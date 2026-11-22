@@ -806,3 +806,62 @@ test('the diff pane\'s command runs no external diff or textconv driver the conf
   Bun.spawnSync(['/bin/sh', '-c', `git --no-pager diff --no-color ${base} ${end}`], { cwd: wt, env: { ...process.env } });
   expect(ran(marker)).toBe(true);
 });
+
+// A file in the worktree named exactly as a tree or commit id drover passes to git: git refuses such an argument as ambiguous
+// ("both revision and filename") unless the revisions are closed with `--`. An agent can make one inside its fence.
+test('a file named as the tree or commit id a call passes makes no call fail or read it as a path', async () => {
+  const main = repository({ 'a.txt': 'one\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const h0 = sh(wt, 'rev-parse', 'HEAD').trim();
+  const t0 = sh(wt, 'rev-parse', 'HEAD^{tree}').trim();
+  write(wt, { 'a.txt': 'one\ntwo\n' });
+  sh(wt, 'commit', '-qam', 'second');
+  const h1 = sh(wt, 'rev-parse', 'HEAD').trim();
+  const t1 = sh(wt, 'rev-parse', 'HEAD^{tree}').trim();
+  const planted = [h0, t0, h1, t1, `${h0}..${h1}`, `${h0}...${h1}`];
+  write(wt, Object.fromEntries(planted.map(name => [name, ''])));
+  const end = (await realGit.snapshot(co, index()))!.tree; // holds the planted files
+  write(wt, { [end]: '' }); // and one named as that tree too (not in it)
+  expect(plain(await realGit.changes(co, t0, t1))).toEqual([{ path: 'a.txt', status: 'M' }]);
+  expect((await realGit.changes(co, t0, end))!.map(c => c.path).sort()).toEqual(['a.txt', ...planted].sort());
+  expect((await realGit.diffTrees(co, t0, t1, 4096))!.text).toContain('+two');
+  expect((await realGit.diffTrees(co, t0, end, 65536))!.text).toContain(`b/${t0}`);
+  expect(await realGit.addedLines(co, t0, t1, ['a.txt'])).toEqual(['two']);
+  expect(await realGit.merges(co, h0, h1)).toBe(0);
+  expect(await realGit.ahead(co, h0, h1)).toEqual({ commits: 1, files: 1, added: 1, deleted: 0 });
+  expect(await realGit.tops(co, t1)).toEqual(['a.txt']);
+  expect(await realGit.holds(co, t1, ['a.txt', t1])).toEqual(['a.txt']);
+  expect(await realGit.commitInfo(co, h1)).toEqual({ parents: [h0], subject: 'second', tree: t1 });
+});
+
+test('the stage\'s commit goes through with files named as the trees it compares, with a clean filter and with something staged by hand', async () => {
+  const main = repository({ 'a.txt': 'one\n', 'b.txt': 'b\n', '.gitattributes': '*.txt filter=keep\n' });
+  sh(main, 'config', 'filter.keep.clean', 'cat');
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const head = sh(wt, 'rev-parse', 'HEAD^{tree}').trim();
+  // Staged by hand, and still as the commit will have it: nothing of a person's is lost, so the commit is made; the index's tree is compared on the way.
+  write(wt, { 'b.txt': 'by hand\n' });
+  sh(wt, 'add', 'b.txt');
+  const was = sh(wt, 'write-tree').trim();
+  write(wt, { 'a.txt': 'one\ntwo\n', [head]: '', [was]: '' });
+  const end = (await realGit.snapshot(co, index()))!.tree;
+  write(wt, { [end]: '' });
+  const again = (await realGit.snapshot(co, index()))!.tree; // the tree to commit, with a file named as the one before it
+  const made = await realGit.commit(co, 'S-1: build', again, BRANCH, index());
+  expect(made).toMatchObject({ ok: true, tree: again });
+  expect(sh(wt, 'show', '--name-only', '--format=', 'HEAD').trim().split('\n').sort()).toEqual(['a.txt', 'b.txt', head, was, end].sort());
+});
+
+test('diffTrees shows a file the repository marks -diff as text', async () => {
+  const main = repository({ 'deps.lock': 'one\n', '.gitattributes': '*.lock -diff\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const before = (await realGit.snapshot(co, index()))!.tree;
+  write(wt, { 'deps.lock': 'one\ntwo\n' });
+  const after = (await realGit.snapshot(co, index()))!.tree;
+  const { text } = (await realGit.diffTrees(co, before, after, 65536))!;
+  expect(text).toContain('+two');
+  expect(text).not.toContain('Binary files');
+});

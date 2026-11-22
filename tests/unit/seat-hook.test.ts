@@ -54,7 +54,7 @@ test('a read is allowed; an edit, a push and a write to the worktree are denied 
   expect(await env.decideOn('Read', { file_path: `${env.api}/a.txt` })).toEqual({ decision: 'allow' });
   expect(await env.decideOn('Grep', { pattern: 'total', path: env.api })).toEqual({ decision: 'allow' });
   expect(await env.decideOn('Read', { file_path: `${dir}/ticket.md` })).toEqual({ decision: 'allow' });
-  expect(await env.decideOn('Read', { file_path: `${dir}/notes/02-review-base.txt` })).toEqual({ decision: 'allow' }); // the file its prompt names
+  expect(await env.decideOn('Read', { file_path: `${dir}/notes/02-review-base.txt` })).toEqual({ decision: 'allow' }); // the panel's note of where the work started
   expect(await env.decideOn('Read', { file_path: `${dir}/01-build/x` })).toEqual({ decision: 'allow' }); // earlier stages' files
   expect(await env.decideOn('Bash', { command: `git -C ${env.api} diff t0` })).toEqual({ decision: 'allow' });
   expect(await env.decideOn('Bash', { command: env.DONE })).toEqual({ decision: 'allow' });
