@@ -303,7 +303,7 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
     },
     context: run => ({
       ticket: run.ticket, stageId: run.stageId, runDir: runPath(run.ticket, run.n, run.stageId), ticketDir: ticketDir(run.ticket),
-      worktrees: orderedWorktrees(repo, repo.getTicket(run.ticket)!).map(w => ({ repo: w.repo, path: w.path })),
+      worktrees: orderedWorktrees(repo, repo.getTicket(run.ticket)!).map(w => ({ repo: w.repo, path: w.path })), kind: repo.getTicket(run.ticket)!.kind,
     }),
   };
 }

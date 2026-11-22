@@ -301,6 +301,21 @@ test('before a pass of stage spec it writes the scope of every worktree, unless 
   expect(existsSync(join(build.runDir, 'scope.json'))).toBe(false);
 });
 
+test('the fake agent writes brief.md before a pass of the brief stage of a review, and only there', async () => {
+  const ctx = { ...context(), stageId: 'brief', kind: 'review' };
+  await drive(ctx, []);
+  expect(readFileSync(join(ctx.runDir, 'brief.md'), 'utf8')).toBe('fake brief');
+  const own = { ...context({ brief: [{ write: { file: 'brief.md', text: 'mine' } }, 'pass'] }), stageId: 'brief', kind: 'review' };
+  await drive(own, []);
+  expect(readFileSync(join(own.runDir, 'brief.md'), 'utf8')).toBe('mine');
+  const ticket = { ...context(), stageId: 'brief', kind: 'ticket' }; // a stage of that name in a project's own flow
+  await drive(ticket, []);
+  expect(existsSync(join(ticket.runDir, 'brief.md'))).toBe(false);
+  const reviewing = { ...context(), stageId: 'review', kind: 'review' };
+  await drive(reviewing, []);
+  expect(existsSync(join(reviewing.runDir, 'brief.md'))).toBe(false);
+});
+
 // ---- supervisor turns ----
 
 test('the fake agent writes pr.md before a pass of the pr stage', async () => { // C2

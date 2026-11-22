@@ -13,7 +13,8 @@
  * on the next line. How many steps each stage has taken is kept in `fake.state.json` beside it, so a
  * later run of the same stage carries on where the last stopped. A `write` step is followed at once
  * by the next step; a write that is refused or fails is reported as a reject. Before a pass of stage
- * `spec` it writes the stage's `scope.json` (`writeScope`), before a pass of stage `pr` its `pr.md` (`writePrText`).
+ * `spec` it writes the stage's `scope.json` (`writeScope`), before a pass of stage `pr` its `pr.md` (`writePrText`),
+ * before a pass of the `brief` stage of a review (a ticket of kind `review`) its `brief.md` (`writeBrief`).
  *
  * Started in a supervisor turn's directory (`sup-<n>`, `supervisor`), it takes its steps from
  * `fake.json["@supervisor"]` instead, one per turn, counted across turns as a stage's are: `propose`
@@ -43,7 +44,7 @@ export type SupervisorStep = { propose: { answer: string; source: string } } | '
 
 export type SeatStep = { findings: unknown[] } | { verdict: object } | { write: { file: string; text: string } } | 'hang' | 'done';
 
-export interface FakeContext { ticket: string; stageId: string; runDir: string; ticketDir: string; worktrees: { repo: string; path: string }[] }
+export interface FakeContext { ticket: string; stageId: string; runDir: string; ticketDir: string; worktrees: { repo: string; path: string }[]; kind?: string }
 
 export interface FakeDeps {
   call(method: AgentMethod, params: object): Promise<unknown>;
@@ -121,6 +122,12 @@ function writePrText(ctx: FakeContext): void {
   if (!existsSync(file)) writeFileSync(file, 'fake pull request text');
 }
 
+/** The brief of a review of someone else's pull request, unless a `write` step made one. */
+function writeBrief(ctx: FakeContext): void {
+  const file = join(ctx.runDir, 'brief.md');
+  if (!existsSync(file)) writeFileSync(file, 'fake brief');
+}
+
 /** Runs one turn; an error is printed and the agent waits for the next line. */
 export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps): Promise<void> {
   let ctx: FakeContext | undefined;
@@ -189,6 +196,7 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
       if (step === 'pass' || step === 'reject') {
         if (step === 'pass' && stageId === 'spec') writeScope(ctx);
         if (step === 'pass' && stageId === 'pr') writePrText(ctx);
+        if (step === 'pass' && stageId === 'brief' && ctx.kind === 'review') writeBrief(ctx);
         await done(step, `fake ${step}`);
       } else if (typeof step === 'object' && step && 'ask' in step) {
         await call('ask', step.ask);

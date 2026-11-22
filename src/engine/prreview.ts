@@ -25,7 +25,7 @@ import { ticketDir } from '../paths';
 import { fold, matches } from '../policy/glob';
 import { agentFile } from '../policy/never';
 import { parsePrUrl, type PrDriver, PrError, type PrState, slugOf } from '../pr/driver';
-import { local, MAX_COMMENTS, onGithub } from '../pr/real';
+import { MAX_COMMENTS } from '../pr/real';
 import type { Repo } from '../store/repo';
 import type { Finding, ProjectConfig, Stage, StageRun, Ticket } from '../types';
 import { openTicket } from './commands'; // a cycle (control.ts and asks.ts use this file): each uses the other's functions only when called
@@ -51,15 +51,22 @@ const NOT_TEXT = /(?!\n)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu; // what `plain` cleans, b
 const BAD_URL = 'a pull request link looks like https://github.com/<owner>/<repo>/pull/<number>';
 const BAD_BRIEF = `the brief stage must write brief.md, a regular file of at most ${BRIEF_MAX / 1024} KiB, in its run directory`;
 const NO_BRIEF = '(no brief was written)';
+/**
+ * What a shell add-on loads when the shell of a pane enters a folder, beyond `LOADED`: autoenv and zsh-autoenv (`.autoenv`, `.autoenv.zsh`,
+ * `.autoenv_leave.zsh`, `.env.leave`, `.env.zsh`), the plugins that activate a `.venv` they find, and shadowenv (`.shadowenv.d`).
+ */
+const SHELL_ADDONS = ['.venv', '.autoenv', '.autoenv.zsh', '.autoenv_leave.zsh', '.env.leave', '.env.zsh', '.shadowenv.d'];
+const MAX_FILTERS = 5;
+const NOT_YET = 'on the pull request\'s files, outside any sandbox: drover review cannot be used with this repository yet';
 const DEPENDENCY_FILES = ['package.json', 'package-lock.json', 'bun.lock', 'bun.lockb', 'yarn.lock', 'pnpm-lock.yaml', 'Cargo.toml', 'Cargo.lock', 'go.mod', 'go.sum',
   'pyproject.toml', 'poetry.lock', 'uv.lock', 'requirements.txt', 'Gemfile', 'Gemfile.lock', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'composer.json', 'composer.lock'];
 
 /** `pr.files`: the paths git says the pull request changes, merge base to head (not `gh`'s list, which GitHub caps). `previous`: the last round's ticket key. */
 export interface Prepared { project: string; config: ProjectConfig; repo: string; pr: PrState; base: string; key: string; round: number; previous: string | null }
 
-/** Of `changed`, paths from the top of a repository: the agent and config files (`agentFile`), and what the shell of a new pane or an agent's program loads at the top of a worktree (`LOADED`). */
+/** Of `changed`, paths from the top of a repository: the agent and config files (`agentFile`), and what the shell of a new pane or an agent's program loads at the top of a worktree (`LOADED`, `SHELL_ADDONS`). */
 export function unsafeFiles(changed: string[]): string[] {
-  const loaded = LOADED.map(name => name.toLowerCase());
+  const loaded = [...LOADED, ...SHELL_ADDONS].map(name => name.toLowerCase());
   return changed.filter(path => agentFile(path) || loaded.includes(path.split('/')[0]!.toLowerCase()));
 }
 
@@ -134,14 +141,13 @@ function standing(repo: Repo, s: Subject, head?: string): { key: string; round: 
   return { key: keyOf(rounds.length + 1), round: rounds.length + 1, previous };
 }
 
-/** Whether a remote's URL is one drover reviews pull requests of: on github.com; in a test a local repository stands in for it, as for the driver (pr/real.ts). */
-const hosted = (url: string): boolean => onGithub(url) || (process.env.DROVER_TEST === '1' && local(url));
-
 /**
  * Reads the pull request and makes ready what a review of it needs, outside the engine's queue (it runs `gh` and `git fetch`); nothing
  * of the store or the ticket folders is written. Refused, in this order: a link that is not the canonical one, before anything runs
  * (`bad_pr_url`); a repo no registered project has as a github.com origin, compared without case (`unknown_repo`); a project without a
- * `review` block (`no_review_flow`); a review of it still open, or a key in use (`review_open`, `duplicate_ticket`); a head the last
+ * `review` block (`no_review_flow`); a review of it still open, or a key in use (`review_open`, `duplicate_ticket`); a repository
+ * where making a worktree runs a program on the files checked out, a `post-checkout` hook or a smudge or process filter, since those
+ * files would be the author's (`unsafe_checkout`, before anything of the pull request is read); a head the last
  * round reviewed (`nothing_new`); a pull request that moved while it was read (`failed`); one whose changes, merge base to head as git
  * lists them in the main checkout, cannot be read or touch a file an agent or a shell would load (`unsafe_pr`). Only then is the branch
  * `drover/review/<key>` put at the head, which keeps the fetched commit. What the driver cannot do is refused under its own code.
@@ -167,7 +173,7 @@ export async function prepareReview(deps: { repo: Repo; pr: PrDriver; git: GitRe
     for (const { name, config } of projects) {
       for (const [repoName, main] of Object.entries(config.repos)) {
         const origin = await pr.remoteUrl(main, REMOTE).catch(e => (e instanceof PrError ? null : Promise.reject(e)));
-        if (origin !== null && hosted(origin) && slugOf(origin)?.toLowerCase() === slug.toLowerCase()) having.push({ name, config, repo: repoName, main });
+        if (origin !== null && pr.hosted(origin) && slugOf(origin)?.toLowerCase() === slug.toLowerCase()) having.push({ name, config, repo: repoName, main });
       }
     }
     if (!having.length) throw new EngineError('unknown_repo', `no registered project has a repo whose origin is ${slug}${unread.length ? ` (not read: ${unread.join(', ')})` : ''}`);
@@ -178,6 +184,14 @@ export async function prepareReview(deps: { repo: Repo; pr: PrDriver; git: GitRe
     const { key } = standing(repo, subject);
     if (!validKey(key)) throw new EngineError('invalid_key', `invalid ticket key: ${key}`);
     if (repo.getTicket(key)) throw new EngineError('duplicate_ticket', `ticket ${key} already exists`);
+    const runs = await git.checkoutRuns(found.main);
+    const worktree = `a new worktree of ${found.repo}`;
+    if (!runs) throw new EngineError('unsafe_checkout', `drover cannot tell whether ${worktree} would run a hook or a filter on the pull request's files: review it by hand`);
+    if (runs.hook) throw new EngineError('unsafe_checkout', `${worktree} would run the repository's post-checkout hook ${NOT_YET}`);
+    if (runs.filters.length) {
+      const names = `${runs.filters.slice(0, MAX_FILTERS).map(f => plain(f.slice(0, 40))).join(', ')}${runs.filters.length > MAX_FILTERS ? `, and ${runs.filters.length - MAX_FILTERS} more` : ''}`;
+      throw new EngineError('unsafe_checkout', `${worktree} would run the git filter ${names} (smudge or process, as git-lfs has) ${NOT_YET}`);
+    }
 
     const viewed = await pr.view(found.main, url);
     const at = standing(repo, subject, viewed.head);
@@ -219,13 +233,13 @@ function commentsNote(pr: PrState): string {
 
 /**
  * Opens the review `prepareReview` made ready, in the queue: whether one is open, or the head was reviewed, is asked again here, and a
- * key that is no longer the next round's is refused (`failed`). The ticket is made by `openTicket` (which `vet` may refuse), titled
+ * key that is no longer the next round's is refused (`failed`). The ticket is made by `openTicket`, titled
  * `<repo>#<number>: <the pull request's title>`, cleaned and cut to 120 characters, with the description as its body. Its folder gets,
  * before the ticket exists: `notes/pr-comments.md`, `notes/pr-stats.json` (`sizeAndRisk`), `notes/pr-base.txt` (the merge base) and, for a later
  * round, `notes/previous-findings.json` (the last round's checked findings, by reviewer) and `notes/previous-head.txt`; then its one
  * row in `prs`, `reviewing`, which is never moved to another state.
  */
-export async function openReview(core: Core, p: Prepared, vet?: (config: ProjectConfig) => void | Promise<void>): Promise<Ticket> {
+export async function openReview(core: Core, p: Prepared): Promise<Ticket> {
   const { repo } = core.deps;
   const link = parsePrUrl(p.pr.url)!;
   const first = p.round === 1 ? p.key : p.key.slice(0, -`-r${p.round}`.length);
@@ -233,7 +247,7 @@ export async function openReview(core: Core, p: Prepared, vet?: (config: Project
   if (at.key !== p.key) throw new EngineError('failed', 'another review of this pull request ended meanwhile: run it again');
   const title = [`${p.repo}#${p.pr.number}`, [...p.pr.title.replace(UNPRINTABLE, '').trim()].slice(0, MAX_TITLE).join('')].filter(Boolean).join(': ');
   return openTicket(core, {
-    key: p.key, project: p.project, title, body: p.pr.body.replace(NOT_TEXT, '?'), kind: 'review', config: p.config, dry: false, vet,
+    key: p.key, project: p.project, title, body: p.pr.body.replace(NOT_TEXT, '?'), kind: 'review', config: p.config, dry: false,
     fill: key => {
       keepFile(join(notesOf(key), 'pr-comments.md'), commentsNote(p.pr));
       keepFile(join(notesOf(key), 'pr-stats.json'), `${JSON.stringify(sizeAndRisk(p.pr, p.config.askFirst), null, 2)}\n`);
@@ -250,6 +264,25 @@ export async function openReview(core: Core, p: Prepared, vet?: (config: Project
       });
     },
   });
+}
+
+/**
+ * Before a seat or an agent of a review starts: each worktree of the ticket must be at the commit the review was opened for, the one
+ * whose changes were looked through (`unsafeFiles`) and whose merge base was kept. The branch is set outside the queue with no old
+ * value (`branchAt`), so a second review of a pull request that moved can put it elsewhere. Throws, with a fixed reason, when it is
+ * not, or when the worktree cannot be read; nothing for any other kind of ticket.
+ */
+export async function sameHead(core: Core, ticket: Ticket): Promise<void> {
+  if (ticket.kind !== 'review') return;
+  const { repo, git } = core.deps;
+  const want = repo.prsFor(ticket.key)[0]?.head;
+  for (const wt of repo.worktreesFor(ticket.key)) {
+    const gitDir = await git.gitDir(ticket.config!.repos[wt.repo]!, wt.path);
+    const head = gitDir === null ? null : (await git.facts({ path: wt.path, gitDir }))?.head;
+    if (!want || head !== want) {
+      throw new Error(`the worktree of ${ticket.key} is not at the commit this review was opened for (the branch drover/review/${ticket.key} was moved, or the worktree cannot be read): cancel it and run drover review again`);
+    }
+  }
 }
 
 const keptBrief = (ticket: Ticket, run: StageRun): string => join(ticketDir(ticket.key), 'briefs', `${basename(runPath(ticket.key, run.n, run.stageId))}.md`);

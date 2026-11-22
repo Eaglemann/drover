@@ -335,7 +335,7 @@ test('gh and git see PR_ENV only', async () => {
 });
 
 test('the driver has no way to write on a pull request', () => {
-  expect(Object.keys(realPr()).sort()).toEqual(['branchAt', 'createDraft', 'fetchHead', 'find', 'mergeBase', 'push', 'remoteHead', 'remoteUrl', 'view']);
+  expect(Object.keys(realPr()).sort()).toEqual(['branchAt', 'createDraft', 'fetchHead', 'find', 'hosted', 'mergeBase', 'push', 'remoteHead', 'remoteUrl', 'view']);
   expect(readFileSync('src/pr/real.ts', 'utf8')).not.toMatch(/'(comment|review|merge|ready|edit|close|reopen|api)'|--force|--delete|--mirror|\+refs/);
 });
 

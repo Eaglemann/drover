@@ -98,6 +98,7 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     changes: async (co, from, to) => between(co.path, from === 'h0' ? 't0' : from === head(co.path).sha ? head(co.path).tree : from, to).flatMap(t => t.changes),
     addedLines: async (co, from, to) => between(co.path, from, to).flatMap(t => t.added),
     diffTrees: async (co, from, to) => ({ text: between(co.path, from, to).flatMap(t => [...t.changes.map(c => `+++ b/${c.path}`), ...t.added.map(l => `+${l}`)]).join('\n'), cut: false }),
+    checkoutRuns: async () => ({ hook: false, filters: [] }),
     merges: async () => 0,
     ahead: async () => ({ commits: 0, files: 0, added: 0, deleted: 0 }),
     tops: async () => ['src', 'lib', 'docs', 'package.json', 'README.md', 'fixed.txt'],
@@ -134,6 +135,13 @@ export async function setup(overrides: Record<string, unknown> = {}, runCheck: C
   const clock = clockAt();
   const git = fakeGit(repo); // a test may replace its methods
   const pr = new FakePr();
+  // A worktree on a branch the pull request driver set (`branchAt`: a review's) is at the commit it was last set to.
+  const facts = git.facts;
+  git.facts = async co => {
+    const found = await facts(co);
+    const at = found && pr.calls.findLast(c => c.method === 'branchAt' && c.args[1] === found.branch)?.args[2];
+    return found && typeof at === 'string' ? { ...found, head: at } : found;
+  };
   // `codexFeatures`: what the installed codex would list; no unit test starts it.
   const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr, git, codexFeatures: async () => ['hooks', 'shell_tool', 'apps'] });
   settleReports(engine, repo);

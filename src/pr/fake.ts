@@ -1,4 +1,4 @@
-import { type PrDriver, PrError, type PrRef, type PrState, slugOf } from './driver';
+import { local, onGithub, type PrDriver, PrError, type PrRef, type PrState, slugOf } from './driver';
 
 /**
  * A driver that reaches nothing: it answers from what a test put in it and records every call.
@@ -11,6 +11,8 @@ export class FakePr implements PrDriver {
   remotes: Record<string, string | null> = {};
   heads: Record<string, Record<string, string>> = {};
   prs: Record<string, PrState> = {};
+  /** As the real driver in test mode: a local repository stands in for github.com (`hosted`). */
+  test = false;
   /** What `mergeBase` answers. */
   mergeBaseOf: string | null = 'BASE';
   private failures = new Map<keyof PrDriver, PrError[]>();
@@ -40,6 +42,10 @@ export class FakePr implements PrDriver {
     const slug = url ? slugOf(url) : null;
     if (slug === null) throw new PrError('no_remote', 'no remote named origin');
     return slug;
+  }
+
+  hosted(url: string): boolean {
+    return onGithub(url) || (this.test && local(url));
   }
 
   async remoteUrl(repoPath: string, remote: string): Promise<string | null> {

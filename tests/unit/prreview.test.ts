@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { ctlDir } from '../../src/agents/channel';
@@ -8,13 +8,15 @@ import { type Judge, startJudge } from '../../src/daemon/judge';
 import { seatHandlers } from '../../src/daemon/seats';
 import { loadProject } from '../../src/config/project';
 import { finishTicket } from '../../src/engine/control';
-import type { Change } from '../../src/engine/git';
+import { type Change, realGit } from '../../src/engine/git';
 import { startLoop } from '../../src/engine/oneoff';
 import { BRIEF_MAX, finalBrief, openReview, prepareReview, reviewConfig, sizeAndRisk, unsafeFiles } from '../../src/engine/prreview';
 import { seatDir, stateDir, ticketDir } from '../../src/paths';
 import { PrError, type PrState } from '../../src/pr/driver';
+import { realPr } from '../../src/pr/real';
 import { policyFor } from '../../src/policy/run-policy';
 import type { Finding, StageRun } from '../../src/types';
+import { sh } from './helpers-pr';
 import { answer, checks, type ScriptedChecks, lastPrompt, openAsk, ownHome, runDirOf, setup, teardown, tempProject } from './helpers';
 
 // drover review (prreview.ts): a brief on someone else's pull request, as a ticket of kind `review`. Review Focus 2; rulings C9, C12, m17 to m20, m23.
@@ -245,6 +247,65 @@ test('a pull request with no merge base, or whose changes git cannot list, is re
 test('unsafeFiles names agent and shell-start files, anywhere for the first and at the top for the second', () => {
   expect(unsafeFiles(['src/a.ts', 'CLAUDE.md', 'x/.claude/settings.json', '.env', '.env.local', 'sub/.env', '.ENV', '.husky/pre-commit', 'docs/.envrc', 'README.md', '.tool-versions']))
     .toEqual(['CLAUDE.md', 'x/.claude/settings.json', '.env', '.env.local', '.ENV', '.husky/pre-commit', 'docs/.envrc', '.tool-versions']);
+  // What a shell add-on loads when a pane's shell enters the worktree: at its top.
+  const addons = ['.venv/bin/activate', '.venv', '.autoenv', '.autoenv.zsh', '.autoenv_leave.zsh', '.env.leave', '.env.zsh', '.shadowenv.d/10_x.lisp', '.Autoenv.ZSH'];
+  expect(unsafeFiles([...addons, 'sub/.venv/bin/activate', 'venv.md', 'docs/.autoenv.zsh'])).toEqual(addons);
+});
+
+// ---- what creating the worktree would run (real git, on the project's own repo folder) ----
+
+/** The project's api repo as a real repository, asked by the real git; `prepare` configures it. */
+async function realMain(prepare: (main: string) => void) {
+  const env = await reviewEnv();
+  sh(['git', '-C', env.apiMain, 'init', '-q', '-b', 'main']);
+  prepare(env.apiMain);
+  env.git.checkoutRuns = main => realGit.checkoutRuns(main);
+  return env;
+}
+const hookAt = (dir: string, mode = 0o755): void => {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'post-checkout'), '#!/bin/sh\nnpm install\n');
+  chmodSync(join(dir, 'post-checkout'), mode);
+};
+const HOOK = 'a new worktree of api would run the repository\'s post-checkout hook on the pull request\'s files, outside any sandbox: drover review cannot be used with this repository yet';
+const FILTER = (names: string) => `a new worktree of api would run the git filter ${names} (smudge or process, as git-lfs has) on the pull request's files, outside any sandbox: drover review cannot be used with this repository yet`;
+
+test.each<[string, (main: string) => void, string]>([
+  ['a post-checkout hook', main => hookAt(join(main, '.git/hooks')), HOOK],
+  ['a post-checkout hook where core.hooksPath points', main => { sh(['git', '-C', main, 'config', 'core.hooksPath', 'tools/hooks']); hookAt(join(main, 'tools/hooks')); }, HOOK],
+  ['a configured smudge filter', main => void sh(['git', '-C', main, 'config', 'filter.lfs.smudge', 'git-lfs smudge -- %f']), FILTER('lfs')],
+  ['a configured process filter', main => { sh(['git', '-C', main, 'config', 'filter.crypt.process', 'tools/crypt']); sh(['git', '-C', main, 'config', 'filter.lfs.smudge', 'x']); }, FILTER('crypt, lfs')],
+])('a repository with %s is refused before anything is fetched into a branch', async (_what, prepare, message) => {
+  const env = await realMain(prepare);
+  await expect(prepareReview(env.deps, URL)).rejects.toMatchObject({ code: 'unsafe_checkout', message });
+  expect(env.driver()).toEqual([]); // not even read
+  expect(env.repo.listTickets()).toEqual([]);
+});
+
+test('a repository whose checkout runs nothing goes on; when git cannot say, it is refused', async () => {
+  const env = await realMain(main => {
+    hookAt(join(main, '.git/hooks'), 0o644); // not executable: git does not run it
+    writeFileSync(join(main, '.git/hooks/pre-commit'), '#!/bin/sh\n', { mode: 0o755 }); // another hook
+    sh(['git', '-C', main, 'config', 'filter.tidy.clean', 'tidy']); // runs when a file is added, never at a checkout
+    sh(['git', '-C', main, 'config', 'filter.off.smudge', '']); // a driver switched off
+  });
+  expect(await prepareReview(env.deps, URL)).toMatchObject({ key: KEY });
+  env.git.checkoutRuns = async () => null;
+  await expect(prepareReview(env.deps, URL)).rejects.toMatchObject({
+    code: 'unsafe_checkout', message: 'drover cannot tell whether a new worktree of api would run a hook or a filter on the pull request\'s files: review it by hand',
+  });
+});
+
+// ---- m19: which origins count ----
+
+test('a local repository stands in for github.com only for a driver in test mode', async () => {
+  expect([realPr({ test: true }), realPr()].map(d => ['/x/acme/api.git', 'file:///x/acme/api.git', 'git@github.com:acme/api.git', 'git@gitlab.com:acme/api.git'].map(u => d.hosted(u))))
+    .toEqual([[true, true, true, false], [false, false, true, false]]);
+  const env = await reviewEnv();
+  env.pr.remotes[env.apiMain] = '/x/remotes/acme/api.git';
+  await expect(prepareReview(env.deps, URL)).rejects.toMatchObject({ code: 'unknown_repo' });
+  env.pr.test = true;
+  expect(await prepareReview(env.deps, URL)).toMatchObject({ key: KEY, repo: 'api' });
 });
 
 // ---- the run ----
@@ -436,6 +497,33 @@ test('two reviews prepared at once: the second is refused in the queue', async (
   await expect(env.engine.op(core => openReview(core, b))).rejects.toMatchObject({ code: 'review_open' });
   await env.engine.idle();
   expect(env.repo.listTickets().map(t => t.key)).toEqual([KEY]);
+});
+
+test('a review whose branch was moved under it starts no agent: the ticket fails with the reason', async () => {
+  const MOVED = (key: string) => `the worktree of ${key} is not at the commit this review was opened for (the branch drover/review/${key} was moved, or the worktree cannot be read): cancel it and run drover review again`;
+  const env = await reviewEnv();
+  const first = await prepareReview(env.deps, URL); // at H1
+  env.pr.prs[URL] = PR({ head: 'H2' });
+  await prepareReview(env.deps, URL); // the pull request moved, and a second review of it put the same branch at H2
+  await env.engine.op(core => openReview(core, first));
+  await env.engine.idle();
+  expect(env.repo.getTicket(KEY)!.state).toBe('failed');
+  expect(openAsk(env.repo, KEY)).toMatchObject({ kind: 'failed', body: MOVED(KEY) });
+  expect(env.repo.seatsForTicket(KEY)).toEqual([]);
+  expect(env.herdr.calls.filter(c => c.method === 'runInPane' || c.method === 'startAgent')).toEqual([]);
+
+  // And before the brief's agent: the branch is moved while the panel reads.
+  const later = await reviewEnv();
+  await later.review();
+  await later.pr.branchAt(later.apiMain, 'drover/review/api-pr-17', 'H7');
+  const panes = later.herdr.calls.filter(c => c.method === 'runInPane').length;
+  await report(later);
+  // The stage's own diff check sees the moved head first, and asks; an approval does not get an agent started there.
+  expect(openAsk(later.repo, KEY)).toMatchObject({ kind: 'diff', body: expect.stringContaining('committed without the commit power') });
+  await answer(later.engine, later.repo, KEY, 'approve');
+  expect(stageRun(later, 'brief').state).toBe('failed');
+  expect(openAsk(later.repo, KEY)).toMatchObject({ kind: 'failed', body: MOVED(KEY) });
+  expect(later.herdr.calls.filter(c => c.method === 'runInPane')).toHaveLength(panes);
 });
 
 test('after new commits a second round is a new ticket that is given the last round\'s findings', async () => {

@@ -72,6 +72,12 @@ export interface GitReader {
    * `before`: asked right before git commits; a sentence refuses the commit as `changed`. `opts`: as for the `snapshot` it re-takes.
    */
   commit(co: Checkout, message: string, tree: string, branch: string, indexFile: string, pgidFile?: string, before?: () => Promise<string | null>, opts?: SnapOpts): Promise<Committed>;
+  /**
+   * What creating a worktree of the repository whose main checkout is `main` would run on the files it checks out, as a plain `git worktree
+   * add` there reads its config (none of the safe settings): whether there is a `post-checkout` hook someone may execute, where
+   * `core.hooksPath` points or else in its own hooks folder, and the filter drivers that have a `smudge` or a `process` command. Null when git cannot say.
+   */
+  checkoutRuns(main: string): Promise<{ hook: boolean; filters: string[] } | null>;
   /** A commit's parents, subject and tree; null when git fails. */
   commitInfo(co: Checkout, sha: string): Promise<{ parents: string[]; subject: string; tree: string } | null>;
 }
@@ -439,6 +445,22 @@ export const realGit: GitReader = {
   async snapshot(co, indexFile, opts) {
     const staged = await stage(co, indexFile, opts?.presentSkipAtBase, opts?.keepLock);
     return staged && { tree: staged.tree, ignored: staged.ignored, submodules: staged.submodules, presentSkip: staged.presentSkip };
+  },
+
+  // Read only: `plain`, since the question is what git would do there without drover's settings. Nothing is run.
+  async checkoutRuns(main) {
+    const co = { path: main, gitDir: '' };
+    const hook = (await text(co, ['rev-parse', '--git-path', 'hooks/post-checkout'], { plain: true }))?.replace(/\n$/, '');
+    const drivers = await run(co, ['config', '-z', '--get-regexp', '^filter\\..*\\.(smudge|process)$'], { plain: true });
+    if (!hook || (drivers.code !== 0 && drivers.code !== 1)) return null; // 1: none
+    let mode = 0;
+    try {
+      const st = statSync(resolve(main, hook));
+      mode = st.isFile() ? st.mode : 0;
+    } catch { /* no such hook */ }
+    // Each entry is `<key>\n<value>`; a driver whose command is empty is switched off.
+    const filters = list(drivers.out.toString('utf8')).filter(e => e.includes('\n') && !e.endsWith('\n')).map(e => e.slice('filter.'.length, e.slice(0, e.indexOf('\n')).lastIndexOf('.')));
+    return { hook: (mode & 0o111) !== 0, filters: [...new Set(filters)].sort() };
   },
 
   // Tree against tree: the working tree and the index are not read, and nothing is converted.

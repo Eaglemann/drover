@@ -20,6 +20,7 @@ import { needsAgent, startOwnerless } from './ownerless';
 import { present, runPaneOf } from './ownership';
 import { nudge, PendingPrompts, sendWaiting } from './pending';
 import { holdPr } from './pr';
+import { sameHead } from './prreview';
 import { conditionMet, judging } from './judging';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { failedRound, stopStage } from './rounds';
@@ -420,6 +421,7 @@ export class Engine {
     if (!fake && features === undefined) {
       return lookFirst(this.core, ticket, run, persona.agent, (t, r, on) => this.launchAgent(t, r, stage, dir, feedback, on), (t, r, e) => this.launchFailed(t, r, e));
     }
+    await sameHead(this.core, ticket); // a review's worktree is at the commit it was opened for, or no agent starts (prreview.ts)
     await recordBase(this.core, ticket, run); // the base of the stage's diff: after any setup, right before the agent starts
     const worktreesFile = writeWorktreeList(repo, ticket);
     if (!fake) return startReal(this.core, ticket, run, { stage, dir, root, worktrees, worktreesFile, feedback, features: features! });

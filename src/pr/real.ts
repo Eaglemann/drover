@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { type GroupResult, runGroup } from '../engine/check';
 import { FETCH_REFS } from '../engine/git';
-import { parsePrUrl, PR_ENV, PR_TIMEOUT_MS, type PrComment, type PrDriver, PrError, type PrState, REMOTE_URL_TIMEOUT_MS, slugOf } from './driver';
+import { local, onGithub, parsePrUrl, PR_ENV, PR_TIMEOUT_MS, type PrComment, type PrDriver, PrError, type PrState, REMOTE_URL_TIMEOUT_MS, slugOf } from './driver';
 
 /*
  * The driver on real `git` and `gh`: the only file that starts a push, a fetch or `gh`. Every command
@@ -66,13 +66,6 @@ function cut(v: unknown, bytes: number): string {
   const b = Buffer.from(str(v));
   return b.length <= bytes ? str(v) : b.subarray(0, bytes).toString().replace(/\uFFFD$/, '');
 }
-export const local = (url: string): boolean => url.startsWith('/') || url.startsWith('file://');
-/**
- * Whether a remote URL is on github.com: one of the forms listed (https with an optional user, ssh and its short form as `git@`), nothing
- * else. A host is not picked out of the URL: git and a URL parser do not agree on every spelling.
- */
-export const onGithub = (url: string): boolean => /^https:\/\/([^@/:\\]+@)?github\.com(:443)?\//i.test(url) || /^(ssh:\/\/)?git@github\.com(:22)?[:/]/i.test(url);
-
 /**
  * Check runs carry `name`, `status` and `conclusion`; commit statuses `context` and `state`. Failing
  * when any ended badly, else pending when any has not ended, else passing; none when there is none.
@@ -152,6 +145,8 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
     if (o.test && o.gh === undefined) throw new PrError('no_gh', 'in a test, gh runs only when DROVER_GH names it');
   }
 
+  const hosted = (url: string): boolean => onGithub(url) || (o.test === true && local(url));
+
   const remoteUrl = async (repoPath: string, remote: string): Promise<string | null> => {
     named(remote);
     const r = await git(repoPath, ['remote', 'get-url', remote], Math.min(REMOTE_URL_TIMEOUT_MS, limit));
@@ -180,11 +175,12 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
     const url = await remoteUrl(repoPath, 'origin');
     const s = url === null ? null : slugOf(url);
     if (url === null || s === null) throw new PrError('no_remote', 'no remote named origin');
-    if (!(o.test && local(url)) && !onGithub(url)) throw new PrError('failed', NOT_GITHUB);
+    if (!hosted(url)) throw new PrError('failed', NOT_GITHUB);
     return s;
   }
 
   return {
+    hosted,
     remoteUrl,
 
     async remoteHead(repoPath, remote, branch) {

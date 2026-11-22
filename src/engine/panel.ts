@@ -28,7 +28,7 @@ import { insertAsk, logApplied } from './asks';
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { keepFile, ownDir, readKept, readRegular, realInside, runPath } from './folder';
-import { reviewBase } from './prreview';
+import { reviewBase, sameHead } from './prreview';
 import { park, slotFree } from './schedule';
 import { type Settler, settlers, type Vetter, vetters } from './seat-roles';
 import { current, keptOf, MAX_TRIES, openSeats } from './seats';
@@ -151,6 +151,7 @@ export async function startPanel(core: Core, ticket: Ticket, run: StageRun, stag
       if (run.state === 'checking' && !core.hasCheck(run.id)) diffCheck(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
       return;
     }
+    await sameHead(core, ticket); // a review: its worktree is where it was opened, or no reviewer starts (prreview.ts)
     await recordBase(core, ticket, run);
     keepFile(baseNote(ticket, run), orderedWorktrees(repo, ticket).map(w => `${w.repo} ${w.path} ${firstBase(repo, ticket, w.repo)}\n`).join(''));
     repo.atomically(() => {

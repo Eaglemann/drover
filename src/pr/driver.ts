@@ -24,6 +24,14 @@ export function slugOf(remoteUrl: string): string | null {
   return parts.length < 2 ? null : parts.slice(-2).join('/');
 }
 
+/** Whether a remote URL names a local repository: an absolute path or `file://`. */
+export const local = (url: string): boolean => url.startsWith('/') || url.startsWith('file://');
+/**
+ * Whether a remote URL is on github.com: one of the forms listed (https with an optional user, ssh and its short form as `git@`), nothing
+ * else. A host is not picked out of the URL: git and a URL parser do not agree on every spelling.
+ */
+export const onGithub = (url: string): boolean => /^https:\/\/([^@/:\\]+@)?github\.com(:443)?\//i.test(url) || /^(ssh:\/\/)?git@github\.com(:22)?[:/]/i.test(url);
+
 /** What `git push`, `git fetch` and `gh` get of the daemon's environment. */
 export const PR_ENV = [...KEEP_ENV, 'SSH_AUTH_SOCK'];
 export const PR_TIMEOUT_MS = 120_000;
@@ -48,6 +56,8 @@ export interface PrState extends PrRef {
 }
 
 export interface PrDriver {
+  /** Whether a remote's URL is one whose pull requests this driver reads: on github.com; for a driver in test mode a local repository stands in for it. Asks nothing of git. */
+  hosted(url: string): boolean;
   /** The remote's URL, null when the repository has no such remote. */
   remoteUrl(repoPath: string, remote: string): Promise<string | null>;
   /** The commit of the branch on the remote, null when it has no such branch. */
