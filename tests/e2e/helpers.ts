@@ -1,13 +1,13 @@
-import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-
 // End-to-end tests run against a headless herdr server for the named session `drover-test`, never the
-// default session. The server gets its own config file so worktrees land under a temp dir, not in ~/.herdr.
+// default session. The e2e suite runs every herdr command through the wrapper isolate.ts names in
+// DROVER_E2E_HERDR, which keeps herdr's config, state and home inside the suite's root: worktrees land
+// there, not in ~/.herdr, and nothing reaches the developer's herdr. Without it (the smoke suite) herdr runs as installed.
 // Every wait here is bounded: a synchronous command by SPAWN_TIMEOUT_MS, a poll by its deadline.
 export const SESSION = 'drover-test';
 const SPAWN_TIMEOUT_MS = 10_000;
 export const bin = Bun.which('herdr');
-const version = bin ? /(\d+)\.(\d+)\.\d+/.exec(Bun.spawnSync([bin, '--version'], { timeout: SPAWN_TIMEOUT_MS }).stdout.toString()) : null;
+const HERDR = process.env.DROVER_E2E_HERDR ?? bin ?? 'herdr';
+const version = bin ? /(\d+)\.(\d+)\.\d+/.exec(Bun.spawnSync([HERDR, '--version'], { timeout: SPAWN_TIMEOUT_MS }).stdout.toString()) : null;
 /** Why the herdr e2e tests cannot run here, or '' when they can. */
 export const skip = !bin ? 'herdr is not installed'
   : !version ? 'cannot read the herdr version'
@@ -23,7 +23,7 @@ export function run(cmd: string[]): string {
 
 /** Runs `herdr --session drover-test <args>` and returns stdout. */
 export function herdr(...args: string[]): string {
-  return run([bin!, '--session', SESSION, ...args]);
+  return run([HERDR, '--session', SESSION, ...args]);
 }
 
 export async function waitFor(cond: () => boolean | Promise<boolean>, ms = 5000, what = 'condition'): Promise<void> {
@@ -42,24 +42,18 @@ const running = () => {
   }
 };
 
-/** Writes `<root>/config.toml`, which puts worktrees under `<root>/wt`, and returns its path. */
-export function herdrConfig(root: string): string {
-  const file = join(root, 'config.toml');
-  writeFileSync(file, `[worktrees]\ndirectory = ${JSON.stringify(join(root, 'wt'))}\n`);
-  return file;
-}
-
 /** Stops and deletes what an aborted run may have left of the session. */
 export function clearSession(): void {
   herdr('server', 'stop');
   herdr('session', 'delete', SESSION);
 }
 
-/** Starts the session's server; one that does not come up within 10 s is killed before the error is thrown. */
-export async function startServer(config: string): Promise<Server> {
-  const server = Bun.spawn([bin!, '--session', SESSION, 'server'], {
-    env: { ...process.env, HERDR_CONFIG_PATH: config }, stdout: 'ignore', stderr: 'ignore',
-  });
+/**
+ * Starts the session's server, with `env` added to the test's environment (its panes and plugin
+ * commands get it); one that does not come up within 10 s is killed before the error is thrown.
+ */
+export async function startServer(env: Record<string, string> = {}): Promise<Server> {
+  const server = Bun.spawn([HERDR, '--session', SESSION, 'server'], { env: { ...process.env, ...env }, stdout: 'ignore', stderr: 'ignore' });
   try {
     await waitFor(running, 10_000, 'the herdr server');
   } catch (e) {
@@ -100,4 +94,30 @@ export async function timed(label: string, fn: () => Promise<void>): Promise<voi
   } finally {
     console.log(`[e2e] ${label} ${((Date.now() - start) / 1000).toFixed(1)}s`);
   }
+}
+
+/** What the pane shows, its last `lines` lines as plain text; `recent-unwrapped` joins the lines the pane's width wrapped. */
+export const readPane = (pane: string, lines = 50, source = 'recent'): string => herdr('pane', 'read', pane, '--source', source, '--lines', String(lines));
+
+/** Waits until the pane shows every one of `texts`; the error says what it shows instead. */
+export async function waitForPane(pane: string, texts: string[], ms = 15_000, source?: string): Promise<string> {
+  let shown = '';
+  try {
+    await waitFor(() => texts.every(t => (shown = readPane(pane, 50, source)).includes(t)), ms, `pane ${pane} to show ${JSON.stringify(texts)}`);
+  } catch (e) {
+    throw new Error(`${(e as Error).message}; it shows:\n${shown}`);
+  }
+  return shown;
+}
+
+/**
+ * A new workspace in `cwd` whose root pane runs `command` once its shell takes input; `command` runs
+ * with the server's environment. Returns the pane.
+ */
+export async function inNewPane(cwd: string, command: string): Promise<string> {
+  const pane: string = JSON.parse(herdr('workspace', 'create', '--cwd', cwd, '--no-focus')).result.root_pane.pane_id;
+  herdr('pane', 'run', pane, 'echo ready-$((1+1))'); // the sum appears only once the shell ran the line
+  await waitForPane(pane, ['ready-2']);
+  herdr('pane', 'run', pane, command);
+  return pane;
 }

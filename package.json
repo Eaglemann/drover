@@ -6,7 +6,7 @@
   },
   "scripts": {
     "test": "bun test",
-    "test:e2e": "bun test ./tests/e2e",
+    "test:e2e": "bun test --preload ./tests/e2e/isolate.ts ./tests/e2e",
     "test:smoke": "bun test ./tests/smoke --timeout 1200000",
     "typecheck": "tsc --noEmit"
   },
