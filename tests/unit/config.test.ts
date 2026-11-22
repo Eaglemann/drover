@@ -76,11 +76,11 @@ test('unknown keys, judge and supervisor must be valid', () => {
 
 test('unsupportedFields names stage and field', () => {
   const root = writeTempProject({ stages: [{ id: 'review', owners: ['skeptic'], prompt: 'prompts/review.md' }, { id: 'loop', owner: 'planner', goal: 'done', judge: 'skeptic' }] });
-  // A panel of drover's fake agent runs; one with a reviewer of a real kind does not yet, unless the ticket is a dry run.
-  expect(unsupportedFields(loadProject(root), false)).toEqual(['stage loop: goal', 'stage loop: judge']);
+  // A panel and a judge of drover's fake agent run; with a reviewer or a judge of a real kind they do not yet, unless the ticket is a dry run.
+  expect(unsupportedFields(loadProject(root), false)).toEqual([]);
   writeFileSync(join(root, 'personas/skeptic.md'), '---\nagent: claude\ncan: [read_code]\n---\nYou review.\n');
   expect(unsupportedFields(loadProject(root), false)).toEqual(['stage review: owners', 'stage loop: goal', 'stage loop: judge']);
-  expect(unsupportedFields(loadProject(root), true)).toEqual(['stage loop: goal', 'stage loop: judge']);
+  expect(unsupportedFields(loadProject(root), true)).toEqual([]);
   expect(unsupportedFields(loadProject(FIXTURE), false)).toEqual([]);
 });
 

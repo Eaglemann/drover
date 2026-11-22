@@ -170,7 +170,7 @@ $ drover inbox
 ! #7  DEMO-4  choice  DEMO-4 failed
 ```
 
-**A stopped stage.** A stage stops when its check has failed `max_attempts` times, when a failing check gives the same output twice in a row, when a round runs past twice its `timeout`, or when its agent sits idle after being nudged. The ask is a choice with three answers:
+**A stopped stage.** A stage stops when its check has failed, or its judge found its goal not met, `max_attempts` times, when a failing check gives the same output twice in a row (or a judge the same reasons), when a round runs past twice its `timeout`, or when its agent sits idle after being nudged. The ask is a choice with three answers:
 
 - `more rounds`: the same agent gets `max_attempts` more rounds.
 - `take over`: the ticket is taken over: its timers stop and the agent's pane is yours, to type to the agent or work beside it. Its tool calls are still judged by the policy, and what the policy denies is asked about as usual (the answer is told to the agent when you hand back); its `done` and `ask` are refused while you have it. Do not switch Claude Code's permission mode there (shift+tab): drover stops a Claude Code agent that is not in `dontAsk`, so its next tool call fails the run and closes the pane. The supervisor stays away from a taken-over ticket. `drover ticket hand-back <key>` (or `drover ticket resume <key>`) gives it back to the agent with a fresh round count. You can also take over a ticket whose agent is at work with `drover ticket take-over <key>`. A plain `drover ticket pause` is not a take over: while a ticket is paused, every tool call of its agent is denied.
@@ -351,6 +351,52 @@ Stage ids and repo names in `drover.yaml` may use letters, digits, `_` and `-` (
 To use a named herdr session instead of the default one, set `DROVER_HERDR_SESSION` before the daemon starts. A state directory belongs to the herdr session of its first start, because it records that session's pane and workspace ids. Started against another session, the daemon refuses with `this drover state belongs to herdr session <socket>; current session is <socket> (set DROVER_HERDR_SESSION, or use another DROVER_STATE_DIR)`.
 
 To stop the daemon, run `drover daemon stop`. A check command that is running is killed and runs again after the restart; a stage script that is running is killed too, and you are asked before it runs again. Restarting the daemon picks up where it left off. A commit drover was making when it stopped (or when the ticket was paused) is found and kept at the restart by its subject, `<key>: <stage>`; if a `prepare-commit-msg` or `commit-msg` hook of the repository rewrote that subject, it is not found, which is safe (the stage is still not committed twice, and nothing goes unjudged) but leaves no `stage.commit` line for that commit in the log.
+
+## Loops
+
+A stage can be told to go on until a condition holds. The condition is a command, a persona's judgement, or both:
+
+```yaml
+  - id: build
+    owner: minimalist
+    prompt: prompts/build.md
+    check: {api: "bun test"}
+    goal: The cart total includes tax for every country in the fixtures.
+    judge: skeptic
+    max_attempts: 5
+```
+
+- `check` is the condition as a command. After each `done --status pass` of the stage's agent drover runs it in the worktree; when it fails, its output goes to a note in the ticket folder, the same agent is told the path, and a new round starts.
+- `goal` with `judge` is the condition as a judgement; the two are set together. `goal` is 1 to 4000 characters. `judge` names a persona that must be read-only (`read_code`, `comment`, `reject_stage` and nothing else) and run `claude`, `codex` or `fake`. In this version a judge runs with drover's fake agent only: a persona with `agent: fake`, or any persona on a dry run. A ticket whose judge is of a real kind is refused at its start, unless it is a dry run.
+- With both, the check runs first and must pass: a failing check never reaches the judge.
+- The judge is a seat, as a panel's reviewer is: its own pane, and its own directory `seat-<n>` in the ticket folder, the only place it may write. It raises no ask and is granted nothing. It takes the agent slot of the run it judges, so it starts even with `max_agents: 1`. What the stage's agent said in its `done` is in a note in the ticket folder (`notes/<nn>-<k>-builder-summary.txt`), as data.
+- The judge ends by writing `verdict.json` in its seat directory and running its `done`:
+
+  ```json
+  {
+    "met": true,
+    "reasons": "total() adds the tax of the order's country; the fixture for every country passes.",
+    "evidence": [
+      { "repo": "api", "file": "src/cart.ts", "line": 41 },
+      { "output": "12 pass, 0 fail" }
+    ]
+  }
+  ```
+
+  `met` is `true` or `false`. `reasons` is 1 to 4000 characters. `evidence` has at most 20 entries, each either a file (`file`, with an optional `repo` and `line`) or quoted output (`output`, 1 to 2000 characters), never both. `reasons` and `output` hold no control character other than a line feed (so no tab), `file` and `repo` none. A verdict of met needs at least one entry, and every file it cites must exist: a regular file, by its real path, in that repo's worktree (in any of the ticket's worktrees when `repo` is left out) or in the ticket's `notes/`, with at least `line` lines. A file that is missing, a link, larger than 256 KiB, not of this shape, or met without evidence that exists refuses the `done` with a fixed text (`bad_verdict`) that names the field and nothing the file holds; the judge goes on and can report again.
+- What drover read at the `done` is kept where no agent can write, and only that copy is used. A `verdict.json` changed or removed afterwards changes nothing.
+- The log says `judge.verdict` (`met` or `not met`) when a verdict is taken. Before it does anything, drover reads what changed in the worktrees, as after any stage: a change that needs your approval is asked about first, whether the verdict is met or not.
+- A verdict is about the trees the judge was seated on, with or without a check. drover takes the worktrees' trees when the judge's seat starts and keeps them with the seat. A verdict, met or not, is applied only when the trees the diff read accepted are those trees. If the stage's agent (it is still alive while the judge reads) or anything else changed a file meanwhile, the verdict is dropped (`judge.stale`), nothing of it is told to anybody, and a fresh judge is seated on the worktree as it is now. The second dropped verdict in a row in one round stops the stage: `<stage> stopped: the worktree changed while its judge read`.
+  - **met**, applied: the log says `judge.met`, the verdict is kept in `<ticket folder>/results/<nn>-<stage>-verdict-<round>.json`, and the stage goes to its gate, if it has one, and passes.
+  - **not met**, applied: the log says `judge.unmet`, the reasons go to a note, the same agent is told its path (as data to read, not as instructions) and a new round starts. Nothing of a verdict is typed into a pane.
+- A judge has 10 minutes. One that times out, loses its pane or is interrupted by a daemon restart is started once more. If the second try gives no verdict either, the stage stops with `<stage> stopped: the judge did not finish`: a judge that did not finish never counts as met.
+- A loop always ends. It ends in one of four ways other than its condition holding, each with the ask `<stage> stopped: ...` (`more rounds`, `take over`, `cancel`) or the budget ask:
+  1. **Rounds.** `max_attempts` rounds were used (`rounds used up`).
+  2. **No progress.** Two rounds in a row gave the same failing check output, or the same judge reasons, once timestamps and durations are taken out (`no progress`).
+  3. **Time.** A round ran past twice the stage's `timeout`, or the judge did not finish in its two tries. A worktree that keeps changing under the judge (above) or under the check stops the stage at the second time in a round.
+  4. **Tokens.** The ticket reached `limits.tokens_per_ticket`. A judge's tokens count against it, and no judge starts while the ticket is at its cap: you are asked first.
+- The proof a passed stage is recorded with says what stood behind the pass: `verified` when a check passed (with or without a judge), `judged` when a judge's verdict of met alone did, `reported` when only the agent said so. With a check and a judge, the check vouches for the trees it ran on: if the worktree is no longer that when the verdict comes, the check runs again and a fresh judge decides.
+- Each report is judged by a judge of its own, started after it. Pausing a ticket ends its judge; resuming seats a fresh one. A daemon restart while a judge is at work, or before its verdict was taken, has the stage's condition evaluated again from the start (the check, then a fresh judge); a verdict already taken is carried on from the kept copy.
 
 ## The review panel
 
@@ -576,8 +622,8 @@ The stage's commit has the same exposure as a check. Your repository's commit ho
 
 ## Not built yet
 
-- Panel reviewers that run Claude Code or Codex (a panel runs with the fake agent only), and `drover review`
-- Loops
+- Panel reviewers and judges that run Claude Code or Codex (a panel and a judge run with the fake agent only), and `drover review`
+- One-off loops (`drover loop`)
 - Drift guards
 - Vault keeping
 

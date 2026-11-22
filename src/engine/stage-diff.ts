@@ -37,6 +37,7 @@ import type { Core } from './core';
 import { message } from './errors';
 import { keepFile, note, ownDir, readKept, runPath } from './folder';
 import { type Change, type Checkout, type Committed, type Facts, stagedTree } from './git';
+import { judgeHolds } from './judging';
 import { panelRejects } from './panel';
 import { feedbackAfter } from './recovery';
 import { stopStage } from './rounds';
@@ -378,6 +379,13 @@ export function checkedTrees(core: Core, ticket: Ticket, run: StageRun): (ctl: C
 }
 
 /**
+ * The trees of the ticket's worktrees as they are now, in the form `judged` gives, taken inside the queue as `recordBase` takes a
+ * base: what a judge is seated on (seats.ts). Null when one cannot be taken.
+ */
+export const treesNow = (core: Core, ticket: Ticket, run: StageRun): Promise<string | null> =>
+  checkedTrees(core, ticket, run)({ signal: new AbortController().signal, until: Date.now() + BASE_MS }).catch(() => null);
+
+/**
  * The stage's condition holds (its check passed, or it has none): its diff is read, outside the
  * queue, and judged (`applyDiff`). The proof is kept on the run, which stays `checking`: a daemon
  * that stops meanwhile goes on from here without running the check again. `checked`: for a check
@@ -497,6 +505,7 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
       writeRec(ticket, run, { base: rec.base, end, checked });
     }
     if (await panelRejects(core, ticket, run, stage)) return; // a panel's blocking verdict is applied only now, on a diff that was read and accepted (panel.ts)
+    if (await judgeHolds(core, ticket, run, stage)) return; // and so is a judge's: a judged stage goes on only on its kept verdict of met (judging.ts)
     const proof = run.proof ?? 'reported';
     const summary = run.summary ?? '';
     // A gate's approval is for the trees that were judged and shown then. It stands while the run has not worked again (`approval`) and

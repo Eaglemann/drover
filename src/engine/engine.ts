@@ -20,11 +20,12 @@ import { needsAgent, startOwnerless } from './ownerless';
 import { present, runPaneOf } from './ownership';
 import { nudge, PendingPrompts, sendWaiting } from './pending';
 import { holdPr } from './pr';
+import { conditionMet, judging } from './judging';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { failedRound, stopStage } from './rounds';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
 import { supervise } from './supervisor';
-import { carried, checkedTrees, closeAwaited, closeWaitOver, diffCheck, forgetClose, forgetStale, recordBase, resumeCommit } from './stage-diff';
+import { carried, checkedTrees, closeAwaited, closeWaitOver, forgetClose, forgetStale, recordBase, resumeCommit } from './stage-diff';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
@@ -446,7 +447,7 @@ export class Engine {
     forgetClose(this.core, run.id); // a pane meant to go for an earlier pass's commit is not meant to go for this one
     forgetStale(ticket, run); // nor is a stale re-check of an earlier pass counted towards this one's stop
     runTo(repo, run.id, 'checking', { summary, proof: null });
-    if (!stage.check) return diffCheck(this.core, ticket, run, stage, 'reported', summary);
+    if (!stage.check) return conditionMet(this.core, ticket, run, stage, 'reported', summary);
     this.checkWaits.set(run.id, clock.now());
     const panes = await this.snapshot();
     await this.considerCheck(ticket, repo.getRun(run.id)!, stage, panes ? this.runPane(ticket, run, panes)?.status : 'working');
@@ -461,13 +462,13 @@ export class Engine {
    */
   private async considerCheck(ticket: Ticket, run: StageRun, stage: Stage, status: AgentStatus | undefined): Promise<void> {
     const { repo, clock } = this.deps;
-    if (this.inFlight.has(run.id)) return;
-    if (!stage.check || run.proof) return diffCheck(this.core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
+    if (this.inFlight.has(run.id) || judging(this.core, run)) return;
+    if (!stage.check || run.proof) return conditionMet(this.core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
     const steps = checkSteps(repo, ticket, stage);
     if (!steps.length) {
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.skip', reason: 'no worktree for any checked repo' });
       this.checkWaits.delete(run.id);
-      return diffCheck(this.core, ticket, run, stage, 'reported', run.summary ?? '');
+      return conditionMet(this.core, ticket, run, stage, 'reported', run.summary ?? '');
     }
     const since = this.checkWaits.get(run.id) ?? clock.now();
     this.checkWaits.set(run.id, since);
@@ -512,7 +513,7 @@ export class Engine {
     for (const wt of repo.worktreesFor(ticket.key)) if (outcome.setUp.includes(wt.repo)) repo.upsertWorktree({ ...wt, setupDone: true });
     for (const name of outcome.passed) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.pass', reason: name });
     const { failure } = outcome;
-    if (!failure) return diffCheck(this.core, ticket, run, stage, 'verified', run.summary ?? '', outcome.trees);
+    if (!failure) return conditionMet(this.core, ticket, run, stage, 'verified', run.summary ?? '', outcome.trees);
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.fail', reason: failure.repo });
     return failedRound(this.core, ticket, run, stage, {
       key: failure.repo, output: failure.output, name: 'check-output',

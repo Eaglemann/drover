@@ -26,6 +26,7 @@ import { keepFile, readKept } from './folder';
 import { ours, present } from './ownership';
 import { settlers, vetters } from './seat-roles';
 import { hasOpenAsk } from './recovery';
+import { treesNow } from './stage-diff';
 import { seatTo } from './transitions';
 import { orderedWorktrees, rootPane, writeWorktreeList } from './worktrees';
 
@@ -43,6 +44,12 @@ const keptFile = (seatId: number): string => join(seatCtl(seatId), 'kept.json');
 
 /** The text the seat's vetter returned at its `done`, from the daemon's own copy; undefined when nothing was kept. Settlers read this, never the seat's file. */
 export const keptOf = (seat: Seat): string | undefined => readKept(keptFile(seat.id));
+
+/**
+ * The trees of the ticket's worktrees as they were when the judge seat was started, from the daemon's own copy; undefined when none were
+ * kept, empty when they could not be taken. A judge's verdict is about these trees and no others (judging.ts).
+ */
+export const seatedOn = (seat: Seat): string | undefined => readKept(join(seatCtl(seat.id), 'trees.json'));
 
 /** The project's live agents: the persona runs of its active tickets (but run `but`) and its seats that are starting or at work. */
 export function agentsLive(repo: Repo, project: string, but?: number): number {
@@ -201,7 +208,7 @@ export async function closeSeatPane(core: Core, seat: Seat, panes: PaneInfo[] | 
 /**
  * Starts a queued seat: recorded `starting`, its directories made (`prepareSeat`), and drover's fake agent
  * typed its command line in a pane split from the root pane of the ticket's first worktree, whose
- * terminal is recorded from a snapshot; then it is `working`. A persona of a real kind (on a ticket
+ * terminal is recorded from a snapshot; then it is `working`. A judge's seat first has the worktrees' trees taken and kept (`seatedOn`). A persona of a real kind (on a ticket
  * that is no dry run) fails here until Task 9. Any failure ends the seat `failed`, its pane closed.
  */
 async function startSeat(core: Core, ticket: Ticket, seat: Seat, panes: PaneInfo[]): Promise<void> {
@@ -214,6 +221,7 @@ async function startSeat(core: Core, ticket: Ticket, seat: Seat, panes: PaneInfo
     const dir = seatDir(ticket.key, seat.id);
     prepareSeat(seat.id, dir);
     writeWorktreeList(repo, ticket); // what its `context` names
+    if (seat.role === 'judge') keepFile(join(seatCtl(seat.id), 'trees.json'), (await treesNow(core, ticket, repo.getRun(seat.runId)!)) ?? ''); // what it judges
     const paneId = await herdr.splitPane(rootPane(core, ticket, panes));
     const seen = await core.snapshot();
     repo.updateSeat(seat.id, { paneId, terminalId: seen?.find(p => p.paneId === paneId)?.terminalId ?? null });
