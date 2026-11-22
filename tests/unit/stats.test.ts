@@ -8,7 +8,7 @@ afterEach(teardown);
 
 const runOf = (repo: Repo, ticket: string, stageId: string, persona: string | null, state: RunState, extra: Partial<StageRun> = {}): StageRun => repo.insertRun({
   ticket, stageId, n: repo.runsFor(ticket).length + 1, round: 1, persona, paneId: null, state, proof: null, summary: null, lastOutput: null,
-  startedAt: 0, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, ...extra,
+  startedAt: 0, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null, ...extra,
 });
 
 const turnOf = (repo: Repo, project: string, tokens: number | null) => repo.insertTurn({

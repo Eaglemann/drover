@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const SUPERVISOR_TABLES = `
 CREATE TABLE supervisor_runs (
@@ -18,19 +18,36 @@ CREATE INDEX idx_turns_project ON supervisor_runs (project);
 CREATE TABLE main_workspaces (repo_path TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, terminal_id TEXT NOT NULL);
 `;
 
+const REVIEW_TABLES = `
+CREATE TABLE seats (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL, run_id INTEGER NOT NULL, role TEXT NOT NULL, persona TEXT NOT NULL,
+  try INTEGER NOT NULL, round INTEGER NOT NULL, pane_id TEXT, terminal_id TEXT, state TEXT NOT NULL, outcome TEXT, transcript TEXT,
+  tokens INTEGER, cache_tokens INTEGER, started_at INTEGER, ended_at INTEGER
+);
+CREATE INDEX idx_seats_run ON seats (run_id);
+CREATE TABLE prs (
+  ticket TEXT NOT NULL, repo TEXT NOT NULL, branch TEXT NOT NULL, remote TEXT NOT NULL, remote_url TEXT, state TEXT NOT NULL,
+  url TEXT, number INTEGER, head TEXT, seen_json TEXT NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY (ticket, repo)
+);
+CREATE TABLE limit_holds (kind TEXT PRIMARY KEY, since INTEGER NOT NULL, resets_at INTEGER, probe_at INTEGER, asked INTEGER NOT NULL DEFAULT 0);
+`;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY, path TEXT NOT NULL, auto INTEGER NOT NULL DEFAULT 0, supervisor_tokens INTEGER);
 CREATE TABLE IF NOT EXISTS tickets (
   key TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
   stage_id TEXT, dry INTEGER NOT NULL, config_json TEXT, created_at INTEGER NOT NULL,
-  queued_seq INTEGER, budget_grants INTEGER NOT NULL DEFAULT 0, auto INTEGER, taken_over INTEGER NOT NULL DEFAULT 0
+  queued_seq INTEGER, budget_grants INTEGER NOT NULL DEFAULT 0, auto INTEGER, taken_over INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT 'ticket', flow TEXT
 );
 CREATE TABLE IF NOT EXISTS stage_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL, stage_id TEXT NOT NULL, n INTEGER NOT NULL,
   round INTEGER NOT NULL, persona TEXT, pane_id TEXT, state TEXT NOT NULL, proof TEXT, summary TEXT,
   last_output TEXT, started_at INTEGER NOT NULL, ended_at INTEGER,
   terminal_id TEXT, gate_at INTEGER, stops INTEGER NOT NULL DEFAULT 0, stop_cause TEXT,
-  transcript TEXT, tokens INTEGER, cache_tokens INTEGER
+  transcript TEXT, tokens INTEGER, cache_tokens INTEGER,
+  audit_json TEXT, last_trees TEXT, session TEXT, limited INTEGER NOT NULL DEFAULT 0, limit_until INTEGER
 );
 CREATE TABLE IF NOT EXISTS asks (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL, run_id INTEGER, type TEXT NOT NULL,
@@ -53,7 +70,7 @@ CREATE TABLE IF NOT EXISTS grants (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL, run_id INTEGER NOT NULL, kind TEXT NOT NULL,
   key TEXT NOT NULL, detail TEXT NOT NULL, state TEXT NOT NULL, ask_id INTEGER, created_at INTEGER NOT NULL
 );
-${SUPERVISOR_TABLES}
+${SUPERVISOR_TABLES}${REVIEW_TABLES}
 CREATE INDEX IF NOT EXISTS idx_log_ticket_action ON log (ticket, action);
 CREATE INDEX IF NOT EXISTS idx_runs_ticket ON stage_runs (ticket);
 CREATE INDEX IF NOT EXISTS idx_asks_run ON asks (run_id);
@@ -151,7 +168,24 @@ ALTER TABLE tickets ADD COLUMN taken_over INTEGER NOT NULL DEFAULT 0;
 ${SUPERVISOR_TABLES}`);
 }
 
-const MIGRATIONS: Record<number, (db: Database) => void> = { 1: toV2, 2: toV3 };
+/**
+ * Version 4 adds a ticket's kind and flow, seats, pull request rows, limit holds, and a run's audit, last trees, session and limit
+ * columns. A ticket that has started (it has a config snapshot) started in the one flow there was: `default`.
+ */
+function toV4(db: Database): void {
+  db.exec(`
+ALTER TABLE tickets ADD COLUMN kind TEXT NOT NULL DEFAULT 'ticket';
+ALTER TABLE tickets ADD COLUMN flow TEXT;
+UPDATE tickets SET flow = 'default' WHERE config_json IS NOT NULL;
+ALTER TABLE stage_runs ADD COLUMN audit_json TEXT;
+ALTER TABLE stage_runs ADD COLUMN last_trees TEXT;
+ALTER TABLE stage_runs ADD COLUMN session TEXT;
+ALTER TABLE stage_runs ADD COLUMN limited INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE stage_runs ADD COLUMN limit_until INTEGER;
+${REVIEW_TABLES}`);
+}
+
+const MIGRATIONS: Record<number, (db: Database) => void> = { 1: toV2, 2: toV3, 3: toV4 };
 
 /**
  * Opens the store: a new one gets the current schema, an older one is migrated in one transaction,

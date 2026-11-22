@@ -22,3 +22,13 @@ export function turnIdOf(path: string): number | null {
   const n = /^sup-([1-9]\d*)$/.exec(basename(path))?.[1];
   return n === undefined ? null : Number(n);
 }
+
+// A seat's two directories, as a turn's: its own, `seat-<n>` in its ticket's folder, and its control directory, `seats/<n>` in the state directory (daemon-only).
+export const seatsDir = (state: string = stateDir()): string => join(resolve(state), 'seats');
+export const seatCtl = (seatId: number, state: string = stateDir()): string => join(seatsDir(state), String(seatId));
+export const seatDir = (ticketKey: string, seatId: number): string => join(ticketDir(ticketKey), `seat-${seatId}`);
+/** The id of the seat whose own directory `path` is by its name (`seat-<n>`, as `seatDir` writes it), else null. */
+export function seatIdOf(path: string): number | null {
+  const n = /^seat-([1-9]\d*)$/.exec(basename(path))?.[1];
+  return n === undefined ? null : Number(n);
+}

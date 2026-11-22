@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
-import { RUN_TRANSITIONS, runTo, TICKET_TRANSITIONS, TURN_TRANSITIONS, ticketTo, turnTo } from '../../src/engine/transitions';
+import { RUN_TRANSITIONS, runTo, SEAT_TRANSITIONS, seatTo, TICKET_TRANSITIONS, TURN_TRANSITIONS, ticketTo, turnTo } from '../../src/engine/transitions';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
-import type { RunState, TicketState, TurnState } from '../../src/types';
+import type { RunState, SeatState, TicketState, TurnState } from '../../src/types';
 
 const TICKET_STATES = Object.keys(TICKET_TRANSITIONS) as TicketState[];
 const RUN_STATES = Object.keys(RUN_TRANSITIONS) as RunState[];
@@ -11,7 +11,7 @@ const TURN_STATES = Object.keys(TURN_TRANSITIONS) as TurnState[];
 
 function repoWithTicket(state: TicketState): Repo {
   const r = new Repo(openDb(':memory:'));
-  r.insertTicket({ key: 'S-1', project: 'shop', title: 't', state, stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false });
+  r.insertTicket({ key: 'S-1', project: 'shop', title: 't', state, stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null });
   return r;
 }
 
@@ -20,6 +20,7 @@ function repoWithRun(state: RunState): { r: Repo; id: number } {
   const run = r.insertRun({
     ticket: 'S-1', stageId: 'build', n: 1, round: 1, persona: 'm', paneId: null, state, proof: null, summary: null, lastOutput: null,
     startedAt: 0, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null,
+    audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null,
   });
   return { r, id: run.id };
 }
@@ -118,4 +119,63 @@ test('a run that works again is no longer at its gate: the move clears gateAt, a
   expect(r.getRun(id)!.gateAt).toBe(7);
   runTo(r, id, 'working', { round: 2 });
   expect(r.getRun(id)).toMatchObject({ state: 'working', round: 2, gateAt: null });
+});
+
+const SEAT_STATES = Object.keys(SEAT_TRANSITIONS) as SeatState[];
+
+function repoWithSeat(state: SeatState): { r: Repo; id: number } {
+  const r = new Repo(openDb(':memory:'));
+  const s = r.insertSeat({ ticket: 'S-1', runId: 1, role: 'reviewer', persona: 'skeptic', try: 1, round: 1, paneId: null, terminalId: null, state, outcome: null, transcript: null, tokens: null, cacheTokens: null, startedAt: null, endedAt: null });
+  return { r, id: s.id };
+}
+
+test('the seat moves are the four the plan names', () => {
+  expect(SEAT_TRANSITIONS).toEqual({ queued: ['starting', 'ended'], starting: ['working', 'ended'], working: ['ended'], ended: [] });
+});
+
+test.each(Object.entries(SEAT_TRANSITIONS))('seat %s', (from, allowed) => {
+  for (const to of SEAT_STATES) {
+    const { r, id } = repoWithSeat(from as SeatState);
+    if (to === from || allowed.includes(to)) {
+      seatTo(r, id, to, { tokens: 3 });
+      expect(r.getSeat(id)).toMatchObject({ state: to, tokens: 3 });
+    } else {
+      let thrown: unknown;
+      try { seatTo(r, id, to, { tokens: 3 }); } catch (e) { thrown = e; }
+      expect(thrown).toMatchObject({ code: 'illegal_transition', message: `seat ${id}: ${from} -> ${to}` });
+      expect(r.getSeat(id)).toMatchObject({ state: from, tokens: null });
+    }
+  }
+});
+
+/** The `.ts` files under src/engine and src/daemon whose text holds `name`. */
+const filesContaining = (name: string): string[] => ['src/engine', 'src/daemon']
+  .flatMap(dir => (readdirSync(dir, { recursive: true }) as string[]).filter(f => f.endsWith('.ts')).map(f => `${dir}/${f}`))
+  .filter(f => readFileSync(f, 'utf8').includes(name)).sort();
+
+test('seat state is written nowhere else', () => {
+  expect(filesContaining('setSeatState')).toEqual(['src/engine/transitions.ts']);
+  expect(filesContaining('setTurnState')).toEqual(['src/engine/transitions.ts']); // the helper finds what is there
+});
+
+const refuses = (r: Repo, to: TicketState) => {
+  const from = r.getTicket('S-1')!.state;
+  let thrown: unknown;
+  try { ticketTo(r, 'S-1', to); } catch (e) { thrown = e; }
+  expect(thrown).toMatchObject({ code: 'illegal_transition' });
+  expect(r.getTicket('S-1')!.state).toBe(from);
+};
+
+test('a watching ticket may become active, cancelled or failed, and nothing else', () => {
+  expect([...TICKET_TRANSITIONS.watching].sort()).toEqual(['active', 'cancelled', 'failed']);
+  for (const to of ['paused', 'queued', 'done', 'waiting_human'] as const) refuses(repoWithTicket('watching'), to);
+  expect(TICKET_TRANSITIONS.active).toContain('watching');
+  for (const from of TICKET_STATES.filter(s => s !== 'active')) expect(TICKET_TRANSITIONS[from]).not.toContain('watching');
+});
+
+test('a limited ticket may become active, paused, waiting_human, cancelled or failed, and nothing else', () => {
+  expect([...TICKET_TRANSITIONS.limited].sort()).toEqual(['active', 'cancelled', 'failed', 'paused', 'waiting_human']);
+  expect(TICKET_TRANSITIONS.active).toContain('limited'); expect(TICKET_TRANSITIONS.waiting_human).toContain('limited');
+  expect(TICKET_TRANSITIONS.queued).not.toContain('limited'); expect(TICKET_TRANSITIONS.paused).not.toContain('limited');
+  for (const to of ['done', 'queued'] as const) refuses(repoWithTicket('limited'), to);
 });

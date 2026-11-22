@@ -63,12 +63,12 @@ function seedV1(file: string): void {
 const dump = (db: Database) =>
   ['tickets', 'stage_runs', 'asks', 'worktrees', 'log', 'grants'].map(t => db.query(`SELECT * FROM ${t} ORDER BY rowid`).all());
 
-test('a fresh store is version 3', () => expect(openDb(':memory:').query('PRAGMA user_version').get()).toEqual({ user_version: 3 }));
+test('a fresh store is version 4', () => expect(openDb(':memory:').query('PRAGMA user_version').get()).toEqual({ user_version: 4 }));
 
-test('a version 1 store goes through both migrations and keeps its rows', () => {
+test('a version 1 store goes through every migration and keeps its rows', () => {
   const file = tmpFile(); seedV1(file);
   const db = openDb(file);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 3 });
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
   const r = new Repo(db);
   expect(r.getTicket('S-1')).toMatchObject({ title: 't', state: 'waiting_human', queuedSeq: 7, budgetGrants: 0 });
   expect(r.getAsk(1)).toMatchObject({ kind: 'gate', subject: null, appliedAt: 1700000000500, answer: 'approve' });
@@ -137,7 +137,7 @@ test('a run\'s entries end where the ticket\'s next run starts', () => {
 test('queueTicket on a migrated store comes after the migrated tickets', () => {
   const file = tmpFile(); seedV1(file);
   const r = new Repo(openDb(file));
-  r.insertTicket({ key: 'S-2', project: 'shop', title: 't', state: 'new', stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false });
+  r.insertTicket({ key: 'S-2', project: 'shop', title: 't', state: 'new', stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null });
   r.queueTicket('S-2');
   expect(r.getTicket('S-2')!.queuedSeq).toBeGreaterThan(r.getTicket('S-1')!.queuedSeq!);
 });
@@ -155,7 +155,7 @@ test('migrating twice changes nothing', () => {
   const first = openDb(file); const before = dump(first); first.close();
   const again = openDb(file);
   expect(dump(again)).toEqual(before);
-  expect(again.query('PRAGMA user_version').get()).toEqual({ user_version: 3 });
+  expect(again.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
 });
 
 test('a failed migration leaves version 1 untouched', () => {
@@ -170,8 +170,9 @@ test('a failed migration leaves version 1 untouched', () => {
 });
 
 test('a newer store is refused', () => {
-  const file = tmpFile(); const db = new Database(file); db.run('PRAGMA user_version = 4'); db.close();
-  expect(() => openDb(file)).toThrow('this drover state was written by a newer drover (schema 4); this one reads up to 3');
+  const file = tmpFile(); const db = new Database(file); db.run('PRAGMA user_version = 5'); db.close();
+  expect(() => openDb(file)).toThrow('this drover state was written by a newer drover (schema 5); this one reads up to 4');
+  expect(new Database(file).query('PRAGMA user_version').get()).toEqual({ user_version: 5 }); // left as it was
 });
 
 const v2 = (file: string): Database => {
@@ -197,7 +198,7 @@ function seedV2(file: string): void {
 test('a version 2 store is migrated and keeps its rows', () => {
   const file = tmpFile(); seedV2(file);
   const db = openDb(file);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 3 });
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
   const r = new Repo(db);
   expect(r.getProject('shop')).toEqual({ name: 'shop', path: '/p', auto: false, supervisorTokens: null });
   expect(r.getTicket('S-1')).toMatchObject({ state: 'active', auto: null, takenOver: false, queuedSeq: 3, budgetGrants: 1 });
@@ -231,4 +232,97 @@ test('a failed version 2 migration leaves version 2 untouched', () => {
   expect(after.query('PRAGMA user_version').get()).toEqual({ user_version: 2 });
   expect(after.query(`SELECT name FROM sqlite_master WHERE name = 'proposals'`).get()).toBeNull();
   expect((after.query('PRAGMA table_info(projects)').all() as { name: string }[]).map(c => c.name)).toEqual(['name', 'path']);
+});
+
+const v3 = (file: string): Database => {
+  const db = new Database(file);
+  db.exec(readFileSync('tests/fixtures/schema-v3.sql', 'utf8'));
+  db.run('PRAGMA user_version = 3');
+  return db;
+};
+
+/** A snapshot as plan 3 wrote it: none of schema 4's config fields. */
+const V3_CONFIG = {
+  name: 'shop', root: '/p', repos: { api: '/p/api' }, branch: 'feat/{key}-{slug}',
+  limits: { maxActiveTickets: 5, maxAgents: 8, tokensPerTicket: 2000000, supervisorTokens: 2000000 },
+  neverAuto: [], askFirst: {}, prompts: {},
+  personas: {
+    planner: { name: 'planner', agent: 'fake', can: ['read_code', 'edit_docs'], prompt: '' },
+    minimalist: { name: 'minimalist', agent: 'fake', can: ['read_code', 'edit_code'], prompt: '' },
+  },
+  stages: [{ id: 'intake', owner: 'planner', maxAttempts: 3, timeoutMin: 60 }, { id: 'build', owner: 'minimalist', maxAttempts: 3, timeoutMin: 60 }],
+};
+
+/** A plan 3 store: a project, S-1 active with a config snapshot, S-2 new without one, a run, an open ask, a turn, a proposal, a main workspace. */
+function seedV3(file: string): void {
+  const db = v3(file);
+  db.run(`INSERT INTO projects (name, path, auto, supervisor_tokens) VALUES ('shop', '/p', 1, 500)`);
+  const ticket = `INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at, queued_seq, budget_grants, auto, taken_over) VALUES (?, 'shop', 't', ?, ?, 0, ?, ?, ?, 0, NULL, 0)`;
+  db.run(ticket, ['S-1', 'active', 'build', JSON.stringify(V3_CONFIG), 1, 3]);
+  db.run(ticket, ['S-2', 'new', null, null, 2, null]);
+  db.run(`INSERT INTO stage_runs (id, ticket, stage_id, n, round, persona, state, started_at, tokens) VALUES (1, 'S-1', 'build', 1, 1, 'minimalist', 'working', 1, 40)`);
+  db.run(`INSERT INTO asks (id, ticket, run_id, type, title, body, options_json, state, created_at) VALUES (1, 'S-1', 1, 'question', 'which db?', '', '[]', 'open', 1)`);
+  db.run(`INSERT INTO supervisor_runs (id, project, ticket, ask_id, persona, state, outcome, started_at, ended_at) VALUES (1, 'shop', 'S-1', 1, 'dispatcher', 'ended', 'proposed', 1, 2)`);
+  db.run(`INSERT INTO proposals (id, ask_id, turn_id, answer, source, source_ok, state, created_at) VALUES (1, 1, 1, 'sqlite', 'spec.md', 1, 'open', 2)`);
+  db.run(`INSERT INTO main_workspaces (repo_path, workspace_id, terminal_id) VALUES ('/p/api', 'w3', 'term_7')`);
+  db.close();
+}
+
+test('a version 3 store is migrated and keeps its rows', () => {
+  const file = tmpFile(); seedV3(file);
+  const db = openDb(file);
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+  const r = new Repo(db);
+  expect(r.getTicket('S-1')).toMatchObject({ state: 'active', kind: 'ticket', flow: 'default', stageId: 'build', queuedSeq: 3 });
+  expect(r.getTicket('S-2')).toMatchObject({ state: 'new', kind: 'ticket', flow: null });
+  expect(r.liveSeats()).toEqual([]); expect(r.prsFor('S-1')).toEqual([]); expect(r.holds()).toEqual([]);
+  expect(r.openAsks().length).toBe(1); expect(r.proposalFor(1)).not.toBeNull();
+  expect(r.getRun(1)).toMatchObject({ persona: 'minimalist', state: 'working', tokens: 40, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null });
+  expect(r.getProject('shop')).toEqual({ name: 'shop', path: '/p', auto: true, supervisorTokens: 500 });
+  expect(r.getTurn(1)).toMatchObject({ state: 'ended', outcome: 'proposed' });
+  expect(r.mainWorkspaces()).toEqual([{ repoPath: '/p/api', workspaceId: 'w3', terminalId: 'term_7' }]);
+});
+
+test('a migrated store has the tables, columns and index of a new one', () => {
+  const file = tmpFile(); seedV3(file);
+  const shape = (db: Database) => ['tickets', 'stage_runs', 'seats', 'prs', 'limit_holds'].map(t =>
+    (db.query(`PRAGMA table_info(${t})`).all() as { name: string; type: string; notnull: number; dflt_value: unknown; pk: number }[])
+      .map(c => [c.name, c.type, c.notnull, c.dflt_value, c.pk]).sort());
+  const migrated = openDb(file);
+  expect(shape(migrated)).toEqual(shape(openDb(':memory:')));
+  expect(migrated.query(`SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = 'idx_seats_run'`).get()).toEqual({ tbl_name: 'seats' });
+});
+
+test('a snapshot written before this plan reads with the new fields filled', () => {
+  const file = tmpFile(); seedV3(file);
+  const r = new Repo(openDb(file));
+  const c = r.getTicket('S-1')!.config!;
+  expect(c.stages.map(s => s.id)).toEqual(['intake', 'build']);
+  expect(c.flows).toEqual({ default: c.stages }); expect(c.defaultFlow).toBe('default'); expect(c.resume).toBe(true);
+  expect(c.limits).toMatchObject({ maxAgents: 8, billing: { claude: 'subscription', codex: 'subscription', fake: 'subscription' }, warnAt: 80, limitProbeMin: 30 });
+  expect(c.stages.every(s => s.selfAudit === false)).toBe(true);
+  expect(r.listTickets().find(t => t.key === 'S-1')!.config).toEqual(c);
+});
+
+test('a failed version 3 migration leaves version 3 untouched', () => {
+  const file = tmpFile(); seedV3(file);
+  const db = new Database(file); db.run('ALTER TABLE stage_runs ADD COLUMN session TEXT'); db.close();
+  expect(() => openDb(file)).toThrow();
+  const after = new Database(file);
+  expect(after.query('PRAGMA user_version').get()).toEqual({ user_version: 3 });
+  expect(after.query(`SELECT name FROM sqlite_master WHERE name = 'seats'`).get()).toBeNull();
+  expect((after.query('PRAGMA table_info(tickets)').all() as { name: string }[]).map(c => c.name)).not.toContain('kind');
+});
+
+test('a version 1 store goes through all three migrations', () => {
+  const file = tmpFile();
+  const seed = v1(file);
+  seed.run(`INSERT INTO projects (name, path) VALUES ('shop', '/p')`);
+  seed.run(`INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at) VALUES ('T-1', 'shop', 't', 'new', NULL, 0, NULL, 1)`);
+  seed.close();
+  const db = openDb(file);
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+  const r = new Repo(db);
+  expect(r.getTicket('T-1')).toMatchObject({ state: 'new', kind: 'ticket', flow: null, auto: null, takenOver: false });
+  expect(r.liveTurns()).toEqual([]); expect(r.liveSeats()).toEqual([]);
 });

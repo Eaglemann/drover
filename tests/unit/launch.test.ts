@@ -412,9 +412,10 @@ test('over generated layouts: the write list holds the run directory and worktre
 // ---- preflight ----
 
 const config = (agents: AgentKind[], repos: Record<string, string> = { api: '/p/api', web: '/p/web' }): ProjectConfig => ({
-  name: 'shop', root: '/p', repos, branch: 'feat/{key}', limits: { maxActiveTickets: 1, maxAgents: 1, tokensPerTicket: 1, supervisorTokens: 1 }, neverAuto: [], askFirst: {}, prompts: {},
+  name: 'shop', root: '/p', repos, branch: 'feat/{key}', limits: { maxActiveTickets: 1, maxAgents: 1, tokensPerTicket: 1, supervisorTokens: 1, billing: { claude: 'subscription', codex: 'subscription', fake: 'subscription' }, warnAt: 80, limitProbeMin: 30 },
+  neverAuto: [], askFirst: {}, prompts: {}, flows: {}, defaultFlow: 'default', resume: true,
   personas: Object.fromEntries(agents.map((agent, k) => [`p${k}`, persona(agent, READER)])),
-  stages: [...agents.map((_, k) => ({ id: `s${k}`, owner: `p${k}`, maxAttempts: 3, timeoutMin: 30 })), { id: 'test', owner: 'human', maxAttempts: 3, timeoutMin: 30 }],
+  stages: [...agents.map((_, k) => ({ id: `s${k}`, owner: `p${k}`, maxAttempts: 3, timeoutMin: 30, selfAudit: false })), { id: 'test', owner: 'human', maxAttempts: 3, timeoutMin: 30, selfAudit: false }],
 });
 const HOMES = { claude: '/st/claude-home', codex: '/st/codex-home' };
 const good: Probe = {

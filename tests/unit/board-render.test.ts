@@ -149,12 +149,12 @@ test('detail of an ask shows its body; of a ticket its runs, artifacts, log and 
 
   const detail: TicketDetail = {
     show: {
-      ticket: { key: 'SHOP-142', project: 'shop', title: 'Fix \x1b[31m', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false },
+      ticket: { key: 'SHOP-142', project: 'shop', title: 'Fix \x1b[31m', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null },
       runs: [
         { id: 1, ticket: 'SHOP-142', stageId: 'spec', n: 1, round: 1, persona: 'planner', paneId: null, state: 'passed', proof: 'verified', summary: null, lastOutput: null,
-          startedAt: 0, endedAt: 1, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, artifact: '/w/spec.md' },
+          startedAt: 0, endedAt: 1, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null, artifact: '/w/spec.md' },
         { id: 2, ticket: 'SHOP-142', stageId: 'build', n: 2, round: 2, persona: 'minimalist', paneId: 'p', state: 'working', proof: null, summary: null, lastOutput: null,
-          startedAt: 2, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, artifact: null },
+          startedAt: 2, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null, artifact: null },
       ],
       tokens: 1204331, cacheTokens: 5, budget: 3_000_000,
     },

@@ -3,11 +3,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb } from '../../src/store/db';
+import { seatCtl, seatDir, seatIdOf, seatsDir, ticketDir } from '../../src/paths';
 import { Repo } from '../../src/store/repo';
+import type { PrRow } from '../../src/types';
 
 const repo = () => new Repo(openDb(':memory:'));
-const ticket = { key: 'SHOP-1', project: 'shop', title: 't', state: 'new', stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false } as const;
-const runExtras = { terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null };
+const ticket = { key: 'SHOP-1', project: 'shop', title: 't', state: 'new', stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null } as const;
+const runExtras = { terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null,
+  audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null };
 
 test('ticket round trip keeps config snapshot as JSON', () => {
   const r = repo();
@@ -45,8 +48,8 @@ test('openDb twice on one file is harmless', () => {
 test('the tables on hot paths are indexed', () => {
   const db = openDb(':memory:');
   const names = (db.query(`SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name`).all() as { name: string }[]).map(r => r.name);
-  expect(names).toEqual(['idx_asks_run', 'idx_asks_ticket_state', 'idx_grants_run', 'idx_log_ticket_action', 'idx_proposals_ask', 'idx_runs_ticket', 'idx_turns_ask', 'idx_turns_project']);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 3 });
+  expect(names).toEqual(['idx_asks_run', 'idx_asks_ticket_state', 'idx_grants_run', 'idx_log_ticket_action', 'idx_proposals_ask', 'idx_runs_ticket', 'idx_seats_run', 'idx_turns_ask', 'idx_turns_project']);
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
 });
 
 test('ticket rows without their config snapshot, and daemon-level log entries', () => {
@@ -153,4 +156,84 @@ test('main workspaces are recorded once per checkout', () => {
   expect(r.mainWorkspaces()).toEqual([{ repoPath: '/repo/api', workspaceId: 'w2', terminalId: 'term_2' }, { repoPath: '/repo/web', workspaceId: 'w3', terminalId: 'term_3' }]);
   r.dropMainWorkspace('/repo/api');
   expect(r.mainWorkspaces()).toEqual([{ repoPath: '/repo/web', workspaceId: 'w3', terminalId: 'term_3' }]);
+});
+
+const seat = { ticket: 'S-1', runId: 1, role: 'reviewer', persona: 'skeptic', try: 1, round: 1, paneId: null, terminalId: null, state: 'queued', outcome: null, transcript: null, tokens: null, cacheTokens: null, startedAt: null, endedAt: null } as const;
+
+test('seats and prs round trip', () => {
+  const r = repo();
+  const s = r.insertSeat(seat);
+  expect(r.getSeat(s.id)).toEqual({ ...seat, id: s.id });
+  expect(r.liveSeats().map(x => x.id)).toEqual([s.id]);
+  r.upsertPr({ ticket: 'S-1', repo: 'api', branch: 'feat/S-1-x', remote: 'origin', remoteUrl: '/r/api.git', state: 'new', url: null, number: null, head: null, seen: { comments: [], failedHead: null } });
+  expect(r.prsFor('S-1')[0]).toMatchObject({ state: 'new', seen: { comments: [], failedHead: null } });
+  expect(r.prsFor('S-2')).toEqual([]);
+});
+
+test('a seat is patched without its state, listed by run and by ticket, and live until it has ended', () => {
+  const r = repo();
+  const a = r.insertSeat(seat);
+  const b = r.insertSeat({ ...seat, runId: 2, role: 'judge', state: 'working' });
+  const c = r.insertSeat({ ...seat, ticket: 'S-2', runId: 3, state: 'starting' });
+  r.updateSeat(a.id, { paneId: 'w1:p2', terminalId: 'term_1', tokens: 7, cacheTokens: 2, transcript: '/t.jsonl', startedAt: 5 });
+  expect(r.getSeat(a.id)).toMatchObject({ state: 'queued', paneId: 'w1:p2', terminalId: 'term_1', tokens: 7, cacheTokens: 2, transcript: '/t.jsonl', startedAt: 5 });
+  expect(() => r.updateSeat(a.id, { try: 2, state: 'ended' } as any)).toThrow('a patch cannot change the state');
+  expect(r.getSeat(a.id)).toMatchObject({ state: 'queued', try: 1 });
+  r.setSeatState(b.id, 'ended', { outcome: 'done', endedAt: 9 });
+  expect(r.getSeat(b.id)).toMatchObject({ state: 'ended', outcome: 'done', endedAt: 9, role: 'judge' });
+  expect(r.liveSeats().map(x => x.id)).toEqual([a.id, c.id]);
+  expect(r.seatsForRun(2).map(x => x.id)).toEqual([b.id]);
+  expect(r.seatsForTicket('S-1').map(x => x.id)).toEqual([a.id, b.id]);
+  expect(r.getSeat(99)).toBeNull();
+});
+
+test('a pr row is replaced by its ticket and repo, and found by its url', () => {
+  const r = repo();
+  const row: PrRow = { ticket: 'S-1', repo: 'api', branch: 'feat/S-1-x', remote: 'origin', remoteUrl: null, state: 'new', url: null, number: null, head: null, seen: { comments: [], failedHead: null } };
+  r.upsertPr(row);
+  r.upsertPr({ ...row, repo: 'web' });
+  const open: PrRow = { ...row, remoteUrl: '/r/api.git', state: 'open', url: 'https://github.com/acme/api/pull/7', number: 7, head: 'abc', seen: { comments: ['c1'], failedHead: 'abc' } };
+  r.upsertPr(open);
+  expect(r.prsFor('S-1')).toEqual([open, { ...row, repo: 'web' }]);
+  expect(r.prByUrl('https://github.com/acme/api/pull/7')).toEqual([open]);
+  expect(r.prByUrl('https://github.com/acme/api/pull/8')).toEqual([]);
+});
+
+test('a limit hold round trips and is dropped', () => {
+  const r = repo();
+  r.setHold({ kind: 'claude', since: 1000, resetsAt: 5000, probeAt: null, asked: false });
+  expect(r.getHold('claude')).toEqual({ kind: 'claude', since: 1000, resetsAt: 5000, probeAt: null, asked: false });
+  r.setHold({ kind: 'claude', since: 1000, resetsAt: null, probeAt: 7000, asked: true });
+  expect(r.holds()).toEqual([{ kind: 'claude', since: 1000, resetsAt: null, probeAt: 7000, asked: true }]);
+  expect(r.getHold('codex')).toBeNull(); r.dropHold('claude'); expect(r.holds()).toEqual([]);
+});
+
+test('the new run fields round trip', () => {
+  const r = repo();
+  const run = r.insertRun({ ticket: 'S-1', stageId: 'build', n: 1, round: 1, persona: 'm', paneId: null, state: 'working', proof: null, summary: null, lastOutput: null, startedAt: 0, endedAt: null, ...runExtras });
+  expect(r.getRun(run.id)).toMatchObject({ audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null });
+  r.updateRun(run.id, { audit: { trees: '[["api","t1"]]', trace: 'h1' }, lastTrees: '[["api","t1"]]', session: 'a'.repeat(8), limited: 2, limitUntil: 9000 });
+  expect(r.getRun(run.id)).toMatchObject({ audit: { trees: '[["api","t1"]]', trace: 'h1' }, lastTrees: '[["api","t1"]]', session: 'a'.repeat(8), limited: 2, limitUntil: 9000 });
+  r.updateRun(run.id, { audit: null });
+  expect(r.getRun(run.id)!.audit).toBeNull();
+  const full = r.insertRun({ ...run, n: 2, audit: { trees: 't', trace: 'h' }, lastTrees: 't', session: 's', limited: 1, limitUntil: 5 });
+  expect(r.getRun(full.id)).toMatchObject({ audit: { trees: 't', trace: 'h' }, lastTrees: 't', session: 's', limited: 1, limitUntil: 5 });
+});
+
+test('a ticket keeps its kind and flow', () => {
+  const r = repo();
+  r.insertTicket({ ...ticket, kind: 'loop', flow: null });
+  r.insertTicket({ ...ticket, key: 'SHOP-2', flow: 'bug' });
+  expect(r.getTicket('SHOP-1')).toMatchObject({ kind: 'loop', flow: null });
+  expect(r.getTicket('SHOP-2')).toMatchObject({ kind: 'ticket', flow: 'bug' });
+  r.updateTicket('SHOP-2', { flow: 'feature' });
+  expect(r.getTicket('SHOP-2')!.flow).toBe('feature');
+});
+
+test('a seat has its own directory in the ticket folder and a control directory in the state directory', () => {
+  expect(seatsDir('/st')).toBe('/st/seats');
+  expect(seatCtl(7, '/st')).toBe('/st/seats/7');
+  expect(seatDir('S-1', 7)).toBe(join(ticketDir('S-1'), 'seat-7'));
+  expect(seatIdOf(seatDir('S-1', 7))).toBe(7);
+  for (const path of ['/t/S-1/seat-0', '/t/S-1/seat-07', '/t/S-1/sup-7', '/t/S-1/seat-7x', '/t/S-1/seat-7/findings.json', '/t/S-1/seat-']) expect(seatIdOf(path)).toBeNull();
 });

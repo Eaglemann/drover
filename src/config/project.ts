@@ -2,15 +2,17 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { parse } from 'yaml';
-import type { ProjectConfig, Stage } from '../types';
-import { ConfigError, parsePersona, SUPERVISOR_POWERS } from './persona';
+import type { ProjectConfig, ReviewConfig, Stage } from '../types';
+import { ConfigError, parsePersona, READ_ONLY, SUPERVISOR_POWERS } from './persona';
 
 export { ConfigError, parsePersona };
 
 const TOP_KEYS = ['name', 'repos', 'branch', 'limits', 'setup', 'never_auto', 'ask_first', 'supervisor',
-  'stages', 'review', 'vault'];
+  'stages', 'flows', 'default_flow', 'resume', 'review', 'vault'];
 const STAGE_KEYS = ['id', 'owner', 'owners', 'prompt', 'instructions', 'script', 'check', 'goal', 'judge',
-  'gate', 'on_reject', 'max_attempts', 'timeout'];
+  'gate', 'on_reject', 'max_attempts', 'timeout', 'self_audit'];
+/** The agents drover can hold to a directory of their own: a reviewer, a judge or a brief writer runs one of them. */
+const SEAT_AGENTS = ['claude', 'codex', 'fake'];
 
 /** The spec's defaults for `limits.max_active_tickets` and `limits.max_agents` (section 8). */
 export const DEFAULT_LIMITS = { maxActiveTickets: 5, maxAgents: 8 } as const;
@@ -34,6 +36,10 @@ const isPosInt = (v: unknown): boolean => Number.isInteger(v) && (v as number) >
 const isStrList = (v: unknown): boolean => Array.isArray(v) && v.every(x => typeof x === 'string');
 const has = (o: object, k: unknown): boolean => typeof k === 'string' && Object.hasOwn(o, k);
 const isMap = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
+/** 1 to 8 names, none twice: a panel's reviewers. */
+const isPanel = (v: unknown): boolean => isStrList(v) && (v as string[]).length >= 1 && (v as string[]).length <= 8 && new Set(v as string[]).size === (v as string[]).length;
+/** A goal, in a stage and in `drover loop` alike: 1 to 4000 characters with no control character other than a line feed. */
+export const goalOk = (goal: string): boolean => goal.length >= 1 && goal.length <= 4000 && !/\p{Cc}/u.test(goal.replaceAll('\n', ''));
 
 function expand(p: string, root: string): string {
   if (p === '~' || p.startsWith('~/')) return join(process.env.HOME ?? homedir(), p.slice(1));
@@ -73,11 +79,18 @@ export function loadProject(rootArg: string): ProjectConfig {
   if (raw.limits !== undefined && (typeof raw.limits !== 'object' || raw.limits === null || Array.isArray(raw.limits))) {
     problems.push('limits must be a mapping');
   } else {
-    for (const k of ['max_active_tickets', 'max_agents', 'tokens_per_ticket', 'supervisor_tokens']) {
+    for (const k of ['max_active_tickets', 'max_agents', 'tokens_per_ticket', 'supervisor_tokens', 'limit_probe_min']) {
       const v = raw.limits?.[k];
       if (v !== undefined && !isPosInt(v)) problems.push(`limits.${k} must be a positive integer`);
     }
+    const billing = raw.limits?.billing;
+    if (billing !== undefined && !(isMap(billing) && Object.entries(billing).every(([k, v]) => SEAT_AGENTS.includes(k) && (v === 'subscription' || v === 'api')))) {
+      problems.push('limits.billing must map claude, codex or fake to subscription or api');
+    }
+    const warnAt = raw.limits?.warn_at;
+    if (warnAt !== undefined && !(Number.isInteger(warnAt) && warnAt >= 1 && warnAt <= 99)) problems.push('limits.warn_at must be an integer from 1 to 99');
   }
+  if (raw.resume !== undefined && typeof raw.resume !== 'boolean') problems.push('resume must be true or false');
   if (raw.never_auto !== undefined && !isStrList(raw.never_auto)) problems.push('never_auto must be a list of strings');
   if (raw.ask_first !== undefined) {
     const a = raw.ask_first;
@@ -115,74 +128,147 @@ export function loadProject(rootArg: string): ProjectConfig {
       if (raw.vault.mcp !== undefined && typeof raw.vault.mcp !== 'string') problems.push('vault.mcp must be a string');
     }
   }
+  // A reviewer, a judge or a brief writer reads and nothing else, in a directory of its own (launched with `read_code` alone, whatever its file says).
+  const readOnly = (label: string, p: unknown): void => {
+    if (has(personas, p) && personas[p as string]!.can.some(c => !READ_ONLY.includes(c))) problems.push(`${label}: persona ${p} may hold only ${READ_ONLY.join(', ')}`);
+  };
+  const seatAgent = (label: string, p: unknown): void => {
+    // No sandbox and no hook hold an OpenCode or Cursor agent (launch.ts): the supervisor's rule, below.
+    if (has(personas, p) && !SEAT_AGENTS.includes(personas[p as string]!.agent)) {
+      problems.push(`${label}: persona ${p} runs ${personas[p as string]!.agent}, which drover cannot hold to its own directory; use claude, codex or fake`);
+    }
+  };
+  let review: ReviewConfig | undefined;
   if (raw.review !== undefined) {
     const r = raw.review;
     if (!isMap(r)) problems.push('review must be a mapping');
     else {
-      if (r.owners !== undefined) {
-        if (!isStrList(r.owners)) problems.push('review.owners must be a list of personas');
-        else for (const o of r.owners) if (!has(personas, o)) problems.push(`review.owners: unknown persona ${o}`);
+      if (r.owners !== undefined && !isStrList(r.owners)) problems.push('review.owners must be a list of personas');
+      else if (!isPanel(r.owners)) problems.push('review.owners must list 1 to 8 different personas');
+      else for (const o of r.owners) {
+        if (!has(personas, o)) problems.push(`review.owners: unknown persona ${o}`);
+        seatAgent('review.owners', o);
       }
       for (const k of ['prompt', 'brief', 'brief_prompt', 'remember']) {
         if (r[k] !== undefined && typeof r[k] !== 'string') problems.push(`review.${k} must be a string`);
       }
+      if (r.brief === undefined) problems.push('review.brief is required');
+      else if (typeof r.brief === 'string' && !has(personas, r.brief)) problems.push(`review.brief: unknown persona ${r.brief}`);
+      seatAgent('review.brief', r.brief);
+      for (const k of ['prompt', 'brief_prompt']) if (typeof r[k] === 'string') snapshotFile(`review.${k}`, r[k]);
+      review = { owners: r.owners, prompt: r.prompt, brief: r.brief, briefPrompt: r.brief_prompt, remember: r.remember };
     }
   }
-  const rawStages: Raw[] = Array.isArray(raw.stages) ? raw.stages : [];
-  if (!Array.isArray(raw.stages) || !rawStages.length) problems.push('stages must be a non-empty list');
-  const ids = rawStages.map(s => s?.id);
-  const seen = new Set<string>();
-  const stages: Stage[] = [];
 
-  for (const [i, s] of rawStages.entries()) {
-    const label = typeof s?.id === 'string' ? `stage ${s.id}` : `stage #${i + 1}`;
-    if (!s || typeof s !== 'object') { problems.push(`${label}: not a mapping`); continue; }
-    for (const k of Object.keys(s)) if (!STAGE_KEYS.includes(k)) problems.push(`${label}: unknown key ${k}`);
-    if (typeof s.id !== 'string' || !s.id) problems.push(`${label}: id is required`);
-    else if (!ID.test(s.id)) problems.push(`stage #${i + 1}: id must be ${ID_RULE}`);
-    else if (seen.has(s.id)) problems.push(`${label}: duplicate id`);
-    else seen.add(s.id);
+  /** One flow's stages, checked; each problem is said with `prefix` (`flow <name>: `, or nothing for top-level `stages`). */
+  const readStages = (rawStages: Raw[], prefix: string): Stage[] => {
+    const say = (problem: string) => void problems.push(prefix + problem);
+    const ids = rawStages.map(s => s?.id);
+    const seen = new Set<string>();
+    const stages: Stage[] = [];
 
-    if (s.owner !== undefined && s.owners !== undefined) problems.push(`${label}: owner and owners are both set`);
-    else if (s.owner === undefined && s.owners === undefined && !s.script) {
-      problems.push(`${label}: needs owner, owners or script`);
-    }
-    if (s.owner !== undefined && s.owner !== 'human' && !has(personas, s.owner)) {
-      problems.push(`${label}: unknown persona ${s.owner}`);
-    }
-    if (s.owners !== undefined) {
-      if (!Array.isArray(s.owners)) problems.push(`${label}: owners must be a list`);
-      else for (const o of s.owners) if (!has(personas, o)) problems.push(`${label}: unknown persona ${o}`);
-    }
-    if (s.judge !== undefined && !has(personas, s.judge)) problems.push(`${label}: unknown judge persona ${s.judge}`);
-    if (s.gate !== undefined && s.gate !== 'human') problems.push(`${label}: gate must be human`);
-    if (s.on_reject !== undefined && !ids.includes(s.on_reject)) {
-      problems.push(`${label}: on_reject names unknown stage ${s.on_reject}`);
-    }
-    for (const k of ['prompt', 'instructions'] as const) {
-      if (s[k] !== undefined) snapshotFile(`${label}: ${k}`, s[k]);
-    }
-    for (const k of ['script', 'goal']) {
-      if (s[k] !== undefined && typeof s[k] !== 'string') problems.push(`${label}: ${k} must be a string`);
-    }
-    for (const k of ['max_attempts', 'timeout']) {
-      if (s[k] !== undefined && !isPosInt(s[k])) problems.push(`${label}: ${k} must be a positive integer`);
-    }
-    if (s.check !== undefined) {
-      const c = s.check;
-      if (!c || typeof c !== 'object' || Array.isArray(c) || !Object.values(c).every(v => typeof v === 'string')) {
-        problems.push(`${label}: check must map repo names to command strings`);
-      } else {
-        for (const r of Object.keys(c)) if (!has(raw.repos ?? {}, r)) problems.push(`${label}: check names undeclared repo ${r}`);
+    for (const [i, s] of rawStages.entries()) {
+      const label = typeof s?.id === 'string' ? `stage ${s.id}` : `stage #${i + 1}`;
+      if (!s || typeof s !== 'object') { say(`${label}: not a mapping`); continue; }
+      for (const k of Object.keys(s)) if (!STAGE_KEYS.includes(k)) say(`${label}: unknown key ${k}`);
+      if (typeof s.id !== 'string' || !s.id) say(`${label}: id is required`);
+      else if (!ID.test(s.id)) say(`stage #${i + 1}: id must be ${ID_RULE}`);
+      else if (seen.has(s.id)) say(`${label}: duplicate id`);
+      else seen.add(s.id);
+
+      // `watch` is drover's own stage: no owner and no script; what it sends back passes the pr gate again, so the human bounds it.
+      const watch = s.id === 'watch';
+      if (watch) {
+        const pr = ids.indexOf('pr');
+        if (Object.keys(s).some(k => k !== 'id' && k !== 'on_reject')) say(`${label}: is drover's own: it takes on_reject and nothing else`);
+        if (s.on_reject === undefined) say(`${label}: needs on_reject`);
+        if (pr < 0 || pr > i) say(`${label}: needs a pr stage before it`);
+        else if (s.on_reject !== undefined && ids.includes(s.on_reject) && !ids.slice(0, pr + 1).includes(s.on_reject)) say(`${label}: on_reject must name pr or a stage before it`);
       }
-    }
+      if (s.owner !== undefined && s.owners !== undefined) say(`${label}: owner and owners are both set`);
+      else if (s.owner === undefined && s.owners === undefined && !s.script && !watch) {
+        say(`${label}: needs owner, owners or script`);
+      }
+      if (s.owner !== undefined && s.owner !== 'human' && !has(personas, s.owner)) {
+        say(`${label}: unknown persona ${s.owner}`);
+      }
+      if (s.owners !== undefined) {
+        if (!Array.isArray(s.owners)) say(`${label}: owners must be a list`);
+        else {
+          if (!isPanel(s.owners)) say(`${label}: owners must list 1 to 8 different personas`);
+          for (const o of new Set(s.owners)) {
+            if (!has(personas, o)) say(`${label}: unknown persona ${o}`);
+            readOnly(`${prefix}${label}: owners`, o);
+            seatAgent(`${prefix}${label}: owners`, o);
+          }
+          if (['check', 'goal', 'judge', 'script'].some(k => s[k] !== undefined)) say(`${label}: owners cannot be combined with check, goal, judge or script`);
+        }
+      }
+      if (s.judge !== undefined && !has(personas, s.judge)) say(`${label}: unknown judge persona ${s.judge}`);
+      readOnly(`${prefix}${label}: judge`, s.judge);
+      seatAgent(`${prefix}${label}: judge`, s.judge);
+      if ((s.goal === undefined) !== (s.judge === undefined)) say(`${label}: goal and judge are set together`);
+      if (s.gate !== undefined && s.gate !== 'human') say(`${label}: gate must be human`);
+      if (s.id === 'pr' && (s.gate !== 'human' || s.owner === undefined || s.owner === 'human')) {
+        say(`${label}: needs gate: human and a persona owner (drover pushes only after you approve)`);
+      }
+      if (s.on_reject !== undefined && !ids.includes(s.on_reject)) {
+        say(`${label}: on_reject names unknown stage ${s.on_reject}`);
+      }
+      for (const k of ['prompt', 'instructions'] as const) {
+        if (s[k] !== undefined) snapshotFile(`${prefix}${label}: ${k}`, s[k]);
+      }
+      for (const k of ['script', 'goal']) {
+        if (s[k] !== undefined && typeof s[k] !== 'string') say(`${label}: ${k} must be a string`);
+      }
+      if (typeof s.script === 'string') snapshotFile(`${prefix}${label}: script`, s.script);
+      if (typeof s.goal === 'string' && !goalOk(s.goal)) say(`${label}: goal must be 1 to 4000 characters with no control character other than a line feed`);
+      for (const k of ['max_attempts', 'timeout']) {
+        if (s[k] !== undefined && !isPosInt(s[k])) say(`${label}: ${k} must be a positive integer`);
+      }
+      if (s.check !== undefined) {
+        const c = s.check;
+        if (!c || typeof c !== 'object' || Array.isArray(c) || !Object.values(c).every(v => typeof v === 'string')) {
+          say(`${label}: check must map repo names to command strings`);
+        } else {
+          for (const r of Object.keys(c)) if (!has(raw.repos ?? {}, r)) say(`${label}: check names undeclared repo ${r}`);
+        }
+      }
+      if (s.self_audit !== undefined && !watch) {
+        if (typeof s.self_audit !== 'boolean') say(`${label}: self_audit must be true or false`);
+        else if (s.owner === undefined || s.owner === 'human') say(`${label}: self_audit cannot be set on an owners, human or script-only stage`);
+      }
 
-    stages.push({
-      id: s.id, owner: s.owner, owners: s.owners, prompt: s.prompt, instructions: s.instructions,
-      script: s.script, check: s.check, goal: s.goal, judge: s.judge, gate: s.gate, onReject: s.on_reject,
-      maxAttempts: s.max_attempts ?? 3, timeoutMin: s.timeout ?? 60,
-    });
+      stages.push({
+        id: s.id, owner: s.owner, owners: s.owners, prompt: s.prompt, instructions: s.instructions,
+        script: s.script, check: s.check, goal: s.goal, judge: s.judge, gate: s.gate, onReject: s.on_reject,
+        maxAttempts: s.max_attempts ?? 3, timeoutMin: s.timeout ?? 60,
+        // A persona that edits code audits its own work before `done`, unless the stage says otherwise.
+        selfAudit: s.self_audit ?? (has(personas, s.owner) && personas[s.owner]!.can.includes('edit_code')),
+      });
+    }
+    return stages;
+  };
+
+  // Top-level `stages` are one flow named `default`; `flows` names several, each checked by itself.
+  const flows: Record<string, Stage[]> = {};
+  if (raw.flows === undefined) {
+    const rawStages: Raw[] = Array.isArray(raw.stages) ? raw.stages : [];
+    if (!rawStages.length) problems.push('stages must be a non-empty list');
+    flows.default = readStages(rawStages, '');
+  } else {
+    if (raw.stages !== undefined) problems.push('stages and flows are both set');
+    if (!isMap(raw.flows) || !Object.keys(raw.flows).length || !Object.values(raw.flows).every(v => Array.isArray(v) && v.length)) {
+      problems.push('flows must map each flow name to a non-empty list of stages');
+    } else {
+      for (const [name, list] of Object.entries(raw.flows)) {
+        if (!ID.test(name)) problems.push(`flow name ${name} must be ${ID_RULE}`);
+        flows[name] = readStages(list, `flow ${name}: `);
+      }
+      if (Object.keys(flows).length > 1 && raw.default_flow === undefined) problems.push('default_flow is required when flows has more than one entry');
+    }
   }
+  if (raw.default_flow !== undefined && !has(flows, raw.default_flow)) problems.push(`default_flow names unknown flow ${raw.default_flow}`);
 
   if (raw.supervisor !== undefined && !has(personas, raw.supervisor)) {
     problems.push(`supervisor: unknown persona ${raw.supervisor}`);
@@ -196,6 +282,7 @@ export function loadProject(rootArg: string): ProjectConfig {
   if (problems.length) throw new ConfigError(`invalid project config:\n- ${problems.join('\n- ')}`, problems);
 
   const lim = raw.limits ?? {};
+  const defaultFlow: string = raw.default_flow ?? Object.keys(flows)[0];
   const plain: ProjectConfig['personas'] = { ...personas };
   return {
     name: raw.name, root, repos, branch: raw.branch ?? 'feat/{key}-{slug}',
@@ -204,10 +291,12 @@ export function loadProject(rootArg: string): ProjectConfig {
       maxAgents: lim.max_agents ?? DEFAULT_LIMITS.maxAgents,
       tokensPerTicket: lim.tokens_per_ticket ?? 2000000,
       supervisorTokens: lim.supervisor_tokens ?? 2000000,
+      billing: { claude: 'subscription', codex: 'subscription', fake: 'subscription', ...lim.billing },
+      warnAt: lim.warn_at ?? 80, limitProbeMin: lim.limit_probe_min ?? 30,
     },
     setup: raw.setup, neverAuto: raw.never_auto ?? [], askFirst: raw.ask_first ?? DEFAULT_ASK_FIRST,
-    supervisor: raw.supervisor, stages, review: raw.review,
-    vault: raw.vault,
+    supervisor: raw.supervisor, stages: flows[defaultFlow]!, review,
+    vault: raw.vault, flows, defaultFlow, resume: raw.resume ?? true,
     personas: plain, prompts,
   };
 }
@@ -215,9 +304,17 @@ export function loadProject(rootArg: string): ProjectConfig {
 export function unsupportedFields(config: ProjectConfig): string[] {
   const out: string[] = [];
   for (const s of config.stages) {
+    if (s.id === 'watch') out.push('stage watch: watch');
     for (const f of ['owners', 'script', 'goal', 'judge'] as const) {
       if (s[f] !== undefined) out.push(`stage ${s.id}: ${f}`);
     }
   }
   return out;
+}
+
+/** The config a ticket of flow `name` takes with it: that flow alone, as its stages and its one flow. Null when there is no such flow. */
+export function flowConfig(config: ProjectConfig, name: string): ProjectConfig | null {
+  if (!has(config.flows, name)) return null;
+  const stages = config.flows[name]!;
+  return { ...config, stages, flows: { [name]: stages }, defaultFlow: name };
 }

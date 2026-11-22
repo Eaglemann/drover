@@ -145,7 +145,7 @@ export class Engine {
       createTicketFolder(input.key, input.title, input.body);
       const ticket: Ticket = {
         key: input.key, project: input.project, title: input.title, state: 'new', stageId: null, dry: false, config: null,
-        queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false,
+        queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null,
       };
       repo.insertTicket(ticket);
       repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.add' });
@@ -359,7 +359,7 @@ export class Engine {
       run = repo.insertRun({
         ticket: ticket.key, stageId: stage.id, n, ...carried(repo, ticket.key, stage.id), persona: human ? null : stage.owner!, paneId: null,
         state: 'starting', proof: null, summary: null, startedAt: clock.now(), endedAt: null,
-        terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null,
+        terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null,
       });
       discardPendingFeedback(ticket.key);
       repo.updateTicket(ticket.key, { stageId: stage.id });

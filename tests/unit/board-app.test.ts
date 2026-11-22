@@ -222,7 +222,7 @@ test('the detail of a ticket is fetched with its log', async () => {
   const io = scripted((method, params) => {
     if (method === 'board') return sketch();
     if (method === 'ticket.show') return {
-      ticket: { key: (params as { key: string }).key, project: 'shop', title: 'Fix', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false },
+      ticket: { key: (params as { key: string }).key, project: 'shop', title: 'Fix', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null },
       runs: [], tokens: null, cacheTokens: null, budget: null,
     };
     if (method === 'log') return [{ id: 1, ts: 0, ticket: 'SHOP-142', actor: 'human', action: 'ticket.start', reason: null, source: null }];
@@ -374,7 +374,7 @@ test('an error of the board itself is shown as one, not as a daemon that is down
 function fakeTerminal() {
   const calls: [string, object][] = [];
   const answer = (method: string) => (method === 'board' ? sketch() : method === 'log' ? [] : {
-    ticket: { key: 'SHOP-142', project: 'shop', title: 'Fix', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false },
+    ticket: { key: 'SHOP-142', project: 'shop', title: 'Fix', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null },
     runs: [], tokens: null, cacheTokens: null, budget: null,
   });
   const stdin = Object.assign(new EventEmitter(), { isTTY: true, raw: false, setRawMode(on: boolean) { this.raw = on; return this; }, setEncoding() { return this; }, pause() { return this; } });
@@ -777,4 +777,33 @@ test('a read of several keys keeps only ctrl-c and pastes: its plain keys never 
       await done;
     }
   }
+});
+
+test('the discard notice stays while keys keep being thrown away', async () => {
+  const io = scripted(() => sketch());
+  const done = runBoard(io, { intervalMs: 20 });
+  await until(() => io.screen().includes('+ BOARD'), 'the first frame');
+  const notice = PASTE_IGNORED.slice(0, 40);
+  const t0 = Date.now();
+  const at = async (ms: number) => { setSystemTime(new Date(t0 + ms)); await tick(60); }; // a poll draws in that time
+  setSystemTime(new Date(t0));
+  io.press('paste:some pasted text'); // outside an input
+  await until(() => io.screen().includes(notice), 'the notice');
+  for (let ms = 250; ms <= 6000; ms += 250) { // one key every 250 ms: each inside the 300 ms of quiet the last one renewed
+    if (ms === 6000) {
+      await at(5900);
+      expect(io.screen()).toContain(notice);
+    }
+    setSystemTime(new Date(t0 + ms));
+    io.press('p');
+    await tick();
+  }
+  await at(6000 + 4900);
+  expect(io.screen()).toContain(notice);
+  await at(6000 + 5000); // 5 s after the last key
+  expect(io.screen()).not.toContain(notice);
+  expect(io.lines().at(-1)!.trim()).toBe(''); // the status is null
+  expect(io.calls.filter(c => !['board', 'ticket.show', 'log'].includes(c[0]))).toEqual([]); // none of the keys acted
+  io.press('q');
+  expect(await done).toBe(0);
 });

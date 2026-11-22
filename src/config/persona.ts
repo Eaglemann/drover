@@ -13,7 +13,8 @@ const POWERS: Power[] = ['read_code', 'edit_code', 'edit_docs', 'write_vault', '
   'commit', 'comment', 'reject_stage', 'nudge_agent', 'restart_agent', 'pause_ticket'];
 /** What a supervisor persona may hold: it reads, and acts on the agents and the ticket it watches, never on files. */
 export const SUPERVISOR_POWERS: Power[] = ['read_code', 'nudge_agent', 'restart_agent', 'pause_ticket'];
-const READ_ONLY: Power[] = ['read_code', 'comment', 'reject_stage'];
+/** What a persona that only reads may hold: a Codex, OpenCode or Cursor persona, a panel reviewer, a judge. */
+export const READ_ONLY: Power[] = ['read_code', 'comment', 'reject_stage'];
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']; // `claude --effort`
 /**
  * Codex runs a hook command through the account's shell with `-c` (launch.ts), and the smoke suite has

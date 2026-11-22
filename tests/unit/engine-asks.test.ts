@@ -256,7 +256,7 @@ test('gate comes after check', async () => {
   const { engine, repo } = await atStage('SHOP-1', 'build', runner, {
     stages: [
       { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', check: { api: 'true', web: 'true' }, gate: 'human' },
-      { id: 'pr', owner: 'planner', prompt: 'prompts/pr.md' },
+      { id: 'pr', owner: 'planner', prompt: 'prompts/pr.md', gate: 'human' },
     ],
   });
   const run = liveRun(repo);
@@ -308,7 +308,7 @@ test('a gate on a human-owned stage is ignored', async () => {
   const { engine, repo } = await atStage('SHOP-1', 'test', undefined, {
     stages: [
       { id: 'test', owner: 'human', instructions: 'prompts/manual-test.md', gate: 'human' },
-      { id: 'pr', owner: 'planner', prompt: 'prompts/pr.md' },
+      { id: 'pr', owner: 'planner', prompt: 'prompts/pr.md', gate: 'human' },
     ],
   });
   await answer(engine, repo, 'SHOP-1', 'pass');

@@ -1,8 +1,9 @@
 import { afterEach, beforeAll, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ConfigError, loadProject, parsePersona, unsupportedFields } from '../../src/config/project';
+import { parse } from 'yaml';
+import { ConfigError, flowConfig, loadProject, parsePersona, unsupportedFields } from '../../src/config/project';
 import { ensureFixtureRepos, FIXTURE, removeTempProjects, writeTempProject } from './helpers-config';
 
 beforeAll(ensureFixtureRepos);
@@ -32,7 +33,8 @@ test('fixture loads with defaults applied', () => {
   expect(c.stages.map(s => s.id)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr']);
   expect(c.stages[0]!.maxAttempts).toBe(3);
   expect(c.stages[0]!.timeoutMin).toBe(60);
-  expect(c.limits).toEqual({ maxActiveTickets: 5, maxAgents: 8, tokensPerTicket: 2000000, supervisorTokens: 2000000 });
+  expect(c.limits).toEqual({ maxActiveTickets: 5, maxAgents: 8, tokensPerTicket: 2000000, supervisorTokens: 2000000,
+    billing: { claude: 'subscription', codex: 'subscription', fake: 'subscription' }, warnAt: 80, limitProbeMin: 30 });
   expect(c.supervisor).toBeUndefined();
   expect(c.personas.planner!.agent).toBe('fake');
   expect(c.prompts['prompts/build.md']).toContain('build');
@@ -61,7 +63,7 @@ test('owner and owners together, or neither with no script, is a problem', () =>
   expect(both.join('\n')).toMatch(/owner and owners are both set/);
   const neither = problemsOf(writeTempProject({ stages: [{ id: 'a' }] }));
   expect(neither.join('\n')).toMatch(/needs owner, owners or script/);
-  expect(() => loadProject(writeTempProject({ stages: [{ id: 'a', script: 'scripts/x.ts' }] }))).not.toThrow();
+  expect(() => loadProject(writeTempProject({ stages: [{ id: 'a', script: 'scripts/setup.sh' }] }))).not.toThrow();
 });
 
 test('unknown keys, judge and supervisor must be valid', () => {
@@ -204,4 +206,175 @@ test('an opencode or cursor supervisor is refused: no sandbox or hook holds it; 
 
 test('the planner may not supervise: it holds comment and reject_stage', () => {
   expect(problemsOf(writeTempProject({ supervisor: 'planner' }))).toContain('supervisor: persona planner may hold only read_code, nudge_agent, restart_agent, pause_ticket');
+});
+
+// ---- plan 4: panels, judges, scripts, pr, watch, the review block, flows, self_audit, resume, limits ----
+
+type RawStage = Record<string, unknown> & { id: string };
+/** The fixture's six stages as its drover.yaml gives them. */
+const six = (): RawStage[] => parse(readFileSync(join(FIXTURE, 'drover.yaml'), 'utf8')).stages;
+/** The fixture's stages with the one called `id` changed. */
+const withStage = (id: string, change: (s: RawStage) => Record<string, unknown>): { stages: Record<string, unknown>[] } =>
+  ({ stages: six().map(s => (s.id === id ? change(s) : s)) });
+const panel = (owners: string[], extra: object = {}) => withStage('review', () => ({ id: 'review', owners, prompt: 'prompts/review.md', on_reject: 'build', ...extra }));
+const build = (extra: object) => withStage('build', s => ({ ...s, ...extra }));
+const WATCH = { id: 'watch', on_reject: 'pr' };
+const stage = (id: string): RawStage => six().find(s => s.id === id)!;
+/** A temp project with a read-only persona file per given agent, named `<agent>-reader`. */
+function project(overrides: Record<string, unknown>, ...agents: string[]): string {
+  const root = writeTempProject(overrides);
+  for (const agent of agents) writeFileSync(join(root, `personas/${agent}-reader.md`), `---\nagent: ${agent}\ncan: [read_code]\n---\nReads.\n`);
+  return root;
+}
+const twoFlows = (bug: Record<string, unknown>[], extra: object = {}) => ({ stages: undefined, flows: { feature: six(), bug }, default_flow: 'feature', ...extra });
+
+test.each<[string, RegExp, () => string]>([
+  ['owners: [minimalist]', /^stage review: owners: persona minimalist may hold only read_code, comment, reject_stage$/, () => project(panel(['minimalist']))],
+  ['owners: [skeptic, skeptic]', /^stage review: owners must list 1 to 8 different personas$/, () => project(panel(['skeptic', 'skeptic']))],
+  ['owners: [skeptic] + check', /^stage review: owners cannot be combined with check, goal, judge or script$/, () => project(panel(['skeptic'], { check: { api: 'true' } }))],
+  ['goal without judge', /^stage build: goal and judge are set together$/, () => project(build({ goal: 'the tests pass' }))],
+  ['goal holding \\u001b', /^stage build: goal must be 1 to 4000 characters with no control character other than a line feed$/, () => project(build({ goal: 'a\u001bb', judge: 'skeptic' }))],
+  ['judge: minimalist', /^stage build: judge: persona minimalist may hold only read_code, comment, reject_stage$/, () => project(build({ goal: 'g', judge: 'minimalist' }))],
+  ['owners: [cursor-reader] (agent cursor, read-only)', /^stage review: owners: persona cursor-reader runs cursor, which drover cannot hold to its own directory; use claude, codex or fake$/, () => project(panel(['cursor-reader']), 'cursor')],
+  ['judge: opencode-reader', /^stage build: judge: persona opencode-reader runs opencode, which drover cannot hold to its own directory; use claude, codex or fake$/, () => project(build({ goal: 'g', judge: 'opencode-reader' }), 'opencode')],
+  ['review.brief: cursor-reader', /^review\.brief: persona cursor-reader runs cursor, which drover cannot hold to its own directory; use claude, codex or fake$/, () => project({ review: { owners: ['skeptic'], brief: 'cursor-reader' } }, 'cursor')],
+  ['pr without gate', /^stage pr: needs gate: human and a persona owner \(drover pushes only after you approve\)$/, () => project(withStage('pr', ({ gate: _gate, ...s }) => s))],
+  ['watch with owner', /^stage watch: is drover's own: it takes on_reject and nothing else$/, () => project({ stages: [...six(), { ...WATCH, owner: 'planner' }] })],
+  ['watch without on_reject', /^stage watch: needs on_reject$/, () => project({ stages: [...six(), { id: 'watch' }] })],
+  ['watch with no pr stage', /^stage watch: needs a pr stage before it$/, () => project({ stages: [...six().filter(s => s.id !== 'pr'), { id: 'watch', on_reject: 'build' }] })],
+  ['watch on_reject: watch', /^stage watch: on_reject must name pr or a stage before it$/, () => project({ stages: [...six(), { id: 'watch', on_reject: 'watch' }] })],
+  ['script: ../x.ts', /^stage notify: script file \.\.\/x\.ts is outside the project$/, () => project({ stages: [...six(), { id: 'notify', script: '../x.ts' }] })],
+  ['stages and flows', /^stages and flows are both set$/, () => project({ flows: { bug: [stage('build')] } })],
+  ['flows: {feature: [...], bug: [...]} without default_flow', /^default_flow is required when flows has more than one entry$/, () => project(twoFlows([stage('build')], { default_flow: undefined }))],
+  ['default_flow: nope', /^default_flow names unknown flow nope$/, () => project(twoFlows([stage('build')], { default_flow: 'nope' }))],
+  ['flows: {bug: []}', /^flows must map each flow name to a non-empty list of stages$/, () => project({ stages: undefined, flows: { bug: [] } })],
+  ['flow bug with watch and no pr', /^flow bug: stage watch: needs a pr stage before it$/, () => project(twoFlows([stage('build'), { id: 'watch', on_reject: 'build' }]))],
+  ['flow bug: review on_reject names a stage only flow feature has', /^flow bug: stage review: on_reject names unknown stage spec$/, () => project(twoFlows([stage('build'), { ...stage('review'), on_reject: 'spec' }]))],
+  ['self_audit: yes-please', /^stage build: self_audit must be true or false$/, () => project(build({ self_audit: 'yes-please' }))],
+  ['self_audit: true on the human stage', /^stage test: self_audit cannot be set on an owners, human or script-only stage$/, () => project(withStage('test', s => ({ ...s, self_audit: true })))],
+  ['resume: maybe', /^resume must be true or false$/, () => project({ resume: 'maybe' })],
+  ['limits.billing: {claude: free}', /^limits\.billing must map claude, codex or fake to subscription or api$/, () => project({ limits: { billing: { claude: 'free' } } })],
+  ['limits.warn_at: 100', /^limits\.warn_at must be an integer from 1 to 99$/, () => project({ limits: { warn_at: 100 } })],
+  // the same rules at their other edges
+  ['owners: nine personas', /^stage review: owners must list 1 to 8 different personas$/, () => project(panel(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']))],
+  ['owners: []', /^stage review: owners must list 1 to 8 different personas$/, () => project(panel([]))],
+  ['owners + script', /^stage review: owners cannot be combined with check, goal, judge or script$/, () => project(panel(['skeptic'], { script: 'scripts/setup.sh' }))],
+  ['judge without goal', /^stage build: goal and judge are set together$/, () => project(build({ judge: 'skeptic' }))],
+  ['an empty goal', /^stage build: goal must be 1 to 4000 characters/, () => project(build({ goal: '', judge: 'skeptic' }))],
+  ['a goal of 4001 characters', /^stage build: goal must be 1 to 4000 characters/, () => project(build({ goal: 'x'.repeat(4001), judge: 'skeptic' }))],
+  ['a goal holding a tab', /^stage build: goal must be 1 to 4000 characters/, () => project(build({ goal: 'a\tb', judge: 'skeptic' }))],
+  ['review.owners: [opencode-reader]', /^review\.owners: persona opencode-reader runs opencode, which drover cannot hold to its own directory; use claude, codex or fake$/, () => project({ review: { owners: ['opencode-reader'], brief: 'planner' } }, 'opencode')],
+  ['review.owners: [skeptic, skeptic]', /^review\.owners must list 1 to 8 different personas$/, () => project({ review: { owners: ['skeptic', 'skeptic'], brief: 'planner' } })],
+  ['review without owners', /^review\.owners must list 1 to 8 different personas$/, () => project({ review: { brief: 'planner' } })],
+  ['review.brief: ghost', /^review\.brief: unknown persona ghost$/, () => project({ review: { owners: ['skeptic'], brief: 'ghost' } })],
+  ['review without brief', /^review\.brief is required$/, () => project({ review: { owners: ['skeptic'] } })],
+  ['review.prompt: ../x.md', /^review\.prompt file \.\.\/x\.md is outside the project$/, () => project({ review: { owners: ['skeptic'], brief: 'planner', prompt: '../x.md' } })],
+  ['review.brief_prompt: prompts/none.md', /^review\.brief_prompt file prompts\/none\.md not found$/, () => project({ review: { owners: ['skeptic'], brief: 'planner', brief_prompt: 'prompts/none.md' } })],
+  ['pr owned by the human', /^stage pr: needs gate: human and a persona owner/, () => project(withStage('pr', () => ({ id: 'pr', owner: 'human', gate: 'human' })))],
+  ['pr as a script only', /^stage pr: needs gate: human and a persona owner/, () => project(withStage('pr', () => ({ id: 'pr', script: 'scripts/setup.sh', gate: 'human' })))],
+  ['watch with a script', /^stage watch: is drover's own: it takes on_reject and nothing else$/, () => project({ stages: [...six(), { ...WATCH, script: 'scripts/setup.sh' }] })],
+  ['watch before pr', /^stage watch: needs a pr stage before it$/, () => project({ stages: [{ id: 'watch', on_reject: 'pr' }, ...six()] })],
+  ['watch on_reject: a stage after pr', /^stage watch: on_reject must name pr or a stage before it$/, () => project({ stages: [...six(), { id: 'after', owner: 'planner' }, { id: 'watch', on_reject: 'after' }] })],
+  ['flows: a list', /^flows must map each flow name to a non-empty list of stages$/, () => project({ stages: undefined, flows: [six()] })],
+  ['flows: {}', /^flows must map each flow name to a non-empty list of stages$/, () => project({ stages: undefined, flows: {} })],
+  ['a flow name with a slash', /^flow name a\/b must be letters, digits, _ and - only, starting with a letter or digit, at most 64 characters$/, () => project({ stages: undefined, flows: { 'a/b': six() } })],
+  ['default_flow: bug with top-level stages', /^default_flow names unknown flow bug$/, () => project({ default_flow: 'bug' })],
+  ['a stage twice in one flow', /^flow bug: stage build: duplicate id$/, () => project(twoFlows([stage('build'), stage('build')]))],
+  ['flow bug: pr without gate', /^flow bug: stage pr: needs gate: human and a persona owner/, () => project(twoFlows([stage('build'), { id: 'pr', owner: 'planner' }]))],
+  ['flow bug: a prompt that is not there', /^flow bug: stage build: prompt file prompts\/none\.md not found$/, () => project(twoFlows([{ ...stage('build'), prompt: 'prompts/none.md' }]))],
+  ['one flow in flows keeps its prefix', /^flow only: stage a: unknown persona ghost$/, () => project({ stages: undefined, flows: { only: [{ id: 'a', owner: 'ghost' }] } })],
+  ['self_audit: false on a panel', /^stage review: self_audit cannot be set on an owners, human or script-only stage$/, () => project(panel(['skeptic'], { self_audit: false }))],
+  ['self_audit on a script-only stage', /^stage notify: self_audit cannot be set on an owners, human or script-only stage$/, () => project({ stages: [...six(), { id: 'notify', script: 'scripts/setup.sh', self_audit: true }] })],
+  ['resume: 1', /^resume must be true or false$/, () => project({ resume: 1 })],
+  ['limits.billing: a list', /^limits\.billing must map claude, codex or fake to subscription or api$/, () => project({ limits: { billing: ['api'] } })],
+  ['limits.billing: {cursor: api}', /^limits\.billing must map claude, codex or fake to subscription or api$/, () => project({ limits: { billing: { cursor: 'api' } } })],
+  ['limits.warn_at: 0', /^limits\.warn_at must be an integer from 1 to 99$/, () => project({ limits: { warn_at: 0 } })],
+  ['limits.warn_at: 50.5', /^limits\.warn_at must be an integer from 1 to 99$/, () => project({ limits: { warn_at: 50.5 } })],
+  ['limits.limit_probe_min: 0', /^limits\.limit_probe_min must be a positive integer$/, () => project({ limits: { limit_probe_min: 0 } })],
+])('%s is refused', (_change, pattern, make) => {
+  let thrown: unknown;
+  try { loadProject(make()); } catch (e) { thrown = e; }
+  expect(thrown).toBeInstanceOf(ConfigError);
+  expect((thrown as ConfigError).problems.filter(p => pattern.test(p))).toHaveLength(1);
+});
+
+test('a goal with a line feed is accepted', () => {
+  const dirWithGoal = (goal: string) => project(build({ goal, judge: 'skeptic' }));
+  expect(loadProject(dirWithGoal('first line\nsecond line')).stages[2]!.goal).toBe('first line\nsecond line');
+  expect(loadProject(dirWithGoal('x'.repeat(4000))).stages[2]!.judge).toBe('skeptic');
+});
+
+test('a script is snapshot with the config', () => {
+  const dir = project({ stages: [...six(), { id: 'notify', script: 'scripts/notify.ts' }] });
+  writeFileSync(join(dir, 'scripts/notify.ts'), 'console.log("told"); process.exit(0);\n');
+  const c = loadProject(dir);
+  expect(c.prompts['scripts/notify.ts']).toContain('process.exit');
+  expect(c.stages[6]).toMatchObject({ id: 'notify', script: 'scripts/notify.ts', selfAudit: false });
+});
+
+test('the review block is parsed', () => {
+  const dir = project({ review: { owners: ['skeptic'], prompt: 'prompts/review.md', brief: 'planner', brief_prompt: 'prompts/review-brief.md' } });
+  writeFileSync(join(dir, 'prompts/review-brief.md'), 'Write the brief.\n');
+  const c = loadProject(dir);
+  expect(c.review).toEqual({ owners: ['skeptic'], prompt: 'prompts/review.md', brief: 'planner', briefPrompt: 'prompts/review-brief.md', remember: undefined });
+  expect(c.prompts['prompts/review-brief.md']).toBe('Write the brief.\n');
+  expect(loadProject(FIXTURE).review).toBeUndefined();
+  expect(loadProject(project({ review: { owners: ['skeptic'], brief: 'planner', remember: 'planner' } })).review).toEqual({ owners: ['skeptic'], brief: 'planner', remember: 'planner' });
+});
+
+test('a panel, a judged stage and a watch stage load', () => {
+  const c = loadProject(project({ stages: [...panel(['skeptic', 'codex-reader']).stages.map(s => (s.id === 'build' ? { ...s, goal: 'g', judge: 'skeptic' } : s)), WATCH] }, 'codex'));
+  expect(c.stages[3]).toMatchObject({ id: 'review', owners: ['skeptic', 'codex-reader'], selfAudit: false });
+  expect(c.stages[2]).toMatchObject({ goal: 'g', judge: 'skeptic' });
+  expect(c.stages[6]).toEqual({ id: 'watch', onReject: 'pr', maxAttempts: 3, timeoutMin: 60, selfAudit: false });
+  expect(loadProject(project({ stages: [...six(), { id: 'watch', on_reject: 'build' }] })).stages[6]!.onReject).toBe('build');
+});
+
+test('top-level stages are one flow named default', () => {
+  const c = loadProject(FIXTURE);
+  expect(Object.keys(c.flows)).toEqual(['default']); expect(c.defaultFlow).toBe('default'); expect(c.flows.default).toEqual(c.stages);
+  expect(loadProject(project({ default_flow: 'default' })).defaultFlow).toBe('default');
+});
+
+test('flows are parsed, stages is the default flow, and flowConfig keeps one', () => {
+  const dir = project(twoFlows([stage('build'), { ...stage('review'), on_reject: 'build' }, stage('pr')]));
+  const c = loadProject(dir);
+  expect(c.stages.map(s => s.id)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr']);
+  expect(Object.keys(c.flows)).toEqual(['feature', 'bug']); expect(c.defaultFlow).toBe('feature'); expect(c.flows.feature).toEqual(c.stages);
+  expect(flowConfig(c, 'bug')).toMatchObject({ name: 'shop', defaultFlow: 'bug', stages: [{ id: 'build' }, { id: 'review' }, { id: 'pr' }] });
+  expect(Object.keys(flowConfig(c, 'bug')!.flows)).toEqual(['bug']); expect(flowConfig(c, 'nope')).toBeNull();
+  expect(flowConfig(c, 'bug')!.flows.bug).toEqual(flowConfig(c, 'bug')!.stages);
+  expect(flowConfig(c, 'constructor')).toBeNull();
+  expect(c.flows.feature).toHaveLength(6); // flowConfig changed nothing of the config it was given
+});
+
+test('one flow needs no default_flow', () => {
+  const c = loadProject(project({ stages: undefined, flows: { only: six() } }));
+  expect(c.defaultFlow).toBe('only'); expect(c.stages).toEqual(c.flows.only!);
+});
+
+test('self_audit defaults to on for a persona that edits code and off otherwise', () => {
+  const byId = Object.fromEntries(loadProject(FIXTURE).stages.map(s => [s.id, s.selfAudit]));
+  expect(byId).toMatchObject({ intake: false, spec: false, build: true, review: false, test: false, pr: false }); // minimalist holds edit_code
+  const given = (id: string, v: boolean) => loadProject(project(withStage(id, s => ({ ...s, self_audit: v })))).stages.find(s => s.id === id)!.selfAudit;
+  expect([given('build', false), given('build', true), given('spec', true), given('spec', false)]).toEqual([false, true, true, false]);
+});
+
+test('resume and the limit keys have their defaults', () => {
+  const c = loadProject(FIXTURE);
+  expect(c.resume).toBe(true);
+  expect(c.limits).toMatchObject({ billing: { claude: 'subscription', codex: 'subscription', fake: 'subscription' }, warnAt: 80, limitProbeMin: 30 });
+});
+
+test('resume and the limit keys take what the project gives', () => {
+  const c = loadProject(project({ resume: false, limits: { billing: { claude: 'api', fake: 'api' }, warn_at: 99, limit_probe_min: 5 } }));
+  expect(c.resume).toBe(false);
+  expect(c.limits).toMatchObject({ maxAgents: 8, billing: { claude: 'api', codex: 'subscription', fake: 'api' }, warnAt: 99, limitProbeMin: 5 });
+  expect(loadProject(project({ limits: { warn_at: 1 } })).limits.warnAt).toBe(1);
+});
+
+test('a flow with watch is refused at start until watch is built', () => {
+  const configWithWatch = loadProject(project({ stages: [...six(), WATCH] }));
+  expect(unsupportedFields(configWithWatch)).toContain('stage watch: watch');
+  expect(unsupportedFields(configWithWatch)).toEqual(['stage watch: watch']);
 });

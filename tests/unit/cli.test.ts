@@ -296,8 +296,8 @@ test('daemon status and stop', async () => {
 
 test('queued ticket with runs shows (slot)', async () => {
   const { repo } = await serve();
-  repo.insertTicket({ key: 'Q-1', project: 'shop', title: 't', state: 'queued', stageId: 'build', dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false });
-  repo.insertRun({ ticket: 'Q-1', stageId: 'intake', n: 1, round: 1, persona: null, paneId: null, state: 'passed', proof: 'reported', summary: null, lastOutput: null, startedAt: 0, endedAt: 1, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null });
+  repo.insertTicket({ key: 'Q-1', project: 'shop', title: 't', state: 'queued', stageId: 'build', dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null });
+  repo.insertRun({ ticket: 'Q-1', stageId: 'intake', n: 1, round: 1, persona: null, paneId: null, state: 'passed', proof: 'reported', summary: null, lastOutput: null, startedAt: 0, endedAt: 1, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null });
   expect((await run('ticket', 'list')).out).toBe('Q-1  queued (slot)  build\n');
 });
 
@@ -320,7 +320,7 @@ test('ticket show prints a block ask whole: the screen\'s last line and the answ
     id: 7, ticket: 'S-1', runId: 1, type: 'question', title: 'skeptic is blocked in review', body, options: [], state: 'open', answer: null, note: null,
     kind: 'block', subject: null, appliedAt: null, deliveredAt: null, deferredAt: null,
   } as const;
-  const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'waiting_human', stageId: 'review', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false } as const;
+  const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'waiting_human', stageId: 'review', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null } as const;
   const lines = showText({ ticket, runs: [], asks: [{ ...ask, options: [] }], worktrees: [], tokens: null, cacheTokens: null, budget: null }).split('\n');
   expect(lines.slice(-3)).toEqual(['    | s39', '    ', `    ${hint}`]);
   expect(lines).toContain('    | s0');
@@ -403,7 +403,7 @@ test('a log reason with control characters stays on one line', async () => {
 });
 
 test('ticket list cleans the key and stage of a ticket row', () => {
-  expect(ticketLine({ key: 'A\nB', project: 'p', title: 't', state: 'new', stageId: 'x\x1b[0m', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false })).toBe('A?B  new  x?[0m');
+  expect(ticketLine({ key: 'A\nB', project: 'p', title: 't', state: 'new', stageId: 'x\x1b[0m', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null })).toBe('A?B  new  x?[0m');
 });
 
 test('with --json an error is one JSON document on stdout, nothing on stderr', async () => {
@@ -510,7 +510,7 @@ test('stats prints a row per persona and stage, then each project\'s supervisor'
   await engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: '' });
   const insert = (stageId: string, persona: string, state: 'passed' | 'rejected', tokens: number | null, ms: number) => repo.insertRun({
     ticket: 'S-1', stageId, n: repo.runsFor('S-1').length + 1, round: 1, persona, paneId: null, state, proof: state === 'passed' ? 'verified' : null, summary: null,
-    lastOutput: null, startedAt: 0, endedAt: ms, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens, cacheTokens: null,
+    lastOutput: null, startedAt: 0, endedAt: ms, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens, cacheTokens: null, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null,
   });
   insert('build', 'minimalist', 'passed', 1_204_331, 3_720_000);
   insert('review', 'skeptic', 'rejected', null, 90_000);

@@ -21,14 +21,14 @@ async function store() {
   const ticket = (key: string, state: TicketState, extra: Partial<Ticket> = {}): Ticket => {
     const t: Ticket = {
       key, project: 'shop', title: `Title ${key}`, state, stageId: state === 'new' ? null : 'build', dry: false, config: state === 'new' ? null : config,
-      queuedSeq: state === 'new' ? null : ++seq, budgetGrants: 0, auto: null, takenOver: false, ...extra,
+      queuedSeq: state === 'new' ? null : ++seq, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null, ...extra,
     };
     env.repo.insertTicket(t);
     return t;
   };
   const run = (key: string, state: RunState, extra: Partial<StageRun> = {}): StageRun => env.repo.insertRun({
     ticket: key, stageId: 'build', n: env.repo.runsFor(key).length + 1, round: 1, persona: 'minimalist', paneId: null, state, proof: null, summary: null,
-    lastOutput: null, startedAt: 0, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, ...extra,
+    lastOutput: null, startedAt: 0, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null, ...extra,
   });
   const flow = (...ids: string[]): ProjectConfig => ({ ...config, stages: ids.map(id => ({ ...config.stages[0]!, id })) });
   return { ...env, config, ticket, run, flow };

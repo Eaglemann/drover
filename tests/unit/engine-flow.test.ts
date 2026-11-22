@@ -182,7 +182,7 @@ test('a flow with owners is refused at start', async () => {
   const { engine, herdr, repo } = await setup({
     stages: [
       { id: 'intake', owner: 'planner', prompt: 'prompts/intake.md' },
-      { id: 'review', owners: ['skeptic', 'minimalist'], prompt: 'prompts/review.md' },
+      { id: 'review', owners: ['skeptic'], prompt: 'prompts/review.md' },
     ],
   });
   await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });

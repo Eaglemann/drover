@@ -271,6 +271,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
         // The paste itself is pressed for what it does outside a line (it closes a confirm, and sends nothing).
         if (Date.now() >= quietUntil) set({ ...press(ui, typed, view ?? NO_PROJECTS).ui, status: PASTE_IGNORED });
         quietUntil = Date.now() + QUIET_MS;
+        statusUntil = Date.now() + STATUS_MS; // the notice stays while keys are being thrown away
         draw();
         continue;
       }
