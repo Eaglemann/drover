@@ -42,6 +42,13 @@ export function unapplied(ask: Ask): boolean {
   return ask.state === 'answered' && ask.answer !== 'superseded' && ask.appliedAt === null;
 }
 
+/**
+ * The run's gate or human-stage ask whose answer was recorded and not carried out yet. Not always the run's last ask: a script ask
+ * can follow it, while the approval is still being carried out (scripts.ts).
+ */
+export const unappliedGate = (repo: Repo, run: StageRun): Ask | undefined =>
+  repo.asksFor(run.id).findLast(a => (a.kind === 'gate' || a.kind === 'human_stage') && unapplied(a));
+
 const SCREEN_LINES = 40;
 const SCREEN_BYTES = 4096;
 const KEYS_REFUSED = `answer with 1 to 8 keys separated by spaces, each a single letter or digit or one of: ${KEY_NAMES.join(', ')}`;

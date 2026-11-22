@@ -8,6 +8,9 @@ import { startScript } from './scripts';
  * again for lack of one (recovery.ts, control.ts `resume`).
  */
 
+/** Whether the run has no persona and is no human's stage: a script's, a panel's, the watch's. */
+export const isOwnerless = (run: StageRun, stage: Stage): boolean => run.persona === null && stage.owner !== 'human';
+
 /** Whether the stage starts agents: a persona owner, or a panel (`owners`), which waits for a ticket slot as an agent stage does (its seats then queue for agent slots). */
 export const needsAgent = (stage: Stage): boolean => stage.owners !== undefined || (stage.owner !== undefined && stage.owner !== 'human');
 

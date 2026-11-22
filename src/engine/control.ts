@@ -4,11 +4,11 @@ import { ctlDir } from '../agents/channel';
 import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Actor, Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, TicketState } from '../types';
-import { answersAsFeedback, applyGateAnswer, FAILED_OPTIONS, insertAsk, logApplied, unapplied, undeliveredAnswers } from './asks';
+import { answersAsFeedback, applyGateAnswer, FAILED_OPTIONS, insertAsk, logApplied, unappliedGate, undeliveredAnswers } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { realInside, resultFile, runPath, writeResult } from './folder';
-import { startOwnerless } from './ownerless';
+import { isOwnerless, startOwnerless } from './ownerless';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
@@ -300,7 +300,7 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   const run = openRun(repo, ticket.key);
   // A run with no persona that is no human's stage (a script, a panel) has no pane to look at: it is entered again as it is (ownerless.ts).
   const stage = run && core.stage(ticket, run.stageId);
-  const ownerless = run?.persona === null && stage!.owner !== 'human';
+  const ownerless = run !== undefined && isOwnerless(run, stage!);
   const committing = run?.state === 'checking' && (run.paneId === null || closeAwaited(core, run.id));
   // Whether the agent works on in its pane (the last case below): that pane is looked at before anything changes.
   const inPane = run !== undefined && !ownerless && run.state !== 'waiting_gate' && !repo.openAsks().some(a => a.runId === run.id)
@@ -315,13 +315,16 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   if (!run) return park(repo, ticket.key);
   // A gate's answer that was recorded and never carried out (the daemon stopped in between, and the ticket was paused before a
   // reconcile could carry it out): it is carried out now.
-  const gate = run.state === 'waiting_gate' ? repo.asksFor(run.id).at(-1) : undefined;
-  if (gate?.kind === 'gate' && unapplied(gate)) return applyGateAnswer(core, ticket, run, stage!, gate);
-  if (run.state === 'waiting_gate' || repo.openAsks().some(a => a.runId === run.id)) {
+  // (Not always the run's last ask: a script ask can follow the approval, and an open one is answered first.)
+  const asked = repo.openAsks().some(a => a.runId === run.id);
+  const gate = run.state === 'waiting_gate' && !asked ? unappliedGate(repo, run) : undefined;
+  if (gate) return applyGateAnswer(core, ticket, run, stage!, gate);
+  if (run.state === 'waiting_gate' || asked) {
     ticketTo(repo, ticket.key, 'waiting_human');
     return;
   }
   if (ownerless) {
+    if (!slotFree(repo, ticket, false)) return park(repo, ticket.key); // it starts no agent: a ticket slot is all it waits for
     ticketTo(repo, ticket.key, 'active');
     return startOwnerless(core, ticket, run, stage!);
   }

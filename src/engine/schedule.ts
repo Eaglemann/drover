@@ -8,6 +8,7 @@ import { restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
 import { readRegular } from './folder';
+import { isOwnerless, needsAgent, startOwnerless } from './ownerless';
 import { closeAwaited } from './stage-diff';
 import { ticketTo } from './transitions';
 import { holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
@@ -25,12 +26,15 @@ import { createWorktrees } from './worktrees';
 const pendingFile = (key: string): string => join(ticketDir(key), 'pending-feedback.md');
 const PENDING_LIMIT = 8 * 1024 * 1024; // more than a request can carry (channel.ts)
 
-/** Whether the project has room for `ticket` to be active with a live agent; its own slot and agent are not counted. */
-export function slotFree(repo: Repo, ticket: Ticket): boolean {
+/**
+ * Whether the project has room for `ticket` to be active with a live agent; its own slot and agent are not counted.
+ * `agent` false: for a ticket whose stage starts no agent (a script-only stage), only the ticket slot is asked for.
+ */
+export function slotFree(repo: Repo, ticket: Ticket, agent = true): boolean {
   const { maxActiveTickets, maxAgents } = ticket.config!.limits;
   const others = new Set(repo.ticketRows(ticket.project).filter(t => t.state === 'active' && t.key !== ticket.key).map(t => t.key));
   const agents = repo.liveRuns().filter(r => r.persona !== null && others.has(r.ticket)).length;
-  return others.size < maxActiveTickets && agents < maxAgents;
+  return others.size < maxActiveTickets && (!agent || agents < maxAgents);
 }
 
 /** The ticket waits for a slot, at `stageId` when given; its state and its place in line are written together. */
@@ -110,6 +114,11 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
   }
   const answers = undeliveredAnswers(repo, run);
   if (answers.length) return deliverAll(core, ticket, run, answers); // every waiting answer, in order (an older one may be the deferred one)
+  const at = core.stage(ticket, run.stageId);
+  if (isOwnerless(run, at)) { // no pane to look at: it is entered again on the same run (ownerless.ts)
+    ticketTo(repo, ticket.key, 'active');
+    return startOwnerless(core, ticket, run, at);
+  }
   const panes = await core.snapshot();
   // Its pane was closed, or is meant to go, for its commit (stage-diff.ts): the next review goes on with it.
   const committing = run.state === 'checking' && (run.paneId === null || closeAwaited(core, run.id));
@@ -131,7 +140,9 @@ export async function schedule(core: Core): Promise<void> {
   for (const t of queued) {
     if (full.has(t.project)) continue;
     const ticket = core.ticket(t.key);
-    if (!slotFree(repo, ticket)) {
+    // A ticket at a stage that starts no agent (a script-only stage) waits for a ticket slot only.
+    const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
+    if (!slotFree(repo, ticket, needsAgent(stage))) {
       full.add(ticket.project);
       continue;
     }

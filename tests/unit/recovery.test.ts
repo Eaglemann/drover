@@ -1755,7 +1755,7 @@ test('a script found started after a restart is asked about, not run again', asy
   const engine = await reconciled(env, runCheck);
   expect(env.repo.openAsks()).toHaveLength(1);
   expect(openAsk(env.repo, 'S-1')).toMatchObject({
-    kind: 'script', type: 'choice', options: ['run again', 'it finished', 'cancel'], title: 'notify: the daemon stopped while its script ran', runId: notifyRuns(env.repo)[0]!.id,
+    kind: 'script', type: 'choice', options: ['run again', 'it finished', 'cancel'], title: 'notify: its script was started and not seen to end', runId: notifyRuns(env.repo)[0]!.id,
   });
   expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
   expect(runCheck.calls).toEqual([]);
@@ -1825,7 +1825,7 @@ test('a run without a persona at its gate is not taken for a human stage after a
   expect(notifyRuns(env.repo)).toHaveLength(1);
   expect(notifyRuns(env.repo)[0]).toMatchObject({ state: 'passed', proof: 'verified' });
   expect(env.repo.getTicket('S-1')!.state).toBe('done');
-  expect(runCheck.calls).toEqual([]); // the script that passed before the gate is not run again
+  expect(runCheck.calls).toHaveLength(1); // the script runs once, after the approval
 });
 
 test('a gate approval recorded for a run without a persona and not carried out is carried out as a gate\'s', async () => { // C8
@@ -1859,4 +1859,103 @@ test('a script ask\'s answer recorded and not carried out is carried out once af
   await engine.idle();
   expect(applies(env.repo, ask.id, 'S-1')).toHaveLength(1);
   expect(runCheck.calls).toHaveLength(1);
+});
+
+/** S-1 at build, a non-committing persona's stage with a human gate and a script; then review. */
+const GATED_SCRIPT = {
+  stages: [{ id: 'build', owner: 'skeptic', prompt: 'prompts/build.md', gate: 'human', script: 'scripts/ok.ts' }, { id: 'review', owner: 'skeptic', prompt: 'prompts/review.md' }],
+};
+const buildRun = (repo: Repo) => repo.runsFor('S-1').find(r => r.stageId === 'build')!;
+
+test('a gated stage paused while its script runs again is not stranded at resume', async () => {
+  // approve, the script fails, `run again`, pause during the rerun, resume
+  let calls = 0;
+  const kills: (() => void)[] = [];
+  const runner: CheckRunner = () => {
+    if (++calls === 1) return { result: Promise.resolve({ code: 1, output: 'boom', timedOut: false }), kill() {} };
+    let end!: (r: { code: number; output: string; timedOut: boolean }) => void;
+    kills.push(() => end({ code: -1, output: '', timedOut: false }));
+    return { result: new Promise(r => (end = r)), kill: () => kills.at(-1)!() };
+  };
+  const env = await started('S-1', GATED_SCRIPT, runner);
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
+  await env.engine.idle();
+  const gate = openAsk(env.repo, 'S-1');
+  expect(gate.kind).toBe('gate');
+  await answer(env.engine, env.repo, 'S-1', 'approve'); // the script fails
+  expect(openAsk(env.repo, 'S-1').kind).toBe('script');
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'run again' }); // held: it does not end
+  expect(calls).toBe(2);
+  await env.engine.pauseTicket('S-1'); // kills the rerun
+  await env.engine.idle();
+  expect(env.repo.getTicket('S-1')!.state).toBe('paused');
+  await env.engine.resumeTicket('S-1');
+  await env.engine.idle();
+  // Not waiting on nothing: the human is asked whether the killed script finished, and the gate's approval still stands unapplied.
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
+  expect(env.repo.openAsks().map(a => a.kind)).toEqual(['script']);
+  expect(openAsk(env.repo, 'S-1').options).toEqual(['run again', 'it finished', 'cancel']);
+  expect(env.repo.getAsk(gate.id)).toMatchObject({ state: 'answered', answer: 'approve', appliedAt: null });
+  expect(calls).toBe(2);
+  await answer(env.engine, env.repo, 'S-1', 'it finished');
+  expect(buildRun(env.repo).state).toBe('passed');
+  expect(env.repo.getAsk(gate.id)!.appliedAt).not.toBeNull();
+  expect(env.repo.runsFor('S-1').filter(r => r.stageId === 'build')).toHaveLength(1);
+  expect(env.repo.getTicket('S-1')!.stageId).toBe('review');
+  expect(calls).toBe(2);
+});
+
+test('a ticket paused with a failed script\'s ask open waits on that ask at resume, and its gate approval is not carried out past it', async () => {
+  const runCheck = checks(['fail:boom']);
+  const env = await started('S-1', GATED_SCRIPT, runCheck);
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
+  await env.engine.idle();
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.pauseTicket('S-1');
+  await env.engine.resumeTicket('S-1');
+  await env.engine.idle();
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
+  expect(env.repo.openAsks().map(a => a.kind)).toEqual(['script']);
+  expect(runCheck.calls).toHaveLength(1);
+});
+
+test('an approved gate is not raised twice when the daemon stopped between a script ask\'s answer and the script', async () => {
+  const env = await started('S-1', GATED_SCRIPT, checks(['fail:boom']));
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
+  await env.engine.idle();
+  const gate = openAsk(env.repo, 'S-1');
+  await answer(env.engine, env.repo, 'S-1', 'approve'); // the script fails
+  const ask = openAsk(env.repo, 'S-1');
+  // `run again` was recorded and applied (the state file forgotten), and the daemon died before the script started.
+  env.repo.answerAsk(ask.id, 'run again', null);
+  env.repo.markAsk(ask.id, 'applied');
+  rmSync(scriptState(1, 'build'));
+  const runCheck = checks();
+  await reconciled(env, runCheck);
+  expect(env.repo.asksForTicket('S-1').filter(a => a.kind === 'gate')).toHaveLength(1); // not asked a second time
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(applies(env.repo, gate.id, 'S-1')).toHaveLength(1);
+  expect(runCheck.calls).toHaveLength(1);
+  expect(buildRun(env.repo).state).toBe('passed');
+});
+
+test('a paused script-only run waits for a ticket slot at resume, and is entered again on the same run once it has one', async () => {
+  const env = await stoppedMidScript({ ...withScriptStage(), limits: { max_active_tickets: 1, max_agents: 2 } });
+  rmSync(scriptState());
+  const runCheck = checks();
+  const engine = restarted(env, runCheck);
+  await engine.pauseTicket('S-1');
+  await engine.reconcile();
+  await engine.addTicket({ project: 'shop', key: 'S-2', title: 'Second', body: 'Body' });
+  await engine.startTicket('S-2'); // takes the one ticket slot
+  expect(env.repo.getTicket('S-2')!.state).toBe('active');
+  await engine.resumeTicket('S-1');
+  await engine.idle();
+  expect(env.repo.getTicket('S-1')!.state).toBe('queued');
+  expect(runCheck.calls).toEqual([]);
+  await engine.cancelTicket('S-2'); // the slot is free: the scheduler enters the run again
+  await engine.idle();
+  expect(notifyRuns(env.repo).map(r => r.state)).toEqual(['passed']);
+  expect(runCheck.calls).toHaveLength(1);
+  expect(actions(env.repo, 'S-1')).not.toContain('stage.restart');
 });

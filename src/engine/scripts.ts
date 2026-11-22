@@ -3,12 +3,15 @@ import { basename, join } from 'node:path';
 import { BUN_OPTIONS, ctlDir, quote } from '../agents/channel';
 import { ticketDir } from '../paths';
 import type { Ask, Stage, StageRun, Ticket, TicketKind } from '../types';
-import { applyGateAnswer, holdAtGate, insertAsk, logApplied, unapplied } from './asks';
+import { afterCommit } from './after';
+import { applyGateAnswer, holdAtGate, insertAsk, logApplied, unappliedGate } from './asks';
 import { CHECK_PGID } from './check';
 import { cancel } from './control';
 import type { Core } from './core';
 import { keepFile, note, readKept, runPath } from './folder';
 import { type CheckOutcome, type CheckStep, runCheckSteps } from './loop';
+import { isOwnerless } from './ownerless';
+import { park, slotFree } from './schedule';
 import { finishStage } from './stage-diff';
 import { runTo, ticketTo } from './transitions';
 import { orderedWorktrees } from './worktrees';
@@ -59,16 +62,13 @@ export function scriptStep(core: Core, ticket: Ticket, run: StageRun, stage: Sta
 
 /**
  * A script-only run: no pane and no agent. A new run goes `starting`, `working`, `checking` in one
- * step; the script then runs, and its exit 0 holds the run at its gate or passes it as verified. Also
- * how such a run is entered again (ownerless.ts): the state file decides. Whatever throws fails the run.
+ * step. With `gate: human` it is held at its gate first, and the script runs only once the human
+ * approved (the approval comes to `afterCommit`); without one the script runs now, and its exit 0
+ * passes the run as verified. Also how such a run is entered again (ownerless.ts): the state file
+ * decides. Whatever throws fails the run.
  */
 export async function startScript(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Promise<void> {
   const { repo } = core.deps;
-  const summary = `script ${stage.script} succeeded`;
-  const then = async (): Promise<void> => {
-    if (stage.gate === 'human') return holdAtGate(core, ticket, run, stage, 'verified', summary);
-    await core.passRun(ticket, run, stage, 'verified', summary, 'daemon');
-  };
   try {
     if (run.state === 'starting') {
       repo.atomically(() => {
@@ -76,8 +76,8 @@ export async function startScript(core: Core, ticket: Ticket, run: StageRun, sta
         runTo(repo, run.id, 'checking');
       });
     }
-    if (scriptDone(ticket, run)) return await then();
-    runScript(core, ticket, run, stage, then);
+    if (stage.gate === 'human') return holdAtGate(core, ticket, run, stage, 'reported', `${stage.script} has not run yet: it runs once you approve.`);
+    await afterCommit(core, ticket, run, stage, 'verified', '', 'daemon');
   } catch (e) {
     core.failRun(ticket, run, e);
   }
@@ -124,6 +124,8 @@ async function applyScript(core: Core, runId: number, stage: Stage, outcome: Che
     ask(core, ticket, run, `${stage.id}: script failed`, body, SCRIPT_OPTIONS);
   } catch (e) {
     core.failRun(ticket, run, e);
+    const gate = unappliedGate(repo, run); // a gate's answer is over all the same, recorded once (as `pass` in stage-diff.ts)
+    if (gate) logApplied(repo, gate);
   }
 }
 
@@ -143,29 +145,35 @@ function ask(core: Core, ticket: Ticket, run: StageRun, title: string, body: str
 export function scriptUnsure(core: Core, ticket: Ticket, run: StageRun): boolean {
   if (core.hasCheck(run.id) || readKept(file(ticket, run, 'state')) !== STARTED) return false;
   const stage = core.stage(ticket, run.stageId);
-  const body = `${stage.script} was started and was not seen to end. "run again" runs it from the start, "it finished" goes on as after exit 0.`;
-  ask(core, ticket, run, `${stage.id}: the daemon stopped while its script ran`, body, SCRIPT_UNSURE_OPTIONS);
+  const body = `${stage.script} was started and then stopped being watched (the daemon stopped, or the ticket was paused or had to wait). "run again" runs it from the start, "it finished" goes on as after exit 0.`;
+  ask(core, ticket, run, `${stage.id}: its script was started and not seen to end`, body, SCRIPT_UNSURE_OPTIONS);
   return true;
 }
 
 /**
  * The answer to a script ask, from `answer` or from recovery: `cancel` cancels; `run again` forgets the
- * state file and `it finished` writes `ok` there, and the stage is entered again where it was: a
- * script-only run through `startScript`, any other through the gate's answer it was carrying out or
- * through `finishStage`, which commits nothing twice and comes back to the script. The ask is marked
- * applied with the first state write.
+ * state file and `it finished` writes `ok` there, and the stage is entered again where it was: through
+ * the gate's answer it was carrying out, else a script-only run through `startScript` (once its ticket
+ * has a slot: it waits queued for one, and the scheduler enters it), any other through `finishStage`,
+ * which commits nothing twice and comes back to the script. The ask is marked applied with the first
+ * state write.
  */
 export async function answerScript(core: Core, ticket: Ticket, run: StageRun, stage: Stage, answered: Ask): Promise<void> {
   if (answered.answer === 'cancel') return cancel(core, ticket, answered);
   const { repo } = core.deps;
   if (answered.answer === 'it finished') keepFile(file(ticket, run, 'state'), OK);
   else rmSync(file(ticket, run, 'state'), { force: true });
+  const gate = unappliedGate(repo, run);
+  const alone = !gate && isOwnerless(run, stage);
+  if (alone && !slotFree(repo, ticket, false)) {
+    logApplied(repo, answered);
+    return park(repo, ticket.key);
+  }
   repo.atomically(() => {
     ticketTo(repo, ticket.key, 'active');
     logApplied(repo, answered);
   });
-  if (run.persona === null && stage.owner !== 'human') return startScript(core, ticket, run, stage);
-  const gate = repo.asksFor(run.id).find(a => (a.kind === 'gate' || a.kind === 'human_stage') && unapplied(a));
   if (gate) return applyGateAnswer(core, ticket, run, stage, gate);
+  if (alone) return startScript(core, ticket, run, stage);
   return finishStage(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '', stage.gate === 'human' ? 'human' : `persona:${run.persona}`);
 }

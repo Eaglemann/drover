@@ -260,3 +260,75 @@ test('the real runner gives the script KEEP_ENV only', async () => {
     else process.env.GH_TOKEN = saved;
   }
 });
+
+test('a script-only stage with a human gate asks first: its script runs only after the approval, once', async () => {
+  const runCheck = checks();
+  const { engine, repo } = await atStage('S-1', 'notify', runCheck, withScriptStage('scripts/ok.ts', { gate: 'human' }));
+  expect(repo.openAsks().map(a => `${a.kind} ${a.type}`)).toEqual(['gate approve']);
+  expect(openAsk(repo, 'S-1').body).toContain('has not run yet');
+  expect(runOf(repo, 'notify').state).toBe('waiting_gate');
+  expect(scriptCalls(runCheck)).toEqual([]); // nothing has run
+  expect(existsSync(copyOf('S-1', 2, 'notify'))).toBe(false);
+  await answer(engine, repo, 'S-1', 'approve');
+  expect(scriptCalls(runCheck)).toHaveLength(1);
+  expect(runOf(repo, 'notify')).toMatchObject({ state: 'passed', proof: 'verified', summary: 'script scripts/ok.ts succeeded' });
+  expect(repo.getTicket('S-1')!.state).toBe('done');
+});
+
+test('a rejected gate on a script-only stage runs no script', async () => {
+  const runCheck = checks();
+  const { engine, repo } = await atStage('S-1', 'notify', runCheck, withScriptStage('scripts/ok.ts', { gate: 'human', max_attempts: 1 }));
+  await engine.answerAsk(openAsk(repo, 'S-1').id, { answer: 'reject', note: 'not yet' });
+  await engine.idle();
+  expect(runOf(repo, 'notify').state).toBe('rejected');
+  expect(scriptCalls(runCheck)).toEqual([]);
+});
+
+test('a failing script\'s "run again" waits queued for a ticket slot when none is free', async () => {
+  const runCheck = checks(['fail:boom', 'ok']);
+  const { engine, repo } = await atStage('S-1', 'notify', runCheck, { ...withScriptStage(), limits: { max_active_tickets: 1, max_agents: 2 } });
+  await engine.addTicket({ project: 'shop', key: 'S-2', title: 'Second', body: 'Body' });
+  await engine.startTicket('S-2'); // S-1 waits on the human: its slot is S-2's now
+  expect(repo.getTicket('S-2')!.state).toBe('active');
+  const ask = openAsk(repo, 'S-1');
+  await answer(engine, repo, 'S-1', 'run again');
+  expect(repo.getTicket('S-1')!.state).toBe('queued');
+  expect(repo.getAsk(ask.id)!.appliedAt).not.toBeNull();
+  expect(scriptCalls(runCheck)).toHaveLength(1);
+  await engine.cancelTicket('S-2');
+  await engine.idle();
+  expect(scriptCalls(runCheck)).toHaveLength(2);
+  expect(repo.runsFor('S-1').filter(r => r.stageId === 'notify').map(r => r.state)).toEqual(['passed']);
+});
+
+test('a queued ticket at a script-only stage does not wait for an agent slot', async () => {
+  // S-2's flow starts with a script: it is started while S-1 holds the project's only agent slot.
+  const stages = [{ id: 'notify', script: 'scripts/ok.ts' }, { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }];
+  const runCheck = checks();
+  const { engine, repo } = await setup({ stages, limits: { max_agents: 1, max_active_tickets: 2 } }, runCheck);
+  for (const key of ['S-1', 'S-2']) await engine.addTicket({ project: 'shop', key, title: key, body: 'B' });
+  await engine.startTicket('S-1');
+  await engine.idle();
+  expect(liveRun(repo)).toMatchObject({ ticket: 'S-1', stageId: 'build' }); // S-1 has the agent slot
+  await engine.startTicket('S-2');
+  await engine.idle();
+  expect(repo.runsFor('S-2').find(r => r.stageId === 'notify')!.state).toBe('passed'); // it ran with no agent slot free
+  expect(repo.getTicket('S-2')).toMatchObject({ state: 'queued', stageId: 'build' }); // and waits for one at build
+  expect(runCheck.calls).toHaveLength(2);
+});
+
+test('a pass that throws after the script of a gated stage still marks the gate\'s answer applied', async () => {
+  const stages = [{ id: 'build', owner: 'skeptic', prompt: 'prompts/build.md', gate: 'human', script: 'scripts/ok.ts' }];
+  const { engine, repo } = await started('S-1', { stages }, checks());
+  await engine.agentDone({ runId: liveRun(repo).id }, pass);
+  await engine.idle();
+  const gate = openAsk(repo, 'S-1');
+  const setRunState = repo.setRunState.bind(repo);
+  repo.setRunState = (id, to, patch) => {
+    if (to === 'passed') throw new Error('disk full');
+    return setRunState(id, to, patch);
+  };
+  await answer(engine, repo, 'S-1', 'approve');
+  expect(runOf(repo, 'build').state).toBe('failed');
+  expect(repo.getAsk(gate.id)!.appliedAt).not.toBeNull();
+});
