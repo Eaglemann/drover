@@ -205,12 +205,12 @@ describe.skipIf(Boolean(skip))('board, supervisor and plugin', () => {
     await onlyRootPanes('AU-1');
   }), 180_000);
 
-  // Budget: to the proposal 90 s, the board 15 s each wait, finishing 120 s.
+  // Budget: to the proposal 60 s, the board's waits about 60 s, finishing 60 s.
   test('the board in a herdr pane shows the ask, redraws on resize, takes a paste as text, accepts the proposal with enter and gives the terminal back on q', () => explained(async () => {
     await addTicket('BO-1', { ...QUESTION, ...PROPOSES });
     await rpc('ask.answer', { id: (await whenAsked('BO-1', 'spec ready')).id, answer: 'approve' });
     const held = async () => (await logOf('BO-1')).filter(l => l.action === 'proposal.hold').map(l => l.reason);
-    await until('the proposal on BO-1 held', async () => ((await held()).length ? true : undefined), 90_000);
+    await until('the proposal on BO-1 held', async () => ((await held()).length ? true : undefined), 60_000);
     expect(await held()).toEqual(['autonomous mode is off']);
     const question = (await asksOf('BO-1')).find(a => a.title === 'Which queue?')!;
     expect(question.proposal).toMatchObject({ answer: 'the job queue', source: 'ticket.md', sourceOk: true });
@@ -243,10 +243,10 @@ describe.skipIf(Boolean(skip))('board, supervisor and plugin', () => {
     herdr('pane', 'run', paneId, 'stty -a | tr " " "\\n" | grep -x -e icanon -e echo | tr "\\n" " "; echo tty-$((3+4))');
     await waitForPane(paneId, ['icanon echo tty-7']); // the shell runs a line again, the terminal cooked and echoing
     expect((await asksOf('BO-1')).map(a => a.id)).toEqual([test.id]); // nothing the board read was sent
-    await finish('BO-1');
-  }), 300_000);
+    await finish('BO-1', 60_000);
+  }), 180_000);
 
-  // Budget: to the question 60 s, each board wait 15 s, finishing 120 s.
+  // Budget: to the question 60 s, the board's waits about 60 s, finishing 60 s.
   test('take over from the board, then hand back, and the ticket finishes', () => explained(async () => {
     await addTicket('TO-1', QUESTION); // the supervisor proposes nothing
     await rpc('ask.answer', { id: (await whenAsked('TO-1', 'spec ready')).id, answer: 'approve' });
@@ -264,29 +264,32 @@ describe.skipIf(Boolean(skip))('board, supervisor and plugin', () => {
     await until('TO-1 handed back', async () => ((await show('TO-1')).ticket.takenOver ? undefined : true), 15_000);
     await waitForState('TO-1', 'waiting_human'); // its question is still open
     await rpc('ask.answer', { id: question.id, answer: 'the job queue' });
-    await finish('TO-1');
+    await finish('TO-1', 60_000);
     herdr('pane', 'send-text', paneId, 'q');
     const log = (await logOf('TO-1')).filter(l => ['ticket.takeover', 'ticket.resume'].includes(l.action));
     expect(log.map(l => `${l.actor} ${l.action}`)).toEqual(['human ticket.takeover', 'human ticket.resume']);
     await onlyRootPanes('TO-1');
-  }), 300_000);
+  }), 180_000);
 
-  // Budget: to the gate 60 s, to the question 60 s, the diff 15 s, finishing 120 s.
+  // Budget: to the gate 30 s, to the question 30 s, the diff 30 s, finishing 60 s.
   test('the diff pane shows what the stage changed in a real worktree, and a file untracked at its base is not shown as deleted', () => explained(async () => {
     await addTicket('DF-1', { build: [{ write: { file: 'WORKTREE:api/fixed.txt', text: 'x' } }, { ask: { type: 'question', title: 'Diff ready?' } }, 'pass'] }, 'dock');
-    await rpc('ask.answer', { id: (await whenAsked('DF-1', 'spec ready')).id, answer: 'approve' });
-    const question = await whenAsked('DF-1', 'Diff ready?'); // build ran after the setup, which left left.txt untracked in its base
+    await rpc('ask.answer', { id: (await whenAsked('DF-1', 'spec ready', 30_000)).id, answer: 'approve' });
+    const question = await whenAsked('DF-1', 'Diff ready?', 30_000); // build ran after the setup, which left left.txt untracked in its base
     const api = (await show('DF-1')).worktrees.find(w => w.repo === 'api')!;
     expect(readFileSync(join(api.path, 'left.txt'), 'utf8')).toBe('installed\n');
     const { paneId } = await rpc<{ paneId: string }>('ticket.diff', { key: 'DF-1' });
-    const shown = await waitForPane(paneId, ['+++ b/fixed.txt'], 15_000, 'recent-unwrapped'); // the pane may be narrow: its lines are read whole
+    await waitForPane(paneId, ['+++ b/fixed.txt'], 15_000, 'recent-unwrapped'); // the pane may be narrow: its lines are read whole
+    herdr('pane', 'run', paneId, 'echo diff-end-$((2+3))'); // the shell runs it once the diff's command has ended: all its output is there
+    const shown = await waitForPane(paneId, ['diff-end-5'], 15_000, 'recent-unwrapped');
+    expect(shown).toContain('+++ b/fixed.txt');
     expect(shown).toContain('new file mode');
     expect(shown).not.toContain('left.txt');
     expect(shown).not.toContain('deleted file');
     herdr('pane', 'close', paneId); // drover does not record the diff pane: the human closes it
     await rpc('ask.answer', { id: question.id, answer: 'go on' });
-    await finish('DF-1');
-  }), 300_000);
+    await finish('DF-1', 60_000);
+  }), 180_000);
 
   // Budget: finishing 120 s, the close 30 s.
   test('ticket close closes the main-checkout workspace herdr opened for it, and keeps one the test opened itself', () => explained(async () => {
@@ -304,7 +307,7 @@ describe.skipIf(Boolean(skip))('board, supervisor and plugin', () => {
     expect(await mainOf(api!)).toEqual([]);
     expect(await mainOf(web!)).toEqual([mine]);
     expect(existsSync(join(api!, '.git'))).toBe(true);
-  }), 240_000);
+  }), 180_000);
 
   // Budget: daemon stop 10 s, server restart 30 s, the startup's daemon 20 s, the board pane 15 s.
   test('plugin: link, the startup command starts the daemon, and the board pane opens', () => explained(async () => {
