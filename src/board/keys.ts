@@ -12,7 +12,7 @@ export type Mark = '*' | '^' | '~' | '=' | '!' | ' ';
 /** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended. */
 export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number }
 /** A review of someone else's pull request, in the row under the columns; `url`: the pull request's link, '' when none is stored. */
-export interface BoardReview { key: string; title: string; stageId: string; mark: Mark; url: string }
+export interface BoardReview { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; url: string }
 export interface BoardAsk {
   id: number; ticket: string; type: 'approve' | 'question' | 'task' | 'choice'; title: string; body: string; options: string[]; kind: string;
   mark: '^' | '!'; proposal: { id: number; answer: string; source: string; sourceOk: boolean } | null;
@@ -65,8 +65,8 @@ export function columnsOf(p: BoardProject): { id: string; tickets: BoardTicket[]
   return cols;
 }
 
-/** A review as the keys take it: a ticket whose one pull request is the one it reviews. What the view does not say of it (taken over, its own autonomous mode) reads as not set. */
-const reviewTicket = (r: BoardReview): BoardTicket => ({ key: r.key, title: r.title, stageId: r.stageId, mark: r.mark, takenOver: false, auto: null, prs: r.url ? [r.url] : [], seats: 0 });
+/** A review as the keys take it: a ticket whose one pull request is the one it reviews. */
+const reviewTicket = ({ url, ...r }: BoardReview): BoardTicket => ({ ...r, prs: url ? [url] : [], seats: 0 });
 
 /** The order the board's rows run in: column by column, each top to bottom, then the reviews. */
 export const boardOrder = (p: BoardProject): BoardTicket[] => [...columnsOf(p).flatMap(c => c.tickets), ...p.reviews.map(reviewTicket)];

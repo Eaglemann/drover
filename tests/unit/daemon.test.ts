@@ -1,3 +1,4 @@
+import { PROTOCOL } from '../../src/daemon/protocol';
 import { afterEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
@@ -110,7 +111,7 @@ const FORBIDDEN = { error: { code: 'forbidden', message: 'this command is for th
 
 test('ping needs no key', async () => {
   const { socket } = await serve();
-  expect(await ask(socket, { id: '1', method: 'ping', params: {} })).toEqual({ id: '1', result: { type: 'pong' } });
+  expect(await ask(socket, { id: '1', method: 'ping', params: {} })).toEqual({ id: '1', result: { type: 'pong', protocol: PROTOCOL } });
 });
 
 test.each([undefined, '', 'x'.repeat(64), 'a'.repeat(63), 42])('a call with key %p is forbidden, with the same answer', async key => {
@@ -135,7 +136,7 @@ test('daemon.stop without the key is forbidden and the daemon keeps running', as
   const { socket } = await serve({}, () => { stopped++; });
   expect(await ask(socket, { id: '1', method: 'daemon.stop', params: {} })).toEqual({ id: '1', ...FORBIDDEN });
   expect(stopped).toBe(0);
-  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong' });
+  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong', protocol: PROTOCOL });
 });
 
 test('the client sends the key', async () => {
@@ -147,7 +148,7 @@ test('the client reads the key file on every call; without one it sends none and
   const { dir, key } = await serve();
   rmSync(keyPath(dir));
   await expect(call('ticket.list', {}, noAuto)).rejects.toMatchObject({ code: 'forbidden', message: 'this command is for the human at the terminal' });
-  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong' });
+  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong', protocol: PROTOCOL });
   writeFileSync(keyPath(dir), key, { mode: 0o600 });
   expect(await call('ticket.list', {}, noAuto)).toEqual([]);
 });
@@ -164,7 +165,7 @@ test('forbidden changes nothing', async () => {
 
 test('ping', async () => {
   await serve();
-  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong' });
+  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong', protocol: PROTOCOL });
 });
 
 test('engine errors come back with their code', async () => {
@@ -198,13 +199,13 @@ test('malformed line gets an error with empty id and the connection stays usable
   const { socket } = await serve();
   const [bad, good] = (await raw(socket, 'not json\n{"id":"7","method":"ping","params":{}}\n', 2)).map(l => JSON.parse(l));
   expect(bad).toMatchObject({ id: '', error: { code: 'bad_request' } });
-  expect(good).toEqual({ id: '7', result: { type: 'pong' } });
+  expect(good).toEqual({ id: '7', result: { type: 'pong', protocol: PROTOCOL } });
 });
 
 test('a request split across two writes and two requests in one write are all answered', async () => {
   const { socket } = await serve();
   const split = await raw(socket, ['{"id":"s","meth', 'od":"ping","params":{}}\n'], 1);
-  expect(JSON.parse(split[0]!)).toEqual({ id: 's', result: { type: 'pong' } });
+  expect(JSON.parse(split[0]!)).toEqual({ id: 's', result: { type: 'pong', protocol: PROTOCOL } });
   const both = await raw(socket, '{"id":"1","method":"ping","params":{}}\n{"id":"2","method":"ping","params":{}}\n', 2);
   expect(both.map(l => JSON.parse(l).id)).toEqual(['1', '2']);
 });
@@ -232,7 +233,7 @@ test('two requests on one connection are answered in order', async () => {
     { id: 'a', method: 'project.list', params: {}, key }, { id: 'b', method: 'ping', params: {} }, { id: 'c', method: 'inbox', params: {}, key },
   ].map(r => `${JSON.stringify(r)}\n`).join(''), 3);
   expect(lines.map(l => JSON.parse(l))).toEqual([
-    { id: 'a', result: [{ name: 'shop', path: projectRoot, auto: false, supervisorTokens: 2000000 }] }, { id: 'b', result: { type: 'pong' } }, { id: 'c', result: [] },
+    { id: 'a', result: [{ name: 'shop', path: projectRoot, auto: false, supervisorTokens: 2000000 }] }, { id: 'b', result: { type: 'pong', protocol: PROTOCOL } }, { id: 'c', result: [] },
   ]);
 });
 
@@ -263,7 +264,7 @@ test('a line over 1 MiB closes that connection', async () => {
     conn.on('error', () => {});
   });
   expect(closed).toBe(true);
-  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong' });
+  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong', protocol: PROTOCOL });
 });
 
 test('the socket is mode 0600 and a missing state directory is created 0700', async () => {
@@ -548,7 +549,7 @@ test('a daemon started against another herdr session than the state belongs to r
   const session = process.env.DROVER_HERDR_SESSION;
   delete process.env.DROVER_HERDR_SESSION;
   try {
-    expect(await call('ping', {})).toEqual({ type: 'pong' }); // first start: bound to the default session
+    expect(await call('ping', {})).toEqual({ type: 'pong', protocol: PROTOCOL }); // first start: bound to the default session
     expect(await call('daemon.stop', {})).toEqual({ ok: true });
     for (let i = 0; i < 100 && existsSync(join(dir, 'daemon.lock')); i++) await Bun.sleep(50);
     const p = Bun.spawn(['bun', MAIN], { env: { ...process.env, ...MOCK, DROVER_STATE_DIR: dir, DROVER_HERDR_SESSION: 'other' }, stderr: 'pipe' });
@@ -558,7 +559,7 @@ test('a daemon started against another herdr session than the state belongs to r
     ]);
     expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
     expect(existsSync(join(dir, 'drover.sock'))).toBe(false);
-    expect(await call('ping', {})).toEqual({ type: 'pong' }); // the right session still starts
+    expect(await call('ping', {})).toEqual({ type: 'pong', protocol: PROTOCOL }); // the right session still starts
   } finally {
     if (session !== undefined) process.env.DROVER_HERDR_SESSION = session;
   }
@@ -653,7 +654,7 @@ async function withFreshDir(body: (dir: string) => Promise<void>, mock = true): 
 }
 
 test('auto-start: call starts a daemon, reuses it, and daemon.stop removes socket and lock', () => withFreshDir(async dir => {
-  expect(await call('ping', {})).toEqual({ type: 'pong' });
+  expect(await call('ping', {})).toEqual({ type: 'pong', protocol: PROTOCOL });
   const pid = Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'));
   // The daemon made the key before listening; it is the human's only, and nowhere else to be read.
   const key = readFileSync(keyPath(dir), 'utf8');
@@ -663,7 +664,7 @@ test('auto-start: call starts a daemon, reuses it, and daemon.stop removes socke
   expect(ps).toContain('daemon/main.ts');
   expect(ps).not.toContain(key);
   expect(readFileSync(join(dir, 'daemon.log'), 'utf8')).not.toContain(key);
-  expect(await call('ping', {})).toEqual({ type: 'pong' });
+  expect(await call('ping', {})).toEqual({ type: 'pong', protocol: PROTOCOL });
   expect(Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'))).toBe(pid);
   expect(await call('daemon.stop', {})).toEqual({ ok: true });
   for (let i = 0; i < 100 && (existsSync(join(dir, 'drover.sock')) || existsSync(join(dir, 'daemon.lock'))); i++) await Bun.sleep(50);
@@ -681,7 +682,7 @@ test('auto-start runs the daemon in the state directory and reads no .env or bun
   const was = process.cwd();
   process.chdir(here);
   try {
-    expect(await call('ping', {})).toEqual({ type: 'pong' });
+    expect(await call('ping', {})).toEqual({ type: 'pong', protocol: PROTOCOL });
   } finally {
     process.chdir(was);
   }
@@ -703,7 +704,7 @@ test('a relative DROVER_STATE_DIR is made absolute: auto-start still runs the da
   process.chdir(parent);
   try {
     expect(stateDirOf()).toBe(join(realpathSync(parent), 'state'));
-    expect(await call('ping', {})).toEqual({ type: 'pong' });
+    expect(await call('ping', {})).toEqual({ type: 'pong', protocol: PROTOCOL });
   } finally {
     process.chdir(was);
   }
@@ -715,7 +716,7 @@ test('a relative DROVER_STATE_DIR is made absolute: auto-start still runs the da
 
 test('two concurrent calls on a fresh state dir end with exactly one daemon and both succeed', () => withFreshDir(async dir => {
   const answers = await Promise.all([call('ping', {}), call('ping', {})]);
-  expect(answers).toEqual([{ type: 'pong' }, { type: 'pong' }]);
+  expect(answers).toEqual([{ type: 'pong', protocol: PROTOCOL }, { type: 'pong', protocol: PROTOCOL }]);
   await Bun.sleep(300); // the loser exits on its own
   const pid = Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'));
   expect(daemonPids()).toEqual([pid]);
@@ -725,7 +726,7 @@ test('a stale socket file and a lock holding a dead pid do not stop auto-start',
   const made = Bun.spawnSync(['python3', '-c', 'import socket,sys;socket.socket(socket.AF_UNIX).bind(sys.argv[1])', join(dir, 'drover.sock')]);
   expect(made.exitCode).toBe(0);
   writeFileSync(join(dir, 'daemon.lock'), '999999999');
-  expect(await call('ping', {})).toEqual({ type: 'pong' });
+  expect(await call('ping', {})).toEqual({ type: 'pong', protocol: PROTOCOL });
   expect(Number(readFileSync(join(dir, 'daemon.lock'), 'utf8'))).not.toBe(999999999);
 }), 15000);
 

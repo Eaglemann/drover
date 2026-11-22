@@ -6,7 +6,7 @@ export const ticket = (key: string, stageId: string, mark: BoardTicket['mark'], 
   ({ key, title: `Title ${key}`, stageId, mark, takenOver: false, auto: null, prs: [], seats: 0, ...extra });
 
 export const review = (key: string, stageId: string, mark: BoardReview['mark'], url = `https://github.com/acme/api/pull/${key.split('-').at(-1)}`): BoardReview =>
-  ({ key, title: `Title ${key}`, stageId, mark, url });
+  ({ key, title: `Title ${key}`, stageId, mark, url, takenOver: false, auto: null });
 
 export const ask = (id: number, key: string, type: BoardAsk['type'], title: string, extra: Partial<BoardAsk> = {}): BoardAsk =>
   ({ id, ticket: key, type, title, body: '', options: [], kind: 'agent', mark: '^', proposal: null, ...extra });

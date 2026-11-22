@@ -197,7 +197,10 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
 
   const fetch = async () => {
     try {
-      const next = await io.call<BoardView>('board', opts.project === undefined ? {} : { project: opts.project });
+      const got = await io.call<BoardView>('board', opts.project === undefined ? {} : { project: opts.project });
+      // What an answer leaves out reads as none: a daemon of another version is refused by the client (client.ts), and whatever still
+      // gets here in an older shape must not end the board.
+      const next: BoardView = { projects: got.projects.map(p => ({ ...p, reviews: p.reviews ?? [], tickets: p.tickets.map(t => ({ ...t, prs: t.prs ?? [], seats: t.seats ?? 0 })) })) };
       if (seen !== null) set(follow(ui, seen, next));
       if (note !== null) {
         set({ ...ui, status: note }); // a confirm the outage closed has no stale line of its own to say so
@@ -207,7 +210,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
       const ticket = ui.mode === 'detail' && ui.focus === 'board' ? selection(next, ui).ticket : undefined;
       if (ticket) {
         const show = await io.call<TicketDetail['show']>('ticket.show', { key: ticket.key });
-        detail = { show, log: await io.call<LogEntry[]>('log', { ticket: ticket.key }) };
+        detail = { show: { ...show, prs: show.prs ?? [], seats: show.seats ?? [] }, log: await io.call<LogEntry[]>('log', { ticket: ticket.key }) };
       }
     } catch (e) {
       if (!unreachable(e)) return say(e);

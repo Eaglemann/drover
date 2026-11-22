@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { ctlDir, prepareRun, turnCtl, turnDir } from '../../src/agents/channel';
+import { createServer } from 'node:net';
 import { main } from '../../src/cli/main';
 import { call } from '../../src/daemon/client';
 import { PROPOSAL_NEEDED } from '../../src/daemon/server';
@@ -11,7 +12,9 @@ import { inboxLine, plain, showText, ticketLine } from '../../src/cli/format';
 import { propose } from '../../src/engine/proposals';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { turnHandlers } from '../../src/daemon/turns';
-import { acquireLock } from '../../src/daemon/lock';
+import { acquireLock, lockPath } from '../../src/daemon/lock';
+import { PROTOCOL, WRONG_VERSION } from '../../src/daemon/protocol';
+import { socketPath } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import type { PrRow, Seat } from '../../src/types';
 import { liveRun, openAsk, runDirOf, teardown, tempProject, withSupervisor, writeDefaultScope } from './helpers';
@@ -769,12 +772,20 @@ test('ticket.pr types only the viewer command with a parsed link', async () => {
     expect(since(before, 'splitPane', 'runInPane')).toEqual([['splitPane', root, { cwd: homedir() }], ['runInPane', r.paneId, 'gzg https://github.com/acme/api/pull/1 --tab files']]);
   }
 
-  // The first row that has a link is the one opened, whatever came after it; a row without one is passed over.
-  repo.upsertPr(pull('SHOP-1', null, 'pushed'));
+  // The first open pull request is the one opened, as the board offered it: not a merged one before it, not a row without a link.
+  repo.upsertPr(pull('SHOP-1', 'https://github.com/acme/api/pull/1', 'merged'));
+  repo.upsertPr(pull('SHOP-1', null, 'pushed', 'docs'));
   repo.upsertPr(pull('SHOP-1', 'https://github.com/acme/web/pull/22', 'open', 'web'));
+  repo.upsertPr(pull('SHOP-1', 'https://github.com/acme/zed/pull/3', 'open', 'zed'));
   before = herdr.calls.length;
   await call('ticket.pr', { key: 'SHOP-1' }, noAuto);
   expect(since(before, 'runInPane').map(c => c[2])).toEqual(['gzg https://github.com/acme/web/pull/22 --tab files']);
+  // None open (all merged or closed, or a review's row): the first with a link.
+  repo.upsertPr(pull('SHOP-1', 'https://github.com/acme/web/pull/22', 'closed', 'web'));
+  repo.upsertPr(pull('SHOP-1', 'https://github.com/acme/zed/pull/3', 'reviewing', 'zed'));
+  before = herdr.calls.length;
+  await call('ticket.pr', { key: 'SHOP-1' }, noAuto);
+  expect(since(before, 'runInPane').map(c => c[2])).toEqual(['gzg https://github.com/acme/api/pull/1 --tab files']);
 
   // Neither the board's pane nor a worktree of the ticket in herdr: nowhere to open it.
   for (const wt of repo.worktreesFor('SHOP-1')) await herdr.removeWorktree(wt.workspaceId);
@@ -803,4 +814,73 @@ test('ticket show gives the kind, the pull requests and the reviewers and judges
   expect(text).toContain('reviewers and judges:\n  judge skep?tic  timed_out  try 2\n  reviewer security  done  try 1\n');
   expect(text).not.toContain('\x1b');
   expect(ticketLine({ key: 'api-pr-17', project: 'p', title: 't', state: 'active', stageId: 'brief', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'review', flow: null })).toBe('api-pr-17  active  brief  review');
+});
+
+/** A stand-in for a daemon of another version on a state directory of its own: `pong` is what its `ping` answers; every other method answers `{ ok: true }`. */
+async function otherDaemon(pong: object) {
+  const dir = mkdtempSync('/tmp/drv-old-');
+  const had = process.env.DROVER_STATE_DIR;
+  process.env.DROVER_STATE_DIR = dir;
+  const asked: string[] = [];
+  const server = createServer(conn => {
+    conn.setEncoding('utf8');
+    conn.on('data', (line: string) => {
+      const req = JSON.parse(line);
+      asked.push(req.method);
+      conn.write(`${JSON.stringify({ id: req.id, result: req.method === 'ping' ? pong : { ok: true } })}\n`);
+    });
+  });
+  await new Promise<void>(r => server.listen(socketPath(), r));
+  const close = async () => {
+    await new Promise(r => server.close(r));
+    rmSync(dir, { recursive: true, force: true });
+    if (had === undefined) delete process.env.DROVER_STATE_DIR;
+    else process.env.DROVER_STATE_DIR = had;
+  };
+  return { dir, asked, close };
+}
+
+test.each([
+  ['a ping without the field', { type: 'pong' }],
+  ['an older number', { type: 'pong', protocol: PROTOCOL - 1 }],
+  ['a newer number', { type: 'pong', protocol: PROTOCOL + 1 }],
+  ['a field that is no number', { type: 'pong', protocol: String(PROTOCOL) }],
+])('a daemon from another version is told apart before anything is asked of it: %s', async (_, pong) => {
+  const d = await otherDaemon(pong);
+  try {
+    for (const argv of [['ticket', 'list'], ['inbox'], ['ticket', 'show', 'S-1'], ['ticket', 'cancel', 'S-1'], ['stats']]) {
+      expect(await run(...argv)).toEqual({ code: 1, out: '', err: `error: ${WRONG_VERSION}\n` });
+    }
+    expect(JSON.parse((await run('ticket', 'list', '--json')).out)).toEqual({ ok: false, error: { code: 'wrong_version', message: WRONG_VERSION } });
+    expect(new Set(d.asked)).toEqual(new Set(['ping'])); // nothing but the question was sent: no command reached a daemon that may read it differently
+    await expect(call('board', {}, { autoStart: false })).rejects.toMatchObject({ code: 'wrong_version', message: WRONG_VERSION });
+    // What gets you out of it still works: status and ensure say what runs there, stop stops it.
+    writeFileSync(lockPath(d.dir), String(process.pid));
+    expect(await run('daemon', 'status')).toEqual({ code: 0, out: `running (pid ${process.pid})\n`, err: '' });
+    expect(await run('daemon', 'ensure')).toEqual({ code: 0, out: `running (pid ${process.pid})\n`, err: '' });
+    rmSync(lockPath(d.dir));
+    expect(await run('daemon', 'stop')).toEqual({ code: 0, out: 'stopped\n', err: '' });
+    expect(d.asked.at(-1)).toBe('daemon.stop');
+  } finally {
+    await d.close();
+  }
+});
+
+test('the daemon\'s version is asked once per daemon, and again when another one runs there', async () => {
+  const d = await otherDaemon({ type: 'pong', protocol: PROTOCOL });
+  try {
+    writeFileSync(lockPath(d.dir), '4242');
+    for (let i = 0; i < 3; i++) await call('board', {}, { autoStart: false });
+    expect(d.asked).toEqual(['ping', 'board', 'board', 'board']);
+    writeFileSync(lockPath(d.dir), '4243'); // restarted: another process holds the lock
+    await call('board', {}, { autoStart: false });
+    expect(d.asked.slice(4)).toEqual(['ping', 'board']);
+  } finally {
+    await d.close();
+  }
+});
+
+test('ticket show prints an answer that has no pull requests or seats in it', () => {
+  const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'active', stageId: 'build', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null } as const;
+  expect(showText({ ticket, runs: [], asks: [], worktrees: [], tokens: null, cacheTokens: null, budget: null })).toBe('S-1  active  build\ntokens unknown');
 });

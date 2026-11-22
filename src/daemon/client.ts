@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { socketPath, stateDir } from '../paths';
 import { readKey } from './key';
 import { pidAlive, readLockPid } from './lock';
-import { type Response, RpcError } from './protocol';
+import { PROTOCOL, type Response, RpcError, WRONG_VERSION } from './protocol';
 
 const CONNECT_TIMEOUT_MS = 2000;
 const CALL_TIMEOUT_MS = 30_000;
@@ -111,7 +111,28 @@ export function daemonEnv(env: NodeJS.ProcessEnv, dir: string): NodeJS.ProcessEn
   return { ...kept, DROVER_STATE_DIR: dir };
 }
 
+/** Methods sent to a daemon of any version: what tells a daemon's version, and what stops one that is not ours. */
+const ANY_VERSION = ['ping', 'daemon.stop'];
+let vetted: string | null = null; // the daemon whose `ping` gave our PROTOCOL: its socket and the process that holds its lock
+
+/**
+ * One request to the daemon, which is started first when none runs (`autoStart`). Before the first request to a daemon, and again when
+ * another process holds the state directory's lock (the daemon was restarted under a board, say), its `ping` must give this checkout's
+ * `PROTOCOL`: one that gives another, or none, is sent nothing else, and the call fails as `wrong_version` with `WRONG_VERSION`.
+ * `ping` and `daemon.stop` are sent whatever the version, so `drover daemon status`, `ensure` and `stop` work against any daemon.
+ */
 export async function call<T = unknown>(method: string, params: object, opts: { autoStart?: boolean; timeoutMs?: number } = {}): Promise<T> {
+  if (ANY_VERSION.includes(method)) return request<T>(method, params, opts);
+  const daemon = () => `${socketPath()} ${readLockPid(stateDir())}`;
+  if (vetted !== daemon()) {
+    const pong = await request<{ protocol?: unknown } | null>('ping', {}, opts);
+    if (pong?.protocol !== PROTOCOL) throw new RpcError('wrong_version', WRONG_VERSION);
+    vetted = daemon(); // read after the ping: it may have started the daemon
+  }
+  return request<T>(method, params, opts);
+}
+
+async function request<T>(method: string, params: object, opts: { autoStart?: boolean; timeoutMs?: number }): Promise<T> {
   let res: Response;
   try {
     res = await exchange(method, params, opts.timeoutMs);

@@ -114,12 +114,12 @@ export const tokensLine = (b: { tokens: number | null; cacheTokens: number | nul
   (b.tokens === null ? 'tokens unknown' : `tokens ${tokenCount(b.tokens)} of ${tokenCount(b.budget ?? 0)} (cache ${tokenCount(b.cacheTokens ?? 0)})`);
 
 export function showText(s: {
-  ticket: TicketRow; runs: StageRun[]; asks: Ask[]; worktrees: Worktree[]; tokens: number | null; cacheTokens: number | null; budget: number | null; prs: PrRow[]; seats: Seat[];
+  ticket: TicketRow; runs: StageRun[]; asks: Ask[]; worktrees: Worktree[]; tokens: number | null; cacheTokens: number | null; budget: number | null; prs?: PrRow[]; seats?: Seat[];
 }): string {
   const lines = [ticketLine({ ...s.ticket, runCount: s.runs.length }), tokensLine(s)];
-  if (s.prs.length) lines.push('pull requests:', ...s.prs.map(prLine));
+  if (s.prs?.length) lines.push('pull requests:', ...s.prs.map(prLine));
   if (s.runs.length) lines.push('runs:', ...s.runs.map(runLine));
-  if (s.seats.length) lines.push('reviewers and judges:', ...s.seats.map(seatLine));
+  if (s.seats?.length) lines.push('reviewers and judges:', ...s.seats.map(seatLine));
   if (s.asks.length) lines.push('asks:', ...s.asks.flatMap(a => [`  ${askLine(a)}`, ...(a.state === 'open' ? bodyLines(a) : [])]));
   if (s.worktrees.length) lines.push('worktrees:', ...s.worktrees.map(w => plain(`  ${w.repo}  ${w.path}`)));
   return lines.join('\n');

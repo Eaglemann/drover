@@ -46,6 +46,9 @@ test('reviewer and judge seats are counted for their persona and stage', async (
   seatOf(repo, panel, 'reviewer', 'skeptic', { tokens: 40, startedAt: 2_000, endedAt: 3_000 });
   seatOf(repo, panel, 'reviewer', 'planner2', { outcome: 'timed_out', tokens: 10, startedAt: 0, endedAt: 500 });
   seatOf(repo, panel, 'reviewer', 'coverage', { state: 'working', outcome: null }); // still at work: a run, no tokens or time yet
+  seatOf(repo, panel, 'reviewer', 'security', { state: 'queued', outcome: null, startedAt: null }); // waits for a slot: no run yet
+  seatOf(repo, panel, 'reviewer', 'standards', { outcome: 'cancelled', startedAt: null, endedAt: 9 }); // cancelled before it started: no run
+  seatOf(repo, panel, 'reviewer', 'coverage', { outcome: 'cancelled', startedAt: null, endedAt: 9, try: 2 });
   const built = runOf(repo, 'S-1', 'build', 'minimalist', 'passed', { proof: 'judged', tokens: 100, startedAt: 0, endedAt: 1_000 });
   seatOf(repo, built, 'judge', 'skeptic', { tokens: 5, startedAt: 0, endedAt: 200 });
   const row = (persona: string, stage: string) => stats(repo).personas.find(r => r.persona === persona && r.stage === stage);
@@ -53,6 +56,7 @@ test('reviewer and judge seats are counted for their persona and stage', async (
   expect(row('skeptic', 'review')).toEqual({ persona: 'skeptic', stage: 'review', runs: 1, passes: 1, rejects: 0, attempts: 0, tokens: 40, ms: 1000, proof: { verified: 0, judged: 0, reported: 0 } });
   expect(row('planner2', 'review')).toMatchObject({ runs: 1, passes: 0, tokens: 10 });
   expect(row('coverage', 'review')).toMatchObject({ runs: 1, passes: 0, tokens: null, ms: 0 });
+  expect([row('security', 'review'), row('standards', 'review')]).toEqual([undefined, undefined]);
   expect(row('skeptic', 'build')).toMatchObject({ runs: 1, passes: 1, tokens: 5 });
   expect(row('minimalist', 'build')).toMatchObject({ runs: 1, passes: 1, tokens: 100, proof: { verified: 0, judged: 1, reported: 0 } }); // the judged run itself is the builder's
   expect(stats(repo, 'other').personas).toEqual([]);

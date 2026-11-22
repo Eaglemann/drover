@@ -2,7 +2,7 @@ import { afterEach, expect, setSystemTime, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import { type BoardIO, boardOnTerminal, keyReader, PASTE_HELD, PASTE_IGNORED, PASTE_RESUMED, RESTORE, runBoard, type Terminal } from '../../src/board/app';
 import { type BoardView, press, type Ui } from '../../src/board/keys';
-import { RpcError } from '../../src/daemon/protocol';
+import { RpcError, WRONG_VERSION } from '../../src/daemon/protocol';
 import { project, reviewing, sketch, ui } from './helpers-board';
 
 afterEach(() => { setSystemTime(); });
@@ -838,4 +838,54 @@ test('boardOnTerminal takes its pane from the terminal it runs on; outside herdr
     t.stdin.emit('data', 'q');
     await done;
   }
+});
+
+/** Answers shaped as a daemon from before the review row gives them: no `reviews`, tickets without `prs` and `seats`, `ticket.show` without `prs` and `seats`. */
+const OLD_TICKET = { key: 'S-1', title: 'T', stageId: 'build', mark: '*', takenOver: false, auto: null };
+const oldBoard = (extra: object = {}, t: object = OLD_TICKET) => ({ projects: [{
+  name: 'shop', active: 1, maxActive: 5, agents: 1, maxAgents: 8, auto: false, supervisor: { persona: null, working: false, over: false, tokens: null, cap: 1 },
+  columns: ['build'], tickets: [t], inbox: [], ...extra,
+}] });
+const OLD_SHOW = {
+  ticket: { key: 'S-1', project: 'shop', title: 'T', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null },
+  runs: [], tokens: null, cacheTokens: null, budget: null,
+};
+
+test.each([
+  ['a board answer without reviews', () => oldBoard(), ['j'], ' S-1 *'],
+  ['a ticket.show without prs and seats', () => oldBoard({ reviews: [] }, { ...OLD_TICKET, prs: [], seats: 0 }), ['o'], '+ TICKET S-1 -'],
+  ['v on a ticket without prs', () => oldBoard({ reviews: [] }), ['v'], ' S-1 *'],
+] as const)('answers shaped as an older daemon gives them do not end the board: %s', async (_, board, presses, shown) => {
+  const io = scripted(method => (method === 'board' ? board() : method === 'log' ? [] : OLD_SHOW));
+  let failed: unknown;
+  const done = runBoard(io, { intervalMs: 20, pane: 'p1' }).catch(e => { failed = e; });
+  await until(() => io.screen().includes('+ BOARD'), 'a frame');
+  io.press(...presses);
+  await until(() => io.screen().includes(shown), 'the frame after the key');
+  const polls = io.calls.filter(c => c[0] === 'board').length;
+  await until(() => io.calls.filter(c => c[0] === 'board').length > polls + 1, 'two more polls');
+  expect(io.calls.filter(c => c[0] === 'ticket.pr')).toEqual([]);
+  io.press('esc', 'q');
+  await done;
+  expect(failed).toBeUndefined();
+});
+
+test('a daemon from another version: the board says so on its status line, sends nothing and keeps polling', async () => {
+  let old = true;
+  const io = scripted(method => {
+    if (old) throw new RpcError('wrong_version', WRONG_VERSION);
+    return method === 'board' ? reviewing() : { ok: true };
+  });
+  const done = runBoard(io, { intervalMs: 20 });
+  const line = `${WRONG_VERSION.slice(0, 79)}…`; // cut to the pane's 80 cells: what to run is still on it
+  expect(line).toContain('run drover daemon stop');
+  await until(() => io.screen().includes(line), 'the line');
+  expect(io.lines()).toEqual([line]); // no view yet: the one line, not the daemon-is-down line
+  const polls = io.calls.length;
+  await until(() => io.calls.length > polls + 2, 'more polls');
+  expect(io.lines()).toEqual([line]);
+  old = false; // the human ran drover daemon stop; the next poll starts the new one
+  await until(() => io.screen().includes('| Reviews'), 'the board');
+  io.press('q');
+  expect(await done).toBe(0);
 });

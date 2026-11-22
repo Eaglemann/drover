@@ -150,7 +150,9 @@ test('a review ticket is in reviews, not in the columns', async () => {
   ticket('api-pr-9', 'done', { kind: 'review', stageId: 'read' }); // an ended review is off the board, as an ended ticket is
   const view = boardView(repo).projects[0]!;
   expect(view.tickets.map(t => t.key)).toEqual(['S-1']);
-  expect(view.reviews).toEqual([{ key: 'api-pr-17', title: 'api#17: Add cart', stageId: 'brief', mark: '*', url: 'https://github.com/acme/api/pull/17' }]);
+  expect(view.reviews).toEqual([{ key: 'api-pr-17', title: 'api#17: Add cart', stageId: 'brief', mark: '*', url: 'https://github.com/acme/api/pull/17', takenOver: false, auto: null }]);
+  ticket('web-pr-2', 'paused', { kind: 'review', stageId: 'brief', takenOver: true, auto: true });
+  expect(boardView(repo).projects[0]!.reviews[1]).toMatchObject({ key: 'web-pr-2', mark: '=', takenOver: true, auto: true, url: '' });
   expect(view.columns).toEqual(repo.getTicket('S-1')!.config!.stages.map(s => s.id)); // a review's stages are no columns
   expect(view.active).toBe(1); // as max_active_tickets is enforced: a review takes no ticket slot
 });

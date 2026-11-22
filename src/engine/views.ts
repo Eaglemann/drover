@@ -19,7 +19,7 @@ export interface ProjectView {
   /** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended. */
   tickets: { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number }[];
   /** Reviews of someone else's pull request (tickets of kind `review`): a row of their own, not in the columns. `url`: the pull request's link, '' when none is stored. */
-  reviews: { key: string; title: string; stageId: string; mark: Mark; url: string }[];
+  reviews: { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; url: string }[];
   inbox: InboxRow[];
 }
 export interface BoardView { projects: ProjectView[] }
@@ -81,7 +81,9 @@ function projectView(repo: Repo, project: { name: string; auto: boolean }): Proj
       key: t.key, title: t.title, stageId: t.stageId ?? '', mark: ticketMark(repo, t), takenOver: t.takenOver, auto: t.auto,
       prs: repo.prsFor(t.key).flatMap(p => (p.state === 'open' && p.url !== null ? [p.url] : [])), seats: seats.filter(s => s.ticket === t.key).length,
     })),
-    reviews: onBoard.filter(t => t.kind === 'review').map(t => ({ key: t.key, title: t.title, stageId: t.stageId ?? '', mark: ticketMark(repo, t), url: repo.prsFor(t.key)[0]?.url ?? '' })),
+    reviews: onBoard.filter(t => t.kind === 'review').map(t => ({
+      key: t.key, title: t.title, stageId: t.stageId ?? '', mark: ticketMark(repo, t), takenOver: t.takenOver, auto: t.auto, url: repo.prsFor(t.key)[0]?.url ?? '',
+    })),
     inbox: inboxRows(repo, project.name),
   };
 }
@@ -91,8 +93,8 @@ export function boardView(repo: Repo, project?: string): BoardView {
 }
 
 /**
- * Per persona and stage, over the runs that had a persona and the seats (reviewers and judges) of every run, each seat a run of its
- * persona at its run's stage that passed when it ended `done`; and per project, its supervisor's turns.
+ * Per persona and stage, over the runs that had a persona and the seats (reviewers and judges) of every run, each seat that was started
+ * a run of its persona at its run's stage that passed when it ended `done`; and per project, its supervisor's turns.
  */
 export function stats(repo: Repo, project?: string): { personas: StatRow[]; supervisors: SupervisorStat[] } {
   const rows = new Map<string, StatRow>();
@@ -103,11 +105,12 @@ export function stats(repo: Repo, project?: string): { personas: StatRow[]; supe
   for (const t of repo.ticketRows(project)) {
     for (const r of repo.runsFor(t.key)) {
       for (const s of repo.seatsForRun(r.id)) {
+        if (s.startedAt === null) continue; // never started (it waits for a slot, or was cancelled waiting): no run
         const row = rowOf(s.persona, r.stageId);
         row.runs++;
         if (s.outcome === 'done') row.passes++;
         if (s.tokens !== null) row.tokens = (row.tokens ?? 0) + s.tokens;
-        if (s.startedAt !== null && s.endedAt !== null) row.ms += s.endedAt - s.startedAt;
+        if (s.endedAt !== null) row.ms += s.endedAt - s.startedAt;
       }
       if (r.persona === null) continue;
       const row = rowOf(r.persona, r.stageId);

@@ -198,7 +198,7 @@ test('the template loads with a panel, a scribe pr stage, watch and the review b
   expect(c.stages[5]).toMatchObject({ id: 'pr', owner: 'scribe', gate: 'human', prompt: 'prompts/pr.md' });
   expect(c.stages[6]).toMatchObject({ id: 'watch', onReject: 'build' });
   expect(c.review).toEqual({ owners: ['security', 'skeptic', 'standards', 'coverage'], prompt: 'prompts/review.md', brief: 'scribe', briefPrompt: 'prompts/review-brief.md', remember: undefined });
-  expect(c.personas.scribe).toMatchObject({ agent: 'claude', model: 'haiku', can: ['read_code', 'edit_docs', 'commit', 'comment'] });
+  expect(c.personas.scribe).toMatchObject({ agent: 'claude', model: 'haiku', can: ['read_code', 'comment'] }); // it writes pr.md and brief.md in its run directory: nothing to edit or commit
   for (const name of ['security', 'standards', 'coverage']) expect(c.personas[name]).toMatchObject({ agent: 'claude', can: ['read_code', 'comment', 'reject_stage'] });
   expect(c.personas.skeptic).toMatchObject({ agent: 'codex', can: ['read_code', 'comment', 'reject_stage'] }); // a different agent kind from the builder
 });
@@ -214,6 +214,8 @@ test('the template\'s prompts say what drover reads back, and name the files dro
   expect(review).toContain('findings file');
   for (const f of ['notes/pr-comments.md', 'notes/pr-stats.json']) expect(review).toContain(f);
   expect(review).not.toContain('findings.md'); // the single reviewer's file of the old template
+  expect(review).toContain('A comment never settles a point'); // the pull request's author writes comments too
+  expect(review).not.toMatch(/do not repeat/i);
   const brief = text('prompts/review-brief.md');
   expect(brief).toContain('Write brief.md in the run directory');
   for (const part of ['Intent', 'Size and risk', 'Findings', 'Not covered', 'Questions for the author']) expect(brief).toContain(`**${part}**`);
@@ -266,6 +268,7 @@ test('a dry run of the template goes through the panel, the skipped push and not
     expect(env.repo.seatsForTicket('DEMO-1').map(s => `${s.persona} ${s.outcome}`)).toEqual(['security done', 'skeptic done', 'standards done', 'coverage done']);
     expect(env.pr.calls.filter(c => c.method === 'push' || c.method === 'createDraft')).toEqual([]); // a dry run pushes nothing
     expect(env.repo.logFor('DEMO-1').filter(e => e.action === 'pr.skip').map(e => e.reason)).toEqual(['dry run']);
+    expect(env.repo.logFor('DEMO-1').filter(e => e.action === 'stage.commit')).toEqual([]); // no persona of the template's pr stage commits
     expect(env.repo.prsFor('DEMO-1')).toEqual([]);
     expect(env.repo.worktreesFor('DEMO-1')).toEqual([]); // the flow ends with watch: the clean worktree is removed with the ticket's end
   } finally {

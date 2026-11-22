@@ -393,5 +393,16 @@ test('v is held back once after the selection moved: no pull request is opened f
   expect(press(slid, 'v', merged).send).toBeUndefined();
   // In a line being typed, v is a letter.
   expect(keys(ui({ row: 1, pane: 'p7' }), before, 'm', 'v').ui.mode).toEqual({ input: 'move', text: 'v' });
-  expect(reviewing().projects[0]!.reviews).toHaveLength(1);
+});
+
+test('t and T on a review row act as on a ticket row: hand back when taken over, autonomous mode off in one key', () => {
+  const v = prWorld();
+  const at = ui({ row: 2 });
+  expect(press(at, 't', v).send).toEqual({ method: 'ticket.takeover', params: { key: 'api-pr-17' } });
+  v.projects[0]!.reviews[0] = { ...v.projects[0]!.reviews[0]!, mark: '=', takenOver: true, auto: true };
+  expect(press(at, 't', v).send).toEqual({ method: 'ticket.handback', params: { key: 'api-pr-17' } });
+  expect(press(at, 'T', v).send).toEqual({ method: 'auto.set', params: { ticket: 'api-pr-17', on: false } });
+  v.projects[0]!.reviews[0]!.auto = false;
+  expect(press(at, 'T', v).ui.mode).toEqual({ confirm: 'auto-ticket' });
+  expect(keys(at, v, 'T', 'y').send).toEqual({ method: 'auto.set', params: { ticket: 'api-pr-17', on: true } });
 });

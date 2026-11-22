@@ -24,7 +24,7 @@ import { stateDir } from '../paths';
 import { parsePrUrl } from '../pr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { ProjectConfig, StageRun, Ticket } from '../types';
-import { MAX_LINE, type Request, type Response } from './protocol';
+import { MAX_LINE, PROTOCOL, type Request, type Response } from './protocol';
 
 /** `probe`: what the preflight asks of this machine; the installed programs when left out. */
 export interface ServerDeps { engine: Engine; repo: Repo; herdr: HerdrDriver; key: string; onStop?: () => void; probe?: Probe }
@@ -176,7 +176,7 @@ async function diffPane(core: Core, key: string): Promise<string> {
 /**
  * A pane that shows the ticket's pull request (spec section 17): ghzinga on its files tab when `gzg` is installed (`viewer`), else
  * `gh pr view`. The command is typed into a pane the human sees and is no child of the daemon; whatever the human does from there is
- * their own act. The link is the first one drover stored for the ticket, and only in the one form drover takes (`parsePrUrl`: letters,
+ * their own act. The link is that of the ticket's first open pull request, else the first one drover stored for it, and only in the one form drover takes (`parsePrUrl`: letters,
  * digits, `.`, `_`, `-`, `/` and `:`, so nothing a shell reads as more than a word); it is the only thing typed that is not fixed.
  * The pane is split off `beside`, the board's own, when herdr shows that pane, else off the ticket's root pane as a diff is. Its shell
  * starts in the human's home, never in a worktree: an agent, or the author of a pull request under review, wrote the files there.
@@ -185,7 +185,8 @@ async function diffPane(core: Core, key: string): Promise<string> {
 async function prPane(core: Core, key: string, beside: string | undefined, viewer: boolean): Promise<string> {
   const { repo, herdr } = core.deps;
   const ticket = core.ticket(key);
-  const url = repo.prsFor(key).find(p => p.url !== null)?.url;
+  const rows = repo.prsFor(key).filter(p => p.url !== null);
+  const url = (rows.find(p => p.state === 'open') ?? rows[0])?.url; // the open one, as the board offered it; a review's row is `reviewing`
   if (!url || !parsePrUrl(url)) throw new EngineError('bad_state', `ticket ${key} has no pull request link drover can open`);
   const panes = await core.snapshot() ?? herdrDown();
   const wt = ticket.config === null ? undefined : orderedWorktrees(repo, ticket)[0];
@@ -218,7 +219,7 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
   };
 
   const methods: Record<string, (p: Params) => unknown> = {
-    ping: () => ({ type: 'pong' }),
+    ping: () => ({ type: 'pong', protocol: PROTOCOL }),
     'project.add': async p => {
       const c = await engine.addProject(str(p, 'path'));
       return { name: c.name, path: c.root, warnings: usageWarnings(c) };
