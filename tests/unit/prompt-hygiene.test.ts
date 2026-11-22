@@ -8,6 +8,7 @@ import type { WorktreeInfo } from '../../src/herdr/driver';
 import { MockHerdr } from '../../src/herdr/mock';
 import { accept, propose, setAuto } from '../../src/engine/proposals';
 import { ticketDir } from '../../src/paths';
+import { FakePr } from '../../src/pr/fake';
 import type { StageRun } from '../../src/types';
 import { settleLaunches, answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown, withSupervisor, writeDefaultScope } from './helpers';
 
@@ -50,7 +51,7 @@ async function flow() {
   const base = await setup({}, runner);
   const herdr = new BranchPaths();
   branchHerdrs.push(herdr);
-  const engine = new Engine({ repo: base.repo, herdr, clock: base.clock, runCheck: runner, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(base.repo) });
+  const engine = new Engine({ repo: base.repo, herdr, clock: base.clock, runCheck: runner, fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(base.repo) });
   settleLaunches(engine, base.repo);
   const env = { ...base, engine, herdr };
   const { repo, clock, projectRoot } = env;

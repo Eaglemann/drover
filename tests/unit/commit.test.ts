@@ -6,6 +6,7 @@ import { Engine } from '../../src/engine/engine';
 import type { CheckRunner } from '../../src/engine/check';
 import type { Change, Committed } from '../../src/engine/git';
 import { ticketDir } from '../../src/paths';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import { answer, atStage, checks, type FakeGit, feedbackPath, liveRun, openAsk, setup, teardown } from './helpers';
 
@@ -308,7 +309,7 @@ test('a worktree that changed under an approved gate: nothing is committed, and 
 // ---- a daemon that stops between the steps ----
 
 async function restarted(env: Env): Promise<Engine> {
-  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: env.git });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: env.git });
   await engine.reconcile();
   await engine.idle();
   await engine.tick();

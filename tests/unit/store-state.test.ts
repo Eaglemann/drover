@@ -2,6 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import { answer, atStage, checks, fakeGit, liveRun, openAsk, setup, started, teardown } from './helpers';
 
@@ -12,7 +13,7 @@ interface Env { engine: Engine; herdr: MockHerdr; repo: Repo; clock: { now(): nu
 /** A new engine on the same store and herdr, as a restarted daemon has, reconciled. */
 async function restarted(env: Env): Promise<Engine> {
   await env.engine.idle();
-  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(env.repo) });
   await engine.reconcile();
   await engine.idle();
   return engine;

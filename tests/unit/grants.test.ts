@@ -12,6 +12,7 @@ import { Engine } from '../../src/engine/engine';
 import { realGit } from '../../src/engine/git';
 import { stateDir, ticketDir } from '../../src/paths';
 import { readApproved, writeApproved } from '../../src/policy/scope';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import { answer, checks, fakeGit, liveRun, openAsk, setup, teardown } from './helpers';
 
@@ -65,7 +66,7 @@ const grants = (repo: Repo) => repo.grantsForTicket('S-1').map(g => `${g.kind} $
 const prompts = (env: { herdr: { prompts(p: string): string[] }; repo: Repo }) => env.herdr.prompts(liveRun(env.repo).paneId!).slice(1); // after the launch prompt
 /** A new engine on the same store and herdr, reconciled, as a restarted daemon has. */
 async function restarted(env: Awaited<ReturnType<typeof atBuild>>) {
-  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(env.repo) });
   await engine.reconcile();
   await engine.idle();
   return { ...env.deps, engine };

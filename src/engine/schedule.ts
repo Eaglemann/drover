@@ -140,13 +140,13 @@ export async function schedule(core: Core): Promise<void> {
   for (const t of queued) {
     if (full.has(t.project)) continue;
     const ticket = core.ticket(t.key);
-    // A ticket at a stage that starts no agent (a script-only stage) waits for a ticket slot only.
-    const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
-    if (!slotFree(repo, ticket, needsAgent(stage))) {
-      full.add(ticket.project);
-      continue;
-    }
     try {
+      // A ticket at a stage that starts no agent (a script-only stage) waits for a ticket slot only.
+      const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
+      if (!slotFree(repo, ticket, needsAgent(stage))) {
+        full.add(ticket.project);
+        continue;
+      }
       await proceed(core, ticket);
     } catch (e) {
       core.failTicket(ticket, message(e));

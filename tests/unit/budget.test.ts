@@ -10,6 +10,7 @@ import { budgetReader, overBudget, ticketUsage } from '../../src/engine/budget';
 import { UsageReader } from '../../src/agents/usage';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
 import { call } from '../../src/daemon/client';
@@ -260,7 +261,7 @@ test('a daemon restart after a budget answer carries it out once', async () => {
     const ask = openAsk(env.repo, 'S-1');
     env.repo.answerAsk(ask.id, word, null); // the daemon died right after storing the answer
     const restart = async () => {
-      const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+      const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(env.repo) });
       await engine.reconcile();
       await engine.idle();
     };
@@ -434,7 +435,7 @@ test('a held stage: reject pauses; a restart after a stored approval starts the 
   const ask = openAsk(env.repo, 'S-1');
   env.repo.answerAsk(ask.id, 'approve', null); // the daemon died right after storing it
   for (let i = 0; i < 2; i++) {
-    const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+    const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(env.repo) });
     await engine.reconcile();
     await engine.idle();
   }
@@ -655,7 +656,7 @@ test('a nudge at the cap is dropped and the budget ask is raised', async () => {
 test('the recovery nudge at the cap is not typed: the budget ask is raised', async () => {
   const env = await atBuild();
   env.repo.updateRun(env.run.id, { tokens: 1000, cacheTokens: 0 });
-  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(env.repo) });
   await engine.reconcile();
   await engine.idle();
   expect(promptsTo(env, env.run)).toEqual([]);

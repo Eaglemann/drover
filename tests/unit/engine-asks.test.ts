@@ -5,6 +5,7 @@ import { cliPath } from '../../src/agents/channel';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
 import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, setup, teardown } from './helpers';
@@ -643,7 +644,7 @@ test('asks survive a new Engine on the same store', async () => {
   const run = liveRun(repo);
   await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
   const before = repo.openAsks();
-  const fresh = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) });
+  const fresh = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(repo) });
   await tick(fresh);
   expect(repo.openAsks()).toEqual(before);
   await fresh.answerAsk(before[0]!.id, { answer: 'the job queue' });

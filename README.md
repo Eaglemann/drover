@@ -344,13 +344,25 @@ interface ScriptContext {
 
 Exit code 0 passes: a script-only stage passes as *verified*, a stage with an owner keeps the proof it had. Any other exit, or a timeout, asks you (`run again` or `cancel`) with the output in a note. A script that was running when the daemon stopped, or when you paused the ticket, is not run again by itself: you are asked whether to run it again or go on as if it had finished (`it finished`). A script that exited 0 is never run a second time for the same stage run. A new run of the stage runs it again from the start, without asking: after a reject, a `ticket move`, or when the pane of the stage's agent (one that does not commit, whose pane stays open until the pass) vanishes while the script runs, which kills the script and starts the stage again.
 
-Two things differ from the design spec. A script gets the context file and is judged by its exit code; it has no `ask` and no herdr handle (the spec's section 8 lists both), because a project script that held herdr could type into panes. And a script-only stage keeps its ticket's slot while it runs (the spec's section 10 says it holds none); it holds no agent slot and never waits for one, only for a ticket slot (`max_active_tickets`) like any ticket that was paused, queued or waiting on you.
+Two things differ from the design spec. A script gets the context file and is judged by its exit code; it has no `ask` and no herdr handle (the spec's section 8 lists both), because a project script that held herdr could type into panes. And a script-only stage keeps its ticket's slot while it runs (the spec's section 10 says it holds none); it holds no agent slot and needs only a ticket slot (`max_active_tickets`), like any ticket that was paused, queued or waiting on you. The queue is first come, first served, so a script-only ticket queued behind one that waits for an agent slot waits with it.
 
 Stage ids and repo names in `drover.yaml` may use letters, digits, `_` and `-` (at most 64 characters, starting with a letter or digit); the project name may also contain dots. `setup` and every `prompt` and `instructions` file must be a file inside the project folder. A persona file cannot be named `human.md`: `human` is the owner name for stages you do yourself.
 
 To use a named herdr session instead of the default one, set `DROVER_HERDR_SESSION` before the daemon starts. A state directory belongs to the herdr session of its first start, because it records that session's pane and workspace ids. Started against another session, the daemon refuses with `this drover state belongs to herdr session <socket>; current session is <socket> (set DROVER_HERDR_SESSION, or use another DROVER_STATE_DIR)`.
 
 To stop the daemon, run `drover daemon stop`. A check command that is running is killed and runs again after the restart; a stage script that is running is killed too, and you are asked before it runs again. Restarting the daemon picks up where it left off. A commit drover was making when it stopped (or when the ticket was paused) is found and kept at the restart by its subject, `<key>: <stage>`; if a `prepare-commit-msg` or `commit-msg` hook of the repository rewrote that subject, it is not found, which is safe (the stage is still not committed twice, and nothing goes unjudged) but leaves no `stage.commit` line for that commit in the log.
+
+## Pull requests
+
+The `pr` and `watch` stages and `drover review` are not built yet. What is built is the one driver they will use, and its rules hold for all of them.
+
+- Everything that reaches a git remote or GitHub goes through one driver, which runs `git` and `gh` (the GitHub CLI, any 2.x) as the daemon's own child processes. `gh` is needed only by a flow with a `pr` or `watch` stage and by `drover review`.
+- The driver can push one branch to the branch of the same name, open a draft pull request, and read. It cannot comment on, review, approve, ready, merge, edit or close a pull request, force a push, or delete a remote branch: there is no code for any of it.
+- GitHub only. A pull request link is `https://github.com/<owner>/<repo>/pull/<number>` and nothing else, and `gh` is always told the repository of `origin` (`--repo <owner>/<repo>`).
+- `git push`, `git fetch` and `gh` get these variables of the daemon's environment and no others: `PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `SHELL`, `USER`, `SSH_AUTH_SOCK`. So `gh` finds its login through `HOME`, and git reaches an ssh agent; a token in `GH_TOKEN` or `GITHUB_TOKEN` is not passed on. Nothing prompts (`GIT_TERMINAL_PROMPT=0`, `GH_PROMPT_DISABLED=1`), and each command has two minutes.
+- A push runs your repository's `pre-push` hook, in the daemon and outside any sandbox, as the stage's commit runs your commit hooks.
+- No push or fetch goes into submodules. A fetch goes into a ref of drover's own (`refs/drover/fetch/<id>`), read and removed at once; your checkout's `FETCH_HEAD` is neither read nor written.
+- Of a pull request drover reads its comments and its reviews (a review counts even with an empty body), at most 200, 8 KiB of each. Inline review comments, the ones on a line of the diff, are not read: they are on the pull request.
 
 ## Things to know
 

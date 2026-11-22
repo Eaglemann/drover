@@ -65,7 +65,7 @@ for (const name of readdirSync('/tmp').filter(n => n.startsWith('drv-e2e-'))) {
 export const ROOT = realpathSync(mkdtempSync('/tmp/drv-e2e-'));
 writeFileSync(join(ROOT, 'owner'), String(process.pid));
 for (const d of ['cfg', 'state', 'home']) mkdirSync(join(ROOT, d));
-export const ENV = envOf(ROOT);
+export const ENV = { ...envOf(ROOT), DROVER_TEST: '1' }; // every daemon of the suite: only local remotes, no `gh` but the one a test names (src/pr/real.ts)
 export const CONFIG = ENV.HERDR_CONFIG_PATH;
 export const WT = join(ROOT, 'wt'); // where herdr puts worktrees
 writeFileSync(CONFIG, `[worktrees]\ndirectory = ${JSON.stringify(WT)}\n`);

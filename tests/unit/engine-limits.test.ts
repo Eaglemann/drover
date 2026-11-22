@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
 import { Engine } from '../../src/engine/engine';
 import { ticketDir } from '../../src/paths';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
 import { atStage, checks, fakeGit, feedbackPath, openAsk, runDirOf, setup, teardown, tempProject, writeDefaultScope } from './helpers';
@@ -186,7 +187,7 @@ test('a new Engine on the same store continues parked tickets in order', async (
   await reply(env, 'A', 'jobs');
   await start(env, 'D');
   expect([stateOf(repo, 'A'), stateOf(repo, 'D')]).toEqual(['queued', 'queued']);
-  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) }), repo };
+  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(repo) }), repo };
   await ask(fresh, 'B');
   expect(repo.getTicket('A')).toMatchObject({ state: 'active', stageId: 'build' });
   expect(herdr.prompts(run.paneId!)).toEqual([answered(repo, run, 'jobs')]);
@@ -393,10 +394,22 @@ test('pending feedback survives a new Engine on the same store', async () => {
   await start(env, 'B');
   await start(env, 'C');
   await reply(env, 'A', 'fail', 'checkout breaks on iPhone');
-  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) }), repo };
+  const fresh: Env = { engine: new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(repo) }), repo };
   await ask(fresh, 'B');
   const run = liveOf(repo, 'A')!;
   expect(run).toMatchObject({ stageId: 'build', state: 'working' });
   expect(readFileSync(feedbackPath(run), 'utf8')).toBe('checkout breaks on iPhone\n');
   expect(existsSync(pending('A'))).toBe(false);
+});
+
+test('a queued ticket whose stage is gone from its config fails alone, and the next one is continued', async () => {
+  const env = await setup(limits(2));
+  for (const key of ['A', 'X', 'B', 'C']) await start(env, key);
+  const { repo } = env;
+  expect([stateOf(repo, 'B'), stateOf(repo, 'C')]).toEqual(['queued', 'queued']);
+  repo.setTicketState('B', 'queued', { stageId: 'gone' });
+  await ask(env, 'A'); // frees a slot
+  await env.engine.idle();
+  expect(stateOf(repo, 'B')).toBe('failed');
+  expect(repo.getTicket('C')).toMatchObject({ state: 'active', stageId: 'intake' });
 });

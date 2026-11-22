@@ -9,6 +9,7 @@ import { holdSpec } from '../../src/engine/gates';
 import { readApproved, scopeText, widen } from '../../src/policy/scope';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun, TicketState } from '../../src/types';
 import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, started, teardown, withScriptStage } from './helpers';
@@ -22,7 +23,7 @@ interface Env { engine: Engine; herdr: MockHerdr; repo: Repo; clock: { now(): nu
 
 /** A new engine on the same store and herdr, as a restarted daemon has; `reconcile` is not called yet. */
 function restarted(env: Env, runCheck: CheckRunner = checks()): Engine {
-  return new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+  return new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(env.repo) });
 }
 
 async function reconciled(env: Env, runCheck?: CheckRunner): Promise<Engine> {

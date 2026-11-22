@@ -4,6 +4,7 @@ import { Engine } from '../../src/engine/engine';
 import { RoundTimers } from '../../src/engine/loop';
 import { HerdrError } from '../../src/herdr/driver';
 import type { MockHerdr } from '../../src/herdr/mock';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, setup, started, teardown } from './helpers';
 
@@ -47,7 +48,7 @@ const blockAsks = (repo: Repo) => repo.openAsks().filter(a => a.kind === 'block'
 const actions = (repo: Repo) => repo.logFor('S-1').map(e => e.action);
 /** A new engine on the same store and herdr, as a restarted daemon has. */
 const restartedEngine = (env: Env) =>
-  new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+  new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(env.repo) });
 const AGENT_BLOCKED = () => new HerdrError('agent_blocked', 'agent is blocked');
 
 // ---- raising ----

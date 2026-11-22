@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, teardown } from './helpers';
 
@@ -360,7 +361,7 @@ test('a reconnect with every pane still on its terminal changes nothing', async 
 async function restarted(env: { repo: Repo; herdr: MockHerdr; clock: { now(): number }; engine: Engine }): Promise<Engine> {
   await env.engine.idle();
   const { Engine } = await import('../../src/engine/engine');
-  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(env.repo) });
   await engine.reconcile();
   await engine.idle();
   return engine;

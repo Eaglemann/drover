@@ -6,6 +6,7 @@ import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { readTicketRepos, writeRepos } from '../../src/engine/folder';
 import { pruneWorktrees } from '../../src/engine/worktrees';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import { ticketDir } from '../../src/paths';
 import { answer, atStage, checks, fakeGit, liveRun, resultPath, runDirOf, setup, started, teardown, writeDefaultScope } from './helpers';
@@ -225,7 +226,7 @@ test('a stopping daemon kills checks in flight; the run stays checking and the n
   expect(actions(repo)).not.toContain('check.fail'); // a killed check is not a failed one
   expect(herdr.prompts(run.paneId!)).toEqual([]);
   const next = checks();
-  const restarted = new Engine({ repo, herdr, clock, runCheck: next, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) });
+  const restarted = new Engine({ repo, herdr, clock, runCheck: next, fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(repo) });
   await restarted.reconcile();
   await tick(restarted);
   expect(next.calls).toHaveLength(2);
@@ -501,7 +502,7 @@ test('a crash after the intake pass still prunes', async () => {
   repo.setRunState(run.id, 'passed', { proof: 'reported', summary: 'ok', endedAt: 0 });
   expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', stageId: 'intake' });
   expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api', 'web']);
-  const fresh = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) });
+  const fresh = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(repo) });
   await fresh.reconcile();
   await fresh.idle();
   expect(repo.worktreesFor('SHOP-1').map(w => w.repo)).toEqual(['api']);
@@ -699,7 +700,7 @@ test('a new engine on an existing store starts the round timer from now', async 
   const { herdr, repo, clock } = await atStage('SHOP-1', 'build');
   const run = liveRun(repo);
   clock.t += 100 * MIN;
-  const engine = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) });
+  const engine = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(repo) });
   await tick(engine);
   expect(herdr.prompts(run.paneId!)).toEqual([]);
   clock.t += 61 * MIN;

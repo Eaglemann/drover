@@ -8,6 +8,9 @@ import { gitTooOld, realGit } from '../engine/git';
 import { type HerdrDriver, HerdrError } from '../herdr/driver';
 import { createHerdr } from '../herdr/index';
 import { socketPath, stateDir } from '../paths';
+import type { PrDriver } from '../pr/driver';
+import { FakePr } from '../pr/fake';
+import { realPr } from '../pr/real';
 import { openDb } from '../store/db';
 import { Repo } from '../store/repo';
 import { agentHandlers, startAgentChannel } from './agents';
@@ -28,6 +31,16 @@ const logError = (e: unknown) => console.error(e instanceof Error ? e.stack : e)
  */
 export function fakeAgentCommand(runDir: string, ctl: string, paths = { bun: process.execPath, script: FAKE_AGENT }): string {
   return `${quote(paths.bun)} ${BUN_OPTIONS} ${quote(paths.script)} --run-dir ${quote(runDir)} --ctl ${quote(ctl)}`;
+}
+
+/**
+ * The daemon's pull request driver. Only with `DROVER_TEST=1`: `DROVER_PR=fake` gives the fake, `DROVER_GH` names
+ * the `gh` to run (without it none is run), and only local remotes are reached.
+ */
+export function prDriver(env: Record<string, string | undefined> = process.env): PrDriver {
+  const test = env.DROVER_TEST === '1';
+  if (test && env.DROVER_PR === 'fake') return new FakePr();
+  return realPr({ gh: test ? env.DROVER_GH : undefined, test });
 }
 
 /** The state directory holds ids of one herdr session's panes and workspaces: it cannot be used with another. */
@@ -76,7 +89,7 @@ async function main(): Promise<void> {
     await bindSession(repo, herdr); // before anything is reconciled against this session
     const pinger = telegramPinger(dir, process.env, fetch, line => console.error(line));
     const engine = new Engine({
-      repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: (runDir, ctl) => fakeAgentCommand(runDir, ctl), git: realGit,
+      repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: (runDir, ctl) => fakeAgentCommand(runDir, ctl), git: realGit, pr: prDriver(),
       onAsk: a => pinger?.ping(a.ticket, a.title),
     });
     let stopping = false;

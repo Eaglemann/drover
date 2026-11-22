@@ -2,7 +2,7 @@ import { afterAll, afterEach, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { killRecordedCheck, normalise, recordCheck, runCheck } from '../../src/engine/check';
+import { killRecordedCheck, normalise, recordCheck, runCheck, runGroup } from '../../src/engine/check';
 
 const tmp = mkdtempSync(join(tmpdir(), 'drover-check-'));
 const saved = { GH_TOKEN: process.env.GH_TOKEN, AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY };
@@ -137,4 +137,14 @@ test('normalise removes times', () =>
 test('normalise keeps what is not a time', () => {
   expect(normalise('FAIL a.test expected 3 got 4')).toBe('FAIL a.test expected 3 got 4');
   expect(normalise('expected 3 got 4')).not.toBe(normalise('expected 3 got 5'));
+});
+
+test('runGroup also gives what was printed on standard output alone', async () => {
+  const r = await runGroup(['sh', '-c', 'echo out; echo err >&2; echo more'], process.cwd(), { PATH: process.env.PATH! }, 5000).result;
+  expect(r.stdout).toBe('out\nmore\n');
+  expect(r.output).toContain('err');
+  expect(r.output).toContain('out');
+  const big = await runGroup(['sh', '-c', 'head -c 200000 /dev/zero | tr "\\0" x'], process.cwd(), { PATH: process.env.PATH! }, 5000, undefined, 1 << 20).result;
+  expect(big.stdout).toHaveLength(200000); // its own limit, when one is given
+  expect(big.output.length).toBeLessThanOrEqual(65536);
 });

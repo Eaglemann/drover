@@ -430,7 +430,9 @@ test('no git process is started outside the one wrapper, and none finds its repo
   }
   const source = readFileSync('src/engine/git.ts', 'utf8');
   const wrapper = source.split('\n').findIndex(l => l.startsWith('const base = (co: Checkout')) + 1;
-  expect(spawns).toEqual([`engine/git.ts:${wrapper}`]);
+  // The pull request driver has its own one place: it pushes and fetches, in the main checkout (src/pr/real.ts).
+  const driver = readFileSync('src/pr/real.ts', 'utf8').split('\n').findIndex(l => l.includes("runGroup(['git', ...args]")) + 1;
+  expect(spawns.sort()).toEqual([`engine/git.ts:${wrapper}`, `pr/real.ts:${driver}`]);
   expect(source).not.toMatch(/['"]-C['"]/); // no `git -C <folder>`: the git directory is always named
   expect(source.match(/Bun\.spawn\(/g)).toHaveLength(1); // `run`; the commit goes through `runGroup` with the same `base`
   expect(source.match(/runGroup\(/g)).toHaveLength(1);

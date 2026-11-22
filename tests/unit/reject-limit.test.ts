@@ -5,6 +5,7 @@ import { Engine } from '../../src/engine/engine';
 import { HerdrError } from '../../src/herdr/driver';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import { answer, atStage, blockRunDir, checks, clockAt, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown, writeDefaultScope } from './helpers';
 
@@ -47,7 +48,7 @@ async function failedAtLaunch() {
 }
 
 const restarted = (env: Env) => new Engine({
-  repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo),
+  repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(env.repo),
 });
 const applies = (repo: Repo, askId: number) => repo.logFor('S-1').filter(e => e.action === 'ask.apply' && e.reason === String(askId)).length;
 

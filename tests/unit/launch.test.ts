@@ -15,6 +15,7 @@ import { type GitReader, realGit } from '../../src/engine/git';
 import { stateDir, ticketDir } from '../../src/paths';
 import { secretsOf } from '../../src/daemon/secrets';
 import { agentFile, neverAuto, NOT_SECRET, SECRET_FILES } from '../../src/policy/never';
+import { FakePr } from '../../src/pr/fake';
 import type { AgentKind, Persona, Power, ProjectConfig } from '../../src/types';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
@@ -1333,7 +1334,7 @@ test('codex features list is asked with drover\'s Codex home, in an empty folder
 test('a codex features list that cannot be read starts no codex agent', async () => {
   const env = await setup({ stages: [{ id: 'review', owner: 'skeptic', prompt: 'prompts/review.md' }] });
   writeFileSync(`${env.projectRoot}/personas/skeptic.md`, CODEX);
-  const blind = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake ${dir}`, git: env.git, codexFeatures: async () => null });
+  const blind = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake ${dir}`, pr: new FakePr(), git: env.git, codexFeatures: async () => null });
   await blind.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
   await blind.startTicket('S-1');
   await blind.idle();
@@ -1617,7 +1618,7 @@ test('a failed agent\'s pane that cannot be closed at once (herdr unreadable, th
     expect(env.repo.getRun(run.id)).toMatchObject({ state: 'failed', stopCause: PANE_TO_CLOSE });
     expect(closes()).toEqual([]);
     // herdr can be read again: by this engine's next tick, or by a daemon started anew on the same store.
-    const engine = after === 'tick' ? env.engine : new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: env.git, codexFeatures: async () => [] });
+    const engine = after === 'tick' ? env.engine : new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: env.git, codexFeatures: async () => [] });
     await engine.tick();
     expect(closes()).toEqual([run.paneId]);
     expect(env.repo.getRun(run.id)).toMatchObject({ state: 'failed', stopCause: null });

@@ -65,33 +65,42 @@ export function killRecordedCheck(pgidFile: string): void {
 export const runCheck: CheckRunner = (command, cwd, timeoutMs, pgidFile) => {
   const env: Record<string, string> = {};
   for (const k of KEEP_ENV) if (process.env[k] !== undefined) env[k] = process.env[k];
-  return runGroup(['sh', '-c', command], cwd, env, timeoutMs, pgidFile);
+  const { result, kill } = runGroup(['sh', '-c', command], cwd, env, timeoutMs, pgidFile);
+  return { result: result.then(({ code, output, timedOut }) => ({ code, output, timedOut })), kill };
 };
 
+/** `stdout`: what the program printed on its standard output alone: its last `stdoutLimit` bytes. */
+export interface GroupResult extends CheckResult { stdout: string }
+
 /** `runCheck` for any program and environment: its own process group, merged and bounded output, killed whole at the time limit. */
-export function runGroup(argv: string[], cwd: string, env: Record<string, string>, timeoutMs: number, pgidFile?: string): RunningCheck {
+export function runGroup(argv: string[], cwd: string, env: Record<string, string>, timeoutMs: number, pgidFile?: string, stdoutLimit = OUTPUT_LIMIT): { result: Promise<GroupResult>; kill(): void } {
   const proc = Bun.spawn(argv, { cwd, env, stdout: 'pipe', stderr: 'pipe', detached: true });
   const killGroup = () => {
     try {
       process.kill(-proc.pid, 'SIGKILL');
     } catch {} // ESRCH: nothing left in the group
   };
-  const finish = async (): Promise<CheckResult> => {
+  const finish = async (): Promise<GroupResult> => {
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
       killGroup();
     }, timeoutMs);
-    const chunks: Uint8Array[] = [];
-    let size = 0;
+    const kept = (limit: number) => ({ chunks: [] as Uint8Array[], size: 0, limit });
+    const both = kept(OUTPUT_LIMIT);
+    const out = kept(stdoutLimit);
+    const keep = (k: ReturnType<typeof kept>, value: Uint8Array) => {
+      k.chunks.push(value);
+      k.size += value.length;
+      while (k.size - k.chunks[0]!.length >= k.limit) k.size -= k.chunks.shift()!.length;
+    };
     const readers = [proc.stdout.getReader(), proc.stderr.getReader()];
-    const drain = async (reader: (typeof readers)[number]) => {
+    const drain = async (reader: (typeof readers)[number], i: number) => {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) return;
-        chunks.push(value);
-        size += value.length;
-        while (size - chunks[0]!.length >= OUTPUT_LIMIT) size -= chunks.shift()!.length;
+        keep(both, value);
+        if (i === 0) keep(out, value);
       }
     };
     const drained = Promise.all(readers.map(drain)).catch(() => {});
@@ -108,9 +117,10 @@ export function runGroup(argv: string[], cwd: string, env: Record<string, string
     clearTimeout(waited);
     await Promise.all(readers.map(r => r.cancel().catch(() => {}))); // ends a read still waiting on a pipe held elsewhere
     await drained;
-    let output = new TextDecoder().decode(Buffer.concat(chunks).subarray(-OUTPUT_LIMIT));
+    const text = (k: ReturnType<typeof kept>) => new TextDecoder().decode(Buffer.concat(k.chunks).subarray(-k.limit));
+    let output = text(both);
     if (timedOut) output += '\n[check timed out]';
-    return { code: proc.exitCode ?? -1, output, timedOut };
+    return { code: proc.exitCode ?? -1, output, timedOut, stdout: text(out) };
   };
   return { result: finish(), kill: killGroup };
 }

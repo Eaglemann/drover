@@ -6,6 +6,7 @@ import { Engine } from '../../src/engine/engine';
 import { askFile } from '../../src/engine/folder';
 import { propose } from '../../src/engine/proposals';
 import { MAX_TURNS_PER_ASK, TURN_TIMEOUT_MS } from '../../src/engine/supervisor';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { SupervisorRun } from '../../src/types';
 import { atStage, checks, fakeGit, liveRun, started, teardown, tempProject, withSupervisor } from './helpers';
@@ -211,7 +212,7 @@ test('a daemon restart ends live turns and keeps proposals', async () => {
   const proposal = await env.engine.op(core => propose(core, env.repo.liveTurns()[0]!.id, { askId: one.id, answer: 'yes', source: 'ticket.md' }));
   const live = env.repo.liveTurns()[0]!;
   expect(live.askId).toBe(two.id);
-  const next = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+  const next = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(env.repo) });
   await next.reconcile();
   expect(env.repo.getTurn(live.id)).toMatchObject({ state: 'ended', outcome: 'interrupted' });
   expect(await paneThere(env, live.paneId)).toBe(false);

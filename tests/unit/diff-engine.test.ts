@@ -7,6 +7,7 @@ import type { Change } from '../../src/engine/git';
 import { ticketDir } from '../../src/paths';
 import { recordBase } from '../../src/engine/stage-diff';
 import { readApproved } from '../../src/policy/scope';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import { answer, atStage, checks, type FakeGit, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 
@@ -38,7 +39,7 @@ async function atBuild(overrides: Record<string, unknown> = {}, runCheck = check
 
 /** A new engine on the same store, herdr and git, reconciled: the daemon was restarted. */
 async function restarted(env: Env): Promise<Engine> {
-  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: env.git });
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: env.git });
   await engine.reconcile();
   await engine.idle();
   await engine.tick();

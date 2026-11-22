@@ -11,6 +11,7 @@ import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/chec
 import { Engine } from '../../src/engine/engine';
 import { askFile } from '../../src/engine/folder';
 import { stateDir, ticketDir } from '../../src/paths';
+import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun, SupervisorRun } from '../../src/types';
 import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, started, teardown, withSupervisor, writeDefaultScope } from './helpers';
@@ -740,7 +741,7 @@ test('a process group an agent names in its run directory is not killed by the n
   const bystander = Bun.spawn(['sh', '-c', 'sleep 47.3'], { detached: true, stdout: 'ignore', stderr: 'ignore' });
   try {
     recordCheck(join(runDirOf(run), CHECK_PGID), bystander.pid); // as an agent would plant it, in the old place
-    const next = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(env.repo) });
+    const next = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(env.repo) });
     await next.reconcile();
     await Bun.sleep(200);
     expect(() => process.kill(bystander.pid, 0)).not.toThrow();
@@ -1065,7 +1066,7 @@ test('an artifact in the run directory or a worktree is stored in result.json by
   writeFileSync(join(runDirOf(run), 'spec.md'), '# spec');
   await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok', artifact: 'spec.md' });
   expect(repo.getRun(run.id)!.state).toBe('waiting_gate');
-  const resumed = new Engine({ repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) });
+  const resumed = new Engine({ repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(repo) });
   await resumed.reconcile(); // the artifact outlives the daemon that took the done
   await answer(resumed, repo, 'S-1', 'approve');
   const result = (r: StageRun) => JSON.parse(readFileSync(resultPath(r), 'utf8'));
@@ -1075,7 +1076,7 @@ test('an artifact in the run directory or a worktree is stored in result.json by
   const api = repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path;
   writeFileSync(join(api, 'notes.md'), 'n');
   const failing = checks(['fail:boom']);
-  const third = new Engine({ repo, herdr: env.herdr, clock: env.clock, runCheck: failing, fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo) });
+  const third = new Engine({ repo, herdr: env.herdr, clock: env.clock, runCheck: failing, fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(repo) });
   await third.reconcile();
   await third.agentDone({ runId: build.id }, { status: 'pass', summary: 'ok', artifact: join(api, 'notes.md') });
   await third.idle();
