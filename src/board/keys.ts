@@ -34,6 +34,8 @@ export interface Ui {
    * not closed for the human, since keys typed into a line that vanished would run as board commands.
    */
   stale?: string;
+  /** A dropped paste's rest is being thrown away (app.ts): the status line says so, whatever the mode, until esc. */
+  held?: true;
 }
 export type Request = { method: string; params: Record<string, unknown> };
 /** What waits for `y`: cancelling the ticket, or turning autonomous mode on for the project or the ticket (off is one key). */

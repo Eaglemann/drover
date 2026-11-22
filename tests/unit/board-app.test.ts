@@ -461,9 +461,18 @@ test('the reader throws away everything after a dropped paste until its end mark
   r.dropPaste();
   expect(r.feed('xy')).toEqual([]);
   expect(r.feed('\x1bx')).toEqual([]); // an ESC inside a read is not the human's esc
-  expect(r.feed('\x1b')).toEqual([PASTE_RESUMED]);
+  expect(r.feed('\x1b')).toEqual([]); // a lone ESC: resumed only if nothing follows within the escape wait
+  expect(r.waiting()).toBe(true);
+  expect(r.flush()).toEqual([PASTE_RESUMED]);
   expect(r.feed('[201~j')).toEqual(['j']); // were that ESC a split end marker's first byte, its tail is no keys
   expect(r.discarding()).toBe(false);
+  r.dropPaste();
+  expect(r.feed('\x1b')).toEqual([]);
+  expect(r.feed('[31mred, use the proxy')).toEqual([]); // more came at once: that ESC was the paste's
+  expect(r.waiting()).toBe(false);
+  expect(r.discarding()).toBe(true);
+  expect(r.feed('\x03')).toEqual(['ctrl-c']); // a lone ctrl-c read still quits
+  expect(r.feed('q\x03')).toEqual([]);
 });
 
 test('an arrow split by a gap shorter than 100 ms is one key; after a longer gap neither half is', async () => {
@@ -629,3 +638,43 @@ test('a confirm to turn a project\'s autonomous mode on stays open across polls 
     await done;
   }
 });
+
+test('an ESC inside a stalled paste\'s rest, alone in its read, does not end the throwing away', async () => {
+  const { t, done } = await stalledPaste([], []);
+  t.stdin.emit('data', 'red ');
+  t.stdin.emit('data', '\x1b');
+  t.stdin.emit('data', '[31mred text, use the proxy'); // within the escape wait
+  await tick(300);
+  t.stdin.emit('data', ' and xy');
+  await tick(150);
+  expect(sentBy(t)).toEqual([]);
+  expect(t.stdout.written.slice(t.stdout.written.lastIndexOf('\x1b[H'))).toContain(PASTE_HELD);
+  t.stdin.emit('data', '\x1b');
+  await until(() => !t.stdout.written.slice(t.stdout.written.lastIndexOf('\x1b[H')).includes(PASTE_HELD), 'esc');
+  t.stdin.emit('data', 'q');
+  await done;
+}, 20000);
+
+test('ctrl-c quits while a dropped paste is held, and gives the terminal back', async () => {
+  const { t, done } = await stalledPaste([], ['more paste']);
+  t.stdin.emit('data', '\x03');
+  expect(await done).toBe(0);
+  expect(t.stdin.raw).toBe(false);
+  expect(t.stdout.written).toContain(RESTORE);
+  expect(sentBy(t)).toEqual([]);
+}, 20000);
+
+test('held, an input keeps its text and mode, and says so with esc go on; after esc its own hint returns', async () => {
+  const { t, done } = await stalledPaste(['\t', 'a', 'h', 'i'], ['rest']);
+  const frame = () => t.stdout.written.slice(t.stdout.written.lastIndexOf('\x1b[H'));
+  expect(frame()).toContain(PASTE_HELD);
+  expect(frame()).toContain('  esc go on');
+  t.stdin.emit('data', '\x1b');
+  await until(() => frame().includes('answer ask 1: hi'), 'the input again');
+  expect(frame()).toContain('  enter send   esc drop');
+  t.stdin.emit('data', '\r');
+  await until(() => sentBy(t).length > 0, 'the answer');
+  expect(sentBy(t)).toEqual([['ask.answer', { id: 1, answer: 'hi' }]]);
+  t.stdin.emit('data', 'q');
+  await done;
+}, 20000);

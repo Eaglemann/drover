@@ -23,7 +23,7 @@ export const PASTE_DROPPED = 'paste-dropped';
 /** The key keyReader makes when it reads keys again after a dropped paste. */
 export const PASTE_RESUMED = 'paste-resumed';
 /** The status line while a dropped paste's rest is thrown away. */
-export const PASTE_HELD = 'paste dropped: press esc to go on';
+export { PASTE_HELD } from './render';
 const NO_PROJECTS: BoardView = { projects: [] };
 const HIDE_CURSOR = '\x1b[?25l';
 const SHOW_CURSOR = '\x1b[?25h';
@@ -53,8 +53,9 @@ const ESC_TAIL = /^(\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|O[\x40-\x7e])/;
  * after an `enter` in one read is a key: a multi-line paste into a terminal without bracketed paste
  * sends its first line and runs none of the rest as commands. A paste that stalls is dropped by
  * `dropPaste`: every read after it is thrown away (`discarding`), however late it comes, up to the
- * paste's end marker or a read that is a lone ESC (the human's esc: no paste's text holds one), and
- * then `PASTE_RESUMED` is the next key. What `flush` ended takes the rest of its sequence at the start
+ * paste's end marker, or a read that is a lone ESC with nothing after it for the escape wait (the
+ * human's esc; an ESC inside pasted text, an ANSI colour say, is followed by more at once), and then
+ * `PASTE_RESUMED` is the next key; a read that is a lone ctrl-c quits meanwhile. What `flush` ended takes the rest of its sequence at the start
  * of the next read with it: after a dropped `ESC [` its parameters and final byte, after `ESC O` its
  * final byte, after a lone ESC (read as esc) a `[`- or `O`-sequence tail. So no half of an arrow split
  * by a slow link is read as keys (`[` switches project, `A` autonomous mode).
@@ -66,11 +67,17 @@ export function keyReader(): {
   let paste: string | null = null;
   let discard: string | null = null; // the end of what was thrown away, enough to find an end marker split across reads
   let cut: RegExp | null = null; // the tail to strip from the next read, after `flush`
+  let escWait = false; // while discarding: a lone ESC was read, and `flush` will resume unless more comes first
   const feed = (chunk: string): string[] => {
-    if (discard !== null && chunk === '\x1b') {
-      discard = null;
-      cut = ESC_TAIL; // were this ESC an end marker's first byte, its tail is no keys
-      return [PASTE_RESUMED];
+    if (discard !== null) {
+      if (chunk === '\x03') return ['ctrl-c'];
+      if (escWait) {
+        escWait = false;
+        chunk = `\x1b${chunk}`; // more came within the wait: that ESC was the paste's
+      } else if (chunk === '\x1b') {
+        escWait = true;
+        return [];
+      }
     }
     let s = pending + chunk;
     if (cut) s = s.replace(cut, '');
@@ -121,13 +128,19 @@ export function keyReader(): {
     return enter < 0 ? keys : keys.slice(0, enter + 1);
   };
   const flush = (): string[] => {
+    if (escWait) {
+      escWait = false;
+      discard = null;
+      cut = ESC_TAIL; // were this ESC an end marker's first byte, its tail is no keys
+      return [PASTE_RESUMED];
+    }
     const lone = pending === '\x1b';
     cut = lone ? ESC_TAIL : pending.startsWith('\x1b[') ? CSI_TAIL : pending === '\x1bO' ? SS3_TAIL : null;
     pending = ''; // an unfinished sequence is dropped
     return lone ? ['esc'] : [];
   };
   return {
-    feed, flush, waiting: () => pending !== '', pasting: () => paste !== null, discarding: () => discard !== null,
+    feed, flush, waiting: () => pending !== '' || escWait, pasting: () => paste !== null, discarding: () => discard !== null,
     dropPaste: () => {
       paste = null;
       discard = '';
@@ -149,7 +162,6 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
   let statusUntil = 0;
   let done = false;
   let note: string | null = null; // said once the daemon is back
-  let held = false; // a dropped paste's rest is being thrown away: the status line says so until it ends
 
   const set = (next: Ui) => {
     if (next.status !== null && next.status !== ui.status) statusUntil = Date.now() + STATUS_MS;
@@ -161,8 +173,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
   };
   const draw = () => {
     if (done) return;
-    if (held) ui = { ...ui, status: PASTE_HELD };
-    else if (ui.status !== null && Date.now() >= statusUntil) ui = { ...ui, status: null };
+    if (ui.status !== null && Date.now() >= statusUntil) ui = { ...ui, status: null };
     const { cols, rows } = io.size();
     const lines = render(view, ui, cols, rows, detail);
     // Each line is cleared before it is written (after it, a full-width line would lose its last cell); below the last, the screen is cleared.
@@ -232,8 +243,9 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
     for await (const typed of io.keys) {
       if (typed === 'ctrl-c') break;
       if (typed === PASTE_DROPPED || typed === PASTE_RESUMED) {
-        held = typed === PASTE_DROPPED;
-        ui = { ...ui, status: held ? PASTE_HELD : null };
+        // While held, every mode's status and hint lines say so (render.ts); the mode itself waits as it was.
+        const { held: _held, ...rest } = ui;
+        ui = typed === PASTE_DROPPED ? { ...ui, held: true } : rest;
         draw();
         continue;
       }

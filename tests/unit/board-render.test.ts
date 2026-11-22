@@ -219,6 +219,15 @@ test('a stale input or detail says why and that nothing was sent', () => {
   expect(reading[1]).toContain('the daemon was away: esc goes back');
 });
 
+test('held, every mode shows the held word and the esc hint', () => {
+  const v = sketch();
+  for (const mode of ['list', 'detail', { input: 'answer', text: 'hi' }, { confirm: 'cancel' }, { confirm: 'auto-project' }] as const) {
+    const lines = render(v, ui({ focus: 'inbox', mode, held: true, status: 'something else' }), 80, 24);
+    expect(lines.at(-1)).toBe('paste dropped: press esc to go on'.padEnd(80));
+    expect(lines.at(-2)).toBe('  esc go on'.padEnd(80));
+  }
+});
+
 test('no projects: the board says how to add one', () => {
   const lines = render({ projects: [] }, ui(), 60, 10);
   expect(lines.some(l => l.includes('no project yet: drover project add <path>'))).toBe(true);

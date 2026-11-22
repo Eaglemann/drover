@@ -15,6 +15,8 @@ export interface TicketDetail {
   log: LogEntry[];
 }
 
+/** The status line while a dropped paste's rest is thrown away (Ui.held). */
+export const PASTE_HELD = 'paste dropped: press esc to go on';
 export const NO_DAEMON = 'drover daemon is not running; retrying (start it: drover daemon ensure)';
 const LEGEND = '  * agent working   ^ waiting on you   ~ watching   = paused   ! failed';
 const REVERSE = '\x1b[7m';
@@ -118,6 +120,7 @@ function boardLines(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols
 }
 
 function keyHint(ui: Ui): string {
+  if (ui.held) return '  esc go on';
   if (ui.stale !== undefined) return '  esc close   nothing here can be sent';
   if (typeof ui.mode === 'object') return 'input' in ui.mode ? '  enter send   esc drop' : '  y yes   any other key no';
   if (ui.mode === 'detail') return ui.focus === 'inbox' ? '  j/k scroll  esc back  enter accept  a answer  e edit proposal  r reject/fail  q quit' : '  j/k scroll  esc back  g go to its pane  q quit';
@@ -129,6 +132,7 @@ function keyHint(ui: Ui): string {
 function statusLine(view: BoardView, ui: Ui, cols: number): string {
   const { project, ask, ticket } = selection(view, ui);
   const mode = ui.mode;
+  if (ui.held) return fit(PASTE_HELD, cols);
   if (typeof mode === 'object' && 'confirm' in mode) {
     return fit({
       cancel: `cancel ${ticket?.key}? y to cancel it, any other key to keep it`,
