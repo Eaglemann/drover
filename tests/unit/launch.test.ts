@@ -1248,13 +1248,16 @@ test('a codex agent is started with its own home, its features off and its hook'
 
 const CODEX_TRUST = '> You are in /w/api\n  Do you trust the contents of this directory? Working\n  with untrusted contents comes with higher risk of\n  prompt injection.\n› 1. Yes, continue\n  2. No, quit\n\n  Press enter to continue';
 
-test('a codex stage whose pane shows Codex\'s trust dialog fails, and nothing is typed into it', async () => {
+test.each([
+  ['as Codex draws it', CODEX_TRUST],
+  ['in another case', CODEX_TRUST.replace('Do you trust the contents of this directory?', 'DO YOU TRUST THE CONTENTS OF THIS DIRECTORY?').replace('Press enter to continue', 'PRESS ENTER TO CONTINUE')],
+])('a codex stage whose pane shows Codex\'s trust dialog (%s) fails, and nothing is typed into it', async (_, dialog) => {
   const env = await codexReview(e => {
     e.herdr.startScreen = {};
     const start = e.herdr.startAgent.bind(e.herdr);
     e.herdr.startAgent = async (pane, kind, args) => {
       await start(pane, kind, args); // herdr calls Codex ready and idle at its trust dialog (F7)
-      e.herdr.show(pane, CODEX_TRUST);
+      e.herdr.show(pane, dialog);
     };
   });
   expect(env.herdr.calls.filter(c => c.method === 'prompt')).toEqual([]);

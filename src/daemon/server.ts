@@ -131,7 +131,7 @@ async function diffPane(core: Core, key: string): Promise<string> {
   const trees = run === undefined ? null : runTrees(ticket, run, wt.repo);
   if (!run || trees?.base == null || !TREE_ID.test(trees.base)) throw new EngineError('bad_state', `ticket ${key} has no recorded base to diff against`);
   // The shell is yours, unsandboxed, in a worktree an agent may just have written: the files a new pane's shell reads must be as committed, as for an agent's launch.
-  const drift = await agentFileDrift(core, ticket, run);
+  const drift = await agentFileDrift(core, ticket, run, process.platform, 'diff'); // its own index: a launch's look of the run may be running
   if (drift.length) throw new EngineError('bad_state', driftError(drift, false).message);
   const end = trees.end ?? await treeNow(core, ticket, run, wt);
   const command = end === null ? null : diffCommand(trees.base, end);

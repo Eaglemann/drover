@@ -65,8 +65,9 @@ export async function dropCcWrites(git: GitReader, main: string, path: string, t
  * was written since: by a stage that was rejected or stopped (no diff check), by a shell command the
  * hook did not see through, or by `setup`. Files git ignores count: they are never committed, and are
  * loaded all the same. Not counted on Linux: an empty read-only file at one of `PLACEHOLDERS`.
+ * `look` names its index file, so that the diff pane's look and a launch's look of one run never share one.
  */
-export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun | SupervisorRun, platform: string = process.platform): Promise<string[]> {
+export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun | SupervisorRun, platform: string = process.platform, look: 'launch' | 'diff' = 'launch'): Promise<string[]> {
   const { repo, git } = core.deps;
   const stage = 'stageId' in run;
   const policy = stage ? policyFor(core.deps, ticket, run, false) : supervisorPolicy(repo, ticket, run);
@@ -83,7 +84,7 @@ export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun |
       unread();
       continue;
     }
-    const index = join(ticketDir(ticket.key), 'diffs', `${stage ? basename(runPath(ticket.key, run.n, run.stageId)) : basename(turnDir(ticket.key, run.id))}.${wt.repo}.launch.index`);
+    const index = join(ticketDir(ticket.key), 'diffs', `${stage ? basename(runPath(ticket.key, run.n, run.stageId)) : basename(turnDir(ticket.key, run.id))}.${wt.repo}.${look}.index`);
     mkdirSync(dirname(index), { recursive: true });
     const shot = await git.snapshot(co, index, { keepLock: true }); // a look: a lock is the run's own snapshots' to clear (git.ts `stage`)
     rmSync(index, { force: true });

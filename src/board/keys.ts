@@ -153,6 +153,11 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
     if (key === 'esc') return { ui: list };
     if (key === 'backspace') return { ui: { ...ui, mode: { ...mode, text: [...mode.text].slice(0, -1).join('') } } };
     if (key === 'enter') {
+      // The supervisor's `cancel` sent unchanged from the edit line is the proposal accepted: it waits for `y` too.
+      const p = ask?.proposal;
+      if (mode.input === 'edit' && p && mode.text === p.answer && p.answer === 'cancel' && ask!.kind !== 'agent') {
+        return { ui: { ...list, mode: { confirm: 'accept-cancel' }, shown: p.id } };
+      }
       const send = submit(mode.input, mode.text, s);
       return send ? { ui: list, send } : { ui };
     }
@@ -225,9 +230,10 @@ export function follow(ui: Ui, before: BoardView, after: BoardView): Ui {
   }
   const what = ui.focus === 'inbox' ? (was.ask ? `ask ${was.ask.id} is no longer open` : null) : (was.ticket ? `${was.ticket.key} is no longer on the board` : null);
   if (row < 0 && what === null) return ui.mode === 'list' || ui.stale !== undefined ? at : { ...closed(at), mode: 'list' };
-  if (row < 0 && ui.mode !== 'list') return staled(at, what!);
+  const confirm = typeof ui.mode === 'object' && 'confirm' in ui.mode;
+  if (row < 0 && ui.mode !== 'list' && !confirm) return staled(at, what!);
   if (row < 0) {
-    // The selection now rests on the item that took the row: the next key that would act on it is held back (`press`).
+    // The selection now rests on the item that took the row (a confirm on the gone item is closed): the next key that would act on it is held back (`press`).
     const next = selection(after, at);
     const to = ui.focus === 'inbox' ? next.ask && `ask ${next.ask.id}` : next.ticket?.key;
     return to ? { ...staled(at, what!), moved: `the selection moved to ${to}` } : staled(at, what!);

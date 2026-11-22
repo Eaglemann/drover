@@ -401,12 +401,18 @@ test('ticket.diff opens no shell in a worktree whose files a new shell reads are
   const [api] = env.repo.worktreesFor('SHOP-1');
   writeFileSync(join(api!.path, '.envrc'), 'export X=1\n'); // an agent wrote it, and git ignores it: your shell's direnv-style hook would load it
   env.git.ignored = async (_path, files) => files.filter(f => f === '.envrc');
+  const indexes: string[] = [];
+  const snapshot = env.git.snapshot.bind(env.git);
+  env.git.snapshot = async (co, index, opts) => (indexes.push(index), snapshot(co, index, opts));
   const before = env.herdr.calls.length;
   await expect(call('ticket.diff', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({
     code: 'bad_state',
     message: 'agent or config files differ from the last commit of the ticket\'s branch, and an agent started now would load them: api:.envrc. Revert them, or commit them on that branch yourself',
   });
   expect(env.herdr.calls.slice(before).filter(c => c.method === 'splitPane' || c.method === 'runInPane')).toEqual([]);
+  // Its look has an index file of its own: a launch's look of the same run may be writing the launch one.
+  expect(indexes.length).toBeGreaterThan(0);
+  for (const i of indexes) expect(i).toMatch(/\.(api|web)\.diff\.index$/);
 });
 
 test('ticket.diff takes the judged end the record holds, from the latest run whatever its state', async () => {

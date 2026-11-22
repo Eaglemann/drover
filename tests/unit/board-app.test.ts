@@ -1,6 +1,6 @@
 import { afterEach, expect, setSystemTime, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
-import { type BoardIO, boardOnTerminal, keyReader, PASTE_HELD, PASTE_RESUMED, RESTORE, runBoard, type Terminal } from '../../src/board/app';
+import { type BoardIO, boardOnTerminal, keyReader, PASTE_HELD, PASTE_IGNORED, PASTE_RESUMED, RESTORE, runBoard, type Terminal } from '../../src/board/app';
 import { type BoardView, press, type Ui } from '../../src/board/keys';
 import { RpcError } from '../../src/daemon/protocol';
 import { project, sketch, ui } from './helpers-board';
@@ -62,7 +62,8 @@ test('one read gives at most one key: a read of more, or a line feed, is pasted 
   expect(read('a\r', 'x')).toEqual(['paste:a\n', 'x']); // the next read is a key
   expect(read('\x1b[Bp\x1b[A')).toEqual(['paste:p']); // named keys dropped
   expect(read('\r', '\n', '\n\n')).toEqual(['enter', 'paste:\n', 'paste:\n\n']); // Return sends a carriage return; a line feed is a paste's
-  expect(read('a\x03')).toEqual(['a', 'ctrl-c']); // ctrl-c in a read quits
+  expect(read('a\x03')).toEqual(['ctrl-c']); // ctrl-c in a read quits; the plain keys with it are dropped
+  expect(read('xy\x03', '\r\x03', '\x1b[200~\x1b[201~xy', '\x1b[200~p\x1b[201~\r')).toEqual(['ctrl-c', 'ctrl-c', 'paste:', 'paste:p']);
 });
 
 /** What the board sends for these reads, one `feed` each, from `at`. */
@@ -93,7 +94,7 @@ test('a paste the terminal did not bracket runs no board command and sends no an
 });
 
 test('a bracketed paste is one key, whatever reads it spans; a sequence cut by a read waits for the rest', () => {
-  expect(read('\x1b[200~looks fine\rxy\r\x1b[201~j')).toEqual(['paste:looks fine\rxy\r', 'j']);
+  expect(read('\x1b[200~looks fine\rxy\r\x1b[201~j')).toEqual(['paste:looks fine\rxy\r']); // a plain key read with a paste is dropped
   expect(read('\x1b[20', '0~ab\x1b[2', '01~')).toEqual(['paste:ab']);
   expect(read('\x1b', '[A')).toEqual(['up']);
   expect(read('\x1b[', '1;5', 'C', 'x')).toEqual(['x']);
@@ -513,7 +514,7 @@ test('the reader throws away everything after a dropped paste until its end mark
   r.dropPaste();
   expect([r.pasting(), r.discarding()]).toEqual([false, true]);
   expect(r.feed('jx\x1b[20')).toEqual([]);
-  expect(r.feed('1~j')).toEqual([PASTE_RESUMED, 'j']);
+  expect(r.feed('1~j')).toEqual([PASTE_RESUMED]); // a plain key read with the end is dropped
   r.dropPaste();
   expect(r.feed('xy')).toEqual([]);
   expect(r.feed('\x1bx')).toEqual([]); // an ESC inside a read is not the human's esc
@@ -734,3 +735,46 @@ test('held, an input keeps its text and mode, and says so with esc go on; after 
   t.stdin.emit('data', 'q');
   await done;
 }, 20000);
+
+/** The board on a fake terminal, each of `reads` one read `gap` ms after the last; what it sent besides polling. */
+async function reading(reads: string[], gap = 20) {
+  const t = fakeTerminal();
+  const done = boardOnTerminal(undefined, t.term);
+  await until(() => t.stdout.written.includes('+ BOARD'), 'a frame');
+  for (const r of reads) {
+    t.stdin.emit('data', r);
+    await tick(gap);
+  }
+  return { t, done };
+}
+
+test('keys run together outside a line are not taken, and the keys right after them are thrown away until 300 ms of quiet', async () => {
+  for (const reads of [
+    ['\t', 'j', 'j', 'an', 'o', ' ', 'u', 's', 'e', '\r'], // meant: a, then "no use": not the proposal accepted
+    ['\t', 'j', 'an', 'o', '\r'], // on the gate: not approved
+    ['\t', 'j', 'a ', 'r', 'e', 'd', 'o', '\r'], // on the gate: not rejected
+    ['\t', 'j', 'some pasted text', '\r'], // a paste split by a read: not approved
+  ]) {
+    const { t, done } = await reading(reads);
+    expect(sentBy(t)).toEqual([]);
+    expect(t.stdout.written).toContain(PASTE_IGNORED.slice(0, 40));
+    await tick(350); // quiet: keys act again
+    t.stdin.emit('data', 'p');
+    await until(() => sentBy(t).length > 0, 'the key after the quiet');
+    expect(sentBy(t)).toEqual([['ticket.pause', { key: reads[2] === 'j' ? 'SHOP-139' : 'SHOP-150' }]]); // the selected ask's ticket
+    t.stdin.emit('data', 'q');
+    await done;
+  }
+}, 30000);
+
+test('a read of several keys keeps only ctrl-c and pastes: its plain keys never act', async () => {
+  for (const [reads, quits] of [[['xy\x03'], true], [['\t', 'j', '\r\x03'], true], [['\x1b[200~\x1b[201~xy'], false]] as const) {
+    const { t, done } = await reading([...reads]);
+    expect(sentBy(t)).toEqual([]);
+    if (quits) expect(await done).toBe(0);
+    else {
+      t.stdin.emit('data', '\x03');
+      await done;
+    }
+  }
+});

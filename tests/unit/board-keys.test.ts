@@ -196,7 +196,12 @@ test('when the selected ask or ticket goes, the status line says so; an input or
   expect(follow(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'x' } }), before, changed)).toEqual(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'x' } }));
   const off = sketch();
   off.projects[0]!.tickets.splice(1, 1); // SHOP-142 done
-  expect(follow(ui({ row: 1, mode: { confirm: 'cancel' } }), before, off)).toEqual(ui({ row: 1, status: 'SHOP-142 is no longer on the board' }));
+  expect(follow(ui({ row: 1, mode: { confirm: 'cancel' } }), before, off)).toEqual(ui({ row: 1, status: 'SHOP-142 is no longer on the board', moved: 'the selection moved to SHOP-147' }));
+  // So the next acting key is held back once: p does not pause SHOP-147 at once.
+  const after = press(follow(ui({ row: 1, mode: { confirm: 'cancel' } }), before, off), 'p', off);
+  expect(after.send).toBeUndefined();
+  expect(after.ui.status).toBe('the selection moved to SHOP-147; press the key again');
+  expect(press(after.ui, 'p', off).send).toEqual({ method: 'ticket.pause', params: { key: 'SHOP-147' } });
 });
 
 test('after the selected item goes, the next key that would act is held back once: the item that slid into its row is not acted on unseen', () => {
@@ -237,6 +242,21 @@ test('accepting a proposed cancel of one of the daemon\'s own choices waits for 
   const agents = sketch(); // an agent's own option named cancel is its choice, not drover's cancel: one key
   agents.projects[0]!.inbox[2]!.proposal!.answer = 'cancel';
   expect(press(at, 'enter', agents).send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 9 } });
+});
+
+test('e then enter on a proposed cancel of a daemon choice, unchanged, waits for y too; changed text is an answer', () => {
+  const v = sketch();
+  v.projects[0]!.inbox[2] = { ...v.projects[0]!.inbox[2]!, kind: 'stopped_stage', options: ['retry', 'cancel'], proposal: { id: 9, answer: 'cancel', source: 'ticket.md', sourceOk: true } };
+  const at = ui({ focus: 'inbox', row: 2 });
+  const editing = press(at, 'e', v).ui;
+  expect(editing.mode).toEqual({ input: 'edit', text: 'cancel' });
+  const asked = press(editing, 'enter', v);
+  expect(asked.send).toBeUndefined();
+  expect(asked.ui).toEqual({ ...at, mode: { confirm: 'accept-cancel' }, shown: 9 });
+  expect(press(asked.ui, 'y', v).send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 9 } });
+  expect(press(asked.ui, 'x', v).send).toBeUndefined();
+  const retry = keys(editing, v, 'backspace', 'backspace', 'backspace', 'backspace', 'backspace', 'backspace', 'r', 'e', 't', 'r', 'y', 'enter');
+  expect(retry.send).toEqual({ method: 'ask.answer', params: { id: 3, answer: 'retry' } });
 });
 
 test('d says where the diff opens', () => {

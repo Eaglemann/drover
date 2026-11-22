@@ -17,6 +17,9 @@ export interface BoardIO { call<T>(method: string, params: object): Promise<T>; 
 
 const STATUS_MS = 5000;
 const ESC_MS = 100; // a lone ESC this long with nothing after it is the esc key, not the start of a sequence split across reads (vim's ttimeoutlen)
+const QUIET_MS = 300; // after a paste taken outside a line, keys are thrown away until none came for this long
+/** The status line when keys run together, or a paste, came outside a line. */
+export const PASTE_IGNORED = 'keys that came together were not taken here; press the key again in a moment';
 const PASTE_MS = 2000; // a bracketed paste that gets no data for this long before its end is dropped
 /** The key boardOnTerminal makes of a paste that did not end. */
 export const PASTE_DROPPED = 'paste-dropped';
@@ -128,12 +131,10 @@ export function keyReader(): {
       if (CONTROLS[c]) keys.push(CONTROLS[c]!);
       else if (!/[\x00-\x1f\x7f-\x9f]/.test(c)) keys.push(c);
     }
-    // A real bracketed paste, the end of a dropped one, and ctrl-c are kept, with nothing after an enter.
-    if (keys.some(k => k === 'ctrl-c' || k === PASTE_RESUMED || k.startsWith(PASTE))) {
-      const said = keys.map(k => (k === LF ? 'enter' : k));
-      const enter = said.indexOf('enter');
-      return enter < 0 ? said : said.slice(0, enter + 1);
-    }
+    // A real bracketed paste, the end of a dropped one, and ctrl-c are kept; any plain key read with them is dropped.
+    const kept = (k: string) => k === 'ctrl-c' || k === PASTE_RESUMED || k.startsWith(PASTE);
+    if (keys.length > 1 && keys.some(kept)) return keys.filter(kept);
+    if (keys.length === 1 && kept(keys[0]!)) return keys;
     // One read, at most one key: more (a paste the terminal did not bracket, or keys a slow link ran together) is pasted text, which only
     // a line input takes; so every send, `y` and `enter` is a key read on its own, whatever the terminal does with a paste.
     if (keys.length === 1 && keys[0] !== LF) return keys;
@@ -174,6 +175,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
   let statusUntil = 0;
   let done = false;
   let note: string | null = null; // said once the daemon is back
+  let quietUntil = 0; // keys before this are thrown away (QUIET_MS)
 
   const set = (next: Ui) => {
     if (next.status !== null && next.status !== ui.status) statusUntil = Date.now() + STATUS_MS;
@@ -262,6 +264,16 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
         continue;
       }
       if (typed === 'resize') io.out(CLEAR);
+      // Keys after a paste taken outside a line are thrown away until the input is quiet: the rest of a burst
+      // a slow link ran together must not act in a mode the dropped keys never opened.
+      const lining = typeof ui.mode === 'object' && 'input' in ui.mode;
+      if (typed !== 'resize' && (Date.now() < quietUntil || (typed.startsWith(PASTE) && !lining))) {
+        // The paste itself is pressed for what it does outside a line (it closes a confirm, and sends nothing).
+        if (Date.now() >= quietUntil) set({ ...press(ui, typed, view ?? NO_PROJECTS).ui, status: PASTE_IGNORED });
+        quietUntil = Date.now() + QUIET_MS;
+        draw();
+        continue;
+      }
       const { cols, rows } = io.size();
       const { ask } = view ? selection(view, ui) : {};
       // `enter` accepts only a proposal the human could read: one cut off on its row is shown whole first.

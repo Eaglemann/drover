@@ -27,7 +27,7 @@ import { orderedWorktrees } from './worktrees';
  */
 const TRUST_DIALOG = ['Yes,Itrustthisfolder', 'Doyoutrustthefilesinthisfolder'];
 /** Words of any other dialog, spaces taken out: Codex's trust dialog, and the selects of both agents that wait for Enter. */
-const DIALOG = ['Doyoutrustthecontentsofthisdirectory', 'Entertoconfirm', 'Pressentertocontinue'];
+const DIALOG = /Doyoutrustthecontentsofthisdirectory|Entertoconfirm|Pressentertocontinue/i; // as the screen is drawn, in any case
 /**
  * Each agent's own input box as its screen shows it waiting for a prompt, spaces taken out. Seen on
  * agents started with drover's flags and given nothing (Claude Code 2.1.329, Codex 0.145.0, isolated
@@ -54,7 +54,7 @@ export async function notReady(core: Core, paneId: string, kind: AgentKind, wait
   for (const end = Date.now() + waitMs; ; await Bun.sleep(250)) {
     const screen = (await core.deps.herdr.read(paneId, 60)).replace(/\s+/g, '');
     if (TRUST_DIALOG.some(t => screen.includes(t))) return TRUST_REFUSED;
-    if (DIALOG.some(t => screen.includes(t))) return NOT_READY(kind);
+    if (DIALOG.test(screen)) return NOT_READY(kind);
     if (INPUT_BOX[kind].some(m => screen.includes(m))) return null;
     if (Date.now() >= end) return NOT_READY(kind);
   }
