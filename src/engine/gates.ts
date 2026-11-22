@@ -16,6 +16,7 @@ import type { Stage, StageRun, Ticket } from '../types';
 import { EngineError } from './errors';
 import { keepFile, ownDir, readKept, readRegular, runPath } from './folder';
 import { SUMMARY_HEADING } from './heading';
+import { prText } from './pr';
 import { orderedWorktrees } from './worktrees';
 
 /** What a spec pass keeps: its own scope, and, once its gate is raised, what the ticket keeps of the scope approved before it. */
@@ -94,7 +95,8 @@ export function approveSpec(ticket: Ticket, run: StageRun, gated: boolean): void
 /**
  * The body of a stage's gate ask: drover's own text, then the agent's summary under SUMMARY_HEADING.
  * The spec gate shows the scope first and what is kept from before, frozen now (`freezeKept`); the
- * PR gate every important change approved in the ticket.
+ * PR gate every important change approved in the ticket, then what would be pushed where and the pull
+ * request's title and body, as kept at the report (`prText`).
  */
 export function gateBody(ticket: Ticket, run: StageRun, stage: Stage, summary: string): string {
   const parts: string[] = [];
@@ -103,7 +105,7 @@ export function gateBody(ticket: Ticket, run: StageRun, stage: Stage, summary: s
     parts.push(scopeText(h.scope));
     if (h.kept) parts.push(keptText(h.kept));
   }
-  if (stage.id === 'pr') parts.push(importantText((readApproved(ticket.key)?.important ?? []).filter(i => i.approved)));
+  if (stage.id === 'pr') parts.push(importantText((readApproved(ticket.key)?.important ?? []).filter(i => i.approved)), prText(ticket, run));
   parts.push(`${SUMMARY_HEADING}\n${summary}`);
   return parts.join('\n\n');
 }

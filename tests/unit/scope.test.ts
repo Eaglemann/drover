@@ -10,7 +10,7 @@ import { evaluate } from '../../src/policy/evaluate';
 import { policyFor } from '../../src/policy/run-policy';
 import { type Approved, parseScope, readApproved, type Scope, scopeText, widen } from '../../src/policy/scope';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, liveRun, openAsk, runDirOf, started, teardown } from './helpers';
+import { answer, atStage, liveRun, openAsk, runDirOf, started, teardown, writePrText } from './helpers';
 
 const temps: string[] = [];
 afterEach(() => {
@@ -357,12 +357,16 @@ test('widen on a ticket without scope.json keeps the whole repos', async () => {
 
 // ---- the PR gate ----
 
+/** What the pr gate shows after the important changes: where each branch goes (the fake remote has no origin), the title, the fake agent's text. */
+const PR_TEXT = 'api: no remote named origin; nothing is pushed\nweb: no remote named origin; nothing is pushed\nTitle: S-1: Ticket S-1\n| fake pull request text';
+
 /** Passes each stage after spec as atStage does, until the ticket waits at the pr gate. */
 async function toPrGate(env: Awaited<ReturnType<typeof atStage>>): Promise<void> {
   const { engine, repo } = env;
   while (!(repo.getTicket('S-1')!.stageId === 'pr' && repo.getTicket('S-1')!.state === 'waiting_human')) {
     if (repo.getTicket('S-1')!.state === 'waiting_human') await answer(engine, repo, 'S-1', openAsk(repo, 'S-1').type === 'task' ? 'pass' : 'approve');
     else {
+      if (liveRun(repo).stageId === 'pr') writePrText(liveRun(repo));
       await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ready for review' });
       await engine.idle();
     }
@@ -379,14 +383,14 @@ test('the pr gate lists approved important changes', async () => {
   await toPrGate(env);
   expect(openAsk(repo, 'S-1')).toMatchObject({
     kind: 'gate', title: 'pr ready',
-    body: `${BOTH_TEXT}\n\n${HEADING}\nready for review`,
+    body: `${BOTH_TEXT}\n\n${PR_TEXT}\n\n${HEADING}\nready for review`,
   });
 });
 
 test('the pr gate says none when nothing was approved', async () => {
   const env = await atStage('S-1', 'build'); // its spec had the default scope: no important change
   await toPrGate(env);
-  expect(openAsk(env.repo, 'S-1').body).toBe(`Important changes:\n- none\n\n${HEADING}\nready for review`);
+  expect(openAsk(env.repo, 'S-1').body).toBe(`Important changes:\n- none\n\n${PR_TEXT}\n\n${HEADING}\nready for review`);
 });
 
 // ---- a later spec keeps what was approved (review Important 5) ----
@@ -434,12 +438,9 @@ test('a spec passed again keeps every approval of the ticket: shown under its ow
     ],
     widened: { api: ['lib/a.ts'], web: ['Dockerfile'] }, declared: true,
   });
-  while (!(repo.getTicket('S-1')!.stageId === 'pr' && repo.getTicket('S-1')!.state === 'waiting_human')) {
-    await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ready for review' });
-    await engine.idle();
-  }
+  await toPrGate(env);
   expect(openAsk(repo, 'S-1').body).toBe(
-    `${BOTH_TEXT}\n\n${HEADING}\nready for review`);
+    `${BOTH_TEXT}\n\n${PR_TEXT}\n\n${HEADING}\nready for review`);
 });
 
 test('a spec after widening with no spec before keeps the widened paths only, not the default whole repos', async () => {
@@ -495,7 +496,7 @@ test('an approval given after the spec gate was raised survives its approve, and
     widened: { api: ['docs/notes.md'], web: ['Dockerfile'] }, declared: true,
   });
   await toPrGate(env);
-  expect(openAsk(repo, 'S-1').body).toBe(`${BOTH_TEXT}\n\n${HEADING}\nready for review`);
+  expect(openAsk(repo, 'S-1').body).toBe(`${BOTH_TEXT}\n\n${PR_TEXT}\n\n${HEADING}\nready for review`);
 });
 
 test('a change a later spec declares again is listed, kept and approved once', async () => {
@@ -515,11 +516,8 @@ test('a change a later spec declares again is listed, kept and approved once', a
   expect(body.startsWith('Important changes:\n- none\n\nScope fence:')).toBe(true);
   await answer(engine, repo, 'S-1', 'approve');
   expect(readApproved('S-1')!.important).toEqual([{ ...CHANGE, approved: 'spec' }]);
-  while (!(repo.getTicket('S-1')!.stageId === 'pr' && repo.getTicket('S-1')!.state === 'waiting_human')) {
-    await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ready for review' });
-    await engine.idle();
-  }
-  expect(openAsk(repo, 'S-1').body).toBe(`Important changes:\n- dependencies in api: adds a retry library\n    package.json\n\n${HEADING}\nready for review`);
+  await toPrGate(env);
+  expect(openAsk(repo, 'S-1').body).toBe(`Important changes:\n- dependencies in api: adds a retry library\n    package.json\n\n${PR_TEXT}\n\n${HEADING}\nready for review`);
 });
 
 test('widen checks its path and why as parseScope does, and writes nothing when it refuses', async () => {

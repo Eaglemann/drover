@@ -113,7 +113,7 @@ Valid answers depend on the ask type:
 
 `accept` is the shortcut for `approve` on an approve ask and `pass` on a task ask. On a question or a choice it applies the supervisor's proposal (see The supervisor).
 
-The `pr` stage ends in a second gate:
+The `pr` stage ends in a second gate. Its ask shows where each branch would be pushed and the pull request's title and text; in a dry run nothing is pushed and no pull request is opened (see Pull requests):
 
 ```
 $ drover inbox
@@ -354,7 +354,21 @@ To stop the daemon, run `drover daemon stop`. A check command that is running is
 
 ## Pull requests
 
-The `pr` and `watch` stages and `drover review` are not built yet. What is built is the one driver they will use, and its rules hold for all of them.
+The stage with the id `pr` pushes the ticket's branches and opens draft pull requests. It needs a persona as its owner and `gate: human`.
+
+- The stage's agent writes the pull request's text to `pr.md` in its run directory (at most 64 KiB) and reports. drover keeps a copy at that moment, with where each repo's branch would go: the URL of the remote named `origin` in that repo's main checkout. A report without `pr.md` is refused.
+- The gate ask shows exactly that: per repo `push <branch> to <url> and open a draft pull request`, or `no remote named origin; nothing is pushed`; then the title (`<key>: <ticket title>`, at most 200 characters) and the text, each of its lines marked `| ` because an agent wrote it. What is posted is the kept copy; a `pr.md` changed after the report is not read again.
+- Only after you approve that ask does the daemon act, each time the ticket passes through `pr`: it makes the stage's commit (for a persona that holds `commit`), then per repo, in the order of `repos`, pushes the branch to `origin` and opens a draft pull request with `gh`, or finds the open one the branch already has. Then the stage's script runs, if it has one, and the stage passes. A later pass through `pr` (the ticket was moved back) asks you again, pushes again, and leaves the text of a pull request that is already open alone.
+- drover never merges, comments, marks a pull request ready, or force pushes. A pull request is always opened as a draft.
+- Nothing is pushed without that approval. A dry run pushes nothing. A repo without a remote named `origin` is skipped. A ticket whose `pr` gate was raised by an older drover (it showed no branch, remote or text), or whose flow has a `pr` stage without a gate, is not pushed either, and the log says why (`pr.skip`): move it back with `drover ticket move <key> pr` so the gate is shown again.
+- If `origin` is no longer the URL the gate showed when the push is due, nothing is pushed and you are asked.
+
+Two asks can come from this stage, both choices that only you answer:
+
+- `pr: <repo>: <what failed>` with `try again` and `cancel`: a push the remote refused (its output is the body), no `gh`, `gh` not logged in, an `origin` that changed. Nothing was sent by the step that failed, and drover retries nothing by itself. `try again` goes on from where it stopped: a branch that was pushed is not pushed twice.
+- `pr: <repo>: the daemon stopped during a push or a pull request` (or `git push to origin did not end in time`) with `go on` and `cancel`: drover cannot say whether its last push or `gh pr create` arrived, because the daemon stopped, the ticket was paused, or the command ran out of time. It has looked without writing, and the body says what it found: the commit the branch has on `origin`, the local one, and whether the branch has an open pull request. `go on` continues from what that look found; nothing is sent again before you answer.
+
+The `watch` stage and `drover review` are not built yet. The rules of the one driver all of them use:
 
 - Everything that reaches a git remote or GitHub goes through one driver, which runs `git` and `gh` (the GitHub CLI, any 2.x) as the daemon's own child processes. `gh` is needed only by a flow with a `pr` or `watch` stage and by `drover review`.
 - The driver can push one branch to the branch of the same name, open a draft pull request, and read. It cannot comment on, review, approve, ready, merge, edit or close a pull request, force a push, or delete a remote branch: there is no code for any of it.
@@ -501,7 +515,7 @@ The stage's commit has the same exposure as a check. Your repository's commit ho
 
 ## Not built yet
 
-- Pull requests and the review panel
+- The review panel, watching a pull request, and `drover review`
 - Loops
 - Drift guards
 - Vault keeping

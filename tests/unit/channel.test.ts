@@ -996,10 +996,11 @@ test('no daemon code creates or writes in a run directory once its agent may exi
     sites.push(...runDirWrites(text, helpers).map(line => `${f}: ${line}`));
   }
   expect(sites.sort()).toEqual([
-    // The agent's side: its request files (`agentCall`; a hook's, `bound`, go to the control directory's `req` instead: hook.test.ts), and the fake agent's scope.
+    // The agent's side: its request files (`agentCall`; a hook's, `bound`, go to the control directory's `req` instead: hook.test.ts), and the fake agent's scope and pull request text.
     'agents/channel.ts: renameSync(`${request}.tmp`, `${request}.json`);',
     'agents/channel.ts: if (text !== undefined || (over && bound)) rmSync(`${request}.json`, { force: true }); // the daemon removes nothing here',
     'agents/channel.ts: writeFileSync(`${request}.tmp`, sent);',
+    "agents/fake.ts: if (!existsSync(file)) writeFileSync(file, 'fake pull request text');",
     "agents/fake.ts: writeFileSync(file, JSON.stringify({ fence: Object.fromEntries(ctx.worktrees.map(w => [w.repo, ['.']])), important: [] }));",
     // The daemon's, both before the run's agent exists: `.rpc` in `prepareRun`, the directory in `runDir`.
     'agents/channel.ts: mkdirSync(requestDir(runDir), { recursive: true });',

@@ -194,13 +194,19 @@ export function writeDefaultScope(run: StageRun): void {
   writeFileSync(join(runDirOf(run), 'scope.json'), JSON.stringify({ fence: Object.fromEntries(repos.map(r => [r, ['.']])), important: [] }));
 }
 
+/** Writes what the fake agent writes before it passes stage `pr`: the pull request's text. */
+export function writePrText(run: StageRun, text = 'fake pull request text'): void {
+  writeFileSync(join(runDirOf(run), 'pr.md'), text);
+}
+
 /**
  * Start a ticket and pass each earlier stage's run until the ticket is at `stageId`, answering gates
  * and human-owned stages as a human would. Fake agents' panes never show `working`, so a stage with a
  * check is checked at once by `runCheck`; `idle()` waits for that check to be applied. A spec run, the
- * one it stops at included, gets the fake agent's scope (`writeDefaultScope`).
+ * one it stops at included, gets the fake agent's scope (`writeDefaultScope`), and a pr run its `pr.md` (`writePrText`; `prText` null: the one
+ * it stops at gets none).
  */
-export async function atStage(key: string, stageId: string, runCheck?: CheckRunner, overrides: Record<string, unknown> = {}) {
+export async function atStage(key: string, stageId: string, runCheck?: CheckRunner, overrides: Record<string, unknown> = {}, opts: { prText?: string | null } = {}) {
   const env = await started(key, overrides, runCheck);
   for (let ticket = env.repo.getTicket(key)!; ticket.stageId !== stageId; ticket = env.repo.getTicket(key)!) {
     if (ticket.state === 'waiting_human') {
@@ -210,11 +216,13 @@ export async function atStage(key: string, stageId: string, runCheck?: CheckRunn
     if (ticket.state !== 'active') throw new Error(`ticket ${key} is ${ticket.state} before reaching ${stageId}`);
     const run = liveRun(env.repo);
     if (run.stageId === 'spec') writeDefaultScope(run);
+    if (run.stageId === 'pr') writePrText(run);
     await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
     await env.engine.idle();
   }
   const run = env.repo.liveRuns()[0];
   if (run?.stageId === 'spec' && run.persona !== null) writeDefaultScope(run);
+  if (run?.stageId === 'pr' && run.persona !== null && opts.prText !== null) writePrText(run, opts.prText);
   return env;
 }
 

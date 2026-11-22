@@ -21,11 +21,12 @@ const open = (url: string, number: number, over: Partial<PrState> = {}): PrState
 test('the fake records every call and answers from what it holds', async () => {
   const pr = new FakePr();
   pr.remotes = { '/api': '/r/acme/api.git', '/web': null };
-  pr.heads = { 'feat/x': 'H1' };
+  pr.heads = { '/api': { 'feat/x': 'H1' }, '/web': { 'feat/x': 'H2' } };
   expect(await pr.remoteUrl('/api', 'origin')).toBe('/r/acme/api.git');
   expect(await pr.remoteUrl('/web', 'origin')).toBeNull();
   expect(await pr.remoteHead('/api', 'origin', 'feat/x')).toBe('H1');
   expect(await pr.remoteHead('/api', 'origin', 'other')).toBeNull();
+  expect(await pr.remoteHead('/web', 'origin', 'feat/x')).toBe('H2'); // by repository and branch
   await pr.push('/api', 'origin', 'feat/x', '/r/acme/api.git');
   expect(await pr.find('/api', 'feat/x')).toBeNull();
   const made = await pr.createDraft('/api', { branch: 'feat/x', title: 'S-1: x', bodyFile: '/b.md' });
@@ -37,9 +38,9 @@ test('the fake records every call and answers from what it holds', async () => {
   pr.mergeBaseOf = null;
   expect(await pr.mergeBase('/api', 'origin', 'main', 'H1')).toBeNull();
   await pr.branchAt('/api', 'drover/review/api-pr-1', 'H1');
-  expect(pr.calls.map(c => c.method)).toEqual(['remoteUrl', 'remoteUrl', 'remoteHead', 'remoteHead', 'push', 'find', 'createDraft', 'find', 'view', 'fetchHead', 'mergeBase', 'mergeBase', 'branchAt']);
-  expect(pr.calls[4]!.args).toEqual(['/api', 'origin', 'feat/x', '/r/acme/api.git']);
-  expect(pr.calls[6]!.args).toEqual(['/api', { branch: 'feat/x', title: 'S-1: x', bodyFile: '/b.md' }]);
+  expect(pr.calls.map(c => c.method)).toEqual(['remoteUrl', 'remoteUrl', 'remoteHead', 'remoteHead', 'remoteHead', 'push', 'find', 'createDraft', 'find', 'view', 'fetchHead', 'mergeBase', 'mergeBase', 'branchAt']);
+  expect(pr.calls[5]!.args).toEqual(['/api', 'origin', 'feat/x', '/r/acme/api.git']);
+  expect(pr.calls[7]!.args).toEqual(['/api', { branch: 'feat/x', title: 'S-1: x', bodyFile: '/b.md' }]);
   expect(pr.calls.at(-1)!.args).toEqual(['/api', 'drover/review/api-pr-1', 'H1']);
 });
 

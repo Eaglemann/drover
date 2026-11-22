@@ -7,7 +7,7 @@ import { ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
-import { atStage, checks, fakeGit, feedbackPath, openAsk, runDirOf, setup, teardown, tempProject, writeDefaultScope } from './helpers';
+import { atStage, checks, fakeGit, feedbackPath, openAsk, runDirOf, setup, teardown, tempProject, writeDefaultScope, writePrText } from './helpers';
 
 afterEach(teardown);
 
@@ -40,6 +40,7 @@ async function start({ engine }: Env, key: string, project = 'shop') {
 async function done({ engine, repo }: Env, key: string) {
   const run = liveOf(repo, key)!;
   if (run.stageId === 'spec') writeDefaultScope(run);
+  if (run.stageId === 'pr') writePrText(run);
   await engine.agentDone({ runId: run.id }, pass);
   await engine.idle();
 }

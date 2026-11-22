@@ -13,7 +13,7 @@
  * on the next line. How many steps each stage has taken is kept in `fake.state.json` beside it, so a
  * later run of the same stage carries on where the last stopped. A `write` step is followed at once
  * by the next step; a write that is refused or fails is reported as a reject. Before a pass of stage
- * `spec` it writes the stage's `scope.json` (`writeScope`).
+ * `spec` it writes the stage's `scope.json` (`writeScope`), before a pass of stage `pr` its `pr.md` (`writePrText`).
  *
  * Started in a supervisor turn's directory (`sup-<n>`, `supervisor`), it takes its steps from
  * `fake.json["@supervisor"]` instead, one per turn, counted across turns as a stage's are: `propose`
@@ -101,6 +101,12 @@ function writeScope(ctx: FakeContext): void {
   writeFileSync(file, JSON.stringify({ fence: Object.fromEntries(ctx.worktrees.map(w => [w.repo, ['.']])), important: [] }));
 }
 
+/** The pr stage's pull request text, unless a `write` step made one. */
+function writePrText(ctx: FakeContext): void {
+  const file = join(ctx.runDir, 'pr.md');
+  if (!existsSync(file)) writeFileSync(file, 'fake pull request text');
+}
+
 /** Runs one turn; an error is printed and the agent waits for the next line. */
 export async function runFake({ call, lines, print, supervisor }: FakeDeps): Promise<void> {
   let ctx: FakeContext | undefined;
@@ -134,6 +140,7 @@ export async function runFake({ call, lines, print, supervisor }: FakeDeps): Pro
       const step = peekStep(ticketDir, stageId);
       if (step === 'pass' || step === 'reject') {
         if (step === 'pass' && stageId === 'spec') writeScope(ctx);
+        if (step === 'pass' && stageId === 'pr') writePrText(ctx);
         await done(step, `fake ${step}`);
       } else if (typeof step === 'object' && step && 'ask' in step) {
         await call('ask', step.ask);

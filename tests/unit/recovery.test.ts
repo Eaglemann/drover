@@ -9,6 +9,7 @@ import { holdSpec } from '../../src/engine/gates';
 import { readApproved, scopeText, widen } from '../../src/policy/scope';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
+import { PrError } from '../../src/pr/driver';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun, TicketState } from '../../src/types';
@@ -1959,4 +1960,98 @@ test('a paused script-only run waits for a ticket slot at resume, and is entered
   expect(notifyRuns(env.repo).map(r => r.state)).toEqual(['passed']);
   expect(runCheck.calls).toHaveLength(1);
   expect(actions(env.repo, 'S-1')).not.toContain('stage.restart');
+});
+
+// ---- the pr stage: a push or a pull request that may have half-happened (spec 14) ----
+
+/** S-1 at the gate of its one stage `pr` (the fake planner, who commits when `commits`), api's origin in the fake. */
+async function atPrGate(commits = true) {
+  const env = await setup({ repos: { api: 'repos/api' }, stages: [{ id: 'pr', owner: 'planner', prompt: 'prompts/pr.md', gate: 'human' }] });
+  if (commits) writeFileSync(join(env.projectRoot, 'personas', 'planner.md'), '---\nagent: fake\ncan: [read_code, edit_docs, comment, reject_stage, commit]\n---\nYou plan the work.\n');
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'Fix cart', body: 'B' });
+  await env.engine.startTicket('S-1');
+  const run = liveRun(env.repo);
+  writeFileSync(join(runDirOf(run), 'pr.md'), 'Adds X');
+  const api = env.repo.getTicket('S-1')!.config!.repos.api!;
+  env.pr.remotes = { [api]: '/r/acme/api.git' };
+  await env.engine.agentDone({ runId: run.id }, pass);
+  await env.engine.idle();
+  const calls = (method: string, from = 0) => env.pr.calls.slice(from).filter(c => c.method === method);
+  /** A new engine on the same store, herdr, git and remote, as a restarted daemon has; reconciled. */
+  const restart = async () => {
+    const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: env.pr, git: env.git });
+    await engine.reconcile();
+    await engine.idle();
+    return engine;
+  };
+  return { ...env, run, api, calls, restart };
+}
+
+test.each([true, false])('a daemon stopped between the push and the pull request repeats nothing and asks (the persona commits: %p)', async commits => {
+  const env = await atPrGate(commits);
+  const { repo, pr } = env;
+  pr.hold('createDraft'); // never released: the daemon stops while `gh pr create` runs
+  await env.engine.answerAsk(openAsk(repo, 'S-1').id, { answer: 'approve' });
+  while (!env.calls('createDraft').length) await new Promise(r => setImmediate(r));
+  expect(repo.prsFor('S-1')[0]).toMatchObject({ state: 'opening', head: 'h0' });
+  pr.heads = { [env.api]: { 'feat/S-1-fix-cart': 'h0' } }; // what the push left on the remote
+  const before = pr.calls.length;
+  const engine = await env.restart();
+  expect(repo.prsFor('S-1')[0]!.state).toBe('unsure');
+  const ask = openAsk(repo, 'S-1');
+  expect(ask).toMatchObject({ kind: 'pr', type: 'choice', options: ['go on', 'cancel'], title: 'pr: api: the daemon stopped during a push or a pull request' });
+  expect(ask.body).toContain('the branch on origin is at h0; the local branch is at h0');
+  expect(ask.body).toContain('no pull request for the branch was found');
+  expect(env.calls('push', before)).toEqual([]);
+  expect(env.calls('createDraft', before)).toEqual([]);
+  await engine.reconcile(); // a second reconcile changes nothing
+  await engine.tick();
+  await engine.idle();
+  expect(repo.openAsks()).toHaveLength(1);
+  expect(env.calls('push', before)).toEqual([]);
+  await answer(engine, repo, 'S-1', 'go on');
+  expect(env.calls('createDraft', before)).toHaveLength(1);
+  expect(env.calls('push', before)).toEqual([]);
+  expect(repo.prsFor('S-1')[0]).toMatchObject({ state: 'open', number: 1 });
+  expect(repo.runsFor('S-1')[0]!.state).toBe('passed');
+});
+
+test('a daemon stopped during the push finds the pull request that was opened and opens no second one', async () => {
+  const env = await atPrGate();
+  const { repo, pr } = env;
+  pr.hold('push');
+  await env.engine.answerAsk(openAsk(repo, 'S-1').id, { answer: 'approve' });
+  while (!env.calls('push').length) await new Promise(r => setImmediate(r));
+  expect(repo.prsFor('S-1')[0]!.state).toBe('pushing');
+  const url = 'https://github.com/acme/api/pull/4';
+  pr.heads = { [env.api]: { 'feat/S-1-fix-cart': 'h0' } };
+  pr.prs[url] = {
+    url, number: 4, state: 'open', draft: true, title: 't', body: '', head: 'h0', headRef: 'feat/S-1-fix-cart', baseRef: 'main',
+    checks: 'none', failing: [], comments: [], additions: 0, deletions: 0, files: [],
+  };
+  const before = pr.calls.length;
+  const engine = await env.restart();
+  expect(openAsk(repo, 'S-1').body).toContain(`a pull request for the branch exists: ${url}`);
+  await answer(engine, repo, 'S-1', 'go on');
+  expect(env.calls('push', before)).toEqual([]);
+  expect(env.calls('createDraft', before)).toEqual([]);
+  expect(repo.prsFor('S-1')[0]).toMatchObject({ state: 'open', number: 4, url, head: 'h0' });
+  expect(repo.runsFor('S-1')[0]!.state).toBe('passed');
+});
+
+test('"go on" recorded and not carried out when the daemon stopped is carried out once', async () => {
+  const env = await atPrGate();
+  const { repo, pr } = env;
+  pr.failNext('push', new PrError('unsure', 'git push to origin did not end in time'));
+  await answer(env.engine, repo, 'S-1', 'approve');
+  const ask = openAsk(repo, 'S-1');
+  repo.answerAsk(ask.id, 'go on', null); // recorded, and the daemon died before anything else
+  const engine = await env.restart();
+  expect(applies(repo, ask.id, 'S-1')).toHaveLength(1);
+  expect(repo.openAsks()).toEqual([]);
+  expect(env.calls('push')).toHaveLength(2); // the look had found nothing on the remote
+  expect(repo.prsFor('S-1')[0]!.state).toBe('open');
+  await engine.reconcile();
+  await engine.idle();
+  expect(env.calls('push')).toHaveLength(2);
 });

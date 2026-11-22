@@ -9,7 +9,7 @@ import { recordBase } from '../../src/engine/stage-diff';
 import { readApproved } from '../../src/policy/scope';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, checks, type FakeGit, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, checks, type FakeGit, liveRun, openAsk, runDirOf, setup, teardown, writePrText } from './helpers';
 
 // The diff check in the engine, git scripted (`fakeGit`): what a stage changed is what the test says it changed.
 
@@ -23,6 +23,7 @@ const OUTSIDE: Change[] = [{ path: 'lib/x.ts', status: 'A' }];
 const FIXED = 'Some of these cannot be approved. When their cause is gone, answer "look again" (the changes are read again; the agent is not told). Reject has the agent revert them all. Or cancel the ticket.';
 
 async function done(env: { engine: Engine; repo: Repo }): Promise<void> {
+  if (liveRun(env.repo).stageId === 'pr') writePrText(liveRun(env.repo));
   await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
   await env.engine.idle();
 }

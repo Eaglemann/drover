@@ -5,7 +5,7 @@ import type { Engine } from '../../src/engine/engine';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, teardown, writePrText } from './helpers';
 
 afterEach(teardown);
 
@@ -48,6 +48,7 @@ async function finish(engine: Engine, repo: Repo) {
   for (let t = repo.getTicket('SHOP-1')!; t.state !== 'done'; t = repo.getTicket('SHOP-1')!) {
     if (t.state === 'waiting_human') await answer(engine, repo, 'SHOP-1', openAsk(repo, 'SHOP-1').type === 'task' ? 'pass' : 'approve');
     else if (t.state === 'active') {
+      if (liveRun(repo).stageId === 'pr') writePrText(liveRun(repo));
       await engine.agentDone({ runId: liveRun(repo).id }, pass);
       await engine.idle();
     } else throw new Error(`ticket is ${t.state}`);

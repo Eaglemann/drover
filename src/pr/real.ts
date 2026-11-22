@@ -67,8 +67,11 @@ function cut(v: unknown, bytes: number): string {
   return b.length <= bytes ? str(v) : b.subarray(0, bytes).toString().replace(/\uFFFD$/, '');
 }
 const local = (url: string): boolean => url.startsWith('/') || url.startsWith('file://');
-/** The host of a remote URL in its `scheme://[user@]host[:port]/` and `[user@]host:path` forms, lower-cased. */
-const hostOf = (url: string): string | undefined => /^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]+@)?([^:/]+)[:/]/i.exec(url)?.[1]?.toLowerCase();
+/**
+ * Whether a remote URL is on github.com: one of the forms listed (https with an optional user, ssh and its short form as `git@`), nothing
+ * else. A host is not picked out of the URL: git and a URL parser do not agree on every spelling.
+ */
+const onGithub = (url: string): boolean => /^https:\/\/([^@/:\\]+@)?github\.com(:443)?\//i.test(url) || /^(ssh:\/\/)?git@github\.com(:22)?[:/]/i.test(url);
 
 /**
  * Check runs carry `name`, `status` and `conclusion`; commit statuses `context` and `state`. Failing
@@ -99,9 +102,10 @@ function commentsOf(comments: unknown, reviews: unknown): PrComment[] {
 export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = {}): PrDriver {
   const limit = o.timeoutMs ?? PR_TIMEOUT_MS;
 
-  /** A linked worktree has a `.git` file, a main checkout a `.git` folder of its own. */
+  /** A linked worktree has a `.git` file, a main checkout a `.git` folder of its own with its `HEAD` in it (from an empty one git would walk up to another repository). */
   function mainCheckout(repoPath: string): void {
-    if (lstatSync(join(repoPath, '.git'), { throwIfNoEntry: false })?.isDirectory() !== true) throw new PrError('failed', NOT_MAIN);
+    const git = join(repoPath, '.git');
+    if (lstatSync(git, { throwIfNoEntry: false })?.isDirectory() !== true || lstatSync(join(git, 'HEAD'), { throwIfNoEntry: false })?.isFile() !== true) throw new PrError('failed', NOT_MAIN);
   }
 
   async function git(repoPath: string, args: string[], timeoutMs = limit): Promise<GroupResult> {
@@ -150,7 +154,8 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
 
   const remoteUrl = async (repoPath: string, remote: string): Promise<string | null> => {
     named(remote);
-    const r = await git(repoPath, ['remote', 'get-url', remote], REMOTE_URL_TIMEOUT_MS);
+    const r = await git(repoPath, ['remote', 'get-url', remote], Math.min(REMOTE_URL_TIMEOUT_MS, limit));
+    if (r.timedOut) throw new PrError('failed', `the URL of ${remote} could not be read in time`, r.output); // not "no such remote"
     return r.code === 0 ? r.stdout.trim() : null;
   };
 
@@ -175,7 +180,7 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
     const url = await remoteUrl(repoPath, 'origin');
     const s = url === null ? null : slugOf(url);
     if (url === null || s === null) throw new PrError('no_remote', 'no remote named origin');
-    if (!(o.test && local(url)) && hostOf(url) !== 'github.com') throw new PrError('failed', NOT_GITHUB);
+    if (!(o.test && local(url)) && !onGithub(url)) throw new PrError('failed', NOT_GITHUB);
     return s;
   }
 

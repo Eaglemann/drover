@@ -10,6 +10,7 @@ import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
 import { applyGrant, marked, requestLine, unasked } from './grants';
 import { sendPrompt, sendWaiting } from './pending';
+import { answerPr } from './pr';
 import { answerDiff, finishStage, judged } from './stage-diff';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { hasOpenAsk, interrupt, notReconciled } from './recovery';
@@ -250,7 +251,7 @@ export async function applyFailed(core: Core, ticket: Ticket, ask: Ask): Promise
   return move(core, ticket, ticket.stageId ?? ticket.config!.stages[0]!.id, ask);
 }
 
-const RUN_BOUND: AskKind[] = ['agent', 'block', 'grant', 'diff', 'gate', 'human_stage', 'stopped_stage', 'script'];
+const RUN_BOUND: AskKind[] = ['agent', 'block', 'grant', 'diff', 'gate', 'human_stage', 'stopped_stage', 'script', 'pr'];
 
 /**
  * Records the answer, then acts on it according to the kind of ask, as stored when it was raised.
@@ -325,6 +326,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
       return answerDiff(core, ticket, run, stage, answered);
     case 'script':
       return answerScript(core, ticket, run, stage, answered);
+    case 'pr':
+      return answerPr(core, ticket, run, answered);
     case 'budget':
       applyBudget(core, answered); // a reject pauses the ticket
       // An approval is told when a paused ticket is resumed, or a queued one has its slot (the scheduler delivers it).

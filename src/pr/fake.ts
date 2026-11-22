@@ -3,13 +3,13 @@ import { type PrDriver, PrError, type PrRef, type PrState, slugOf } from './driv
 /**
  * A driver that reaches nothing: it answers from what a test put in it and records every call.
  * `remotes`: origin's URL by repository path (the main checkout); `heads`: the remote's commit by
- * branch name; `prs`: pull requests by URL. `createDraft` adds an open draft to `prs`; `push` is
+ * repository path, then branch name; `prs`: pull requests by URL. `createDraft` adds an open draft to `prs`; `push` is
  * recorded only.
  */
 export class FakePr implements PrDriver {
   calls: { method: keyof PrDriver; args: unknown[] }[] = [];
   remotes: Record<string, string | null> = {};
-  heads: Record<string, string> = {};
+  heads: Record<string, Record<string, string>> = {};
   prs: Record<string, PrState> = {};
   /** What `mergeBase` answers. */
   mergeBaseOf: string | null = 'BASE';
@@ -49,7 +49,7 @@ export class FakePr implements PrDriver {
 
   async remoteHead(repoPath: string, remote: string, branch: string): Promise<string | null> {
     await this.record('remoteHead', [repoPath, remote, branch]);
-    return this.heads[branch] ?? null;
+    return this.heads[repoPath]?.[branch] ?? null;
   }
 
   async push(repoPath: string, remote: string, branch: string, expectUrl: string): Promise<void> {
@@ -69,7 +69,7 @@ export class FakePr implements PrDriver {
     const number = Math.max(0, ...Object.values(this.prs).map(p => p.number)) + 1;
     const url = `https://github.com/${this.slug(repoPath)}/pull/${number}`;
     this.prs[url] = {
-      url, number, state: 'open', draft: true, title: o.title, body: '', head: this.heads[o.branch] ?? '', headRef: o.branch, baseRef: 'main',
+      url, number, state: 'open', draft: true, title: o.title, body: '', head: this.heads[repoPath]?.[o.branch] ?? '', headRef: o.branch, baseRef: 'main',
       checks: 'none', failing: [], comments: [], additions: 0, deletions: 0, files: [],
     };
     return { url, number };

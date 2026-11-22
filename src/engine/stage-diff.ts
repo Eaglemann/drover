@@ -428,7 +428,7 @@ const trees = (end: Record<string, State>): string => JSON.stringify(Object.keys
  * answer since (`deliver`): the approval is void and the next reported pass comes to the gate again.
  * Read from the store alone: the run's `gateAt`, and the ask with its `subject` (`judged`).
  */
-function approval(core: Core, run: StageRun): Ask | undefined {
+export function approval(core: Core, run: StageRun): Ask | undefined {
   const gate = core.deps.repo.asksFor(run.id).filter(a => a.kind === 'gate').at(-1);
   return run.gateAt !== null && gate?.answer === 'approve' && gate.appliedAt !== null ? gate : undefined;
 }

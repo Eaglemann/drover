@@ -18,6 +18,7 @@ import { applyGrant, raiseUnraised } from './grants';
 import { isOwnerless, startOwnerless } from './ownerless';
 import { present } from './ownership';
 import { sendPrompt } from './pending';
+import { answerPr, recoverPrs } from './pr';
 import { answerDiff, closeAwaited, resumeCommit } from './stage-diff';
 import { discardPendingFeedback, park, pendingFeedback, slotFree } from './schedule';
 import { answerScript, scriptUnsure } from './scripts';
@@ -83,6 +84,7 @@ const log = (core: Core, key: string, action: string, reason: string): void =>
 
 export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'start'): Promise<void> {
   const { repo } = core.deps;
+  if (cause === 'start') recoverPrs(core); // a push or a pull request nobody saw end is asked about before anything is sent (pr.ts)
   const snapshot = await core.snapshot();
   if (!snapshot) {
     // Nothing is guessed: what herdr has is unknown, so nothing changes, and the engine tries again
@@ -140,7 +142,7 @@ async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<voi
  * the ask is only marked applied (`logApplied`). The same goes for a worktree `approve` whose
  * worktree is there and for a gate's or human stage's answer whose run has ended; while those two
  * are still due they are `handleMissing`'s and `settleGate`'s.
- * A reject-limit, failed ticket's or diff ask's answer is carried out by the function `answer` uses,
+ * A reject-limit, failed ticket's, diff, script or pr ask's answer is carried out by the function `answer` uses,
  * which marks it applied with its first state write; on an ended ticket it is only marked applied.
  * Returns whether the ticket was cancelled, or a stage started, here: nothing else is left to settle.
  */
@@ -180,18 +182,19 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
     else applyBudget(core, ask);
   }
   for (const ask of repo.asksForTicket(key)) {
-    if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed' && ask.kind !== 'diff' && ask.kind !== 'script') || !unapplied(ask)) continue;
+    if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed' && ask.kind !== 'diff' && ask.kind !== 'script' && ask.kind !== 'pr') || !unapplied(ask)) continue;
     const ticket = core.ticket(key);
     const of = ask.runId === null ? null : repo.getRun(ask.runId);
-    // A diff or script ask's answer is for its run as the ask left it: on one that has ended, or on a ticket no longer waiting, it is over.
-    const over = (ask.kind === 'diff' || ask.kind === 'script') && (ticket.state !== 'waiting_human' || openRun(repo, key)?.id !== of?.id);
+    // A diff, script or pr ask's answer is for its run as the ask left it: on one that has ended, or on a ticket no longer waiting, it is over.
+    const over = (ask.kind === 'diff' || ask.kind === 'script' || ask.kind === 'pr') && (ticket.state !== 'waiting_human' || openRun(repo, key)?.id !== of?.id);
     if (ticket.state === 'done' || ticket.state === 'cancelled' || over) {
       logApplied(repo, ask);
       continue;
     }
     log(core, key, 'recover.apply', `ask ${ask.id}: ${ask.answer}`);
-    if (ask.kind === 'script') {
-      await answerScript(core, ticket, of!, core.stage(ticket, of!.stageId), ask);
+    if (ask.kind === 'script' || ask.kind === 'pr') {
+      if (ask.kind === 'pr') await answerPr(core, ticket, of!, ask);
+      else await answerScript(core, ticket, of!, core.stage(ticket, of!.stageId), ask);
       return true; // cancelled, or its stage entered again
     }
     if (ask.kind === 'diff') {

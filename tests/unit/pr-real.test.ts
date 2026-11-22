@@ -473,6 +473,14 @@ test('a push that does not end in time is unsure, not rejected', async () => { /
   await expect(quick.push(work, 'origin', 'feat/S-1-x', bare)).rejects.toMatchObject({ code: 'unsure', message: 'git push to origin did not end in time', output: expect.stringContaining('[check timed out]') });
 });
 
+test('a remote whose URL could not be read in time is a failure, not "no such remote"', async () => {
+  const slow = join(r.root, 'slow');
+  mkdirSync(slow);
+  writeFileSync(join(slow, 'git'), '#!/bin/sh\nsleep 20\n', { mode: 0o755 });
+  process.env.PATH = `${slow}:/usr/bin:/bin`;
+  await expect(realPr({ test: true, timeoutMs: 300 }).remoteUrl(work, 'origin')).rejects.toMatchObject({ code: 'failed', message: 'the URL of origin could not be read in time' });
+});
+
 test('a remote is a name the repository has, never a path or a URL', async () => { // ruling 4
   record();
   const path = '../acme/api.git'; // the bare repository, as git would take it
@@ -487,8 +495,9 @@ test('a linked worktree, or any folder that is not a main checkout, is refused b
   const linked = join(r.root, 'linked');
   sh(['git', '-C', work, 'worktree', 'add', '-q', '-b', 'feat/other', linked]);
   mkdirSync(join(work, 'sub'));
+  mkdirSync(join(work, 'hollow', '.git'), { recursive: true }); // an empty `.git` folder: git would walk up to the repository above it
   record();
-  for (const dir of [linked, join(work, 'sub'), bare, join(r.root, 'nothing')]) {
+  for (const dir of [linked, join(work, 'sub'), join(work, 'hollow'), bare, join(r.root, 'nothing')]) {
     for (const call of [() => pr.remoteUrl(dir, 'origin'), () => pr.remoteHead(dir, 'origin', 'main'), () => pr.push(dir, 'origin', 'feat/other', bare), () => pr.fetchHead(dir, 'origin', 1),
       () => pr.mergeBase(dir, 'origin', 'main', head), () => pr.branchAt(dir, 'drover/review/x', head), () => pr.find(dir, 'main'), () => pr.view(dir, url),
       () => pr.createDraft(dir, { branch: 'main', title: 't', bodyFile })]) {
@@ -502,7 +511,7 @@ test('a linked worktree, or any folder that is not a main checkout, is refused b
 const NOT_GITHUB = 'origin is not on github.com: pull requests on another host are not supported yet';
 
 test.each(['https://gitlab.com/acme/api.git', 'git@github.example.com:acme/api.git', 'https://github.com.evil.io/acme/api.git', 'https://github.com@evil.io/acme/api.git',
-  'ssh://git@ghe.corp:22/acme/api.git'])('an origin at %p is refused for gh, which is not started', async origin => { // ruling 6
+  'ssh://git@ghe.corp:22/acme/api.git', 'evil.io:x@github.com:a/b', 'github.com/a/b', 'https://evil.io\\@github.com/a/b'])('an origin at %p is refused for gh, which is not started', async origin => { // ruling 6
   sh(['git', '-C', work, 'remote', 'set-url', 'origin', origin]);
   for (const call of [() => pr.find(work, 'main'), () => pr.view(work, url), () => pr.createDraft(work, { branch: 'main', title: 't', bodyFile })]) {
     await expect(call()).rejects.toMatchObject({ code: 'failed', message: NOT_GITHUB });

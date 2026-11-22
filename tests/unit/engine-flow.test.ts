@@ -5,7 +5,7 @@ import { loadProject } from '../../src/config/project';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, feedbackPath, liveRun, resultPath, runDirOf, setup, started, teardown } from './helpers';
+import { answer, atStage, feedbackPath, liveRun, resultPath, runDirOf, setup, started, teardown, writePrText } from './helpers';
 import { writeTempProject } from './helpers-config';
 
 afterEach(teardown);
@@ -226,7 +226,10 @@ test('a ticket that ends closes the pane a reject left open', async () => {
   expect(herdr.calls.some(c => c.method === 'closePane' && c.args[0] === rejected.paneId)).toBe(false);
   while (repo.getTicket('SHOP-1')!.state !== 'done') {
     if (repo.getTicket('SHOP-1')!.state === 'waiting_human') await answer(engine, repo, 'SHOP-1', repo.openAsks()[0]!.type === 'task' ? 'pass' : 'approve');
-    else await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' });
+    else {
+      if (liveRun(repo).stageId === 'pr') writePrText(liveRun(repo));
+      await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' });
+    }
     await engine.idle();
   }
   expect(herdr.calls.some(c => c.method === 'closePane' && c.args[0] === rejected.paneId)).toBe(true);

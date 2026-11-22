@@ -302,6 +302,28 @@ test('before a pass of stage spec it writes the scope of every worktree, unless 
 
 // ---- supervisor turns ----
 
+test('the fake agent writes pr.md before a pass of the pr stage', async () => { // C2
+  const ctx = { ...context(), stageId: 'pr' };
+  const seen: (string | null)[] = []; // what pr.md held when `done` was called
+  await runFake({
+    lines: [], print: () => {},
+    call: async method => {
+      if (method === 'done') seen.push(existsSync(join(ctx.runDir, 'pr.md')) ? readFileSync(join(ctx.runDir, 'pr.md'), 'utf8') : null);
+      return method === 'context' ? ctx : { ok: true };
+    },
+  });
+  expect(seen).toEqual(['fake pull request text']);
+  const own = { ...context({ pr: [{ write: { file: 'pr.md', text: 'mine' } }, 'pass'] }), stageId: 'pr' };
+  await drive(own, []);
+  expect(readFileSync(join(own.runDir, 'pr.md'), 'utf8')).toBe('mine');
+  const rejecting = { ...context({ pr: ['reject'] }), stageId: 'pr' };
+  await drive(rejecting, []);
+  expect(existsSync(join(rejecting.runDir, 'pr.md'))).toBe(false);
+  const build = context();
+  await drive(build, []);
+  expect(existsSync(join(build.runDir, 'pr.md'))).toBe(false);
+});
+
 /** Runs the fake agent as a supervisor turn against a scripted daemon whose `context` names ask 7 and `ticket`. */
 async function driveTurn(ticket: string, lines: string[] = []) {
   const calls: { method: string; params: Record<string, unknown> }[] = [];
