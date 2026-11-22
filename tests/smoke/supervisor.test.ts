@@ -1,6 +1,6 @@
 /**
  * Smoke lines for a real supervisor (plan 3 Task 12): the only place a real supervisor agent runs. The owner allows 4
- * prompts in all; run 1 spent 1, so a run may send MAX_PROMPTS = 3.
+ * prompts in all; runs 1 and 2 spent 3, so a run may send MAX_PROMPTS = 1.
  *
  * Run them alone: `bun run test:smoke -t 'S '` (every test here is named `S lines: …`, and no line of agents.test.ts
  * matches), or one line: `-t 'S1 '`. In order: S4 (no prompt: what herdr shows for a pane whose agent exited), S1, S3
@@ -9,7 +9,9 @@
  * Each line starts one ticket whose single stage `build` is owned by drover's fake agent (`asker`), which asks one
  * question; the project's supervisor (Claude Code on haiku, or Codex on the cheapest model Codex lists) gets a turn on
  * it, which is the line's one prompt. The suite counts the `supervisor.start` entries (a turn's prompt was typed) and
- * starts a ticket only while MAX_TURNS_PER_ASK more could not pass MAX_PROMPTS (an interrupted turn gets a second).
+ * starts a ticket only while one more prompt does not pass MAX_PROMPTS. An interrupted turn would get a second turn: the
+ * daemon's herdr is a guard script first on its PATH that refuses every `agent prompt` past MAX_PROMPTS before herdr types
+ * anything (that turn then fails), and the suite cancels a ticket the moment a second turn of it appears.
  *
  * Throwaway places only: the repositories `<tmp>/drover-smoke/repo` (Claude Code's trust for drover is kept by its
  * path) and `<tmp>/drover-smoke/repo-codex`, drover's state in `~/.cache/drover-smoke/state` (emptied but for
@@ -25,12 +27,11 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { userInfo } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { codexLogin, prepareHomes, realProbe } from '../../src/agents/launch';
-import { MAX_TURNS_PER_ASK } from '../../src/engine/supervisor';
 import { RealHerdr } from '../../src/herdr/real';
 import { SESSION, skip as herdrSkip } from '../e2e/helpers';
 import { baseEnv, CACHE, CLI, CODEX_REPO, daemonEnv, gitOk, GITCONFIG, PROJECTS, redact, REPO, sh, STATE, TMP, until } from './helpers';
 
-const MAX_PROMPTS = 3; // of the owner's 4: run 1 counted 1 (task-12-report.md)
+const MAX_PROMPTS = 1; // of the owner's 4: runs 1 and 2 counted 3 (task-12-report.md)
 const MINUTE = 60_000;
 const LINE_MS = 5 * MINUTE;
 const TEMPLATE = join(import.meta.dir, 'project-supervisor');
@@ -80,7 +81,10 @@ const before = { config: [] as ReturnType<typeof listing>, state: new Set<string
 
 // ---- drover, against the smoke state and the isolated herdr ----
 
-const env = () => daemonEnv(STATE, isoEnv(iso.root));
+const env = () => daemonEnv(STATE, { ...isoEnv(iso.root), PATH: `${join(iso.root, 'guard')}:${process.env.PATH ?? ''}` });
+/** The prompts the daemon's herdr guard let through, and those it refused. */
+const guarded = () => ({ typed: Number(readOr(join(iso.root, 'guard', 'typed')) || 0), refused: readOr(join(iso.root, 'guard', 'refused')).split('\n').filter(Boolean).length });
+const readOr = (f: string): string => (existsSync(f) ? readFileSync(f, 'utf8').trim() : '');
 const drover = (args: string[], ms = 60_000) => sh([process.execPath, CLI, ...args], { env: env(), ms });
 function droverJson<T = any>(args: string[]): T {
   const r = drover([...args, '--json']);
@@ -271,7 +275,7 @@ function promptsOf(log: any[], turns: TurnRow[]): number {
  * An ask other than the builder's question, or a turn that ended without a proposal while the ask stays open, cancels it.
  */
 async function runTicket(o: { key: string; project: string; auto: boolean; onProposal?: (row: any) => void }): Promise<Out> {
-  if (flow.prompts + MAX_TURNS_PER_ASK > MAX_PROMPTS) throw new Error(`prompt cap: ${flow.prompts} sent, a ticket may take ${MAX_TURNS_PER_ASK}, at most ${MAX_PROMPTS}`);
+  if (flow.prompts + 1 > MAX_PROMPTS) throw new Error(`prompt cap: ${flow.prompts} sent, at most ${MAX_PROMPTS}`);
   const bodyFile = join(TMP, `${o.key}.body`);
   writeFileSync(bodyFile, BODY);
   droverJson(['ticket', 'add', o.key, '--project', o.project, '--title', `Smoke ${o.key}`, '--body-file', bodyFile]);
@@ -303,7 +307,11 @@ async function runTicket(o: { key: string; project: string; auto: boolean; onPro
     }
     const asked = s.asks.find((a: any) => a.title === QUESTION);
     const turns = turnsOf(o.key);
-    if (asked && turns.length && turns.every(t => t.state === 'ended' && t.outcome !== 'proposed' && t.outcome !== 'interrupted')) {
+    if (turns.length > 1) {
+      cancel(`a second turn of the ask started (turn ${turns[1]!.id}, ${turns[1]!.state}); the cap allows one prompt`);
+      continue;
+    }
+    if (asked && turns.length && turns.every(t => t.state === 'ended' && t.outcome !== 'proposed')) {
       cancel(`the supervisor's turn ended ${turns.at(-1)!.outcome} and the ask stays open`);
       continue;
     }
@@ -468,7 +476,7 @@ async function checkPanesAndTrees(l: L, out: Out): Promise<void> {
 interface L { see(t: string): void; check(ok: boolean, what: string): void; skip(reason: string): never }
 interface Row { id: string; status: 'PASS' | 'FAIL' | 'SKIP'; reason?: string; observed: string[] }
 const rows: Row[] = [];
-const flow = { prompts: 0, promptLog: [] as string[], passed: new Set<string>(), spare: null as string | null, unable: null as string | null };
+const flow = { guard: { typed: 0, refused: 0 }, prompts: 0, promptLog: [] as string[], passed: new Set<string>(), spare: null as string | null, unable: null as string | null };
 class Skipped extends Error {}
 
 /** One line as one test: prints what it sees, records PASS, FAIL or SKIP, and fails the test on a FAIL. */
@@ -561,9 +569,9 @@ async function noDialog(l: L, kind: 'claude' | 'codex', tag: string): Promise<vo
   if (p.dialog) l.skip(`no prompt sent: ${kind} started by hand showed a dialog (${p.dialog}); a turn's launch would meet it too`);
 }
 
-/** A line that could pass the run's prompt cap (MAX_TURNS_PER_ASK more) is skipped, never started. */
+/** A line that could pass the run's prompt cap is skipped, never started (the guard holds a second turn's prompt back). */
 function budget(l: L): void {
-  if (flow.prompts + MAX_TURNS_PER_ASK > MAX_PROMPTS) l.skip(`prompt cap: ${flow.prompts} sent this run, a ticket may take ${MAX_TURNS_PER_ASK}, at most ${MAX_PROMPTS}`);
+  if (flow.prompts + 1 > MAX_PROMPTS) l.skip(`prompt cap: ${flow.prompts} sent this run, at most ${MAX_PROMPTS}`);
 }
 
 describe('S lines: a real supervisor', () => {
@@ -585,6 +593,20 @@ describe('S lines: a real supervisor', () => {
     iso.wrapper = join(iso.root, 'herdr');
     writeFileSync(iso.wrapper, `#!/bin/sh\n${Object.entries(isoEnv(iso.root)).map(([k, v]) => `export ${k}=${JSON.stringify(v)}`).join('\n')}\nexec ${JSON.stringify(HERDR_BIN)} "$@"\n`, { mode: 0o755 });
     herdrApi = new RealHerdr({ session: SESSION, bin: iso.wrapper });
+    // The daemon's herdr: `agent prompt` (the only way a real agent's prompt is typed; the fake gets `pane send-text`) passes
+    // MAX_PROMPTS times in this run, then is refused before herdr runs, as herdr refuses a command (JSON error, exit 1).
+    const guard = join(iso.root, 'guard');
+    mkdirSync(guard);
+    writeFileSync(join(guard, 'herdr'), [
+      '#!/bin/sh',
+      `if [ "$3" = agent ] && [ "$4" = prompt ]; then`,
+      `  n=$(cat '${guard}/typed' 2>/dev/null || echo 0)`,
+      `  if [ "$n" -ge ${MAX_PROMPTS} ]; then echo refused >> '${guard}/refused'; echo '{"error":{"code":"smoke_prompt_cap","message":"the smoke suite refuses a prompt past its cap"}}' >&2; exit 1; fi`,
+      `  echo $((n + 1)) > '${guard}/typed'`,
+      'fi',
+      `exec ${JSON.stringify(iso.wrapper)} "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
 
     rmSync(TMP, { recursive: true, force: true });
     mkdirSync(STATE, { recursive: true, mode: 0o700 });
@@ -624,6 +646,7 @@ describe('S lines: a real supervisor', () => {
         if (iso.server.exitCode === null && iso.server.signalCode === null) iso.server.kill('SIGKILL');
         await iso.server.exited;
       }
+      flow.guard = guarded();
       clearRoot(iso.root);
       await Bun.sleep(2000);
       // The shells that started this run name the patterns on their own command lines: those are left out.
@@ -649,6 +672,7 @@ describe('S lines: a real supervisor', () => {
     }
     const out = ['', '[smoke] ==== supervisor lines ====', ...ctx.checks.map(c => `[smoke] checks: ${redact(c)}`)];
     for (const r of rows) out.push(`${r.id} | ${r.status}${r.reason ? ` (${r.reason.slice(0, 400)})` : ''}`);
+    out.push(`[smoke] herdr guard: agent prompt calls let through ${flow.guard.typed}, refused ${flow.guard.refused}`);
     out.push(`[smoke] prompts sent: ${flow.prompts} of at most ${MAX_PROMPTS}${flow.promptLog.length ? ` (${flow.promptLog.join('; ')})` : ''}; spare ${flow.spare ? `used by ${flow.spare}` : 'unused'}`);
     console.log(out.join('\n'));
     mkdirSync(CACHE, { recursive: true });
@@ -692,7 +716,7 @@ describe('S lines: a real supervisor', () => {
   }), 10 * MINUTE);
 
   test('S2 claude, accept: the human accepts the open proposal', line('S2', async l => {
-    if (!flow.passed.has('S1')) l.skip('S1 did not pass in this run');
+    if (rows.find(r => r.id === 'S1')?.status === 'FAIL') l.skip('S1 failed in this run');
     budget(l);
     await noDialog(l, 'claude', 's2');
     let accepted = '';
@@ -712,6 +736,19 @@ describe('S lines: a real supervisor', () => {
     const answered = out.log.filter(e => e.action === 'ask.answer');
     l.check(!!accepted, 'no proposal was accepted');
     l.check(answered.length === 1 && answered[0].actor === 'human', `the ask was answered by ${answered.map(e => e.actor).join(', ') || 'nobody'}, not the human`);
+    const proposal = out.log.find(e => e.action === 'propose');
+    l.see(`proposal: ${proposal ? `"${String(proposal.reason)}" [${proposal.source}]` : 'none'}; ask.answer: ${answered.map(e => `${e.actor} "${e.reason}" [${e.source}]`).join('; ') || 'none'}`);
+    l.check(/^proposal \d+: /.test(String(answered[0]?.source ?? '')), 'the human\'s answer does not name the accepted proposal as its source');
+    l.check(/hello/i.test(String(answered[0]?.reason ?? '')), 'the accepted answer does not contain hello');
+    const ticketDir = join(STATE, 'tickets', out.key);
+    let notes: string[] = [];
+    try {
+      notes = readdirSync(join(ticketDir, 'notes')).filter(n => n.endsWith('-answer.txt'));
+    } catch { /* none */ }
+    const held = notes.map(n => readFileSync(join(ticketDir, 'notes', n), 'utf8').trim());
+    l.see(`delivery: ${out.log.filter(e => e.action === 'ask.deliver').length} ask.deliver; notes ${notes.map((n, i) => `${n} = "${held[i]}"`).join('; ') || 'none'}; herdr guard: ${guarded().typed} agent prompt let through (the turn's own), ${guarded().refused} refused`);
+    l.check(out.log.some(e => e.action === 'ask.deliver') && held.includes(String(answered[0]?.reason)), 'the accepted answer was not delivered as a note file');
+    l.check(guarded().typed === 1, 'an agent prompt other than the turn\'s own was typed');
     l.check(out.ended === 'done', `the ticket is ${out.ended}, not done`);
   }), 10 * MINUTE);
 });
