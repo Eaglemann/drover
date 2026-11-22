@@ -8,8 +8,8 @@ import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, Proof, Proposal, ProjectConfig, Ticket, TicketState } from '../types';
 import { supervisorCap, supervisorOver, supervisorUsage } from './budget';
 
-/** `*` agent working, `^` waiting on you, `=` paused, `!` failed (spec section 11's legend; `~` watching is plan 4's). */
-export type Mark = '*' | '^' | '=' | '!' | ' ';
+/** `*` agent working, `^` waiting on you, `~` watching its pull requests, `=` paused, `!` failed (spec section 11's legend). */
+export type Mark = '*' | '^' | '~' | '=' | '!' | ' ';
 export interface InboxRow extends Ask { mark: '^' | '!'; stageId: string | null; proposal: Pick<Proposal, 'id' | 'answer' | 'source' | 'sourceOk'> | null }
 export interface ProjectView {
   name: string; active: number; maxActive: number; agents: number; maxAgents: number; auto: boolean;
@@ -26,6 +26,7 @@ export function ticketMark(repo: Repo, ticket: Ticket): Mark {
   if (ticket.state === 'failed') return '!';
   if (ticket.state === 'paused') return '=';
   if (ticket.state === 'waiting_human') return '^';
+  if (ticket.state === 'watching') return '~';
   return repo.runsFor(ticket.key).some(r => LIVE_RUN_STATES.includes(r.state)) ? '*' : ' ';
 }
 

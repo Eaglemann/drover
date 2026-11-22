@@ -11,6 +11,7 @@ import { readRegular } from './folder';
 import { isOwnerless, needsAgent, startOwnerless } from './ownerless';
 import { closeAwaited } from './stage-diff';
 import { ticketTo } from './transitions';
+import { watchPass } from './watch';
 import { holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { createWorktrees } from './worktrees';
 
@@ -130,7 +131,8 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
 /**
  * Continues queued tickets while their project has room, lowest `queuedSeq` first; a project
  * that is full stops taking tickets, the others go on. One that cannot be continued fails alone,
- * unless it has ended meanwhile, which keeps its state.
+ * unless it has ended meanwhile, which keeps its state. Then the passes that start work outside the
+ * queue, each on its own (`runPass`): the watch's poll (watch.ts).
  */
 export async function schedule(core: Core): Promise<void> {
   const { repo } = core.deps;
@@ -151,5 +153,20 @@ export async function schedule(core: Core): Promise<void> {
     } catch (e) {
       core.failTicket(ticket, message(e));
     }
+  }
+  await runPass(core, 'watchPass', watchPass);
+}
+
+const passErrors = new WeakMap<Core, Set<string>>(); // the passes that threw the last time they ran, per engine
+
+/** One pass at the end of `schedule`: a throw is logged once while it lasts (`schedule.error`) and never skips the passes after it. */
+async function runPass(core: Core, name: string, fn: (core: Core) => Promise<void>): Promise<void> {
+  const failing = passErrors.get(core) ?? passErrors.set(core, new Set()).get(core)!;
+  try {
+    await fn(core);
+    failing.delete(name);
+  } catch (e) {
+    if (!failing.has(name)) core.deps.repo.log({ ticket: null, actor: 'daemon', action: 'schedule.error', reason: `${name}: ${message(e)}` });
+    failing.add(name);
   }
 }

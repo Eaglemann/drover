@@ -226,10 +226,12 @@ export async function restartStage(core: Core, ticket: Ticket, run: StageRun, wh
 /**
  * Stops the ticket's timers; panes and open asks stay as they are. `answered` is the ask whose
  * answer this carries out (a reject-limit `take over`, a budget reject; see `logApplied`). `reason`
- * is logged: the supervisor's, when it paused the ticket (proposals.ts).
+ * is logged: the supervisor's, when it paused the ticket (proposals.ts). A ticket watching its pull
+ * requests is not paused: nothing of it runs (watch.ts); it is cancelled or moved.
  */
 export function pause(core: Core, ticket: Ticket, answered?: Ask, actor: Actor = 'human', reason?: string): void {
   const { repo } = core.deps;
+  if (ticket.state === 'watching') throw new EngineError('bad_state', `ticket ${ticket.key} is watching its pull requests: nothing runs; cancel or move it instead`);
   requireState(ticket, ['queued', 'active', 'waiting_human'], 'pause');
   const run = openRun(repo, ticket.key);
   if (run) core.dropTimers(run.id);
@@ -354,7 +356,7 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
  */
 export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promise<void> {
   const { repo } = core.deps;
-  requireState(ticket, ['new', 'queued', 'active', 'waiting_human', 'paused', 'failed'], 'cancel');
+  requireState(ticket, ['new', 'queued', 'active', 'waiting_human', 'paused', 'failed', 'watching'], 'cancel');
   const run = openRun(repo, ticket.key);
   if (run) endRun(core, run, 'ticket cancelled');
   supersede(core, ticket.key, () => true, 'ticket cancelled');
@@ -366,6 +368,22 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   await closeLeftPanes(core, ticket.key);
   const panes = await core.snapshot(); // after the panes were closed: a workspace may have closed with its last pane
   for (const wt of repo.worktreesFor(ticket.key)) await removeWorktree(core.deps, wt, 'ticket cancelled', panes);
+  if (panes) await closeMainWorkspaces(core, panes);
+}
+
+/**
+ * A ticket that is done: the panes its runs left are closed (`closeLeftPanes`). One that ended from
+ * its `watch` stage, a one-off loop and a review have nothing left to look at in their worktrees: each
+ * is removed through herdr, which keeps a dirty one (logged `worktree.keep`, marked kept), and the
+ * main-checkout workspaces drover had opened are closed. Any other ticket keeps its worktrees until
+ * `close`. Best-effort, as after `cancel`: without a snapshot nothing is removed.
+ */
+export async function finishTicket(core: Core, key: string): Promise<void> {
+  const { repo } = core.deps;
+  await closeLeftPanes(core, key);
+  if (core.ticket(key).kind === 'ticket' && repo.runsFor(key).at(-1)?.stageId !== 'watch') return;
+  const panes = await core.snapshot(); // after the panes were closed: a workspace may have closed with its last pane
+  for (const wt of repo.worktreesFor(key)) await removeWorktree(core.deps, wt, 'ticket done', panes);
   if (panes) await closeMainWorkspaces(core, panes);
 }
 
@@ -400,7 +418,7 @@ export async function close(core: Core, ticket: Ticket): Promise<CloseReport> {
  */
 export async function move(core: Core, ticket: Ticket, stageId: string, answered?: Ask): Promise<void> {
   const { repo } = core.deps;
-  requireState(ticket, ['queued', 'active', 'waiting_human', 'paused', 'failed'], 'move');
+  requireState(ticket, ['queued', 'active', 'waiting_human', 'paused', 'failed', 'watching'], 'move');
   // No agent starts while a worktree is missing (worktree-recovery.ts); only cancel supersedes that ask.
   if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const stage = core.stage(ticket, stageId);

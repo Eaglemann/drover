@@ -769,9 +769,9 @@ test('a stage without check passes as reported', async () => {
 });
 
 test('an intake prune rewrites the worktree list', async () => {
-  const { herdr, repo } = await started('SHOP-1');
+  const { herdr, repo, git } = await started('SHOP-1');
   const list = join(ticketDir('SHOP-1'), 'worktrees.txt');
   expect(readFileSync(list, 'utf8')).toBe(repo.worktreesFor('SHOP-1').map(w => `${w.repo}: ${w.path}\n`).join('')); // written at launch
-  await pruneWorktrees({ repo, herdr }, repo.getTicket('SHOP-1')!, ['api'], await herdr.snapshot());
+  await pruneWorktrees({ repo, herdr, git }, repo.getTicket('SHOP-1')!, ['api'], await herdr.snapshot());
   expect(readFileSync(list, 'utf8')).toBe(`api: ${worktree(repo, 'api').path}\n`);
 });

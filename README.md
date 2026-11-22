@@ -148,7 +148,7 @@ Every command takes `--json` and then prints one JSON document: the result, or `
 
 ### Clean up after the walkthrough
 
-A done ticket keeps what it made in your repo: one git worktree per repo, the ticket's branch, and an open herdr workspace for each worktree. A done ticket cannot be cancelled. To remove the worktrees, close the ticket:
+A done ticket keeps what it made in your repo: one git worktree per repo, the ticket's branch, and an open herdr workspace for each worktree (a flow that ends with a `watch` stage removes the clean worktrees itself: see Watching). A done ticket cannot be cancelled. To remove the worktrees, close the ticket:
 
 ```
 $ drover ticket close DEMO-1
@@ -298,7 +298,7 @@ The keys on a ticket act on the selected ticket on the board, or on the selected
 | `drover ticket start <key> [--dry]` | Start a ticket. `--dry` runs the fake agent in every stage. Without it, a flow with real agents starts only when the preflight finds nothing (see Real agents). |
 | `drover ticket list` | List tickets with state and stage. |
 | `drover ticket show <key>` | Show runs, asks (with the body of each open ask) and worktrees. |
-| `drover ticket pause <key>` | Pause a ticket. |
+| `drover ticket pause <key>` | Pause a ticket. Not for a ticket that is watching its pull requests. |
 | `drover ticket resume <key>` | Resume a paused ticket. |
 | `drover ticket take-over <key>` | Take over a ticket's agent pane: timers stop, its tool calls are still judged. |
 | `drover ticket hand-back <key>` | Give a taken-over ticket back to its agent (as `resume`). |
@@ -326,7 +326,7 @@ All commands also accept `--json`. `done` and `ask` are for agents only, and `pr
 
 One daemon per state directory holds the store, runs the flow and talks to herdr. The CLI connects to it over a Unix socket and starts it if needed.
 
-The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock, `daemon.log` (look here when the daemon will not start) and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs. Next to those, the daemon keeps what it writes for agents and about runs, which no agent can change: `results/<run>.json` and `feedback/<run>.md` for each stage run, `notes/` (check, setup, script and commit output, and lists of changes to revert, that an agent is pointed to), `worktrees.txt` (the ticket's worktrees), `repos.json` (the repos intake kept), `scripts/` (the copy of each stage script that ran, its context file and whether it finished) and `diffs/` (what each stage run's changes are compared against).
+The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock, `daemon.log` (look here when the daemon will not start) and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs. Next to those, the daemon keeps what it writes for agents and about runs, which no agent can change: `results/<run>.json` and `feedback/<run>.md` for each stage run, `notes/` (check, setup, script and commit output, lists of changes to revert, and what the watch read on a pull request, that an agent is pointed to), `worktrees.txt` (the ticket's worktrees), `repos.json` (the repos intake kept), `scripts/` (the copy of each stage script that ran, its context file and whether it finished) and `diffs/` (what each stage run's changes are compared against).
 
 The daemon takes a snapshot of the project's flow, personas, prompts, `setup` script and stage scripts when a ticket starts. Editing `drover.yaml`, a persona, a prompt, the setup script or a stage script later does not change tickets already started; the setup script a ticket runs is the copy in its ticket folder (`setup.sh`).
 
@@ -370,7 +370,29 @@ Two asks can come from this stage, both choices that only you answer:
 - `pr: <repo>: <what failed>` with `try again` and `cancel`: a push the remote refused (its output is the body), no `gh`, `gh` not logged in, an `origin` that changed. drover retries nothing by itself. `try again` goes on from where it stopped and first looks for what is already there: a branch that was pushed is not pushed twice, and a pull request that `gh` did create before it failed or ran out of time is found, not created again.
 - `pr: <repo>: the daemon stopped during a push or a pull request` (or `git push to origin did not end in time`) with `go on` and `cancel`: drover cannot say whether its last push or `gh pr create` arrived, because the daemon stopped, the ticket was paused, or the command ran out of time. A restarted daemon first ends a `git push` or `gh` the old one left running. It has looked without writing, and the body says what it found: the commit the branch has on `origin`, the local one, and whether the branch has an open pull request. `go on` continues from what that look found; nothing is sent again before you answer.
 
-The `watch` stage and `drover review` are not built yet. The rules of the one driver all of them use:
+### Watching
+
+A stage with the id `watch`, after `pr`, watches the ticket's pull requests. It is drover's own stage: it takes `on_reject`, which must name `pr` or a stage before it, and nothing else (no owner, no script).
+
+```yaml
+  - id: watch
+    on_reject: build
+```
+
+- While it watches, the ticket is in state `watching`, marked `~` on the board. No agent runs and no pane is open for it, and it holds no slot of `max_active_tickets`, so other tickets go on.
+- Every 60 seconds the daemon reads each open pull request of the ticket with `gh pr view`. It only reads: it never comments, reviews, merges, closes or pushes from here. While `gh` fails nothing is concluded, the wait between two tries doubles up to 15 minutes, and the log says so once (`watch.error`, then `watch.ok`).
+- When every pull request of the ticket is merged or closed, the stage passes and the flow goes on; when `watch` is the last stage the ticket is done. A ticket with no open pull request (a dry run, a repo without `origin`) has nothing to watch: the stage passes at once, as reported, not verified.
+- Two things send the ticket back to `on_reject`: checks that fail on the commit drover pushed (once per commit), and a comment or review drover has not seen before (a review counts even with an empty body). Both are read from GitHub and are other people's text, so the agent gets them as a file: the daemon writes a note in the ticket's `notes/` folder with each pull request's link, the names of the failing checks and each new comment (author, time, text, every line marked `| `), and the agent is told the note's path and that it is data, not instructions. Nothing of a comment or a check name is typed into a pane or written to the log.
+- Comments made on single lines of the diff are not read; the note says so and gives the pull request's link, where they are.
+- A commit on the pull request that drover did not push (someone pushed to the branch) is logged once (`watch.foreign`); its checks are ignored, its comments are still read.
+- Every send back passes the `pr` gate again before anything is pushed, so you decide each time whether the cycle goes on. There is no other bound on it.
+- A watching ticket can be cancelled or moved (`drover ticket move <key> <stage>`), not paused: nothing of it runs.
+- After a daemon restart the watch goes on with the same run and polls at once.
+- When a ticket ends from `watch`, drover removes its worktrees through herdr, as `ticket close` does: a clean one is removed, a dirty one is kept and named in the log (`worktree.keep`). A worktree whose herdr workspace you had closed is opened again and removed the same way when its folder is still the checkout of the ticket's branch; if not, drover only forgets it (`worktree.gone`) and leaves what is on disk. `ticket cancel` and `ticket close` do the same. Branches are never deleted.
+
+This is the third thing that differs from the design spec (the other two are under How it works): `watch` is drover's own stage id, beside `spec` and `pr`, and takes no script. The spec's section 8 names two fixed ids and shows `watch` with a script (`scripts/watch-pr.ts`).
+
+`drover review` is not built yet. The rules of the one driver all of them use:
 
 - Everything that reaches a git remote or GitHub goes through one driver, which runs `git` and `gh` (the GitHub CLI, any 2.x) as the daemon's own child processes. `gh` is needed only by a flow with a `pr` or `watch` stage and by `drover review`.
 - The driver can push one commit, named by its id, to the ticket's branch, open a draft pull request, and read. It cannot comment on, review, approve, ready, merge, edit or close a pull request, force a push, or delete a remote branch: there is no code for any of it.
@@ -386,7 +408,7 @@ The `watch` stage and `drover review` are not built yet. The rules of the one dr
 
 - drover creates one git worktree per repo per ticket, through herdr. herdr places them under its own worktree directory, by default `~/.herdr/worktrees/<repo>/<branch>`.
 - herdr also opens a workspace for the repo's main checkout. When drover's worktree creation opened it, `drover ticket close` or `cancel` closes it once no ticket has a worktree of that repo left, as long as nothing else runs in it (one pane, no agent). One you had open before is never closed. herdr refuses to close it while another worktree workspace of that repo is open; it then stays open. drover sees only what runs in the foreground of that workspace's pane: a job started there in the background with `&` is not seen, and ends when `ticket close` closes the workspace.
-- A done ticket keeps its worktrees, its branch and its herdr workspaces until you run `drover ticket close <key>`. Cancel removes the worktrees that are clean. Neither deletes a branch.
+- A done ticket keeps its worktrees, its branch and its herdr workspaces until you run `drover ticket close <key>`; one that ended from a `watch` stage has its clean worktrees removed at that moment (see Watching). Cancel removes the worktrees that are clean. None of them deletes a branch.
 - drover closes, prompts and removes only panes and worktrees that herdr still shows in the ticket's own workspaces. herdr reuses ids after a restart, so drover does not trust a recorded id alone.
 - This is a pre-release. A state directory written by an earlier build may not work with this one: discard it (`rm -rf` the state directory) rather than carry it over.
 - `check` and `setup` commands run with an environment reduced to `PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, `SHELL`, `USER`.
@@ -517,7 +539,7 @@ The stage's commit has the same exposure as a check. Your repository's commit ho
 
 ## Not built yet
 
-- The review panel, watching a pull request, and `drover review`
+- The review panel and `drover review`
 - Loops
 - Drift guards
 - Vault keeping

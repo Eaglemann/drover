@@ -4,11 +4,12 @@ import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Ticket, Worktree } from '../types';
 import type { Core } from './core';
-import { branchName, writeAtomic } from './folder';
+import type { GitReader } from './git';
+import { branchName, ownDir, writeAtomic } from './folder';
 import { message } from './errors';
 import { ours, panesOf, present, samePath } from './ownership';
 
-interface Deps { repo: Repo; herdr: HerdrDriver }
+interface Deps { repo: Repo; herdr: HerdrDriver; git: GitReader }
 
 /** What became of a worktree that was to be removed: `dirty` and `failed` keep it, `gone` and `unread` found nothing to ask herdr for. */
 export type Removal = 'removed' | 'gone' | 'dirty' | 'failed' | 'unread';
@@ -155,11 +156,12 @@ export function keptRepos(ticket: Ticket, named: string[] | null): string[] | nu
  * removed (dirty, or any other herdr failure) is kept, logged, and the rest are still pruned; this
  * never throws a herdr error.
  */
-export async function pruneWorktrees({ repo, herdr }: Deps, ticket: Ticket, named: string[], panes: PaneInfo[] | null): Promise<void> {
+export async function pruneWorktrees(deps: Deps, ticket: Ticket, named: string[], panes: PaneInfo[] | null): Promise<void> {
+  const { repo } = deps;
   const keep = keptRepos(ticket, named);
   if (!keep) return;
   for (const wt of repo.worktreesFor(ticket.key)) {
-    if (!keep.includes(wt.repo)) await removeWorktree({ repo, herdr }, wt, 'not in the intake repo list', panes, 'worktree.prune_keep');
+    if (!keep.includes(wt.repo)) await removeWorktree(deps, wt, 'not in the intake repo list', panes, 'worktree.prune_keep');
   }
   refreshWorktreeList(repo, ticket);
 }
@@ -172,21 +174,30 @@ export async function pruneWorktrees({ repo, herdr }: Deps, ticket: Ticket, name
  *
  * herdr is asked only while `panes`, a snapshot, shows the worktree's workspace open for its path
  * (ownership.ts): the recorded workspace id may by now name another checkout. A worktree whose
- * workspace is gone has only its record dropped (`worktree.gone`); whatever is on disk is left.
- * Without a snapshot nothing is done: the record stays, and recovery tries again. Returns what happened.
+ * workspace is gone from herdr is opened again (`worktree.reopen`, its record updated) and removed as
+ * one that is there, when its path is still a folder of its own and git says it is that repo's
+ * checkout of the ticket's branch. Any other one has only its record dropped (`worktree.gone`);
+ * whatever is on disk is left. Without a snapshot nothing is done: the record stays, and recovery
+ * tries again. Returns what happened.
  */
 export async function removeWorktree(
-  { repo, herdr }: Deps, wt: Worktree, why: string, panes: PaneInfo[] | null,
+  { repo, herdr, git }: Deps, wt: Worktree, why: string, panes: PaneInfo[] | null,
   keepAction: 'worktree.keep' | 'worktree.prune_keep' = 'worktree.keep',
 ): Promise<Removal> {
   if (!panes) return 'unread';
-  if (!present(wt, panes)) {
-    repo.deleteWorktree(wt.ticket, wt.repo);
-    const reason = `${wt.repo}: its workspace is gone from herdr; what is at ${wt.path} was left as it is (${why})`;
-    repo.log({ ticket: wt.ticket, actor: 'daemon', action: 'worktree.gone', reason });
-    return 'gone';
-  }
   try {
+    if (!present(wt, panes)) {
+      const main = repo.getTicket(wt.ticket)?.config?.repos[wt.repo];
+      if (main === undefined || !ownDir(wt.path) || await git.branch(wt.path, main) !== wt.branch) {
+        repo.deleteWorktree(wt.ticket, wt.repo);
+        const reason = `${wt.repo}: its workspace is gone from herdr; what is at ${wt.path} was left as it is (${why})`;
+        repo.log({ ticket: wt.ticket, actor: 'daemon', action: 'worktree.gone', reason });
+        return 'gone';
+      }
+      repo.log({ ticket: wt.ticket, actor: 'daemon', action: 'worktree.reopen', reason: `${wt.repo}: its workspace was gone from herdr and its folder is still on ${wt.branch}` });
+      wt = { ...wt, ...await herdr.openWorktree(wt.path) };
+      repo.upsertWorktree(wt);
+    }
     await herdr.removeWorktree(wt.workspaceId);
   } catch (e) {
     const dirty = e instanceof HerdrError && e.code === 'dirty';

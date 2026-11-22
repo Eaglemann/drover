@@ -8,7 +8,7 @@
  */
 import { plain } from '../cli/format';
 
-export type Mark = '*' | '^' | '=' | '!' | ' ';
+export type Mark = '*' | '^' | '~' | '=' | '!' | ' ';
 export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null }
 export interface BoardAsk {
   id: number; ticket: string; type: 'approve' | 'question' | 'task' | 'choice'; title: string; body: string; options: string[]; kind: string;

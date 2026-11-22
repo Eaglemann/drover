@@ -233,6 +233,55 @@ export const withScriptStage = (script = 'scripts/ok.ts', extra: Record<string, 
   stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }, { id: 'notify', script, ...extra }],
 });
 
+/** The drover.yaml override for a flow of three stages: build (the fake `minimalist`, no check), pr (the fake `planner`, gated), then drover's own `watch`, which sends back to build. */
+export const withWatchStage = (repos: string[] = ['api']): Record<string, unknown> => ({
+  repos: Object.fromEntries(repos.map(r => [r, `repos/${r}`])),
+  stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }, { id: 'pr', owner: 'planner', prompt: 'prompts/pr.md', gate: 'human' }, { id: 'watch', on_reject: 'build' }],
+});
+
+/** Passes the ticket's stages as its fake agents and a human would (a pr run gets its `pr.md`, a gate its approval) until it is watching or has ended. */
+export async function toWatch(env: { engine: Engine; repo: Repo }, key: string): Promise<void> {
+  for (let i = 0; i < 20; i++) {
+    const ticket = env.repo.getTicket(key)!;
+    if (ticket.state === 'watching' || ticket.state === 'done') return;
+    if (ticket.state === 'waiting_human') {
+      await answer(env.engine, env.repo, key, 'approve');
+      continue;
+    }
+    const run = env.repo.liveRuns().find(r => r.ticket === key);
+    if (ticket.state !== 'active' || !run) throw new Error(`ticket ${key} is ${ticket.state} before reaching watch`);
+    if (run.stageId === 'pr') writePrText(run);
+    await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
+    await env.engine.idle();
+  }
+  throw new Error(`ticket ${key} did not reach watch`);
+}
+
+/**
+ * S-1 of the `withWatchStage` flow, started (`dry`: as a dry run) and taken to its watch stage: each of `repos` has an origin on
+ * github.com in the FakePr, so each has an open draft pull request at the pushed head (`url(repo)`), and the first poll has been made.
+ */
+export async function atWatch(o: { repos?: string[]; dry?: boolean; overrides?: Record<string, unknown> } = {}) {
+  const env = await setup({ ...withWatchStage(o.repos), ...o.overrides });
+  /** Adds and starts another ticket of the flow and takes it to its watch stage too. */
+  const add = async (key: string, dry = false) => {
+    await env.engine.addTicket({ project: 'shop', key, title: `Ticket ${key}`, body: 'Body' });
+    await env.engine.startTicket(key, { dry });
+    for (const [name, main] of Object.entries(env.repo.getTicket(key)!.config!.repos)) env.pr.remotes[main] = `https://github.com/acme/${name}.git`;
+    await toWatch(env, key);
+  };
+  await add('S-1', o.dry);
+  const url = (name: string, key = 'S-1'): string => env.repo.prsFor(key).find(p => p.repo === name)!.url!;
+  const views = () => env.pr.calls.filter(c => c.method === 'view');
+  /** A minute passes and the watch polls. */
+  const poll = async () => {
+    env.clock.t += 60_000;
+    await env.engine.tick();
+    await env.engine.idle();
+  };
+  return { ...env, add, url, views, poll };
+}
+
 /** The drover.yaml override that names the fixture's `dispatcher` (a fake agent) as the supervisor: `atStage(key, stage, undefined, withSupervisor())`. */
 export const withSupervisor = (): Record<string, unknown> => ({ supervisor: 'dispatcher' });
 

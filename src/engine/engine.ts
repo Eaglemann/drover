@@ -8,7 +8,7 @@ import { answer, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHuman
 import { holdForBudget, raiseBudget } from './budget';
 import type { CheckRunner } from './check';
 import { applySetup, InFlight, rootGone, setupBefore } from './commands';
-import { cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, failTicket, fakeRun, findRun, move, pause, recordResult, requireAtWork, resume, vetReport } from './control';
+import { cancel, close, closePane, type CloseReport, endRun, failTicket, fakeRun, findRun, finishTicket, move, pause, recordResult, requireAtWork, resume, vetReport } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { createTicketFolder, feedbackFile, keepFile, ownDir, readRepos, runDir, runPath, validKey, writeRepos } from './folder';
@@ -655,7 +655,7 @@ export class Engine {
     if (next) return this.startStage(ticket, next);
     ticketTo(this.deps.repo, ticket.key, 'done');
     this.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.done' });
-    await closeLeftPanes(this.core, ticket.key);
+    await finishTicket(this.core, ticket.key);
   }
 
   // ---- lookups ----

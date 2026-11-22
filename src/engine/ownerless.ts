@@ -1,6 +1,7 @@
 import type { Stage, StageRun, Ticket } from '../types';
 import type { Core } from './core';
 import { startScript } from './scripts';
+import { startWatch } from './watch';
 
 /*
  * A stage run with no persona that is no human's stage: a script-only stage, a panel (Task 7), the watch
@@ -21,6 +22,6 @@ export const needsAgent = (stage: Stage): boolean => stage.owners !== undefined 
  */
 export async function startOwnerless(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Promise<void> {
   if (stage.owners !== undefined) throw new Error('panels arrive with Task 7');
-  if (stage.id === 'watch') throw new Error('watch arrives with Task 5');
+  if (stage.id === 'watch') return startWatch(core, ticket, run, stage);
   return startScript(core, ticket, run, stage);
 }

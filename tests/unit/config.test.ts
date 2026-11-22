@@ -374,8 +374,8 @@ test('resume and the limit keys take what the project gives', () => {
   expect(loadProject(project({ limits: { warn_at: 1 } })).limits.warnAt).toBe(1);
 });
 
-test('a flow with watch is refused at start until watch is built', () => {
+test('a flow with watch is no longer refused at start', () => {
   const configWithWatch = loadProject(project({ stages: [...six(), WATCH] }));
-  expect(unsupportedFields(configWithWatch)).toContain('stage watch: watch');
-  expect(unsupportedFields(configWithWatch)).toEqual(['stage watch: watch']);
+  expect(unsupportedFields(configWithWatch)).not.toContain('stage watch: watch');
+  expect(unsupportedFields(configWithWatch)).toEqual([]);
 });
