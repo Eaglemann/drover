@@ -56,7 +56,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { readRegular, writeAtomic } from '../engine/folder';
 import type { GitReader } from '../engine/git';
-import { stateDir, turnCtl, turnIdOf } from '../paths';
+import { seatCtl, seatIdOf, stateDir, turnCtl, turnIdOf } from '../paths';
 import { braces } from '../policy/glob';
 import { NOT_SECRET, SECRET_FILES } from '../policy/never';
 import { SECRET_NAME } from '../policy/shell';
@@ -219,7 +219,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
         ...['human.key', 'drover.db*', 'daemon.log', 'claude-home/**', 'codex-home/**'].map(f => rule('Read', `${state}/${f}`)),
         rule('Read', `${i.ticketDir}/scopes/**`), rule('Read', `${i.ticketDir}/diffs/**`), rule('Read', `${i.home}/.claude/**`), rule('Read', `${i.home}/.codex/**`),
         ...secrets.deny.map(p => rule('Read', p)),
-        rule('Edit', `${state}/human.key`), rule('Edit', `${state}/drover.db*`), rule('Edit', `${state}/runs/**`), rule('Edit', `${state}/supervisor/**`),
+        rule('Edit', `${state}/human.key`), rule('Edit', `${state}/drover.db*`), rule('Edit', `${state}/runs/**`), rule('Edit', `${state}/supervisor/**`), rule('Edit', `${state}/seats/**`),
         ...TICKET_FILES.map(f => rule('Edit', `${state}/tickets/*/${f}`)),
       ],
     },
@@ -379,7 +379,7 @@ function putFile(file: string, text: string): void {
  * drover's `cli_auth_credentials_store`, its pins (`codexPins`) and `trust_level = "untrusted"` for every path in `projects` (a
  * ticket's worktrees), so Codex skips a project's own `.codex/` settings, hooks and rules; from the
  * file found, if it is a regular file Bun reads as TOML, `CODEX_KEPT`, the `trust_level` of other
- * folders, but an `untrusted` one whose folder is gone or that is a supervisor turn's whose turn is gone, and every feature it switches off. It is written whenever its bytes differ from
+ * folders, but an `untrusted` one whose folder is gone or that is a supervisor turn's or a seat's whose turn or seat is gone, and every feature it switches off. It is written whenever its bytes differ from
  * that text. For Codex also the empty folder `noStartFiles`, made anew each time. `features`: what `codex features list` shows on.
  */
 export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state: string = stateDir(), login: string = codexLogin(), features: string[] = []): Homes & { removed: string[] } {
@@ -414,12 +414,9 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
   } catch { /* no TOML Bun reads: drover's keys alone */ }
   const MARK = { trust_level: 'untrusted' };
   // A supervisor turn's directory (`<state>/tickets/<key>/sup-<n>`, launch with `inRunDir`) stays with its ticket's folder; its mark goes
-  // once the turn is gone: its control directory removed (the agent channel does, shortly after the turn ends).
+  // once the turn is gone: its control directory removed (the agent channel does, shortly after the turn ends). A seat's (`seat-<n>`) likewise.
   const tickets = join(realpathSync(state), 'tickets');
-  const turnGone = (p: string): boolean => {
-    const n = turnIdOf(p);
-    return n !== null && dirname(dirname(p)) === tickets && !existsSync(turnCtl(n, state));
-  };
+  const turnGone = (p: string): boolean => dirname(dirname(p)) === tickets && ownerGone(p, state);
   // In the order found, so that a launch that changes nothing writes the same bytes.
   const marks = Object.entries(isTable(had?.projects) ? had.projects : {}).flatMap(([p, v]) => {
     if (projects.includes(p)) return [[p, MARK] as const];
@@ -449,6 +446,12 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
   return { ...homes, removed };
 }
 
+/** Whether `path` is by its name a supervisor turn's directory (`sup-<n>`) or a seat's (`seat-<n>`) whose control directory is gone: the turn or seat is. */
+function ownerGone(path: string, state: string): boolean {
+  const [turn, seat] = [turnIdOf(path), seatIdOf(path)];
+  return (turn !== null && !existsSync(turnCtl(turn, state))) || (seat !== null && !existsSync(seatCtl(seat, state)));
+}
+
 /** Claude Code's own record in drover's folder for it: its login state, trust records and more, which Claude Code itself rewrites. */
 const CLAUDE_STATE_MAX = 16 * 1024 * 1024;
 
@@ -456,7 +459,7 @@ const CLAUDE_STATE_MAX = 16 * 1024 * 1024;
  * Records in drover's Claude Code folder (`<state>/claude-home/.claude.json`, never the user's own) that
  * Claude Code may trust the supervisor turn directory `dir` (its real path), as accepting its trust
  * dialog there would: `projects[<dir>].hasTrustDialogAccepted = true`. The folder holds only drover's
- * files, so trusting it is drover's call, unlike a repository's. The marks of turns that are gone (their
+ * files, so trusting it is drover's call, unlike a repository's. The marks of turns and seats that are gone (their
  * control directory removed) are taken out at the same write. Read, changed and written whole (a new
  * file renamed into place) in one synchronous step, so no other write of the daemon comes between.
  * Nothing is written when the file is not there yet or is no regular JSON file of an object, and why is
@@ -481,10 +484,7 @@ export function trustTurnDir(dir: string, state: string = stateDir()): string | 
   }
   if (!isTable(had)) return `${file} is not a JSON object`;
   const tickets = join(realpathSync(state), 'tickets');
-  const projects = Object.fromEntries(Object.entries(isTable(had.projects) ? had.projects : {}).filter(([p]) => {
-    const n = turnIdOf(p);
-    return n === null || dirname(dirname(p)) !== tickets || existsSync(turnCtl(n, state));
-  }));
+  const projects = Object.fromEntries(Object.entries(isTable(had.projects) ? had.projects : {}).filter(([p]) => dirname(dirname(p)) !== tickets || !ownerGone(p, state)));
   const real = realpathSync(dir);
   projects[real] = { ...(isTable(projects[real]) ? projects[real] : {}), hasTrustDialogAccepted: true };
   writeAtomic(file, `${JSON.stringify({ ...had, projects }, null, 2)}\n`, 0o600);

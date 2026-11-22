@@ -12,7 +12,7 @@ import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
-import type { StageRun } from '../../src/types';
+import type { Seat, StageRun } from '../../src/types';
 import { call } from '../../src/daemon/client';
 import { main } from '../../src/cli/main';
 import { serve, stopServers } from './helpers-server';
@@ -727,4 +727,49 @@ test('a retry supersedes a failed run\'s budget ask; the stage is held again wit
   expect(env.repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'budget', runId: null });
   expect(env.repo.openAsks()).toHaveLength(1);
+});
+
+// ---- seats ----
+
+/** A seat on the run, as the store has one that is at work (`over`: what differs). */
+function seatOn(repo: Repo, run: StageRun, over: Partial<Seat> = {}): Seat {
+  return repo.insertSeat({
+    ticket: run.ticket, runId: run.id, role: 'reviewer', persona: 'minimalist', try: 1, round: run.round, paneId: null, terminalId: null, state: 'working', outcome: null,
+    transcript: null, tokens: null, cacheTokens: null, startedAt: 0, endedAt: null, ...over,
+  });
+}
+
+test('seat tokens count against the ticket', async () => {
+  const env = await atBuild();
+  expect(ticketUsage(env.repo, 'S-1')).toBeNull();
+  seatOn(env.repo, env.run); // no number: it adds nothing, and the usage stays unknown
+  expect(ticketUsage(env.repo, 'S-1')).toBeNull();
+  env.repo.updateRun(env.run.id, { tokens: 100, cacheTokens: 5 });
+  seatOn(env.repo, env.run, { tokens: 40, cacheTokens: 1, state: 'ended', outcome: 'done' });
+  seatOn(env.repo, env.run, { tokens: 60, cacheTokens: 1 });
+  expect(ticketUsage(env.repo, 'S-1')).toEqual({ tokens: 200, cache: 7 });
+  expect(overBudget(env.repo, env.repo.getTicket('S-1')!)).toBe(false);
+  seatOn(env.repo, env.run, { tokens: 800 });
+  expect(overBudget(env.repo, env.repo.getTicket('S-1')!)).toBe(true); // 1000 of 1000
+});
+
+test('the budget reader stores a seat\'s tokens, reads it once more after it ended, and has its ticket looked at', async () => {
+  const env = await atBuild();
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'drover-session-')));
+  temps.push(dir);
+  const file = join(dir, 'seat.jsonl');
+  writeFileSync(file, asst('a', 300, 20));
+  const seat = seatOn(env.repo, env.run, { transcript: file });
+  await env.tick();
+  expect(env.repo.getSeat(seat.id)).toMatchObject({ tokens: 300, cacheTokens: 20 });
+  expect(ticketUsage(env.repo, 'S-1')).toEqual({ tokens: 300, cache: 20 });
+  expect(env.repo.openAsks()).toEqual([]);
+  appendFileSync(file, asst('b', 900));
+  env.repo.setSeatState(seat.id, 'ended', { outcome: 'done' });
+  await env.tick(); // ended since the last pass: read once more
+  expect(env.repo.getSeat(seat.id)!.tokens).toBe(1200);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'budget', runId: env.run.id, body: BODY('1,200', '1,000', '20') });
+  appendFileSync(file, asst('c', 500));
+  await env.tick();
+  expect(env.repo.getSeat(seat.id)!.tokens).toBe(1200); // and not again
 });

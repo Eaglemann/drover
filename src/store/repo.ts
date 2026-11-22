@@ -317,6 +317,10 @@ export class Repo {
   liveSeats(): Seat[] {
     return this.all(`SELECT * FROM seats WHERE state IN ('queued', 'starting', 'working') ORDER BY id`).map(toSeat);
   }
+  /** Ended seats that still name a pane: its close is still to be done (seats.ts). */
+  seatsWithPane(): Seat[] {
+    return this.all(`SELECT * FROM seats WHERE state = 'ended' AND pane_id IS NOT NULL ORDER BY id`).map(toSeat);
+  }
   seatsForRun(runId: number): Seat[] {
     return this.all('SELECT * FROM seats WHERE run_id = ? ORDER BY id', runId).map(toSeat);
   }

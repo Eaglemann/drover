@@ -4,7 +4,7 @@
  * decisions, and stored on the run; everything else reads the stored numbers. A run without a
  * transcript (drover's fake agent, `opencode`, `cursor`, an agent that named none) has unknown usage,
  * and a ticket whose runs all do has no cap. The budget counts input and output tokens; cache reads
- * are shown, not counted.
+ * are shown, not counted. The tokens of the ticket's seats (seats.ts) count as its runs' do.
  *
  * A run's stored total never goes down: a reader that starts again from the beginning of a file (a
  * restarted daemon, a file it forgot) counts only a first part of it until it is no longer `behind`,
@@ -28,16 +28,16 @@ import type { Ask, Stage, StageRun, Ticket } from '../types';
 import { insertAsk, logApplied } from './asks';
 import { fakeRun, openRun, pause } from './control';
 import type { Waiting } from './pending';
-import { keepFeedback, pendingFeedback } from './schedule';
+import { keepFeedback, park, pendingFeedback, slotFree } from './schedule';
 import type { Core } from './core';
 import type { Engine } from './engine';
 import { message } from './errors';
 import { hasOpenAsk } from './recovery';
 import { ticketTo } from './transitions';
 
-/** The ticket's tokens, summed over its runs with a number; null when no run has one (unknown usage). */
+/** The ticket's tokens, summed over its runs and seats with a number; null when none has one (unknown usage). */
 export function ticketUsage(repo: Repo, key: string): Usage | null {
-  const runs = repo.runsFor(key).filter(r => r.tokens !== null);
+  const runs = [...repo.runsFor(key), ...repo.seatsForTicket(key)].filter(r => r.tokens !== null);
   if (!runs.length) return null;
   return { tokens: runs.reduce((n, r) => n + r.tokens!, 0), cache: runs.reduce((n, r) => n + (r.cacheTokens ?? 0), 0) };
 }
@@ -75,16 +75,16 @@ export function budgetView(repo: Repo, ticket: Ticket): { tokens: number | null;
 }
 
 /**
- * Reads the session records of live runs and supervisor turns, and once more those that ended since the
+ * Reads the session records of live runs, supervisor turns and seats, and once more those that ended since the
  * last pass (again on every pass while the reader is still behind in one: a large record is read a part
  * at a time), and stores what they say on the run or the turn (never less than what is stored: see
  * above); then has the engine look at every such ticket that is over its cap with no open ask
  * (`checkBudget`). A turn's tokens count for its project's supervisor (`supervisorUsage`), never for its
- * ticket; ending a turn over that cap is `supervise`'s. Called on every daemon tick. It does not throw:
+ * ticket; ending a turn over that cap is `supervise`'s. A seat's count for its ticket. Called on every daemon tick. It does not throw:
  * a failure is logged once while it lasts, and the next tick tries again.
  */
 export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget'>, reader = new UsageReader()): { refresh(): Promise<void> } {
-  let last: string[] = []; // `r<id>` of a run, `t<id>` of a turn
+  let last: string[] = []; // `r<id>` of a run, `t<id>` of a turn, `s<id>` of a seat
   const behind = new Set<string>(); // records last read only in part
   let failing = false;
   const unread = new Set<string>(); // records whose read failed, said once
@@ -106,7 +106,7 @@ export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget'>, re
   return {
     async refresh() {
       try {
-        const live = [...repo.liveRuns().map(r => `r${r.id}`), ...repo.liveTurns().map(t => `t${t.id}`)];
+        const live = [...repo.liveRuns().map(r => `r${r.id}`), ...repo.liveTurns().map(t => `t${t.id}`), ...repo.liveSeats().map(s => `s${s.id}`)];
         const tickets = new Set<string>();
         for (const key of new Set([...live, ...last])) {
           const id = Number(key.slice(1));
@@ -116,12 +116,19 @@ export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget'>, re
               if (turn) take(key, repo.getTicket(turn.ticket)?.config?.personas[turn.persona]?.agent, turn, n => repo.updateTurn(id, n));
               continue;
             }
+            if (key.startsWith('s')) {
+              const seat = repo.getSeat(id);
+              if (!seat) continue;
+              tickets.add(seat.ticket);
+              take(key, repo.getTicket(seat.ticket)?.config?.personas[seat.persona]?.agent, seat, n => repo.updateSeat(id, n));
+              continue;
+            }
             const run = repo.getRun(id);
             if (!run?.persona) continue;
             tickets.add(run.ticket); // a new run's ticket may be over its cap from earlier runs
             take(key, repo.getTicket(run.ticket)?.config?.personas[run.persona]?.agent, run, n => repo.updateRun(id, n));
           } catch (e) {
-            if (!unread.has(key)) fail(`reading the token usage of ${key.startsWith('t') ? 'supervisor run' : 'run'} ${id}`, e);
+            if (!unread.has(key)) fail(`reading the token usage of ${key.startsWith('t') ? 'supervisor run' : key.startsWith('s') ? 'seat' : 'run'} ${id}`, e);
             unread.add(key);
           }
         }
@@ -159,16 +166,24 @@ function insertBudgetAsk(core: Core, ticket: Ticket, runId: number | null): void
  * finish first, and the next stage is held by `holdForBudget`), is looked at again on a later pass.
  * `esc` goes only to a run past its launch, of a real agent, whose pane the snapshot shows as its
  * own; a failed send is logged.
+ *
+ * A ticket with a queued seat held at the cap (`seatsPass`, seats.ts) is asked about whatever its run's
+ * state, or the seat would wait for ever. For such a `checking` run, and for a run without a persona (a
+ * panel's: it has no agent), the ask is raised without a run and nothing of the run is stopped: there is
+ * no agent to tell the answer, and the approval lets the ticket go on as it is (`startHeld`).
  */
 export async function raiseBudget(core: Core, key: string): Promise<void> {
   const { repo, herdr } = core.deps;
   const ticket = core.ticket(key);
   const run = repo.runsFor(key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
-  if (!run || run.state === 'checking' || !overBudget(repo, ticket) || hasOpenAsk(repo, key) || (ticket.state !== 'active' && ticket.state !== 'paused')) return;
+  const held = repo.liveSeats().some(s => s.ticket === key && s.state === 'queued');
+  if (!run || (run.state === 'checking' && !held) || !overBudget(repo, ticket) || hasOpenAsk(repo, key) || (ticket.state !== 'active' && ticket.state !== 'paused')) return;
+  const untold = run.state === 'checking' || run.persona === null;
   repo.atomically(() => {
     if (ticket.state === 'active') ticketTo(repo, key, 'waiting_human');
-    insertBudgetAsk(core, ticket, run.id);
+    insertBudgetAsk(core, ticket, untold ? null : run.id);
   });
+  if (untold) return;
   core.dropTimers(run.id);
   if (run.state === 'starting' || fakeRun(ticket, run.persona!)) return;
   const panes = await core.snapshot();
@@ -251,13 +266,21 @@ export function applyBudget(core: Core, ask: Ask): void {
  * ticket still waits at it: waiting on the human, with no open run and no other open ask. A paused
  * or queued ticket is started by the scheduler once it has a slot; any other ticket has moved on, and
  * the approval only adds to its budget. (After a restart, recovery carries the answer out and
- * `settle` starts the stage.)
+ * `settle` starts the stage.) An ask raised without a run on a ticket that has an open one was for its
+ * held seats (`raiseBudget`): its approval makes the ticket active again once it has a slot, the run
+ * as it was, and the next pass starts the seats.
  */
 export async function startHeld(core: Core, ask: Ask): Promise<void> {
   applyBudget(core, ask);
   const ticket = core.ticket(ask.ticket);
-  const waiting = ticket.state === 'waiting_human' && !openRun(core.deps.repo, ticket.key) && !hasOpenAsk(core.deps.repo, ticket.key);
-  if (ask.answer !== 'approve' || !waiting) return;
+  const run = openRun(core.deps.repo, ticket.key);
+  if (ask.answer !== 'approve' || ticket.state !== 'waiting_human' || hasOpenAsk(core.deps.repo, ticket.key)) return;
+  if (run) {
+    if (ask.runId !== null) return;
+    if (slotFree(core.deps.repo, ticket, run.persona !== null)) ticketTo(core.deps.repo, ticket.key, 'active');
+    else park(core.deps.repo, ticket.key);
+    return;
+  }
   const stage = core.stage(ticket, ticket.stageId!);
   const feedback = pendingFeedback(core.deps.repo, ticket.key, stage.id);
   ticketTo(core.deps.repo, ticket.key, 'active');

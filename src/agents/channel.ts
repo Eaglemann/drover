@@ -21,12 +21,14 @@ import { existsSync, mkdirSync, opendirSync, readFileSync, realpathSync, renameS
 import { join, resolve } from 'node:path';
 import { RpcError } from '../daemon/protocol';
 import { ownDir, readRegular } from '../engine/folder';
-import { stateDir, turnCtl } from '../paths';
+import { seatCtl, stateDir, turnCtl } from '../paths';
 
 export const runsDir = (): string => resolve(stateDir(), 'runs'); // daemon-only: one control directory per run
 export const ctlDir = (runId: number): string => join(runsDir(), String(runId));
 export { turnCtl, turnDir, turnsDir } from '../paths'; // a supervisor turn's control directory (daemon-only) and its own, the turn's to write
 export const turnCli = (turnId: number): string => join(turnCtl(turnId), 'drover');
+export { seatCtl, seatDir, seatsDir } from '../paths'; // a seat's control directory (daemon-only) and its own, the seat's to write
+export const seatCli = (seatId: number): string => join(seatCtl(seatId), 'drover');
 export const requestDir = (runDir: string): string => join(runDir, '.rpc'); // the agent writes here
 export const hookRequestDir = (ctl: string): string => join(ctl, 'req'); // the hook writes here; daemon-only, in no sandbox write list
 export const cliPath = (runId: number): string => join(ctlDir(runId), 'drover');
@@ -238,6 +240,11 @@ export function prepareRun(runId: number, runDir: string, paths = { bun: process
 /** `prepareRun` for a supervisor turn: its control directory is `turnCtl`, its directory `turnDir`. */
 export function prepareTurn(turnId: number, runDir: string, paths = { bun: process.execPath, cli: CLI }): void {
   prepare(turnCtl(turnId), turnCli(turnId), runDir, paths);
+}
+
+/** `prepareRun` for a seat: its control directory is `seatCtl`, its directory `seatDir`. */
+export function prepareSeat(seatId: number, runDir: string, paths = { bun: process.execPath, cli: CLI }): void {
+  prepare(seatCtl(seatId), seatCli(seatId), runDir, paths);
 }
 
 function prepare(ctl: string, cli: string, runDir: string, paths: { bun: string; cli: string }): void {

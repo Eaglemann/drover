@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { type FakeContext, peekStep, runFake, type Step, takeStep } from '../../src/agents/fake';
 import { ctlDir, turnCtl, turnDir } from '../../src/agents/channel';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
+import { seatHandlers } from '../../src/daemon/seats';
 import { turnHandlers } from '../../src/daemon/turns';
 import { call } from '../../src/daemon/client';
 import { fakeAgentCommand } from '../../src/daemon/main';
@@ -12,8 +13,8 @@ import { RpcError } from '../../src/daemon/protocol';
 import { loadProject } from '../../src/config/project';
 import { Engine } from '../../src/engine/engine';
 import { runDir } from '../../src/engine/folder';
-import { stateDir, ticketDir } from '../../src/paths';
-import { answer, checks, clockAt, fakeGit, liveRun, setup, teardown, withSupervisor } from './helpers';
+import { seatCtl, seatDir, seatIdOf, stateDir, ticketDir } from '../../src/paths';
+import { answer, checks, clockAt, fakeGit, liveRun, seated, setup, teardown, withSupervisor } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const FAKE = resolve(import.meta.dir, '../../src/agents/fake.ts');
@@ -371,5 +372,88 @@ test('a sup- run directory takes @supervisor steps and proposes through the chan
   expect(repo.getTurn(turn.id)).toMatchObject({ state: 'ended', outcome: 'proposed' });
   expect(repo.proposalFor(ask.id)).toMatchObject({ answer: 'the job queue', source: 'ticket.md', sourceOk: true });
   expect(await new Response(agent.stdout).text()).toBe('drover fake agent: started\ndrover fake agent: proposed: the job queue\n');
+  expect(await new Response(agent.stderr).text()).toBe('');
+}, 20_000);
+
+/** One start of the fake agent in a seat's directory of the ticket folder `dir`, with the `context` a seat gets; its calls and what it printed. */
+async function driveSeat(dir: string, role: 'reviewer' | 'judge', persona: string, id = 7) {
+  const seat = join(dir, `seat-${id}`);
+  mkdirSync(seat, { recursive: true });
+  const calls: { method: string; params: unknown }[] = [];
+  const printed: string[] = [];
+  await runFake({
+    call: async (method, params) => {
+      calls.push({ method, params });
+      return method === 'context' ? { ticket: 'S-1', role, persona, seatDir: seat, ticketDir: dir, worktreesFile: join(dir, 'worktrees.txt') } : { ok: true };
+    },
+    lines: [], print: line => printed.push(line), seat: seatIdOf(seat) !== null,
+  });
+  return { seat, calls, printed };
+}
+
+test('a seat- run directory takes @seat steps for its persona and reports through the channel', async () => {
+  const dir = temp();
+  const f = { severity: 'raise', repo: 'api', file: 'src/a.ts', line: 3, text: 'unchecked input' };
+  writeFileSync(join(dir, 'fake.json'), JSON.stringify({ intake: ['reject'], '@seat': { skeptic: [{ findings: [f] }], planner: ['hang'] } }));
+  const { seat, calls, printed } = await driveSeat(dir, 'reviewer', 'skeptic');
+  expect(JSON.parse(readFileSync(join(seat, 'findings.skeptic.json'), 'utf8'))).toEqual([f]);
+  expect(calls.map(c => c.method)).toEqual(['context', 'done']);
+  expect(calls[1]!.params).toEqual({ summary: 'fake done' });
+  expect(printed).toEqual(['started', 'done']);
+  // No step left: a reviewer reports nothing found.
+  const next = await driveSeat(dir, 'reviewer', 'skeptic', 8);
+  expect(readFileSync(join(next.seat, 'findings.skeptic.json'), 'utf8')).toBe('[]');
+  expect(next.calls.map(c => c.method)).toEqual(['context', 'done']);
+  // No step left, role judge: the dry run's verdict.
+  const judge = await driveSeat(dir, 'judge', 'minimalist', 9);
+  expect(JSON.parse(readFileSync(join(judge.seat, 'verdict.json'), 'utf8'))).toEqual({ met: true, reasons: 'dry run', evidence: [{ output: 'dry run' }] });
+  expect(judge.calls.map(c => c.method)).toEqual(['context', 'done']);
+  expect(peekStep(dir, 'intake')).toBe('reject'); // the stages' steps are their own
+});
+
+test('a seat\'s write, verdict, hang and done steps, each persona\'s own and carried across seats', async () => {
+  const dir = temp();
+  const verdict = { met: false, reasons: 'the list is not sorted', evidence: [] };
+  writeFileSync(join(dir, 'fake.json'), JSON.stringify({
+    '@seat': { skeptic: ['hang', { write: { file: 'notes.txt', text: 'seen' } }, 'done', { write: { file: '../escape.txt', text: 'x' } }, { verdict }], planner: ['done'] },
+  }));
+  const hung = await driveSeat(dir, 'judge', 'skeptic', 1);
+  expect(hung).toMatchObject({ calls: [{ method: 'context' }], printed: ['started', 'hanging'] });
+  const wrote = await driveSeat(dir, 'judge', 'skeptic', 2); // the write is followed at once by the next step
+  expect(readFileSync(join(wrote.seat, 'notes.txt'), 'utf8')).toBe('seen');
+  expect(wrote.calls.map(c => c.method)).toEqual(['context', 'done']);
+  expect(existsSync(join(wrote.seat, 'verdict.json'))).toBe(false); // `done` writes nothing
+  expect((await driveSeat(dir, 'reviewer', 'planner', 3)).calls.map(c => c.method)).toEqual(['context', 'done']);
+  const judged = await driveSeat(dir, 'judge', 'skeptic', 4); // a write outside its directory is refused, and the next step follows
+  expect(existsSync(join(dir, 'escape.txt'))).toBe(false);
+  expect(judged.printed[1]).toMatch(/^error: cannot write \.\.\/escape\.txt: it is not inside /);
+  expect(JSON.parse(readFileSync(join(judged.seat, 'verdict.json'), 'utf8'))).toEqual(verdict);
+  expect(judged.calls.map(c => c.method)).toEqual(['context', 'done']);
+});
+
+test('the fake agent started in a seat\'s directory as the daemon starts it writes its findings and ends its seat', async () => {
+  const env = await setup();
+  const { engine, repo } = env;
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  const f = { severity: 'nit', repo: 'api', file: 'README.md', line: 1, text: 'typo' };
+  writeFileSync(join(ticketDir('SHOP-1'), 'fake.json'), JSON.stringify({ '@seat': { skeptic: [{ findings: [f] }] } }));
+  await engine.startTicket('SHOP-1');
+  const [seat] = await seated(env, 'SHOP-1', 'reviewer', ['skeptic']);
+  const channel = startAgentChannel(repo, agentHandlers(engine, repo), 5, undefined, {}, seatHandlers(engine, repo));
+  const agent = Bun.spawn(['/bin/sh', '-c', fakeAgentCommand(seatDir('SHOP-1', seat!.id), seatCtl(seat!.id))], {
+    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH ?? '' }, cwd: temp(),
+  });
+  try {
+    for (let i = 0; i < 400 && repo.getSeat(seat!.id)!.state !== 'ended'; i++) await Bun.sleep(25);
+    agent.stdin.end();
+    await Promise.race([agent.exited, Bun.sleep(5000)]);
+  } finally {
+    await channel.stop();
+    agent.kill();
+    await agent.exited;
+  }
+  expect(repo.getSeat(seat!.id)).toMatchObject({ state: 'ended', outcome: 'done' });
+  expect(JSON.parse(readFileSync(join(seatDir('SHOP-1', seat!.id), 'findings.skeptic.json'), 'utf8'))).toEqual([f]);
+  expect(await new Response(agent.stdout).text()).toBe('drover fake agent: started\ndrover fake agent: done\n');
   expect(await new Response(agent.stderr).text()).toBe('');
 }, 20_000);

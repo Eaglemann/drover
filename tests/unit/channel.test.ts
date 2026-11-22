@@ -6,15 +6,16 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { type AgentMethod, agentCall, channelOk, cliPath, ctlDir, pending, prepareRun, requestDir, respond, turnCtl, turnDir } from '../../src/agents/channel';
 import { agentHandlers, type Handler, startAgentChannel } from '../../src/daemon/agents';
+import { seatHandlers } from '../../src/daemon/seats';
 import { turnHandlers } from '../../src/daemon/turns';
 import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { askFile } from '../../src/engine/folder';
-import { stateDir, ticketDir } from '../../src/paths';
+import { seatCtl, seatDir, stateDir, ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun, SupervisorRun } from '../../src/types';
-import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, started, teardown, withSupervisor, writeDefaultScope } from './helpers';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, seated, started, teardown, withSupervisor, writeDefaultScope } from './helpers';
 
 type Env = Awaited<ReturnType<typeof started>>;
 
@@ -1312,4 +1313,25 @@ test('an ended turn\'s control directory is removed as a run\'s is', async () =>
   await c.pass();
   expect(existsSync(turnCtl(turn.id))).toBe(false);
   expect(existsSync(join(stateDir(), 'supervisor', '999'))).toBe(false);
+});
+
+test('propose from a seat and done from a turn are unknown_method', async () => {
+  const env = await atStage('S-1', 'build', undefined, withSupervisor());
+  const [seat] = await seated(env, 'S-1', 'reviewer', ['skeptic']);
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  const turn = env.repo.liveTurns()[0]!;
+  const c = startAgentChannel(env.repo, agentHandlers(env.engine, env.repo), 3_600_000, undefined, turnHandlers(env.engine, env.repo), seatHandlers(env.engine, env.repo));
+  channels.push(c);
+  writeFileSync(join(requestDir(seatDir('S-1', seat!.id)), `${ID}.json`), JSON.stringify({ method: 'propose', params: { askId: ask.id, answer: 'the job queue', source: 'ticket.md' } }));
+  writeFileSync(join(requestDir(seatDir('S-1', seat!.id)), `${OTHER}.json`), JSON.stringify({ method: 'pause', params: { reason: 'stop' } }));
+  writeFileSync(join(requestDir(turnDir('S-1', turn.id)), `${ID}.json`), JSON.stringify({ method: 'done', params: { summary: 'ok' } }));
+  await c.pass();
+  const answerIn = (ctl: string, id: string) => JSON.parse(readFileSync(join(ctl, 'res', `${id}.json`), 'utf8'));
+  expect(answerIn(seatCtl(seat!.id), ID)).toEqual({ error: { code: 'unknown_method', message: 'unknown method' } });
+  expect(answerIn(seatCtl(seat!.id), OTHER)).toEqual({ error: { code: 'unknown_method', message: 'unknown method' } });
+  expect(answerIn(turnCtl(turn.id), ID)).toEqual({ error: { code: 'unknown_method', message: 'unknown method' } });
+  expect(env.repo.proposalFor(ask.id)).toBeNull();
+  expect(env.repo.getTurn(turn.id)!.state).toBe('working');
+  expect(env.repo.getSeat(seat!.id)!.state).toBe('working');
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human'); // the ask's, not a pause
 });

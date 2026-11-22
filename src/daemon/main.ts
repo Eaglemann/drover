@@ -18,6 +18,7 @@ import { agentHandlers, startAgentChannel } from './agents';
 import { startJudge } from './judge';
 import { ensureKey } from './key';
 import { acquireLock, LockHeldError } from './lock';
+import { seatHandlers } from './seats';
 import { startServer } from './server';
 import { telegramPinger } from './telegram';
 import { turnHandlers } from './turns';
@@ -127,9 +128,9 @@ async function main(): Promise<void> {
       budget.refresh().catch(logError);
     }, TICK_MS);
     await reconciled;
-    // Agents' and supervisor turns' requests wait in their directories until now: none is carried out before the first reconcile.
+    // Agents', supervisor turns' and seats' requests wait in their directories until now: none is carried out before the first reconcile.
     const judge = startJudge(realGit);
-    if (!stopping) channel = startAgentChannel(repo, agentHandlers(engine, repo, judge), undefined, undefined, turnHandlers(engine, repo, judge));
+    if (!stopping) channel = startAgentChannel(repo, agentHandlers(engine, repo, judge), undefined, undefined, turnHandlers(engine, repo, judge), seatHandlers(engine, repo, judge));
     async function shutdown() {
       if (stopping) return;
       stopping = true;

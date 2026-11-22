@@ -1,11 +1,12 @@
 import { readdirSync, rmSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
-  type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, pendingHooks, respond, runsDir, turnCtl, turnDir, turnsDir,
+  type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, pendingHooks, respond, runsDir, seatCtl, seatDir, seatsDir, turnCtl, turnDir,
+  turnsDir,
 } from '../agents/channel';
 import { HOOK_LIMIT_MS } from '../agents/hook';
 import { agentHomes, MISPLACED } from '../agents/launch';
-import { fakeRun } from '../engine/control';
+import { fakeRun, openRun } from '../engine/control';
 import { overBudget } from '../engine/budget';
 import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
@@ -18,8 +19,9 @@ import type { RunPolicy } from '../policy/evaluate';
 import { policyFor } from '../policy/run-policy';
 import { widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
-import type { AgentKind, StageRun, SupervisorRun, Ticket } from '../types';
+import type { AgentKind, Seat, StageRun, SupervisorRun, Ticket } from '../types';
 import { type Judge, type Judged, JUDGE_DEADLINE_MS } from './judge';
+import type { SeatHandler } from './seats';
 import { bad, BadParams, optStr, type Params, str } from './server';
 import type { TurnHandler } from './turns';
 
@@ -307,18 +309,19 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
 
 const KEEP_MS = 5000;
 
-/** One live caller of the channel: a stage run or a supervisor turn, with its directory, its control directory and its handlers. */
+/** One live caller of the channel: a stage run, a supervisor turn or a seat, with its directory, its control directory and its handlers. */
 interface Caller { key: string; ticket: string; label: string; dir: string; ctl: string; handler(method: string): ((params: Params) => unknown) | undefined }
 
 /**
  * The daemon side of the agent channel. Every `intervalMs` a pass takes each live run that has a
- * persona, and each live supervisor turn (its `turnDir` and `turnCtl`, with `turns` for handlers),
+ * persona, each live supervisor turn (its `turnDir` and `turnCtl`, with `turns` for handlers) and each
+ * seat that is starting or at work (its `seatDir` and `seatCtl`, with `seats` for handlers),
  * lists the requests in its directory and answers each once: a request being handled
  * (kept here, by caller and request id, so no run's requests stand in another's way) or already answered
  * is skipped, and nothing in the run directory is changed. A pass never waits for the handlers of an
  * earlier one, so a slow request delays no other. A run whose directory or `.rpc` is not its own real
  * directory is answered nothing from there, and that is logged once (`channel.refused`). A method
- * the caller has no handler for (`done` from a turn, `propose` from a run) is `unknown_method`.
+ * the caller has no handler for (`done` from a turn, `propose` from a run, `ask` from a seat) is `unknown_method`.
  *
  * Hook calls come another way, from `req` in the run's control directory, which only the hook (outside
  * the sandbox) can write: `hook` is taken only from there, and nothing else is. A `hook` request found
@@ -326,14 +329,16 @@ interface Caller { key: string; ticket: string; label: string; dir: string; ctl:
  * While the run directory is not a directory of its own at its place (a link, moved away, gone), every
  * hook call is refused, which the hook prints as a denial: the policy would judge paths against it.
  *
- * A pass also removes the control directory of every run and turn that ended, whichever way, `keepMs` after it
+ * A pass also removes the control directory of every run, turn and seat that ended, whichever way, `keepMs` after it
  * was first seen ended (its command reads its last answer meanwhile) and never while a request of
- * it is being handled. A run waiting at a gate keeps its own: its artifact is still to be recorded.
+ * it is being handled. A run waiting at a gate keeps its own: its artifact is still to be recorded. An ended
+ * seat keeps its own while its run is open: what its vetter read is kept there for the settler (engine/seats.ts).
  *
  * `stop()` ends the polling and resolves once the handlers in flight have answered.
  */
 export function startAgentChannel(
   repo: Repo, handlers: Partial<Record<AgentMethod, Handler>>, intervalMs = 100, keepMs = KEEP_MS, turns: Partial<Record<AgentMethod, TurnHandler>> = {},
+  seats: Partial<Record<AgentMethod, SeatHandler>> = {},
 ): { stop(): Promise<void>; pass(): Promise<void> } {
   const refused = new Set<string>(); // callers already logged as `channel.refused`
   const busy = new Map<string, Promise<void>>(); // `<caller key>/<request id>` being handled
@@ -370,7 +375,7 @@ export function startAgentChannel(
     respond(who.ctl, id, response, request?.method === 'hook' && 'result' in response ? digest : null);
   }
 
-  /** Removes what ended runs (or turns: `prefix` t) left in `root`; see above. `keep`: the id is live, or must keep its directory. */
+  /** Removes what ended runs (or turns: `prefix` t; seats: s) left in `root`; see above. `keep`: the id is live, or must keep its directory. */
   function tidy(root: string, prefix: string, keep: (id: number) => boolean): void {
     const now = Date.now();
     for (const name of readdirSync(root)) {
@@ -412,12 +417,20 @@ export function startAgentChannel(
       return h && (params => h(turn, params));
     },
   });
+  const seatCaller = (seat: Seat): Caller => ({
+    key: `s${seat.id}`, ticket: seat.ticket, label: `seat ${seat.id}`, ctl: seatCtl(seat.id), dir: seatDir(seat.ticket, seat.id),
+    handler: method => {
+      const h = of(seats, method);
+      return h && (params => h(seat, params));
+    },
+  });
 
   async function pass(): Promise<void> {
     const jobs: Promise<void>[] = [];
     const runs = repo.liveRuns();
     const live = repo.liveTurns();
-    const callers = [...runs.filter(r => r.persona !== null).map(runCaller), ...live.map(turnCaller)];
+    const seated = repo.liveSeats().filter(s => s.state !== 'queued'); // a queued seat has no directory yet
+    const callers = [...runs.filter(r => r.persona !== null).map(runCaller), ...live.map(turnCaller), ...seated.map(seatCaller)];
     for (const who of callers) {
       try {
         const { dir, ctl } = who;
@@ -443,9 +456,14 @@ export function startAgentChannel(
     }
     const liveRuns = new Set(runs.map(r => r.id));
     const liveTurns = new Set(live.map(t => t.id));
+    const seatKept = (id: number): boolean => {
+      const seat = repo.getSeat(id);
+      return seat !== null && (seat.state !== 'ended' || openRun(repo, seat.ticket)?.id === seat.runId);
+    };
     for (const [root, prefix, keep] of [
       [runsDir(), 'r', (id: number) => liveRuns.has(id) || repo.getRun(id)?.state === 'waiting_gate'],
       [turnsDir(), 't', (id: number) => liveTurns.has(id)],
+      [seatsDir(), 's', seatKept],
     ] as const) {
       try {
         tidy(root, prefix, keep);

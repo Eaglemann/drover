@@ -1,0 +1,282 @@
+/**
+ * Seats: the read-only agents bound to a stage run, a panel's reviewers and a judged stage's judge. Each
+ * has its own row, pane, directory (`seatDir`, the one place it may write) and daemon-only control
+ * directory (`seatCtl`), as a supervisor turn has (supervisor.ts), so a ticket still has one open run.
+ * A seat answers nothing, approves nothing and is granted nothing: it writes a file in its own directory
+ * and reports `done`. That file is agent text: the role's vetter reads it once, at the `done`, and what
+ * it returns is kept in the control directory (`keptOf`); everything later reads that copy.
+ *
+ * `openSeats` records them `queued`. `seatsPass`, after every queued operation (schedule.ts), reads the
+ * store and one snapshot: it closes what ended seats left open, ends the seats that must end, starts the
+ * queued ones that have a slot, and then has the role's settler look at each run whose seats of the
+ * present round have all ended. A seat that timed out, was interrupted or failed gets one successor
+ * (`MAX_TRIES`). Only drover's fake agent runs in a seat so far; real ones arrive with Task 9.
+ */
+import { join } from 'node:path';
+import { prepareSeat } from '../agents/channel';
+import type { PaneInfo } from '../herdr/driver';
+import { seatCtl, seatDir } from '../paths';
+import type { Repo } from '../store/repo';
+import type { Seat, SeatOutcome, SeatRole, StageRun, Ticket } from '../types';
+import { overBudget, raiseBudget } from './budget';
+import { closePane, fakeRun, openRun } from './control';
+import type { Core } from './core';
+import { EngineError, message } from './errors';
+import { keepFile, readKept } from './folder';
+import { ours, present } from './ownership';
+import { hasOpenAsk } from './recovery';
+import { seatTo } from './transitions';
+import { orderedWorktrees, rootPane, writeWorktreeList } from './worktrees';
+
+export const JUDGE_TIMEOUT_MS = 10 * 60_000;
+export const MAX_TRIES = 2;
+
+/**
+ * What a role does once every seat of a run's present round has ended (a panel's verdict, a judge's):
+ * called on each pass while the run's ticket is active and the run has no proof. One that goes on to
+ * `diffCheck` first moves a `working` run to `checking`: `applyDiff` discards the diff of a `working` run.
+ */
+export type Settler = (core: Core, run: StageRun) => Promise<void>;
+/** Reads and checks what the seat wrote, at its `done`: returns the text to keep, or throws an `EngineError` to refuse the `done`. */
+export type Vetter = (core: Core, ticket: Ticket, seat: Seat) => string;
+
+/** Per role, registered by the role's module when it loads (panel.ts, judging.ts). */
+export const settlers: Partial<Record<SeatRole, Settler>> = {};
+export const vetters: Partial<Record<SeatRole, Vetter>> = {};
+
+const RETRIED: SeatOutcome[] = ['timed_out', 'interrupted', 'failed'];
+const refusedClose = new WeakMap<Core, Set<number>>(); // per engine: seats whose pane close herdr refused, said once
+
+const keptFile = (seatId: number): string => join(seatCtl(seatId), 'kept.json');
+
+/** The text the seat's vetter returned at its `done`, from the daemon's own copy; undefined when nothing was kept. Settlers read this, never the seat's file. */
+export const keptOf = (seat: Seat): string | undefined => readKept(keptFile(seat.id));
+
+/** The project's live agents: the persona runs of its active tickets (but run `but`) and its seats that are starting or at work. */
+export function agentsLive(repo: Repo, project: string, but?: number): number {
+  const rows = repo.ticketRows(project);
+  const all = new Set(rows.map(t => t.key));
+  const active = new Set(rows.filter(t => t.state === 'active').map(t => t.key));
+  return repo.liveRuns().filter(r => r.persona !== null && r.id !== but && active.has(r.ticket)).length
+    + repo.liveSeats().filter(s => s.state !== 'queued' && all.has(s.ticket)).length;
+}
+
+/** The latest seat of each persona (of `persona` alone, when given) in `role` for the run's present round. */
+export function current(repo: Repo, run: StageRun, role: SeatRole, persona?: string): Seat[] {
+  const latest = new Map<string, Seat>();
+  for (const s of repo.seatsForRun(run.id)) {
+    if (s.role === role && s.round === run.round && (persona === undefined || s.persona === persona)) latest.set(s.persona, s);
+  }
+  return [...latest.values()];
+}
+
+function queue(core: Core, of: Pick<Seat, 'ticket' | 'runId' | 'role' | 'round'>, persona: string, n: number): Seat {
+  return core.deps.repo.insertSeat({
+    ticket: of.ticket, runId: of.runId, role: of.role, persona, try: n, round: of.round, paneId: null, terminalId: null, state: 'queued', outcome: null,
+    transcript: null, tokens: null, cacheTokens: null, startedAt: null, endedAt: null,
+  });
+}
+
+/** A seat of `role` for each persona on the run, in its present round, `queued`: the next pass starts those that have a slot. */
+export function openSeats(core: Core, ticket: Ticket, run: StageRun, role: SeatRole, personas: string[]): Seat[] {
+  return personas.map(persona => queue(core, { ticket: ticket.key, runId: run.id, role, round: run.round }, persona, 1));
+}
+
+/** The seat's pane as `panes` shows it, while it is the ticket's own and on the terminal recorded at its start; undefined when gone. */
+function seatPane(core: Core, seat: Seat, panes: PaneInfo[]): PaneInfo | undefined {
+  const pane = ours(core.deps.repo, core.foreign, seat.ticket, seat.paneId, panes);
+  return pane && (seat.terminalId === null || pane.terminalId === undefined || pane.terminalId === seat.terminalId) ? pane : undefined;
+}
+
+/** Why the seat must end now, or null. Without a snapshot nothing is concluded about its pane. */
+function endsWhy(core: Core, seat: Seat, panes: PaneInfo[] | null): [SeatOutcome, string] | null {
+  const { repo, clock } = core.deps;
+  const ticket = core.ticket(seat.ticket);
+  if (ticket.state === 'cancelled' || ticket.state === 'done' || ticket.state === 'failed') return ['cancelled', `ticket ${ticket.key} is ${ticket.state}`];
+  const run = openRun(repo, ticket.key);
+  if (run?.id !== seat.runId) return ['cancelled', `run ${seat.runId} is no longer open`];
+  if (seat.state === 'queued') return null;
+  const limit = seat.role === 'judge' ? JUDGE_TIMEOUT_MS : core.stage(ticket, run.stageId).timeoutMin * 60_000;
+  if (clock.now() - seat.startedAt! >= limit) return ['timed_out', `no done after ${limit / 60_000} minutes`];
+  if (seat.state === 'working' && panes && !seatPane(core, seat, panes)) return ['interrupted', 'its pane is gone'];
+  return null;
+}
+
+/**
+ * A real seat whose pane is still its own but shows no agent and runs nothing but its shell: its agent
+ * exited. While herdr cannot tell, nothing is concluded. (The fake agent is a plain program herdr shows
+ * no status for, and may not have started yet when the next pass looks: it is not asked about.)
+ */
+async function agentGone(core: Core, seat: Seat, panes: PaneInfo[] | null): Promise<[SeatOutcome, string] | null> {
+  const pane = seat.state === 'working' && panes ? seatPane(core, seat, panes) : undefined;
+  if (!pane || pane.status !== 'none' || fakeRun(core.ticket(seat.ticket), seat.persona)) return null;
+  try {
+    return (await core.deps.herdr.paneIdle(pane.paneId)) ? ['interrupted', 'its agent exited'] : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The store's part of a seat's end: its outcome, the log line, and its one successor when it did not finish (`RETRIED`, below `MAX_TRIES`). */
+function finish(core: Core, seat: Seat, outcome: SeatOutcome, why: string): void {
+  const { repo, clock } = core.deps;
+  const who = `${seat.role} ${seat.persona}`;
+  seatTo(repo, seat.id, 'ended', { outcome, endedAt: clock.now() });
+  repo.log({ ticket: seat.ticket, actor: 'daemon', action: outcome === 'done' ? 'seat.done' : 'seat.end', reason: outcome === 'done' ? `${who}: ${why}`.slice(0, 300) : `${who}: ${outcome}: ${why}` });
+  if (!RETRIED.includes(outcome) || seat.try >= MAX_TRIES) return;
+  queue(core, seat, seat.persona, seat.try + 1);
+  repo.log({ ticket: seat.ticket, actor: 'daemon', action: 'seat.retry', reason: `${who} try ${seat.try + 1}` });
+}
+
+/**
+ * Ends the seat with `outcome`, logged with `why`, queues its successor when it is retried, and closes
+ * its pane (`closeSeatPane`, with `panes`, a snapshot the caller has, else one is taken).
+ */
+export async function endSeat(core: Core, seat: Seat, outcome: SeatOutcome, why: string, panes?: PaneInfo[] | null): Promise<void> {
+  finish(core, seat, outcome, why);
+  if (seat.paneId !== null) await closeSeatPane(core, seat, panes === undefined ? await core.snapshot() : panes);
+}
+
+/**
+ * Ends the ticket's seats that have not ended as `cancelled`, in the store only, for a pause, a take over
+ * or a cancel (control.ts), which change state with nothing awaited: their panes are closed by the pass
+ * that follows, or by the ticket's end (`closeLeftPanes`).
+ */
+export function cancelSeats(core: Core, key: string, why: string): void {
+  for (const seat of core.deps.repo.liveSeats()) if (seat.ticket === key) finish(core, seat, 'cancelled', why);
+}
+
+/**
+ * At a resume (control.ts): a fresh seat, first try, for each persona of the run's present round whose
+ * current seat ended any other way than `done` or `waived` (the pause ended it). Returns them: a resume
+ * that starts the run's rounds again moves them to the new round.
+ */
+export function reseat(core: Core, run: StageRun): Seat[] {
+  const { repo } = core.deps;
+  return (['reviewer', 'judge'] as const).flatMap(role => current(repo, run, role))
+    .filter(s => s.state === 'ended' && s.outcome !== 'done' && s.outcome !== 'waived')
+    .map(s => queue(core, s, s.persona, 1));
+}
+
+/**
+ * Closes an ended seat's pane while `panes` shows it as the ticket's own on its recorded terminal; then,
+ * or when it is gone, the seat names no pane any more. A pane still there that is not the ticket's own
+ * is left open and its id logged (`seat.pane`). Without a snapshot, or when herdr refused the close
+ * (logged once per seat), the pane stays recorded and the next pass tries again. Returns whether it closed the pane.
+ */
+export async function closeSeatPane(core: Core, seat: Seat, panes: PaneInfo[] | null): Promise<boolean> {
+  if (seat.paneId === null || !panes) return false;
+  const { repo } = core.deps;
+  const mine = seatPane(core, seat, panes) !== undefined;
+  const refused = refusedClose.get(core) ?? refusedClose.set(core, new Set()).get(core)!;
+  if (mine && !(await closePane(core, seat.ticket, seat.paneId, panes, refused.has(seat.id)))) {
+    refused.add(seat.id);
+    return false;
+  }
+  if (!mine && panes.some(p => p.paneId === seat.paneId)) {
+    repo.log({ ticket: seat.ticket, actor: 'daemon', action: 'seat.pane', reason: `seat ${seat.id}: pane ${seat.paneId} is not the ticket's own any more; left open` });
+  }
+  refused.delete(seat.id);
+  repo.updateSeat(seat.id, { paneId: null });
+  return mine;
+}
+
+/**
+ * Starts a queued seat: recorded `starting`, its directories made (`prepareSeat`), and drover's fake agent
+ * typed its command line in a pane split from the root pane of the ticket's first worktree, whose
+ * terminal is recorded from a snapshot; then it is `working`. A persona of a real kind (on a ticket
+ * that is no dry run) fails here until Task 9. Any failure ends the seat `failed`, its pane closed.
+ */
+async function startSeat(core: Core, ticket: Ticket, seat: Seat, panes: PaneInfo[]): Promise<void> {
+  const { repo, herdr, clock } = core.deps;
+  seatTo(repo, seat.id, 'starting', { startedAt: clock.now() });
+  try {
+    if (!fakeRun(ticket, seat.persona)) throw new Error('real reviewer and judge agents arrive with Task 9');
+    const first = orderedWorktrees(repo, ticket)[0];
+    if (!first || !present(first, panes)) throw new Error(`ticket ${ticket.key} has no worktree to start the ${seat.role} in`);
+    const dir = seatDir(ticket.key, seat.id);
+    prepareSeat(seat.id, dir);
+    writeWorktreeList(repo, ticket); // what its `context` names
+    const paneId = await herdr.splitPane(rootPane(core, ticket, panes));
+    const seen = await core.snapshot();
+    repo.updateSeat(seat.id, { paneId, terminalId: seen?.find(p => p.paneId === paneId)?.terminalId ?? null });
+    await herdr.runInPane(paneId, core.deps.fakeAgentCommand(dir, seatCtl(seat.id)));
+    seatTo(repo, seat.id, 'working');
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'seat.start', reason: `${seat.role} ${seat.persona} try ${seat.try}` });
+  } catch (e) {
+    await endSeat(core, repo.getSeat(seat.id)!, 'failed', message(e));
+  }
+}
+
+/**
+ * The seat's `done` (daemon/seats.ts). Only a `working` seat has one. Its role's vetter reads what it
+ * wrote first and may refuse, which changes nothing; what the vetter returns is kept where no agent can
+ * write (`keptOf`). Then the seat ends `done` and its pane is closed.
+ */
+export async function seatDone(core: Core, seatId: number, summary: string): Promise<void> {
+  const seat = core.deps.repo.getSeat(seatId);
+  if (seat?.state !== 'working') throw new EngineError('no_active_seat', 'no working seat matches this done');
+  const kept = vetters[seat.role]?.(core, core.ticket(seat.ticket), seat);
+  if (kept !== undefined) keepFile(keptFile(seat.id), kept);
+  await endSeat(core, seat, 'done', summary);
+}
+
+/**
+ * After every queued operation (schedule.ts), from the store and one snapshot, never the log:
+ * - the panes ended seats still name are closed;
+ * - a seat that has not ended ends `cancelled` when its ticket is cancelled, done or failed or its run
+ *   is no longer open; one that started ends `timed_out` after its time (a reviewer the stage's
+ *   `timeout`, a judge `JUDGE_TIMEOUT_MS`), or `interrupted` when its pane is gone or its agent exited;
+ * - queued seats start, lowest id first, each while its ticket is active and under its token budget and
+ *   its project has an agent slot (`agentsLive`; a judge does not count the run it judges, which is
+ *   `checking` while its judge is wanted: it takes that run's slot). A ticket at its budget with no
+ *   open ask raises the budget ask (`raiseBudget`): its approval lets the next pass start them. A
+ *   successor queued by a failed start waits for the next pass;
+ * - each live run without proof, of an active ticket, whose seats of its present round have all ended
+ *   is handed to the settler of each role among them. A settler that throws fails the run.
+ */
+export async function seatsPass(core: Core): Promise<void> {
+  const { repo } = core.deps;
+  const live = repo.liveSeats();
+  const left = repo.seatsWithPane();
+  if (live.length || left.length) {
+    let panes = await core.snapshot();
+    for (const seat of left) if (await closeSeatPane(core, seat, panes)) panes = await core.snapshot();
+    for (const seat of live) {
+      const why = endsWhy(core, seat, panes) ?? (await agentGone(core, seat, panes));
+      if (!why) continue;
+      await endSeat(core, seat, ...why, panes);
+      if (seat.paneId !== null) panes = await core.snapshot(); // what is left decides whether the next one is a workspace's last pane
+    }
+    for (const seat of repo.liveSeats().filter(s => s.state === 'queued')) {
+      const ticket = core.ticket(seat.ticket);
+      if (ticket.state !== 'active') continue;
+      if (overBudget(repo, ticket)) {
+        if (!hasOpenAsk(repo, ticket.key)) await raiseBudget(core, ticket.key);
+        continue;
+      }
+      if (!panes || agentsLive(repo, ticket.project, seat.role === 'judge' ? seat.runId : undefined) >= ticket.config!.limits.maxAgents) continue;
+      await startSeat(core, ticket, seat, panes);
+    }
+  }
+  for (const run of repo.liveRuns()) {
+    if (run.proof !== null) continue;
+    const seats = repo.seatsForRun(run.id).filter(s => s.round === run.round);
+    if (!seats.length || seats.some(s => s.state !== 'ended')) continue;
+    for (const role of new Set(seats.map(s => s.role))) {
+      const ticket = core.ticket(run.ticket);
+      const now = repo.getRun(run.id)!;
+      if (ticket.state !== 'active' || now.proof !== null || !settlers[role]) continue;
+      try {
+        await settlers[role](core, now);
+      } catch (e) {
+        core.failRun(ticket, now, e);
+      }
+    }
+  }
+}
+
+/** At the daemon's start (recovery.ts): no seat at work survives a daemon restart; each ends `interrupted`, which queues its retry. Queued ones stay. */
+export async function reconcileSeats(core: Core, panes: PaneInfo[]): Promise<void> {
+  for (const seat of core.deps.repo.liveSeats()) if (seat.state !== 'queued') await endSeat(core, seat, 'interrupted', 'the daemon restarted', panes);
+}

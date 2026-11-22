@@ -19,13 +19,19 @@
  * `fake.json["@supervisor"]` instead, one per turn, counted across turns as a stage's are: `propose`
  * sends exactly what it holds, `none` proposes nothing, `hang` does nothing; an exhausted list means
  * `none`. The ask it proposes for is the one its `context` names.
+ *
+ * Started in a seat's directory (`seat-<n>`, `seat`), it takes its steps from `fake.json["@seat"][<persona>]`,
+ * counted per persona across seats: `findings` writes them as `findings.<persona>.json` and reports `done`,
+ * `verdict` writes `verdict.json` and reports, `done` only reports, `hang` does nothing, and a `write`
+ * (into the seat's directory) is followed at once by the next step. With no step left a reviewer writes
+ * no findings (`[]`) and a judge the dry run's verdict (`DRY_VERDICT`), and reports.
  */
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { type AgentMethod, agentCall } from './channel';
-import { turnIdOf } from '../paths';
+import { seatIdOf, turnIdOf } from '../paths';
 import { realNearest } from '../policy/actions';
 import type { AskType } from '../types';
 
@@ -35,6 +41,8 @@ export type Step = 'pass' | 'reject'
 
 export type SupervisorStep = { propose: { answer: string; source: string } } | 'none' | 'hang';
 
+export type SeatStep = { findings: unknown[] } | { verdict: object } | { write: { file: string; text: string } } | 'hang' | 'done';
+
 export interface FakeContext { ticket: string; stageId: string; runDir: string; ticketDir: string; worktrees: { repo: string; path: string }[] }
 
 export interface FakeDeps {
@@ -42,9 +50,12 @@ export interface FakeDeps {
   lines: AsyncIterable<string> | Iterable<string>;
   print(line: string): void;
   supervisor?: boolean; // started in a supervisor turn's directory
+  seat?: boolean; // started in a seat's directory
 }
 
 const SUPERVISOR = '@supervisor';
+const SEAT = '@seat';
+const DRY_VERDICT = { met: true, reasons: 'dry run', evidence: [{ output: 'dry run' }] };
 
 const WORKTREE = 'WORKTREE:';
 const CALL_TIMEOUT_MS = 30_000;
@@ -69,7 +80,7 @@ export function takeStep(ticketDir: string, stageId: string): void {
 }
 
 /** `WORKTREE:<repo>/<path>` inside that repo's worktree, anything else inside the run directory, symlinks followed. */
-function target(ctx: FakeContext, file: string): string {
+function target(ctx: Pick<FakeContext, 'runDir' | 'worktrees'>, file: string): string {
   let base = ctx.runDir;
   let rel = file;
   if (file.startsWith(WORKTREE)) {
@@ -94,6 +105,9 @@ function target(ctx: FakeContext, file: string): string {
   return path;
 }
 
+/** What `target` takes for a seat, which writes in its own directory only. */
+const within = (dir: string): Pick<FakeContext, 'runDir' | 'worktrees'> => ({ runDir: dir, worktrees: [] });
+
 /** The spec stage's scope, unless a `write` step made one: the whole of each worktree, no important change. */
 function writeScope(ctx: FakeContext): void {
   const file = join(ctx.runDir, 'scope.json');
@@ -108,7 +122,7 @@ function writePrText(ctx: FakeContext): void {
 }
 
 /** Runs one turn; an error is printed and the agent waits for the next line. */
-export async function runFake({ call, lines, print, supervisor }: FakeDeps): Promise<void> {
+export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps): Promise<void> {
   let ctx: FakeContext | undefined;
   const propose = async () => {
     const { askId, ticketDir } = await call('context', {}) as { askId: number; ticketDir: string };
@@ -122,6 +136,40 @@ export async function runFake({ call, lines, print, supervisor }: FakeDeps): Pro
       print('no proposal');
     } else throw new Error(`unknown step in fake.json: ${JSON.stringify(step)}`);
     takeStep(ticketDir, SUPERVISOR);
+  };
+  const review = async () => {
+    const { role, persona, seatDir, ticketDir } = await call('context', {}) as { role: 'reviewer' | 'judge'; persona: string; seatDir: string; ticketDir: string };
+    const key = `${SEAT}/${persona}`;
+    /** Writes `value` as `name` in the seat's directory, when given, and reports. */
+    const report = async (name?: string, value?: unknown) => {
+      if (name !== undefined) writeFileSync(join(seatDir, name), JSON.stringify(value));
+      await call('done', { summary: 'fake done' });
+      print('done');
+    };
+    for (;;) {
+      const all = readJson(join(ticketDir, 'fake.json'));
+      const mine: SeatStep[] = Object.hasOwn(all, SEAT) && Object.hasOwn(all[SEAT], persona) ? all[SEAT][persona] : [];
+      const step = mine[taken(readJson(join(ticketDir, 'fake.state.json')), key)];
+      if (step === 'hang') print('hanging');
+      else if (step === undefined) await (role === 'judge' ? report('verdict.json', DRY_VERDICT) : report(`findings.${persona}.json`, []));
+      else if (step === 'done') await report();
+      else if (typeof step === 'object' && step && 'findings' in step) await report(`findings.${persona}.json`, step.findings);
+      else if (typeof step === 'object' && step && 'verdict' in step) await report('verdict.json', step.verdict);
+      else if (typeof step === 'object' && step && 'write' in step) {
+        try {
+          const file = target(within(seatDir), step.write.file);
+          mkdirSync(dirname(file), { recursive: true });
+          writeFileSync(file, step.write.text);
+          print(`wrote ${file}`);
+        } catch (e) {
+          print(`error: ${message(e)}`);
+        }
+        takeStep(ticketDir, key);
+        continue;
+      } else throw new Error(`unknown step in fake.json: ${JSON.stringify(step)}`);
+      takeStep(ticketDir, key);
+      return;
+    }
   };
   const done = async (status: 'pass' | 'reject', summary: string) => {
     try {
@@ -166,7 +214,7 @@ export async function runFake({ call, lines, print, supervisor }: FakeDeps): Pro
       return;
     }
   };
-  const safeTurn = () => (supervisor ? propose() : turn()).catch(e => print(`error: ${message(e)}`));
+  const safeTurn = () => (supervisor ? propose() : seat ? review() : turn()).catch(e => print(`error: ${message(e)}`));
   print('started');
   // Taken before the first turn: a line that arrives while it waits for the daemon is not lost.
   const rest = Symbol.asyncIterator in lines ? lines[Symbol.asyncIterator]() : lines[Symbol.iterator]();
@@ -189,5 +237,6 @@ if (import.meta.main) {
     lines: createInterface({ input: process.stdin }),
     print: line => console.log(`drover fake agent: ${line}`),
     supervisor: turnIdOf(runDir) !== null,
+    seat: seatIdOf(runDir) !== null,
   });
 }

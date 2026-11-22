@@ -9,6 +9,7 @@ import type { Core } from './core';
 import { message } from './errors';
 import { readRegular } from './folder';
 import { isOwnerless, needsAgent, startOwnerless } from './ownerless';
+import { agentsLive, seatsPass } from './seats';
 import { closeAwaited } from './stage-diff';
 import { ticketTo } from './transitions';
 import { watchPass } from './watch';
@@ -17,7 +18,8 @@ import { createWorktrees } from './worktrees';
 
 /*
  * Per-project limits. A ticket uses a slot while it is `active`; an agent is live while its run has a
- * persona, is starting, working or checking, and its ticket is active. A ticket that needs a slot
+ * persona, is starting, working or checking, and its ticket is active, and so is a seat that is starting
+ * or at work (`agentsLive`, seats.ts). A ticket that needs a slot
  * and cannot have one is parked in `queued`, its stageId kept. `schedule` continues parked tickets
  * first come, first served (by `queuedSeq`, set each time one is parked), from what the store alone
  * says.
@@ -33,9 +35,9 @@ const PENDING_LIMIT = 8 * 1024 * 1024; // more than a request can carry (channel
  */
 export function slotFree(repo: Repo, ticket: Ticket, agent = true): boolean {
   const { maxActiveTickets, maxAgents } = ticket.config!.limits;
-  const others = new Set(repo.ticketRows(ticket.project).filter(t => t.state === 'active' && t.key !== ticket.key).map(t => t.key));
-  const agents = repo.liveRuns().filter(r => r.persona !== null && others.has(r.ticket)).length;
-  return others.size < maxActiveTickets && (!agent || agents < maxAgents);
+  const others = repo.ticketRows(ticket.project).filter(t => t.state === 'active' && t.key !== ticket.key).length;
+  const own = repo.runsFor(ticket.key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1)?.id;
+  return others < maxActiveTickets && (!agent || agentsLive(repo, ticket.project, own) < maxAgents);
 }
 
 /** The ticket waits for a slot, at `stageId` when given; its state and its place in line are written together. */
@@ -132,7 +134,7 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
  * Continues queued tickets while their project has room, lowest `queuedSeq` first; a project
  * that is full stops taking tickets, the others go on. One that cannot be continued fails alone,
  * unless it has ended meanwhile, which keeps its state. Then the passes that start work outside the
- * queue, each on its own (`runPass`): the watch's poll (watch.ts).
+ * queue, each on its own (`runPass`): the watch's poll (watch.ts), and the seats' (seats.ts).
  */
 export async function schedule(core: Core): Promise<void> {
   const { repo } = core.deps;
@@ -155,6 +157,7 @@ export async function schedule(core: Core): Promise<void> {
     }
   }
   await runPass(core, 'watchPass', watchPass);
+  await runPass(core, 'seatsPass', seatsPass);
 }
 
 const passErrors = new WeakMap<Core, Set<string>>(); // the passes that threw the last time they ran, per engine

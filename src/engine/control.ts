@@ -12,6 +12,7 @@ import { isOwnerless, startOwnerless } from './ownerless';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
+import { cancelSeats, closeSeatPane, reseat } from './seats'; // a cycle, as with supervisor.ts below
 import { closeAwaited, forgetCarried } from './stage-diff';
 import { closeTurnPane, endTurn } from './supervisor'; // a cycle (supervisor.ts imports this file): both use the other's functions only when called, never at load
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
@@ -155,7 +156,7 @@ export async function closePane(core: Core, ticketKey: string, paneId: string, p
 /**
  * A ticket that ends (cancelled or done) closes every pane still recorded on its runs: a pass closes
  * its own pane, but rejected, failed and interrupted runs may have left theirs open for inspection;
- * so does every pane an ended supervisor turn still names (its close failed, supervisor.ts).
+ * so does every pane an ended supervisor turn or seat still names (its close failed, supervisor.ts; or it was ended with the ticket, seats.ts).
  * Only panes that are still the ticket's own are closed (`closePane`). Returns those.
  */
 export async function closeLeftPanes(core: Core, ticketKey: string, panes?: PaneInfo[] | null): Promise<string[]> {
@@ -170,6 +171,11 @@ export async function closeLeftPanes(core: Core, ticketKey: string, panes?: Pane
   for (const turn of core.deps.repo.turnsWithPane().filter(t => t.ticket === ticketKey)) {
     if (!(await closeTurnPane(core, turn, seen))) continue;
     closed.push(turn.paneId!);
+    seen = await core.snapshot();
+  }
+  for (const seat of core.deps.repo.seatsWithPane().filter(s => s.ticket === ticketKey)) {
+    if (!(await closeSeatPane(core, seat, seen))) continue;
+    closed.push(seat.paneId!);
     seen = await core.snapshot();
   }
   return closed;
@@ -227,7 +233,8 @@ export async function restartStage(core: Core, ticket: Ticket, run: StageRun, wh
  * Stops the ticket's timers; panes and open asks stay as they are. `answered` is the ask whose
  * answer this carries out (a reject-limit `take over`, a budget reject; see `logApplied`). `reason`
  * is logged: the supervisor's, when it paused the ticket (proposals.ts). A ticket watching its pull
- * requests is not paused: nothing of it runs (watch.ts); it is cancelled or moved.
+ * requests is not paused: nothing of it runs (watch.ts); it is cancelled or moved. Its seats end
+ * `cancelled` (their panes are closed by the pass that follows): `resume` seats the unfinished again.
  */
 export function pause(core: Core, ticket: Ticket, answered?: Ask, actor: Actor = 'human', reason?: string): void {
   const { repo } = core.deps;
@@ -236,6 +243,7 @@ export function pause(core: Core, ticket: Ticket, answered?: Ask, actor: Actor =
   const run = openRun(repo, ticket.key);
   if (run) core.dropTimers(run.id);
   ticketTo(repo, ticket.key, 'paused');
+  cancelSeats(core, ticket.key, `ticket ${ticket.key} paused`);
   repo.log({ ticket: ticket.key, actor, action: 'ticket.pause', reason });
   if (answered) logApplied(repo, answered);
 }
@@ -267,7 +275,7 @@ export async function paneToTake(core: Core, ticket: Ticket): Promise<StageRun> 
  * The human takes over the agent's pane (spec section 11, "Taking over"): as `pause`, and the ticket
  * is marked `takenOver`. While it is, the agent's tool calls are still judged by the policy and its
  * denials asked about (daemon/agents.ts), its `done` and `ask` are refused (`requireAtWork`), and no
- * supervisor turn runs for it. `resume` (hand back) ends it, as does any move out of `paused`
+ * supervisor turn runs for it, and its seats end `cancelled` as at a pause. `resume` (hand back) ends it, as does any move out of `paused`
  * (transitions.ts). `answered` is the stopped-stage ask whose `take over` this carries out: its
  * caller looked at the pane (`paneToTake`) before recording the answer, so only the store is checked
  * here, with nothing awaited between the answer and the state write (see `logApplied`).
@@ -277,6 +285,7 @@ export async function takeOver(core: Core, ticket: Ticket, answered?: Ask): Prom
   const run = answered ? runToTake(repo, ticket) : await paneToTake(core, ticket);
   core.dropTimers(run.id);
   ticketTo(repo, ticket.key, 'paused', { takenOver: true });
+  cancelSeats(core, ticket.key, `ticket ${ticket.key} taken over`);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.takeover' });
   if (answered) logApplied(repo, answered);
 }
@@ -291,6 +300,7 @@ export async function takeOver(core: Core, ticket: Ticket, answered?: Ask): Prom
  * the daemon closed, or meant to close, for its commit goes on with the commit. A run with no persona that is no human's stage is
  * never restarted for lack of a pane: it is entered again on the same run (`startOwnerless`). A ticket paused without an open run was
  * waiting for a slot and waits again.
+ * A run with seats gets a fresh one for each persona the pause left unfinished (`reseat`, seats.ts), in the round the run goes on in.
  * An answer not delivered yet goes as it is: delivery copes with a gone pane by passing it on.
  * When the pane must be looked at and herdr cannot be read, the resume is refused and nothing changes.
  */
@@ -315,6 +325,7 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
     return;
   }
   if (!run) return park(repo, ticket.key);
+  const seats = reseat(core, run);
   // A gate's answer that was recorded and never carried out (the daemon stopped in between, and the ticket was paused before a
   // reconcile could carry it out): it is carried out now.
   // (Not always the run's last ask: a script ask can follow the approval, and an open one is answered first.)
@@ -342,14 +353,17 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   if (inPane && !core.runPane(ticket, run, panes!)) return restartStage(core, ticket, run, 'pane gone at resume', answersAsFeedback(core, ticket, run));
   // The agent goes on with its run, also when an answer waits for it (a grant approved while taken over, say): a fresh round count.
   // (A pane gone by then restarts the stage on a fresh run as the answer is delivered.)
-  if (!committing) repo.updateRun(run.id, { round: 1, lastOutput: null });
+  if (!committing) {
+    repo.updateRun(run.id, { round: 1, lastOutput: null });
+    for (const seat of seats) repo.updateSeat(seat.id, { round: 1 });
+  }
   if (slotFree(repo, ticket)) await proceed(core, ticket);
   else park(repo, ticket.key);
 }
 
 /**
  * State first, cleanup after: the open run ends, open asks are superseded and the ticket is cancelled
- * with nothing awaited in between; only then are its live supervisor turn ended, its panes closed and
+ * (its seats with it, in the store) with nothing awaited in between; only then are its live supervisor turn ended, its panes closed and
  * the worktrees herdr reports clean removed, best-effort. A daemon that dies during the cleanup leaves
  * a cancelled ticket, whose leftovers recovery tidies (recovery.ts). `answered` is the ask whose answer this carries out (a
  * stop's `cancel`, a missing worktree's `reject`; see `logApplied`).
@@ -362,6 +376,7 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   supersede(core, ticket.key, () => true, 'ticket cancelled');
   discardPendingFeedback(ticket.key);
   ticketTo(repo, ticket.key, 'cancelled');
+  cancelSeats(core, ticket.key, 'ticket cancelled');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
   if (answered) logApplied(repo, answered);
   for (const turn of repo.liveTurns().filter(t => t.ticket === ticket.key)) await endTurn(core, turn, 'superseded', 'ticket cancelled');

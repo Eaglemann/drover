@@ -22,6 +22,7 @@ import { answerPr, recoverPrs } from './pr';
 import { answerDiff, closeAwaited, resumeCommit } from './stage-diff';
 import { discardPendingFeedback, park, pendingFeedback, slotFree } from './schedule';
 import { answerScript, scriptUnsure } from './scripts';
+import { reconcileSeats } from './seats';
 import { reconcileTurns } from './supervisor';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, worktreeAsks } from './worktree-recovery';
@@ -106,6 +107,7 @@ export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'star
     }
   }
   if (cause === 'start') await reconcileTurns(core, snapshot); // open proposals stay as stored (spec section 14)
+  if (cause === 'start') await reconcileSeats(core, snapshot); // each seat at work ends, and its retry is queued (seats.ts)
 }
 
 async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<void> {

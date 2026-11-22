@@ -3,19 +3,22 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
+import { openRun } from '../../src/engine/control';
 import { feedbackFile, resultFile, runDir } from '../../src/engine/folder';
 import type { Change, Committed, GitReader } from '../../src/engine/git';
+import { openSeats, type Settler, settlers, type Vetter, vetters } from '../../src/engine/seats';
 import { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
-import type { AgentKind, Ask, StageRun } from '../../src/types';
+import type { AgentKind, Ask, Seat, SeatRole, StageRun } from '../../src/types';
 import { removeTempProjects, writeTempProject } from './helpers-config';
 
 const dirs: string[] = [];
 const herdrs: MockHerdr[] = [];
 const savedStateDir = process.env.DROVER_STATE_DIR;
+const restores: (() => void)[] = []; // what `withSettler` and `withVetter` replaced, put back by `teardown`
 
 export const clockAt = (t = 0) => ({ t, now() { return this.t; } });
 
@@ -330,7 +333,35 @@ export function liveRun(repo: Repo): StageRun {
   return run;
 }
 
+/** Opens seats of `role`, one per persona, on the ticket's open run, as a panel or a judged stage does; the pass that follows the operation starts those that may start. */
+export async function seated(env: { engine: Engine; repo: Repo }, key: string, role: SeatRole, personas: string[]): Promise<Seat[]> {
+  const seats = await env.engine.op(core => openSeats(core, core.ticket(key), openRun(env.repo, key)!, role, personas));
+  return seats.map(s => env.repo.getSeat(s.id)!);
+}
+
+/** Makes the ticket's open run one without a persona and without a pane, as a panel's is: it is no agent, and no review looks at it. */
+export function asPanel(env: { repo: Repo; herdr: MockHerdr }, key: string): StageRun {
+  const run = openRun(env.repo, key)!;
+  if (run.paneId) env.herdr.killPane(run.paneId);
+  env.repo.updateRun(run.id, { persona: null, paneId: null });
+  return env.repo.getRun(run.id)!;
+}
+
+function withEntry<T>(table: Partial<Record<SeatRole, T>>, role: SeatRole, fn: T): void {
+  const had = table[role];
+  table[role] = fn;
+  restores.push(() => {
+    if (had) table[role] = had;
+    else delete table[role];
+  });
+}
+/** Puts a test's settler in for `role`; `teardown` puts back the one that was there (seats.ts keeps them in module state). */
+export const withSettler = (role: SeatRole, fn: Settler): void => withEntry(settlers, role, fn);
+/** As `withSettler`, for a vetter. */
+export const withVetter = (role: SeatRole, fn: Vetter): void => withEntry(vetters, role, fn);
+
 export function teardown(): void {
+  for (const restore of restores.splice(0).reverse()) restore();
   for (const h of herdrs.splice(0)) h.cleanup();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
   removeTempProjects();
