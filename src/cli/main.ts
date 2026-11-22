@@ -88,6 +88,8 @@ async function status(): Promise<Result> {
   return { data: { running: true, pid }, text: `running (pid ${pid})` };
 }
 
+const LOOP_USAGE = 'loop "<goal>" [--until <command>] [--judge <persona>] --persona <p> --repo <r> [--project <p>] [--paths <a,b>] [--rounds <n>] [--dry]';
+
 const commands: Record<string, Cmd> = {
   init: {
     usage: 'init [dir]', args: 1, optionalArg: true,
@@ -194,6 +196,20 @@ const commands: Record<string, Cmd> = {
     run: async ([key]) => {
       const r = await call<{ worktrees: CloseRow[] }>('ticket.close', { key });
       return { data: r, text: closeText(key!, r.worktrees) };
+    },
+  },
+  loop: {
+    usage: LOOP_USAGE, args: 1,
+    options: { until: { type: 'string' }, judge: { type: 'string' }, persona: { type: 'string' }, repo: { type: 'string' }, project: { type: 'string' },
+      paths: { type: 'string' }, rounds: { type: 'string' }, dry: { type: 'boolean' } },
+    run: async ([goal], v) => {
+      if (v.persona === undefined || v.repo === undefined) throw new Usage(`usage: drover ${LOOP_USAGE}`);
+      if (v.rounds !== undefined && !/^\d+$/.test(v.rounds)) throw new Usage(`--rounds must be a number\nusage: drover ${LOOP_USAGE}`);
+      const r = await call<{ key: string; repo: string; rounds: number }>('loop.start', {
+        goal, until: v.until, judge: v.judge, persona: v.persona, repo: v.repo, project: v.project,
+        paths: v.paths?.split(','), rounds: v.rounds === undefined ? undefined : Number(v.rounds), dry: v.dry === true,
+      });
+      return { data: r, text: plain(`${r.key} started: looping on ${r.repo} for at most ${r.rounds} rounds`) };
     },
   },
   inbox: {

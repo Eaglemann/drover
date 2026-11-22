@@ -11,6 +11,7 @@ import type { Core } from '../engine/core';
 import { EngineError } from '../engine/errors';
 import { readKept, resultFile } from '../engine/folder';
 import { present } from '../engine/ownership';
+import { type LoopInput, LOOP_ROUNDS, loopPlan, startLoop } from '../engine/oneoff';
 import { accept, setAuto } from '../engine/proposals';
 import type { Engine } from '../engine/engine';
 import { runTrees, treeNow } from '../engine/stage-diff';
@@ -72,6 +73,29 @@ async function vetRealAgents(probe: Probe, repo: Repo, key: string): Promise<str
   const problems = await preflight(config, probe, stateDir(), homes, otherWorktrees(repo, key));
   if (problems.length) throw new EngineError('preflight_failed', problems.join('; '));
   return JSON.stringify(config);
+}
+
+/**
+ * `vetRealAgents` for a one-off loop, which has no ticket yet: asked on the loop's own config (its one repo, its persona and judge), as
+ * `loopPlan` reads it here; `startLoop`, in the queue, must find that reading unchanged.
+ */
+async function vetLoop(probe: Probe, repo: Repo, input: LoopInput): Promise<string> {
+  const { config } = loopPlan(repo, input);
+  const homes = prepareHomes(kindsOf(config));
+  if (homes.removed.length) repo.log({ ticket: null, actor: 'daemon', action: 'home.clean', reason: homes.removed.join(', ') });
+  const problems = await preflight(config, probe, stateDir(), homes, otherWorktrees(repo, ''));
+  if (problems.length) throw new EngineError('preflight_failed', problems.join('; '));
+  return JSON.stringify(config);
+}
+
+/** What `loop.start` was sent, each field of its type; what the values may be is `loopPlan`'s to say. */
+function loopInput(p: Params): LoopInput {
+  const paths = p.paths === undefined || (Array.isArray(p.paths) && p.paths.every(x => typeof x === 'string')) ? p.paths as string[] | undefined : bad('paths', 'a list of strings');
+  const rounds = p.rounds === undefined || typeof p.rounds === 'number' ? p.rounds as number | undefined : bad('rounds', 'a number');
+  return {
+    goal: str(p, 'goal'), until: optStr(p, 'until'), judge: optStr(p, 'judge'), persona: str(p, 'persona'), repo: str(p, 'repo'),
+    project: optStr(p, 'project'), paths, rounds, dry: p.dry === true,
+  };
 }
 
 /**
@@ -182,6 +206,15 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
         }
       } });
       return ok;
+    },
+    // A one-off loop (oneoff.ts): a ticket of one stage, made and started here. Preflighted as `ticket.start` is, on the loop's own config.
+    'loop.start': async p => {
+      const input = loopInput(p);
+      const vetted = input.dry ? undefined : await vetLoop(deps.probe ?? realProbe, repo, input);
+      const t = await engine.op(core => startLoop(core, input, input.dry ? undefined : async config => {
+        if (JSON.stringify(config) !== vetted) throw new EngineError('preflight_failed', 'the project changed while it was being checked; start the loop again');
+      }));
+      return { key: t.key, repo: input.repo, rounds: input.rounds ?? LOOP_ROUNDS };
     },
     'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length, ...budgetView(repo, t) })),
     'ticket.show': p => {

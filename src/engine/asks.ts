@@ -283,9 +283,10 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed']
     : kind === 'failed' ? ['failed'] : kind === 'grant' ? ['waiting_human', 'paused']
     : kind === 'budget' ? ['waiting_human', 'paused', 'queued'] // a budget ask stays open while its ticket waits for a slot
+    : kind === 'note' ? ['done'] // a finished loop's note (control.ts `finishTicket`): its ticket has ended
     : kind === 'pr' && ticket.state === 'watching' ? ['watching'] : ['waiting_human']; // the watch asks while its ticket goes on watching (watch.ts)
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not ${allowed[0]}`);
-  const runless = kind === 'missing_worktree' || kind === 'failed' || (kind === 'budget' && ask.runId === null); // a stage held before it started
+  const runless = kind === 'missing_worktree' || kind === 'failed' || kind === 'note' || (kind === 'budget' && ask.runId === null); // a stage held before it started
   if (!runless && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);
   // An answer to one of these goes to its run, which must still be open: one that ended (it failed) can act on nothing.
   if (run && RUN_BOUND.includes(kind) && ![...LIVE_RUN_STATES, 'waiting_gate'].includes(run.state)) {
@@ -308,7 +309,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   if (kind === 'failed') return applyFailed(core, ticket, answered);
   // A budget ask without a run (a held stage), or of a run that ended since (it failed): never delivered into an ended run.
   if (kind === 'budget' && (!run || !LIVE_RUN_STATES.includes(run.state))) return startHeld(core, answered);
-  if (!run || !stage) return;
+  if (!run || !stage) return; // a note: answering it closes it, and nothing else
 
   switch (kind) {
     case 'gate':

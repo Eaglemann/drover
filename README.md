@@ -305,6 +305,7 @@ The keys on a ticket act on the selected ticket on the board, or on the selected
 | `drover ticket cancel <key>` | Cancel a ticket and remove its clean worktrees. Not for a ticket that is done. |
 | `drover ticket move <key> <stage>` | Move a ticket to a stage, on a fresh run. Also the way out of `failed`. |
 | `drover ticket close <key>` | For a done or cancelled ticket: remove its clean worktrees, keep and name the dirty ones. Branches and the ticket's state stay. |
+| `drover loop "<goal>" [--until <command>] [--judge <persona>] --persona <p> --repo <r> [--project <p>] [--paths <a,b>] [--rounds <n>] [--dry]` | Start a one-off loop on one repo (see Loops, "One-off loops"). |
 | `drover inbox` | List open asks (`^`, or `!` for a failed ticket's ask), each with the supervisor's proposal if it has one, then failed tickets without an open ask. With `--json`: `{"asks": [...], "failed": [...]}`. |
 | `drover answer <ask-id> <answer> [--note <text>]` | Answer an ask. Valid answers: `approve` or `reject` (approve), `pass` or `fail` (task), one of the options (choice), any text (question). |
 | `drover accept <ask-id> [<proposal-id>]` | Answer `approve` on an approve ask, `pass` on a task ask, or on a question or choice the supervisor's proposal whose id `drover inbox` shows (`proposed #<id>`); refused when that proposal is not the ask's open one. |
@@ -397,6 +398,24 @@ A stage can be told to go on until a condition holds. The condition is a command
   4. **Tokens.** The ticket reached `limits.tokens_per_ticket`. A judge's tokens count against it, and no judge starts while the ticket is at its cap: you are asked first.
 - The proof a passed stage is recorded with says what stood behind the pass: `verified` when a check passed (with or without a judge), `judged` when a judge's verdict of met alone did, `reported` when only the agent said so. With a check and a judge, the check vouches for the trees it ran on: if the worktree is no longer that when the verdict comes, the check runs again and a fresh judge decides.
 - Each report is judged by a judge of its own, started after it. Pausing a ticket ends its judge; resuming seats a fresh one. What the stage's agent reported, the judge's two tries and the count of dropped verdicts are kept on disk, so a daemon restart loses none of them: a judge at work is interrupted and started once more, its verdict is used, and a second try that does not finish stops the stage however often the daemon restarts.
+
+### One-off loops
+
+`drover loop` starts a loop from the command line, without a ticket of yours and without the project's flow:
+
+```
+drover loop "The cart total includes tax for every country in the fixtures" --until "bun test" --persona minimalist --repo api
+```
+
+- It makes a ticket `LOOP-<n>` of one stage, `loop`, owned by `--persona`, on the one repo `--repo`, and starts it. The number counts up over all projects. The ticket's title is the goal's first line, and the goal is its `ticket.md`: the agent reads it there, and is typed only a fixed sentence. Board, inbox, budget, ask-first rules, take over and cancel work as for any ticket, and it counts against `max_active_tickets`.
+- The condition is `--until` (a command run in the repo's worktree after each `done`, as a stage's `check`), `--judge` (a persona that judges the goal, as a stage's `judge`: read-only, running `claude`, `codex` or `fake`), or both. One of them is required.
+- The goal is 1 to 4000 characters with no control character other than a line feed. `--until` is 1 to 1000 characters with no control character.
+- `--rounds` is 1 to 50, by default 10. A round has the stage's usual 60 minutes. The loop ends as any loop does: at its rounds, on no progress, on time or at the token budget, each time with an ask. There is no unbounded form.
+- The agent may change the whole repo, or with `--paths src/cart,test` only those paths (relative, no `..`). No important change is approved in advance: each one is asked about.
+- `--project` names the project when two registered projects have a repo of that name.
+- `--dry` runs it with the fake agent. Without it, a loop with a real agent starts only when the preflight finds nothing (see Real agents), asked about the loop's own repo, persona and judge.
+- When the condition holds, drover commits on the ticket's branch if the persona holds `commit`, the ticket is done, and the inbox gets a note `LOOP-<n> finished on branch <branch>`; answer it (`pass`) to close it. Nothing is pushed and no pull request is opened. The worktree is removed when it is clean; one with uncommitted changes (a persona without `commit`) is kept, and `drover ticket show LOOP-<n>` names it.
+- What the command itself refuses (no goal, no `--persona`, no `--repo`, `--rounds` that is no number) is a usage error, exit 2; what the daemon refuses (`bad_loop`: a bound out of range, an unknown persona or repo, a judge that may write) exits 1 and creates nothing.
 
 ## The review panel
 
@@ -634,7 +653,6 @@ The stage's commit has the same exposure as a check. Your repository's commit ho
 ## Not built yet
 
 - `drover review`
-- One-off loops (`drover loop`)
 - Drift guards
 - Vault keeping
 

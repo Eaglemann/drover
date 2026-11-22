@@ -1,12 +1,14 @@
 import { join } from 'node:path';
 import { ctlDir } from '../agents/channel';
 import type { Repo } from '../store/repo';
-import type { Persona, Stage, StageRun, Ticket } from '../types';
+import type { Persona, ProjectConfig, Stage, StageRun, Ticket, TicketKind } from '../types';
 import { CHECK_PGID, type CheckRunner } from './check';
 import { endRun } from './control';
 import type { Core } from './core';
-import { note } from './folder';
+import { EngineError } from './errors';
+import { createTicketFolder, note, validKey } from './folder';
 import { type CheckOutcome, type CheckStep, runCheckSteps, setupSteps } from './loop';
+import { park } from './schedule';
 
 /*
  * The project's commands, a stage's `setup` and its `check`, run outside the engine's queue: what
@@ -108,4 +110,28 @@ export async function applySetup(
   } catch (e) {
     await failed(ticket, run, e);
   }
+}
+
+/**
+ * The one way to create a ticket that already has its config (a one-off loop, a review): added and started in one step, as the human's
+ * act, and waiting for a slot like any other. A key that is invalid or exists is refused, the second by name; `vet` may then refuse the
+ * config, by throwing; nothing is written before both.
+ */
+export async function openTicket(core: Core, o: {
+  key: string; project: string; title: string; body: string; kind: TicketKind; config: ProjectConfig; dry: boolean;
+  vet?: (config: ProjectConfig) => void | Promise<void>;
+}): Promise<Ticket> {
+  const { repo } = core.deps;
+  if (!validKey(o.key)) throw new EngineError('invalid_key', `invalid ticket key: ${o.key}`);
+  if (repo.getTicket(o.key)) throw new EngineError('duplicate_ticket', `ticket ${o.key} already exists`);
+  await o.vet?.(o.config);
+  createTicketFolder(o.key, o.title, o.body);
+  repo.insertTicket({
+    key: o.key, project: o.project, title: o.title, state: 'new', stageId: null, dry: o.dry, config: o.config,
+    queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: o.kind, flow: null,
+  });
+  repo.log({ ticket: o.key, actor: 'human', action: 'ticket.add' });
+  repo.log({ ticket: o.key, actor: 'human', action: 'ticket.start' });
+  park(repo, o.key);
+  return core.ticket(o.key);
 }

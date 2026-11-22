@@ -605,3 +605,52 @@ test('plugin link prints the id and each warning; board --open opens the board p
     }
   }
 });
+
+test('loop without --persona or --repo is a usage error', async () => {
+  const { repo } = await serve();
+  for (const argv of [['loop', 'x', '--until', 'true', '--repo', 'api'], ['loop', 'x', '--until', 'true', '--persona', 'minimalist'], ['loop', '--until', 'true', '--persona', 'minimalist', '--repo', 'api'],
+    ['loop', 'x', '--until', 'true', '--persona', 'minimalist', '--repo', 'api', '--rounds', 'many']]) {
+    const r = await run(...argv);
+    expect(r).toMatchObject({ code: 2, out: '' });
+    expect(r.err).toContain('usage: drover loop');
+  }
+  expect(repo.listTickets()).toEqual([]); // the daemon was not asked for anything
+  expect(repo.getMeta('loop_seq')).toBeNull();
+});
+
+test('loop prints the key and the bound', async () => {
+  const { repo } = await serve();
+  expect(await run('loop', 'make it green', '--until', 'true', '--persona', 'minimalist', '--repo', 'api', '--rounds', '4', '--dry'))
+    .toEqual({ code: 0, out: 'LOOP-1 started: looping on api for at most 4 rounds\n', err: '' });
+  expect(repo.getTicket('LOOP-1')).toMatchObject({ kind: 'loop', dry: true, title: 'make it green' });
+  expect(repo.getTicket('LOOP-1')!.config!.stages[0]).toMatchObject({ check: { api: 'true' }, maxAttempts: 4 });
+  // Without --rounds the bound is the default; --paths is a comma list; --json gives the key and the bound.
+  const r = await run('loop', 'make it small', '--judge', 'skeptic', '--persona', 'minimalist', '--repo', 'api', '--project', 'shop', '--paths', 'src/cart,test', '--json');
+  expect(JSON.parse(r.out)).toEqual({ key: 'LOOP-2', repo: 'api', rounds: 10 });
+  expect(readFileSync(join(ticketDir('LOOP-2'), 'scope.json'), 'utf8')).toContain('"src/cart"');
+});
+
+test('what the daemon refuses of a loop is an error with its code, not a usage error', async () => {
+  const { repo } = await serve();
+  const r = await run('loop', 'x', '--until', 'true', '--persona', 'minimalist', '--repo', 'api', '--rounds', '0', '--json');
+  expect(r.code).toBe(1);
+  expect(JSON.parse(r.out)).toEqual({ ok: false, error: { code: 'bad_loop', message: '--rounds must be a whole number from 1 to 50' } });
+  expect(repo.listTickets()).toEqual([]);
+});
+
+test('a loop with a real agent starts only when the preflight finds nothing, on the loop\'s own personas; --dry needs none', async () => {
+  const { repo, projectRoot } = await serve();
+  // A real agent the loop does not use is not asked about: the fixture's other personas are no part of this ticket.
+  writeFileSync(`${projectRoot}/personas/planner.md`, '---\nagent: codex\ncan: [read_code]\n---\nYou plan.\n');
+  expect((await run('loop', 'x', '--until', 'true', '--persona', 'minimalist', '--repo', 'api')).code).toBe(0);
+  writeFileSync(`${projectRoot}/personas/builder.md`, '---\nagent: claude\ncan: [read_code, edit_code]\n---\nYou build.\n');
+  const r = await run('loop', 'x', '--until', 'true', '--persona', 'builder', '--repo', 'api', '--json');
+  expect(r.code).toBe(1);
+  const { error } = JSON.parse(r.out);
+  expect(error.code).toBe('preflight_failed');
+  expect(error.message).toContain(`Claude Code has not been trusted in ${projectRoot}/repos/api for drover`);
+  expect(error.message).not.toContain('repos/web'); // the loop's one repo
+  expect(repo.listTickets().map(t => t.key)).toEqual(['LOOP-1']);
+  expect(existsSync(ticketDir('LOOP-2'))).toBe(false);
+  expect((await run('loop', 'x', '--until', 'true', '--persona', 'builder', '--repo', 'api', '--dry')).out).toBe('LOOP-2 started: looping on api for at most 10 rounds\n');
+});

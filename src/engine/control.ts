@@ -7,7 +7,7 @@ import type { Actor, Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, Tick
 import { answersAsFeedback, applyGateAnswer, FAILED_OPTIONS, insertAsk, logApplied, unappliedGate, undeliveredAnswers } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
-import { realInside, resultFile, runPath, writeResult } from './folder';
+import { branchName, realInside, resultFile, runPath, writeResult } from './folder';
 import { isOwnerless, startOwnerless } from './ownerless';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
@@ -396,11 +396,20 @@ export const cleansAtEnd = (repo: Repo, ticket: Ticket): boolean => ticket.kind 
  * main-checkout workspaces drover had opened are closed. Any other ticket keeps its worktrees until
  * `close`. Best-effort, as after `cancel`: without a snapshot nothing is removed, which the ticket's
  * log says (`worktree.unread`); a daemon that starts tries again (recovery.ts `tidyEnded`).
+ * A one-off loop first gets its note: a `task` ask naming the branch, which answers to nothing (asks.ts).
  */
 export async function finishTicket(core: Core, key: string): Promise<void> {
   const { repo } = core.deps;
+  const ticket = core.ticket(key);
+  // A one-off loop leaves a note for the inbox, raised in the step that ended it, before anything is waited for: it never ends silently.
+  if (ticket.kind === 'loop') {
+    insertAsk(core, {
+      ticket: key, runId: null, type: 'task', title: `${key} finished on branch ${branchName(ticket.config!.branch, key, ticket.title)}`,
+      body: `${ticket.title}\nNothing was pushed.`, options: [], kind: 'note', subject: null,
+    }, 'daemon');
+  }
   await closeLeftPanes(core, key);
-  if (!cleansAtEnd(repo, core.ticket(key))) return;
+  if (!cleansAtEnd(repo, ticket)) return;
   const panes = await core.snapshot(); // after the panes were closed: a workspace may have closed with its last pane
   if (!panes && repo.worktreesFor(key).length) {
     repo.log({ ticket: key, actor: 'daemon', action: 'worktree.unread', reason: `herdr could not be read: the ticket's worktrees were not removed; the daemon tries again when it starts, or run drover ticket close ${key}` });

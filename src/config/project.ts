@@ -12,7 +12,7 @@ const TOP_KEYS = ['name', 'repos', 'branch', 'limits', 'setup', 'never_auto', 'a
 const STAGE_KEYS = ['id', 'owner', 'owners', 'prompt', 'instructions', 'script', 'check', 'goal', 'judge',
   'gate', 'on_reject', 'max_attempts', 'timeout', 'self_audit'];
 /** The agents drover can hold to a directory of their own: a reviewer, a judge or a brief writer runs one of them. */
-const SEAT_AGENTS = ['claude', 'codex', 'fake'];
+export const SEAT_AGENTS = ['claude', 'codex', 'fake'];
 
 /** The spec's defaults for `limits.max_active_tickets` and `limits.max_agents` (section 8). */
 export const DEFAULT_LIMITS = { maxActiveTickets: 5, maxAgents: 8 } as const;
