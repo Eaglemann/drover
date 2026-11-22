@@ -166,7 +166,7 @@ export class Engine {
       const project = repo.getProject(ticket.project);
       if (!project) throw new EngineError('unknown_project', `unknown project: ${ticket.project}`);
       const config = loadProject(project.path);
-      const unsupported = unsupportedFields(config);
+      const unsupported = unsupportedFields(config, opts.dry ?? false);
       if (unsupported.length) {
         throw new EngineError('unsupported_flow', `ticket ${key} uses what this version cannot run: ${unsupported.join(', ')}`);
       }

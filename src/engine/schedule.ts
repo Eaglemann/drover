@@ -9,7 +9,7 @@ import type { Core } from './core';
 import { message } from './errors';
 import { readRegular } from './folder';
 import { isOwnerless, needsAgent, startOwnerless } from './ownerless';
-import { agentsLive, seatsPass } from './seats';
+import { agentsLive, panelsOwed, seatsPass } from './seats';
 import { closeAwaited } from './stage-diff';
 import { ticketTo } from './transitions';
 import { watchPass } from './watch';
@@ -32,12 +32,13 @@ const PENDING_LIMIT = 8 * 1024 * 1024; // more than a request can carry (channel
 /**
  * Whether the project has room for `ticket` to be active with a live agent; its own slot and agent are not counted.
  * `agent` false: for a ticket whose stage starts no agent (a script-only stage), only the ticket slot is asked for.
+ * An agent slot owed to another ticket's panel, whose reviewers all still wait, is not free (`panelsOwed`, seats.ts).
  */
 export function slotFree(repo: Repo, ticket: Ticket, agent = true): boolean {
   const { maxActiveTickets, maxAgents } = ticket.config!.limits;
   const others = repo.ticketRows(ticket.project).filter(t => t.state === 'active' && t.key !== ticket.key).length;
   const own = repo.runsFor(ticket.key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1)?.id;
-  return others < maxActiveTickets && (!agent || agentsLive(repo, ticket.project, own) < maxAgents);
+  return others < maxActiveTickets && (!agent || agentsLive(repo, ticket.project, own) + panelsOwed(repo, ticket.project, ticket.key) < maxAgents);
 }
 
 /** The ticket waits for a slot, at `stageId` when given; its state and its place in line are written together. */

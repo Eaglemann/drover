@@ -437,6 +437,9 @@ export function approval(core: Core, run: StageRun): Ask | undefined {
   return run.gateAt !== null && gate?.answer === 'approve' && gate.appliedAt !== null ? gate : undefined;
 }
 
+/** Whose pass an ungated run's is: its persona's, or the daemon's for a run without one (a panel's, whose verdict the daemon computed). */
+const passer = (run: StageRun): Actor => (run.persona === null ? 'daemon' : `persona:${run.persona}`);
+
 const granted = (core: Core, ticket: Ticket): string[] =>
   core.deps.repo.grantsForTicket(ticket.key).filter(g => g.state === 'granted' && g.key.startsWith('diff:')).map(g => g.key);
 
@@ -499,7 +502,7 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
     const approved = gate !== undefined && gate.subject !== null && gate.subject === judged(ticket, run);
     if (gate && !approved) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'gate.void', reason: `${stage.id}: the worktree is no longer what was approved at the gate` });
     if (stage.gate === 'human' && !approved) return holdAtGate(core, ticket, run, stage, proof, summary);
-    return await finishStage(core, ticket, run, stage, proof, summary, approved ? 'human' : `persona:${run.persona}`);
+    return await finishStage(core, ticket, run, stage, proof, summary, approved ? 'human' : passer(run));
   } catch (e) {
     core.failRun(ticket, run, e);
   }
@@ -560,7 +563,7 @@ export async function answerDiff(core: Core, ticket: Ticket, run: StageRun, stag
     if (v.reason === 'ask_first') widen(core.deps, ticket.key, { repo: v.repo, path: v.path, category: v.detail.split('; ')[0]!, why: `approved at the ${stage.id} diff check` });
   }
   // A gated stage's commit was approved at its gate by the human, who now approves what the hook made of it too: the pass is theirs.
-  const actor: Actor = approval(core, run) ? 'human' : `persona:${run.persona}`;
+  const actor: Actor = approval(core, run) ? 'human' : passer(run);
   // What the hook committed is now the stage's end: the next stage starts from it.
   if (rec?.hooked && rec.end) {
     for (const [name, tree] of Object.entries(rec.hooked)) if (rec.end[name]) rec.end[name] = { ...rec.end[name]!, tree };

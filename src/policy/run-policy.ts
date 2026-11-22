@@ -3,18 +3,21 @@ import { runPath } from '../engine/folder';
 import { orderedWorktrees } from '../engine/worktrees';
 import { stateDir, ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
-import type { StageRun, SupervisorRun, Ticket } from '../types';
+import type { Persona, StageRun, SupervisorRun, Ticket } from '../types';
 import type { RunPolicy } from './evaluate';
 import { readApproved } from './scope';
 
 /**
  * The policy of one persona run, from the store and the ticket's approved scope. A ticket without
  * one (no spec stage, or none passed yet) is fenced to the whole of each worktree; only important
- * changes the human approved count as approved, each exactly its one file.
+ * changes the human approved count as approved, each exactly its one file. A panel's run (no persona,
+ * a stage with `owners`) has no agent of its own and its reviewers only read: it holds `read_code`
+ * alone, so whatever changed in a worktree while it ran is held against that by its diff check.
  */
 export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, overBudget: boolean): RunPolicy {
   const config = ticket.config!;
-  const persona = config.personas[run.persona!]!;
+  const panel = run.persona === null && config.stages.find(s => s.id === run.stageId)?.owners !== undefined;
+  const persona: Pick<Persona, 'agent' | 'can'> = panel ? { agent: 'fake', can: ['read_code'] } : config.personas[run.persona!]!;
   const worktrees = orderedWorktrees(deps.repo, ticket).map(w => ({ repo: w.repo, path: w.path }));
   const scope = readApproved(ticket.key);
   return {

@@ -9,6 +9,7 @@ import { EngineError } from './errors';
 import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
 import { applyGrant, marked, requestLine, unasked } from './grants';
+import { answerReviewer } from './panel';
 import { sendPrompt, sendWaiting } from './pending';
 import { answerPr } from './pr';
 import { answerDiff, finishStage, judged } from './stage-diff';
@@ -176,7 +177,7 @@ export async function raiseBlock(core: Core, ticket: Ticket, run: StageRun, stag
  */
 export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string): void {
   const { repo } = core.deps;
-  const body = gateBody(ticket, run, stage, summary); // before any state changes (a spec gate freezes what it keeps here)
+  const body = gateBody(repo, ticket, run, stage, summary); // before any state changes (a spec gate freezes what it keeps here)
   core.dropTimers(run.id);
   runTo(repo, run.id, 'waiting_gate', { proof, summary, gateAt: core.deps.clock.now() });
   ticketTo(repo, ticket.key, 'waiting_human');
@@ -198,13 +199,14 @@ export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage
  * answered: its runs an agent rejected (a persona's run with no gate ask: a human's reject at the
  * gate is not counted) newer than the latest of its runs whose reject-limit ask was answered. A pass
  * of the stage in between does not reset the count. A send back from `watch` (watch.ts) counts as an
- * agent's reject: what causes it is written by other people on the pull request.
+ * agent's reject: what causes it is written by other people on the pull request. So does a review
+ * panel's (a rejected run that has seats, panel.ts): its verdict comes from its reviewers' findings.
  */
 export function rejectsSinceLastStop(repo: Repo, key: string, stageId: string): number {
   const runs = repo.runsFor(key).filter(r => r.stageId === stageId);
   const has = (r: StageRun, which: (a: Ask) => boolean) => repo.asksFor(r.id).some(which);
   const since = runs.filter(r => has(r, a => a.kind === 'reject_limit' && a.state === 'answered')).at(-1)?.id ?? 0;
-  return runs.filter(r => r.id > since && r.state === 'rejected' && (r.persona !== null || r.stageId === 'watch') && !has(r, a => a.kind === 'gate')).length;
+  return runs.filter(r => r.id > since && r.state === 'rejected' && (r.persona !== null || r.stageId === 'watch' || repo.seatsForRun(r.id).length > 0) && !has(r, a => a.kind === 'gate')).length;
 }
 
 /**
@@ -253,7 +255,7 @@ export async function applyFailed(core: Core, ticket: Ticket, ask: Ask): Promise
   return move(core, ticket, ticket.stageId ?? ticket.config!.stages[0]!.id, ask);
 }
 
-const RUN_BOUND: AskKind[] = ['agent', 'block', 'grant', 'diff', 'gate', 'human_stage', 'stopped_stage', 'script', 'pr'];
+const RUN_BOUND: AskKind[] = ['agent', 'block', 'grant', 'diff', 'gate', 'human_stage', 'stopped_stage', 'script', 'pr', 'reviewer'];
 
 /**
  * Records the answer, then acts on it according to the kind of ask, as stored when it was raised.
@@ -331,6 +333,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
       return answerScript(core, ticket, run, stage, answered);
     case 'pr':
       return answerPr(core, ticket, run, answered);
+    case 'reviewer':
+      return answerReviewer(core, ticket, run, answered);
     case 'budget':
       applyBudget(core, answered); // a reject pauses the ticket
       // An approval is told when a paused ticket is resumed, or a queued one has its slot (the scheduler delivers it).

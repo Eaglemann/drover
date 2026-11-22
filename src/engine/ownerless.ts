@@ -1,11 +1,12 @@
 import type { Stage, StageRun, Ticket } from '../types';
 import type { Core } from './core';
+import { startPanel } from './panel';
 import { startScript } from './scripts';
 import { startWatch } from './watch';
 
 /*
- * A stage run with no persona that is no human's stage: a script-only stage, a panel (Task 7), the watch
- * (Task 5). It has no pane, so nothing about it is read from herdr: it is never interrupted or started
+ * A stage run with no persona that is no human's stage: a script-only stage, a panel (panel.ts), the watch
+ * (watch.ts). It has no pane, so nothing about it is read from herdr: it is never interrupted or started
  * again for lack of one (recovery.ts, control.ts `resume`).
  */
 
@@ -21,7 +22,7 @@ export const needsAgent = (stage: Stage): boolean => stage.owners !== undefined 
  * say, on the same run.
  */
 export async function startOwnerless(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Promise<void> {
-  if (stage.owners !== undefined) throw new Error('panels arrive with Task 7');
+  if (stage.owners !== undefined) return startPanel(core, ticket, run, stage);
   if (stage.id === 'watch') return startWatch(core, ticket, run, stage);
   return startScript(core, ticket, run, stage);
 }

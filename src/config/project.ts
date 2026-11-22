@@ -302,10 +302,15 @@ export function loadProject(rootArg: string): ProjectConfig {
   };
 }
 
-export function unsupportedFields(config: ProjectConfig): string[] {
+/**
+ * What the flow uses that this version cannot run. A panel (`owners`) runs with drover's fake agent only so far: it is
+ * reported when one of its personas is of a real kind, unless the ticket is a dry run (`dry`), where every persona is the fake one.
+ */
+export function unsupportedFields(config: ProjectConfig, dry: boolean): string[] {
   const out: string[] = [];
   for (const s of config.stages) {
-    for (const f of ['owners', 'goal', 'judge'] as const) {
+    if (s.owners !== undefined && !dry && s.owners.some(o => config.personas[o]!.agent !== 'fake')) out.push(`stage ${s.id}: owners`);
+    for (const f of ['goal', 'judge'] as const) {
       if (s[f] !== undefined) out.push(`stage ${s.id}: ${f}`);
     }
   }

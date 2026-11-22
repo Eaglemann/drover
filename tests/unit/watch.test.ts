@@ -41,8 +41,8 @@ test('a ticket at watch is watching, holds no slot, and is marked ~', async () =
 test('a flow with watch is no longer refused at start', () => {
   const configWithWatch = loadProject(tempProject(withWatchStage()));
   expect(configWithWatch.stages.map(s => s.id)).toEqual(['build', 'pr', 'watch']);
-  expect(unsupportedFields(configWithWatch)).not.toContain('stage watch: watch');
-  expect(unsupportedFields(configWithWatch)).toEqual([]);
+  expect(unsupportedFields(configWithWatch, false)).not.toContain('stage watch: watch');
+  expect(unsupportedFields(configWithWatch, false)).toEqual([]);
 });
 
 test('polls once a minute, not on every tick', async () => {

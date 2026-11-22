@@ -1006,6 +1006,8 @@ test('no daemon code creates or writes in a run directory once its agent may exi
     // The daemon's, both before the run's agent exists: `.rpc` in `prepareRun`, the directory in `runDir`.
     'agents/channel.ts: mkdirSync(requestDir(runDir), { recursive: true });',
     'engine/folder.ts: mkdirSync(dir, { recursive: true });',
+    // A review panel's run has no agent of its own, so its directory is never an agent's: the daemon writes the checked findings there (panel.ts).
+    'engine/panel.ts: keepFile(findingsFile(dir, persona), `${JSON.stringify(kept, null, 2)}\\n`);',
   ].sort());
   // `runDir` (which creates) is called once, by `startStage`, before the run's agent exists; everything else takes `runPath`.
   const calls: string[] = [];

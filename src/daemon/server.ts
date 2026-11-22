@@ -67,7 +67,7 @@ async function vetRealAgents(probe: Probe, repo: Repo, key: string): Promise<str
   const project = ticket?.state === 'new' ? repo.getProject(ticket.project) : undefined;
   if (!project) return undefined;
   const config = loadProject(project.path);
-  if (unsupportedFields(config).length) return undefined;
+  if (unsupportedFields(config, false).length) return undefined;
   const homes = prepareHomes(kindsOf(config));
   if (homes.removed.length) repo.log({ ticket: key, actor: 'daemon', action: 'home.clean', reason: homes.removed.join(', ') });
   const problems = await preflight(config, probe, stateDir(), homes, otherWorktrees(repo, key));

@@ -17,6 +17,7 @@ import { scopeKept } from './gates';
 import { applyGrant, raiseUnraised } from './grants';
 import { isOwnerless, startOwnerless } from './ownerless';
 import { present } from './ownership';
+import { answerReviewer } from './panel';
 import { sendPrompt } from './pending';
 import { answerPr, recoverPrs } from './pr';
 import { answerDiff, closeAwaited, resumeCommit } from './stage-diff';
@@ -145,7 +146,7 @@ async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<voi
  * the ask is only marked applied (`logApplied`). The same goes for a worktree `approve` whose
  * worktree is there and for a gate's or human stage's answer whose run has ended; while those two
  * are still due they are `handleMissing`'s and `settleGate`'s.
- * A reject-limit, failed ticket's, diff, script or pr ask's answer is carried out by the function `answer` uses,
+ * A reject-limit, failed ticket's, diff, script, pr or reviewer ask's answer is carried out by the function `answer` uses,
  * which marks it applied with its first state write; on an ended ticket it is only marked applied.
  * Returns whether the ticket was cancelled, or a stage started, here: nothing else is left to settle.
  */
@@ -185,11 +186,11 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
     else applyBudget(core, ask);
   }
   for (const ask of repo.asksForTicket(key)) {
-    if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed' && ask.kind !== 'diff' && ask.kind !== 'script' && ask.kind !== 'pr') || !unapplied(ask)) continue;
+    if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed' && ask.kind !== 'diff' && ask.kind !== 'script' && ask.kind !== 'pr' && ask.kind !== 'reviewer') || !unapplied(ask)) continue;
     const ticket = core.ticket(key);
     const of = ask.runId === null ? null : repo.getRun(ask.runId);
-    // A diff, script or pr ask's answer is for its run as the ask left it: on one that has ended, or on a ticket no longer waiting, it is over.
-    const over = (ask.kind === 'diff' || ask.kind === 'script' || ask.kind === 'pr') && ((ticket.state !== 'waiting_human' && ticket.state !== 'watching') || openRun(repo, key)?.id !== of?.id);
+    // A diff, script, pr or reviewer ask's answer is for its run as the ask left it: on one that has ended, or on a ticket no longer waiting, it is over.
+    const over = (ask.kind === 'diff' || ask.kind === 'script' || ask.kind === 'pr' || ask.kind === 'reviewer') && ((ticket.state !== 'waiting_human' && ticket.state !== 'watching') || openRun(repo, key)?.id !== of?.id);
     if (ticket.state === 'done' || ticket.state === 'cancelled' || over) {
       logApplied(repo, ask);
       continue;
@@ -203,6 +204,10 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
     if (ask.kind === 'diff') {
       await answerDiff(core, ticket, of!, core.stage(ticket, of!.stageId), ask);
       if (ask.answer === 'cancel') return true;
+      continue;
+    }
+    if (ask.kind === 'reviewer') {
+      answerReviewer(core, ticket, of!, ask); // the pass that follows settles the panel, or starts the seat
       continue;
     }
     await (ask.kind === 'failed' ? applyFailed : applyRejectLimit)(core, ticket, ask);

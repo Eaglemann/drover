@@ -352,6 +352,40 @@ To use a named herdr session instead of the default one, set `DROVER_HERDR_SESSI
 
 To stop the daemon, run `drover daemon stop`. A check command that is running is killed and runs again after the restart; a stage script that is running is killed too, and you are asked before it runs again. Restarting the daemon picks up where it left off. A commit drover was making when it stopped (or when the ticket was paused) is found and kept at the restart by its subject, `<key>: <stage>`; if a `prepare-commit-msg` or `commit-msg` hook of the repository rewrote that subject, it is not found, which is safe (the stage is still not committed twice, and nothing goes unjudged) but leaves no `stage.commit` line for that commit in the log.
 
+## The review panel
+
+A stage with `owners` instead of `owner` is a review panel: several reviewers read the ticket's work at the same time, and drover computes the verdict from what they found.
+
+```yaml
+  - id: review
+    owners: [security, standards, coverage]
+    on_reject: build
+    max_attempts: 3
+```
+
+- `owners` lists 1 to 8 different personas. Each must be read-only (it may hold `read_code`, `comment`, `reject_stage` and nothing else) and must run `claude`, `codex` or `fake`: no sandbox and no hook hold an OpenCode or Cursor agent to its own directory. A panel stage takes no `check`, `goal`, `judge` or `script`.
+- In this version a panel runs with drover's fake agent only: personas with `agent: fake`, or any personas on a dry run (`drover ticket start <key> --dry`). A ticket whose panel names a persona of a real kind is refused at its start, unless it is a dry run.
+- The stage's run has no agent and no pane of its own. Each reviewer is a seat: its own pane, and its own directory `seat-<n>` in the ticket folder, the only place it may write. It is launched read-only whatever its persona file says, raises no ask and is granted nothing. Reviewers start together, each as an agent slot of `max_agents` is free; the rest wait. While a panel has reviewers waiting and none at work, one agent slot is kept for it: other tickets' agents do not take it.
+- A reviewer ends by writing `findings.<persona>.json` in its seat directory and running its `done`. The file is a JSON array of at most 200 findings (256 KiB):
+
+  ```json
+  [
+    { "severity": "blocking", "repo": "api", "file": "src/queue.ts", "line": 41, "text": "the retry loop never ends when the queue is closed" },
+    { "severity": "raise", "repo": "api", "file": "src/queue.ts", "line": 12, "text": "worth a test for the empty queue" },
+    { "severity": "nit", "file": "README.md", "line": 3, "text": "typo" }
+  ]
+  ```
+
+  `severity` is `blocking`, `raise` or `nit`; `file` is a path relative to that repo's worktree, with no `..`; `line` counts from 1; `text` is 1 to 2000 characters; `repo` is one of the ticket's repos and may be left out only when the ticket has one. A file that is missing, a link, too large or not of this shape refuses the `done` with a fixed text (`bad_findings`) that names the entry and the field and nothing the file holds; the reviewer goes on and can report again.
+- What drover read at the `done` is kept where no agent can write, and the verdict uses only that copy. A findings file changed or removed afterwards changes nothing.
+- The verdict is drover's, computed once every reviewer has reported. A reviewer's `--status` is ignored: it only says the reviewer finished. First each finding is checked: its file must be a regular file inside that repo's worktree (by its real path, at most 8 MiB) with at least that many lines. One that points nowhere is dropped and counted in the log (`panel.drop`). The checked findings are written to the panel's run directory, `<ticket folder>/<nn>-<stage>/findings.<persona>.json`, and the log says `panel.verdict: <b> blocking, <r> to raise, <n> nits`.
+  - **blocking**: any one rejects the stage. The ticket goes to `on_reject` without asking you, and the agent there is told the path of the findings files, as data to read, not as instructions. Nothing of a finding is typed into a pane. At the `max_attempts`-th such reject since you last answered that ask (a pass in between does not reset the count), no new attempt starts: you get the ask `<stage> stopped: rejected <n> times` (`more rounds`, `take over`, `cancel`).
+  - **raise**: does not stop the stage. The raise findings of the ticket's latest passed panel are listed in the `pr` gate's ask, after the important changes: one line each, `<persona>: <repo>:<file>:<line>: <text>`, control characters replaced by `?`, the text cut to 300 characters, at most 50 lines and then how many more the run directory holds.
+  - **nit**: kept in the findings files, shown nowhere.
+- Without a blocking finding the stage passes with proof `judged`, after the same diff check as any stage: reviewers only read, so any file changed in a worktree while the panel ran is asked about (`power`), and the stage's gate is asked if it has one.
+- A reviewer has the stage's `timeout`. One that times out, loses its pane or is interrupted by a daemon restart is started once more. If the second try does not finish either, the panel does not pass without it: you get an approve ask, `<stage>: reviewer <persona> did not finish`. `approve` computes the verdict without that reviewer (logged as `panel.without`); `reject` starts it again from a first try. Several such reviewers are asked about one at a time.
+- Pausing a ticket ends its reviewers; resuming starts again those the pause ended, and keeps what the others had already reported. A reviewer's tokens count against the ticket's budget, and no reviewer starts while the ticket is at its cap: you are asked first. A reviewer already at work is not stopped by that ask and can still run into its timeout while you decide.
+
 ## Pull requests
 
 The stage with the id `pr` pushes the ticket's branches and opens draft pull requests. It needs `gate: human` and a persona as its owner that runs `claude`, `codex` or `fake`: nothing holds an OpenCode or Cursor agent off the branch that is pushed.
@@ -540,7 +574,7 @@ The stage's commit has the same exposure as a check. Your repository's commit ho
 
 ## Not built yet
 
-- The review panel and `drover review`
+- Panel reviewers that run Claude Code or Codex (a panel runs with the fake agent only), and `drover review`
 - Loops
 - Drift guards
 - Vault keeping

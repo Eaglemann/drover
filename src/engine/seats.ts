@@ -53,6 +53,19 @@ export function agentsLive(repo: Repo, project: string, but?: number): number {
     + repo.liveSeats().filter(s => s.state !== 'queued' && all.has(s.ticket)).length;
 }
 
+/**
+ * The panels of the project's active tickets (but ticket `but`'s) whose reviewers all still wait for an
+ * agent slot. Each is owed one: no stage's agent takes it meanwhile (`slotFree`, schedule.ts), so a
+ * panel has a reviewer at work, or the next slot that frees, however many agents other tickets start.
+ * (A judge needs none kept: it takes the slot of the run it judges.)
+ */
+export function panelsOwed(repo: Repo, project: string, but: string): number {
+  const active = new Set(repo.ticketRows(project).filter(t => t.state === 'active' && t.key !== but).map(t => t.key));
+  const seats = repo.liveSeats().filter(s => s.role === 'reviewer' && active.has(s.ticket));
+  const started = new Set(seats.filter(s => s.state !== 'queued').map(s => s.runId));
+  return new Set(seats.filter(s => !started.has(s.runId)).map(s => s.runId)).size;
+}
+
 /** The latest seat of each persona (of `persona` alone, when given) in `role` for the run's present round. */
 export function current(repo: Repo, run: StageRun, role: SeatRole, persona?: string): Seat[] {
   const latest = new Map<string, Seat>();
@@ -140,12 +153,14 @@ export function cancelSeats(core: Core, key: string, why: string): void {
 
 /**
  * At a resume (control.ts): a fresh seat, first try, for each persona of the run's present round whose
- * current seat ended any other way than `done` or `waived` (the pause ended it).
+ * current seat the pause (or the take over) ended: `cancelled`. One that did not finish in its own tries
+ * gets none here: what follows that is its role's to decide (a panel asks the human, panel.ts), and a
+ * resume gives no reviewer a third try beside that ask.
  */
 export function reseat(core: Core, run: StageRun): void {
   const { repo } = core.deps;
   for (const s of ROLES.flatMap(role => current(repo, run, role))) {
-    if (s.state === 'ended' && s.outcome !== 'done' && s.outcome !== 'waived') queue(core, s, s.persona, 1);
+    if (s.outcome === 'cancelled') queue(core, s, s.persona, 1);
   }
 }
 

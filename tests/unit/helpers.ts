@@ -316,6 +316,9 @@ export async function answer(engine: Engine, repo: Repo, ticket: string, text: s
   await engine.idle();
 }
 
+/** The text of the last `prompt` call herdr got (a real agent's launch prompt, an answer, a nudge); empty when it got none. */
+export const lastPrompt = (herdr: MockHerdr): string => String(herdr.calls.findLast(c => c.method === 'prompt')?.args[1] ?? '');
+
 export const runDirOf = (run: StageRun): string => runDir(run.ticket, run.n, run.stageId);
 /** Where the daemon keeps the run's feedback and its result: in the ticket folder, not in the run directory. */
 export const feedbackPath = (run: StageRun): string => feedbackFile(run.ticket, run.n, run.stageId);

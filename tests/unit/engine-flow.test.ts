@@ -178,13 +178,14 @@ test('a dirty worktree is kept and logged', async () => {
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
 });
 
-test('a flow with owners is refused at start', async () => {
-  const { engine, herdr, repo } = await setup({
+test('a flow with owners of a real kind is refused at start', async () => {
+  const { engine, herdr, repo, projectRoot } = await setup({
     stages: [
       { id: 'intake', owner: 'planner', prompt: 'prompts/intake.md' },
       { id: 'review', owners: ['skeptic'], prompt: 'prompts/review.md' },
     ],
   });
+  writeFileSync(`${projectRoot}/personas/skeptic.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou review.\n'); // a panel of the fake agent runs (panel.test.ts)
   await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
   const err = await engine.startTicket('SHOP-1').catch(e => e);
   expect(err).toMatchObject({ code: 'unsupported_flow' });
