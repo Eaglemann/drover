@@ -9,7 +9,7 @@ import {
 } from './asks';
 import { applyBudget } from './budget';
 import { CHECK_PGID, killRecordedCheck } from './check';
-import { cancel, closeLeftPanes, closePane, openRun, pause, restartStage } from './control';
+import { cancel, cleansAtEnd, closeLeftPanes, closePane, openRun, pause, restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
 import { feedbackFile, readKept, readTicketRepos } from './folder';
@@ -186,7 +186,7 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
     const ticket = core.ticket(key);
     const of = ask.runId === null ? null : repo.getRun(ask.runId);
     // A diff, script or pr ask's answer is for its run as the ask left it: on one that has ended, or on a ticket no longer waiting, it is over.
-    const over = (ask.kind === 'diff' || ask.kind === 'script' || ask.kind === 'pr') && (ticket.state !== 'waiting_human' || openRun(repo, key)?.id !== of?.id);
+    const over = (ask.kind === 'diff' || ask.kind === 'script' || ask.kind === 'pr') && ((ticket.state !== 'waiting_human' && ticket.state !== 'watching') || openRun(repo, key)?.id !== of?.id);
     if (ticket.state === 'done' || ticket.state === 'cancelled' || over) {
       logApplied(repo, ask);
       continue;
@@ -454,7 +454,7 @@ export async function interrupt(
 
 /**
  * A finished ticket keeps nothing open in herdr: panes of its runs that are still there are closed,
- * and a cancelled ticket's worktrees are removed again, except those kept because they were dirty.
+ * and the worktrees of a cancelled ticket, or of a done one whose worktrees go at its end (control.ts `cleansAtEnd`), are removed again, except those kept because they were dirty.
  * Only what the snapshot shows as the ticket's own is closed or removed (ownership.ts): after a
  * herdr restart a recorded id may name something else.
  */
@@ -462,12 +462,12 @@ async function tidyEnded(core: Core, ticket: Ticket, panes: PaneInfo[]): Promise
   const { repo } = core.deps;
   const closed = await closeLeftPanes(core, ticket.key, panes);
   for (const pane of closed) log(core, ticket.key, 'recover.close', pane);
-  if (ticket.state !== 'cancelled') return;
+  if (ticket.state !== 'cancelled' && !cleansAtEnd(repo, ticket)) return; // (a done ticket whose worktrees go at its end: `finishTicket`)
   const left = repo.worktreesFor(ticket.key).filter(wt => !wt.kept);
   if (!left.length) return;
   const now = closed.length ? await core.snapshot() : panes; // a workspace may have closed with its last pane
   for (const wt of left) {
     log(core, ticket.key, 'recover.remove', wt.repo);
-    await removeWorktree(core.deps, wt, 'ticket cancelled', now);
+    await removeWorktree(core.deps, wt, ticket.state === 'cancelled' ? 'ticket cancelled' : 'ticket done', now);
   }
 }

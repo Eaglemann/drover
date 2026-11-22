@@ -404,12 +404,12 @@ test('closing a ticket: only done or cancelled, clean worktrees removed, what is
   expect(repo.getRun(run.id)!.state).toBe('interrupted');
   herdr.recycleWorkspace(web!.workspaceId); // herdr restarted: the id now names another checkout
   const removes = herdr.calls.filter(c => c.method === 'removeWorktree').length;
-  // Its folder is still the checkout of the ticket's branch: herdr opens it again and that workspace is removed (the mock's new workspace is clean).
-  expect(await engine.closeTicket('SHOP-1')).toEqual({ worktrees: [{ repo: 'web', path: web!.path, outcome: 'removed' }] });
+  // Its folder is still the checkout of the ticket's branch: herdr opens it again, and refuses to remove it, since it is as dirty as before.
+  expect(await engine.closeTicket('SHOP-1')).toEqual({ worktrees: [{ repo: 'web', path: web!.path, outcome: 'dirty' }] });
   const since = herdr.calls.filter(c => c.method === 'removeWorktree').slice(removes).map(c => c.args[0]);
   expect(since).toHaveLength(1);
   expect(since).not.toContain(web!.workspaceId); // never asked to remove a stranger's workspace
   expect(repo.getTicket('SHOP-1')!.state).toBe('cancelled');
-  expect(repo.worktreesFor('SHOP-1')).toEqual([]);
+  expect(repo.worktreesFor('SHOP-1')).toEqual([expect.objectContaining({ repo: 'web', workspaceId: since[0], kept: true })]);
   expect(api).toBeDefined();
 });

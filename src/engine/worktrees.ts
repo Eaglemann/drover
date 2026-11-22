@@ -166,6 +166,8 @@ export async function pruneWorktrees(deps: Deps, ticket: Ticket, named: string[]
   refreshWorktreeList(repo, ticket);
 }
 
+const adoptSaid = new WeakMap<Repo, Set<string>>(); // worktree paths already logged as `worktree.foreign`, per store: once per daemon run
+
 /**
  * Removes one worktree and its record. One that herdr cannot remove (dirty, or any other failure)
  * is kept and logged; this never throws a herdr error. A dirty one is logged as `keepAction`; with
@@ -176,7 +178,8 @@ export async function pruneWorktrees(deps: Deps, ticket: Ticket, named: string[]
  * (ownership.ts): the recorded workspace id may by now name another checkout. A worktree whose
  * workspace is gone from herdr is opened again (`worktree.reopen`, its record updated) and removed as
  * one that is there, when its path is still a folder of its own and git says it is that repo's
- * checkout of the ticket's branch. Any other one has only its record dropped (`worktree.gone`);
+ * checkout of the ticket's branch, and no other workspace is open on it (then nothing is done, the
+ * record stays, and that is logged once per daemon run: `worktree.foreign`). Any other one has only its record dropped (`worktree.gone`);
  * whatever is on disk is left. Without a snapshot nothing is done: the record stays, and recovery
  * tries again. Returns what happened.
  */
@@ -193,6 +196,13 @@ export async function removeWorktree(
         const reason = `${wt.repo}: its workspace is gone from herdr; what is at ${wt.path} was left as it is (${why})`;
         repo.log({ ticket: wt.ticket, actor: 'daemon', action: 'worktree.gone', reason });
         return 'gone';
+      }
+      // Another workspace is open on that folder (the human's, or one herdr brought back under a new id): `openWorktree` would hand it over, and drover removes only what it opened.
+      if (panes.some(p => p.workspacePath && samePath(p.workspacePath, wt.path))) {
+        const said = adoptSaid.get(repo) ?? adoptSaid.set(repo, new Set()).get(repo)!;
+        if (!said.has(wt.path)) repo.log({ ticket: wt.ticket, actor: 'daemon', action: 'worktree.foreign', reason: `${wt.repo}: a workspace drover did not open is open on ${wt.path}; the worktree was left (${why}). Close that workspace, then run drover ticket close ${wt.ticket}` });
+        said.add(wt.path);
+        return 'failed';
       }
       repo.log({ ticket: wt.ticket, actor: 'daemon', action: 'worktree.reopen', reason: `${wt.repo}: its workspace was gone from herdr and its folder is still on ${wt.branch}` });
       wt = { ...wt, ...await herdr.openWorktree(wt.path) };

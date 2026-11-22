@@ -89,15 +89,22 @@ test('cancel closes and removes only what is the ticket\'s own', async () => {
   const api = worktree(repo, 'api');
   const web = worktree(repo, 'web');
   herdr.recycleWorkspace(web.workspaceId); // the id now names a workspace opened for another checkout
+  const open = herdr.openWorktree.bind(herdr);
+  const reopened: string[] = [];
+  herdr.openWorktree = async path => {
+    const opened = await open(path);
+    reopened.push(opened.workspaceId);
+    return opened;
+  };
   await engine.cancelTicket('SHOP-1');
   await engine.idle();
   expect(calls(herdr, 'closePane')).toEqual(expect.arrayContaining([build.paneId]));
   expect(calls(herdr, 'closePane')).not.toContain(review.paneId);
   // web's workspace is gone and its folder is still the checkout of the ticket's branch: herdr opens it again, and that workspace is removed, never the recycled id.
   expect(calls(herdr, 'openWorktree')).toEqual([web.path]);
-  expect(calls(herdr, 'removeWorktree')).toHaveLength(2);
-  expect(calls(herdr, 'removeWorktree')[0]).toBe(api.workspaceId);
-  expect(calls(herdr, 'removeWorktree')).not.toContain(web.workspaceId);
+  expect(reopened).toHaveLength(1);
+  expect(calls(herdr, 'removeWorktree')).toEqual([api.workspaceId, reopened[0]]);
+  expect(reopened[0]).not.toBe(web.workspaceId);
   expect(repo.worktreesFor('SHOP-1')).toEqual([]);
   expect(repo.logFor('SHOP-1').find(e => e.action === 'worktree.reopen')).toMatchObject({ reason: expect.stringContaining('web') });
   expect(repo.logFor('SHOP-1').filter(e => e.action === 'worktree.gone')).toEqual([]);

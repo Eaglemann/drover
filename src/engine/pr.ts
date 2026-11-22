@@ -6,6 +6,7 @@ import type { Ask, PrRow, Stage, StageRun, Ticket } from '../types';
 import { applyGateAnswer, insertAsk, logApplied, unappliedGate } from './asks';
 import { CHECK_PGID } from './check';
 import { cancel, openRun } from './control';
+import { answerWatch } from './watch';
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { keepFile, ownDir, readKept, readRegular, runPath } from './folder';
@@ -325,6 +326,7 @@ function askPr(p: Pass, title: string, body: string, options: readonly string[],
  * commits nothing twice and comes back to `pushAndOpen`. The ask is marked applied with the first state write.
  */
 export async function answerPr(core: Core, ticket: Ticket, run: StageRun, answered: Ask): Promise<void> {
+  if (run.stageId === 'watch') return answerWatch(core, ticket, run, answered); // the watch's own ask of this kind (watch.ts)
   if (answered.answer === 'cancel') return cancel(core, ticket, answered);
   const { repo } = core.deps;
   const stage = core.stage(ticket, run.stageId);

@@ -81,7 +81,7 @@ export class MockHerdr implements HerdrDriver {
 
   async removeWorktree(workspaceId: string): Promise<void> {
     this.record('removeWorktree', [workspaceId]);
-    if (this.dirty.has(workspaceId)) throw new HerdrError('dirty', `workspace ${workspaceId} has uncommitted changes`);
+    if (this.dirty.has(this.paths.get(workspaceId) ?? workspaceId)) throw new HerdrError('dirty', `workspace ${workspaceId} has uncommitted changes`);
     if (![...this.panes.values()].some(p => p.workspaceId === workspaceId)) return; // unknown workspace
     for (const [id, p] of this.panes) if (p.workspaceId === workspaceId) this.panes.delete(id);
     const path = this.paths.get(workspaceId);
@@ -251,9 +251,11 @@ export class MockHerdr implements HerdrDriver {
   failNext(method: string, error: Error = new HerdrError('failed', `${method} failed (injected)`)) {
     this.failures.set(method, error);
   }
+  /** The checkout the workspace is open for has uncommitted changes: it stays so under whatever workspace opens it later. */
   markDirty(workspaceId: string, dirty = true) {
-    if (dirty) this.dirty.add(workspaceId);
-    else this.dirty.delete(workspaceId);
+    const path = this.paths.get(workspaceId) ?? workspaceId;
+    if (dirty) this.dirty.add(path);
+    else this.dirty.delete(path);
   }
   prompts(paneId: string): string[] {
     return [...this.history(paneId).prompts];

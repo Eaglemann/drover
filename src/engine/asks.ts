@@ -196,13 +196,14 @@ export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage
  * How many times agents rejected `stageId` on the ticket since the last reject-limit stop was
  * answered: its runs an agent rejected (a persona's run with no gate ask: a human's reject at the
  * gate is not counted) newer than the latest of its runs whose reject-limit ask was answered. A pass
- * of the stage in between does not reset the count.
+ * of the stage in between does not reset the count. A send back from `watch` (watch.ts) counts as an
+ * agent's reject: what causes it is written by other people on the pull request.
  */
 export function rejectsSinceLastStop(repo: Repo, key: string, stageId: string): number {
   const runs = repo.runsFor(key).filter(r => r.stageId === stageId);
   const has = (r: StageRun, which: (a: Ask) => boolean) => repo.asksFor(r.id).some(which);
   const since = runs.filter(r => has(r, a => a.kind === 'reject_limit' && a.state === 'answered')).at(-1)?.id ?? 0;
-  return runs.filter(r => r.id > since && r.state === 'rejected' && r.persona !== null && !has(r, a => a.kind === 'gate')).length;
+  return runs.filter(r => r.id > since && r.state === 'rejected' && (r.persona !== null || r.stageId === 'watch') && !has(r, a => a.kind === 'gate')).length;
 }
 
 /**
@@ -278,7 +279,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   // A missing-worktree ask must never become unanswerable: any state but the ended ones will do.
   const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed']
     : kind === 'failed' ? ['failed'] : kind === 'grant' ? ['waiting_human', 'paused']
-    : kind === 'budget' ? ['waiting_human', 'paused', 'queued'] : ['waiting_human']; // a budget ask stays open while its ticket waits for a slot
+    : kind === 'budget' ? ['waiting_human', 'paused', 'queued'] // a budget ask stays open while its ticket waits for a slot
+    : kind === 'pr' && ticket.state === 'watching' ? ['watching'] : ['waiting_human']; // the watch asks while its ticket goes on watching (watch.ts)
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not ${allowed[0]}`);
   const runless = kind === 'missing_worktree' || kind === 'failed' || (kind === 'budget' && ask.runId === null); // a stage held before it started
   if (!runless && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);

@@ -31,7 +31,7 @@ const SHA = /^[0-9a-f]{40}$/;
 const HEAD = /^[0-9a-f]{40,64}$/; // a pull request's head as GitHub names it (sha1 or sha256)
 const VIEW_FIELDS = 'url,number,state,isDraft,title,body,headRefOid,headRefName,baseRefName,statusCheckRollup,comments,reviews,additions,deletions,files';
 // What is kept of a pull request, all of it text someone else wrote. Sizes are bytes.
-const MAX_COMMENTS = 200; // the newest
+export const MAX_COMMENTS = 200; // the newest
 const MAX_BODY = 8192; // of a comment
 const MAX_TITLE = 1024;
 const MAX_PR_BODY = 65536;

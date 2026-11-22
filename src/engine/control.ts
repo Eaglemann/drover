@@ -176,7 +176,7 @@ export async function closeLeftPanes(core: Core, ticketKey: string, panes?: Pane
 }
 
 /** Open asks nobody can act on any more are answered `superseded`. */
-function supersede(core: Core, ticketKey: string, which: (ask: Ask) => boolean, why: string): void {
+export function supersede(core: Core, ticketKey: string, which: (ask: Ask) => boolean, why: string): void {
   const { repo } = core.deps;
   for (const ask of repo.openAsks()) {
     if (ask.ticket !== ticketKey || !which(ask)) continue;
@@ -371,18 +371,25 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   if (panes) await closeMainWorkspaces(core, panes);
 }
 
+/** Whether the ticket's worktrees go when it is done: a one-off loop, a review, and a ticket that ended from its `watch` stage. */
+export const cleansAtEnd = (repo: Repo, ticket: Ticket): boolean => ticket.kind !== 'ticket' || repo.runsFor(ticket.key).at(-1)?.stageId === 'watch';
+
 /**
  * A ticket that is done: the panes its runs left are closed (`closeLeftPanes`). One that ended from
  * its `watch` stage, a one-off loop and a review have nothing left to look at in their worktrees: each
  * is removed through herdr, which keeps a dirty one (logged `worktree.keep`, marked kept), and the
  * main-checkout workspaces drover had opened are closed. Any other ticket keeps its worktrees until
- * `close`. Best-effort, as after `cancel`: without a snapshot nothing is removed.
+ * `close`. Best-effort, as after `cancel`: without a snapshot nothing is removed, which the ticket's
+ * log says (`worktree.unread`); a daemon that starts tries again (recovery.ts `tidyEnded`).
  */
 export async function finishTicket(core: Core, key: string): Promise<void> {
   const { repo } = core.deps;
   await closeLeftPanes(core, key);
-  if (core.ticket(key).kind === 'ticket' && repo.runsFor(key).at(-1)?.stageId !== 'watch') return;
+  if (!cleansAtEnd(repo, core.ticket(key))) return;
   const panes = await core.snapshot(); // after the panes were closed: a workspace may have closed with its last pane
+  if (!panes && repo.worktreesFor(key).length) {
+    repo.log({ ticket: key, actor: 'daemon', action: 'worktree.unread', reason: `herdr could not be read: the ticket's worktrees were not removed; the daemon tries again when it starts, or run drover ticket close ${key}` });
+  }
   for (const wt of repo.worktreesFor(key)) await removeWorktree(core.deps, wt, 'ticket done', panes);
   if (panes) await closeMainWorkspaces(core, panes);
 }
