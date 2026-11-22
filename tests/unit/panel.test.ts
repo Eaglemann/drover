@@ -7,6 +7,7 @@ import { seatHandlers } from '../../src/daemon/seats';
 import { Engine } from '../../src/engine/engine';
 import { runPath } from '../../src/engine/folder';
 import { panelFindings, raiseText } from '../../src/engine/panel';
+import { takeOver } from '../../src/engine/control';
 import { keptOf, seatDone } from '../../src/engine/seats';
 import { runTrees } from '../../src/engine/stage-diff';
 import { seatCtl, seatDir, ticketDir } from '../../src/paths';
@@ -292,14 +293,27 @@ test('more than 50 raise findings are counted, each text cut to 300 characters',
   expect(lines.at(-1)).toBe(`and 10 more in ${panelDir(env)}`);
 });
 
-test('a finding with control characters is shown cleaned', async () => {
+test('a finding with a control character is refused at the done, so none is shown or handed on; a line feed is shown cleaned', async () => {
   const env = await atPanel();
-  await report(env, 'skeptic', [finding('raise', 'bad \u001b[31mname\u0007'), finding('raise', 'two\nlines\u2028and \u202eback')]);
+  const seat = working(env, 'skeptic');
+  const file = join(seatDir('S-1', seat.id), 'findings.skeptic.json');
+  for (const [field, value] of [['text', 'bad \u001b[31mname\u0007'], ['text', 'c1 \u009b'], ['text', 'del \u007f'], ['text', 'sep \u2028'], ['text', 'back \u202e'], ['text', 'tab\t'], ['text', 'cr\r\n'], ['file', 'a\u001b.txt'], ['file', 'a\n.txt']] as const) {
+    writeFileSync(file, JSON.stringify([finding('raise', 'x', { [field]: value })]));
+    await expect(env.engine.op(core => seatDone(core, seat.id, 'ok'))).rejects.toMatchObject({ code: 'bad_findings', message: `finding 1: ${field} must be free of control characters${field === 'text' ? ' other than a line feed' : ''}` });
+    expect(env.repo.getSeat(seat.id)!.state).toBe('working');
+  }
+  await report(env, 'skeptic', [finding('raise', 'two\nlines')]);
   await report(env, 'planner2');
+  expect(readFileSync(join(panelDir(env), 'findings.skeptic.json'), 'utf8')).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u202e]/); // the checked copy too
   await toPrGate(env);
-  expect(openAsk(env.repo, 'S-1').body).toContain('skeptic: api:a.txt:1: bad ?[31mname?');
-  expect(openAsk(env.repo, 'S-1').body).toContain('skeptic: api:a.txt:1: two?lines?and ?back');
-  expect(openAsk(env.repo, 'S-1').body).not.toMatch(/[\u001b\u0007\u2028\u202e]/);
+  expect(openAsk(env.repo, 'S-1').body).toContain('skeptic: api:a.txt:1: two?lines');
+});
+
+test('the shown text is cut between code points', async () => {
+  const env = await atPanel();
+  await report(env, 'skeptic', [finding('raise', `${'x'.repeat(299)}\u{1f600}\u{1f600}`)]);
+  await report(env, 'planner2');
+  expect(raiseText(env.repo, env.repo.getTicket('S-1')!).split('\n')[1]).toBe(`skeptic: api:a.txt:1: ${'x'.repeat(299)}\u{1f600}`);
 });
 
 test('findings that point nowhere are dropped, logged, and do not block', async () => {
@@ -310,6 +324,10 @@ test('findings that point nowhere are dropped, logged, and do not block', async 
   expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'judged', summary: '0 blocking, 1 to raise, 1 nits' });
   expect(checked(env, 'skeptic')).toEqual([finding('raise', 'real')]);
   expect(logged(env, 'panel.drop').map(e => [e.actor, e.reason])).toEqual([['daemon', 'skeptic: 3 dropped']]);
+  // The pr gate says so: the human sees that three findings, all blocking, counted for nothing.
+  expect(raiseText(env.repo, env.repo.getTicket('S-1')!)).toBe('3 finding(s) of reviewer skeptic pointed at no file and line and were dropped, 3 of them blocking.\nRaised by the review panel:\nskeptic: api:a.txt:1: real');
+  await toPrGate(env);
+  expect(openAsk(env.repo, 'S-1').body).toContain('3 finding(s) of reviewer skeptic pointed at no file and line and were dropped, 3 of them blocking.');
 });
 
 // Review Focus 4
@@ -334,6 +352,8 @@ test('a reviewer that fails twice raises an approve ask; approve computes the ve
   expect(existsSync(join(panelDir(env), 'findings.skeptic.json'))).toBe(false); // it found nothing, and nothing says it did
   expect(checked(env, 'planner2')).toEqual([finding('raise', 'needs a test')]);
   expect(repo.asksForTicket('S-1').find(a => a.kind === 'reviewer')!.appliedAt).not.toBeNull();
+  await toPrGate(env); // and the pr gate says the panel passed without it
+  expect(openAsk(repo, 'S-1').body).toContain('The review panel passed without reviewer skeptic: it did not finish, and you approved that.\nRaised by the review panel:\nplanner2: api:a.txt:1: needs a test\n\n');
 
   // (second ticket) reject
   teardown();
@@ -375,8 +395,11 @@ test('two reviewers that did not finish are asked about one at a time, and neith
   expect(repo.openAsks().map(a => a.title)).toEqual(['review: reviewer planner2 did not finish']);
   expect(reviewRun(env).state).toBe('working');
   await answer(env.engine, repo, 'S-1', 'approve');
-  expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'judged', summary: '0 blocking, 0 to raise, 0 nits' });
+  expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'reported', summary: '0 blocking, 0 to raise, 0 nits' }); // nobody judged anything
   expect(logged(env, 'panel.without')).toHaveLength(2);
+  expect(raiseText(repo, repo.getTicket('S-1')!).split('\n')).toEqual([
+    'The review panel passed without reviewer skeptic: it did not finish, and you approved that.', 'The review panel passed without reviewer planner2: it did not finish, and you approved that.',
+  ]);
 });
 
 test('a pause and resume while the reviewer ask is open seats nobody: the ask decides', async () => {
@@ -424,6 +447,100 @@ test('a reviewer that edits a worktree file is caught by the diff check', async 
   expect(reviewRun(env)).toMatchObject({ state: 'checking', proof: 'judged' });
   await answer(env.engine, repo, 'S-1', 'approve'); // the human's to allow
   expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'judged' });
+});
+
+const NO_WRITER = 'No agent of this stage is allowed to write: its reviewers only read. These changed in the worktrees while it ran.';
+
+test('a file changed during the panel is asked about before a blocking verdict is applied: a reviewer\'s write is never taken for the builder\'s', async () => {
+  const env = await atPanel();
+  const { repo } = env;
+  const api = repo.worktreesFor('S-1').find(w => w.repo === 'api')!;
+  env.git.edit(api.path, [{ path: 'x.txt', status: 'A', sha: 'x1' }]);
+  await report(env, 'skeptic', [finding('blocking', 'off by one')]);
+  await report(env, 'planner2');
+  expect(openAsk(repo, 'S-1')).toMatchObject({ kind: 'diff', type: 'approve', runId: reviewRun(env).id });
+  expect(openAsk(repo, 'S-1').body.split('\n')[0]).toBe(NO_WRITER);
+  expect(openAsk(repo, 'S-1').body).toContain('power: api:x.txt');
+  expect(reviewRun(env).state).toBe('checking'); // not rejected: nothing is sent back to build on a changed tree
+  expect(logged(env, 'stage.reject')).toEqual([]);
+  expect(repo.runsFor('S-1').filter(r => r.stageId === 'build')).toHaveLength(1);
+  await answer(env.engine, repo, 'S-1', 'approve'); // the human took the change: now the verdict applies
+  expect(reviewRun(env)).toMatchObject({ state: 'rejected', proof: null });
+  expect(repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build' });
+  expect(runTrees(repo.getTicket('S-1')!, runOf(env, 'build'), 'api').base).toBe('t1'); // the builder starts from the tree the human approved
+});
+
+test('rejecting a panel\'s diff ask stops the stage for the human; no reviewer runs again, and more rounds reads the changes again', async () => {
+  const env = await atPanel();
+  const { repo, engine } = env;
+  const api = repo.worktreesFor('S-1').find(w => w.repo === 'api')!;
+  env.git.edit(api.path, [{ path: 'x.txt', status: 'A', sha: 'x1' }]);
+  await report(env, 'skeptic', [finding('raise', 'name this better')]);
+  await report(env, 'planner2');
+  const prompts = env.herdr.calls.filter(c => c.method === 'prompt').length;
+  for (let i = 1; i <= 3; i++) { // three rejects in a row: the same run, the same two seats
+    await answer(engine, repo, 'S-1', 'reject');
+    const stop = openAsk(repo, 'S-1');
+    expect(stop).toMatchObject({ kind: 'stopped_stage', title: 'review stopped: files changed while only reviewers ran', runId: reviewRun(env).id });
+    expect(stop.body.split('\n').slice(0, 2)).toEqual([
+      'Nobody is told to revert these: no agent of this stage may write. Revert them by hand, then answer "more rounds": the changes are read again, and no reviewer runs again.', NO_WRITER,
+    ]);
+    expect(stop.body).toContain('power: api:x.txt');
+    expect(reviewRun(env)).toMatchObject({ state: 'working', stops: i });
+    await answer(engine, repo, 'S-1', 'more rounds'); // nothing was reverted: the same ask comes back
+    expect(openAsk(repo, 'S-1')).toMatchObject({ kind: 'diff', runId: reviewRun(env).id });
+    expect(repo.runsFor('S-1').filter(r => r.stageId === 'review')).toHaveLength(1);
+    expect(repo.seatsForRun(reviewRun(env).id)).toHaveLength(2);
+  }
+  expect(repo.liveSeats()).toEqual([]);
+  expect(env.herdr.calls.filter(c => c.method === 'prompt')).toHaveLength(prompts); // nobody was told anything
+  expect(existsSync(join(ticketDir('S-1'), 'notes')) ? readdirSync(join(ticketDir('S-1'), 'notes')).filter(f => /revert|check-output/.test(f)) : []).toEqual([]);
+  await answer(engine, repo, 'S-1', 'reject');
+  env.git.revert(api.path); // the human reverts by hand
+  await answer(engine, repo, 'S-1', 'more rounds');
+  expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'judged', summary: '0 blocking, 1 to raise, 0 nits' });
+  expect(repo.openAsks()).toEqual([]);
+  expect(repo.asksForTicket('S-1').filter(a => a.kind !== 'reviewer').every(a => a.state === 'answered')).toBe(true);
+});
+
+test('a panel cannot be taken over, by the command or from its stop: it has no agent pane', async () => {
+  const env = await atPanel();
+  const { repo, engine } = env;
+  await expect(engine.op(core => takeOver(core, core.ticket('S-1')))).rejects.toMatchObject({ code: 'bad_state', message: 'ticket S-1 has no agent pane to take over' });
+  expect(repo.getTicket('S-1')).toMatchObject({ state: 'active', takenOver: false });
+  expect(repo.liveSeats().map(s => s.state)).toEqual(['working', 'working']);
+  env.git.edit(repo.worktreesFor('S-1')[0]!.path, [{ path: 'x.txt', status: 'A', sha: 'x1' }]);
+  await report(env, 'skeptic');
+  await report(env, 'planner2');
+  await answer(engine, repo, 'S-1', 'reject');
+  const stop = openAsk(repo, 'S-1');
+  await expect(engine.answerAsk(stop.id, { answer: 'take over' })).rejects.toMatchObject({ code: 'bad_state' });
+  expect(repo.getAsk(stop.id)!.state).toBe('open'); // refused before anything was recorded
+  await answer(engine, repo, 'S-1', 'cancel');
+  expect(repo.getTicket('S-1')!.state).toBe('cancelled');
+});
+
+test('a move or a cancel in the middle of a panel ends its seats cancelled, closes their panes and leaves no ask', async () => {
+  for (const how of ['move', 'cancel'] as const) {
+    const env = await atPanel();
+    const { repo, engine } = env;
+    await report(env, 'skeptic', [finding('blocking', 'off by one')]);
+    const run = reviewRun(env);
+    const pane = working(env, 'planner2').paneId!;
+    if (how === 'move') await engine.moveTicket('S-1', 'build');
+    else await engine.cancelTicket('S-1');
+    await engine.idle();
+    expect(repo.getRun(run.id)!.state).toBe('interrupted');
+    expect(repo.seatsForRun(run.id).map(s => [s.persona, s.state, s.outcome, s.paneId])).toEqual([['skeptic', 'ended', 'done', null], ['planner2', 'ended', 'cancelled', null]]);
+    expect((await env.herdr.snapshot()).map(p => p.paneId)).not.toContain(pane);
+    expect(repo.openAsks()).toEqual([]);
+    expect(logged(env, 'seat.retry')).toEqual([]);
+    expect(existsSync(join(panelDir(env), 'findings.skeptic.json'))).toBe(false); // no verdict was computed
+    expect(repo.getTicket('S-1')).toMatchObject(how === 'move' ? { state: 'active', stageId: 'build' } : { state: 'cancelled' });
+    await engine.tick();
+    expect(repo.liveSeats()).toEqual([]);
+    teardown();
+  }
 });
 
 test('a daemon restart in the middle of a panel finishes it', async () => {

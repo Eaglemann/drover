@@ -508,6 +508,14 @@ function staleKeys(repo: Repo, ask: Ask): void {
 export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: Ask): Promise<void> {
   const { repo } = core.deps;
   const stopped = isStopAsk(ask);
+  if (run.persona === null) {
+    // A panel's run has no agent to tell (`more rounds` on its stop): the ticket is active again, and the next pass settles it from the store (panel.ts).
+    repo.atomically(() => {
+      repo.markAsk(ask.id, 'delivered');
+      ticketTo(repo, ticket.key, 'active');
+    });
+    return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ask.deliver', reason: String(ask.id) });
+  }
   const panes = notReconciled(core) ? null : await core.snapshot();
   if (!panes) {
     // Deferred once: the scheduler comes back here on every pass while herdr stays unreadable.

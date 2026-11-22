@@ -32,6 +32,7 @@ test('a valid file parses', () => expect(parseFindings('[{"severity":"blocking",
 test('a parsed finding holds its five fields and nothing else the file added', () => {
   expect(parseFindings(one({ repo: 'web', severity: 'nit', extra: 'kept out', text: 'y'.repeat(2000) }), ['api', 'web'])).toEqual([{ severity: 'nit', repo: 'web', file: 'src/a.ts', line: 2, text: 'y'.repeat(2000) }]);
   expect(parseFindings('[]', ['api'])).toEqual([]);
+  expect(parseFindings(one({ text: 'two\nlines' }), ['api'])[0]!.text).toBe('two\nlines'); // a line feed is no control character here
   expect(parseFindings(many(200), ['api'])).toHaveLength(200);
 });
 
@@ -39,6 +40,7 @@ test.each([['not json', '{', ['api']], ['an object', '{}', ['api']], ['201 entri
   ['absolute', one({ file: '/etc/passwd' }), ['api']], ['dot dot', one({ file: '../../etc/passwd' }), ['api']], ['dot dot inside', one({ file: 'src/../../etc/passwd' }), ['api']],
   ['an empty file name', one({ file: '' }), ['api']], ['a file that is no string', one({ file: 7 }), ['api']], ['line 0', one({ line: 0 }), ['api']],
   ['line 1.5', one({ line: 1.5 }), ['api']], ['a line that is a string', one({ line: '2' }), ['api']], ['empty text', one({ text: '' }), ['api']], ['long text', one({ text: 'x'.repeat(2001) }), ['api']],
+  ['an escape in the text', one({ text: 'fatal \u001b[31m' }), ['api']], ['a bidi override in the text', one({ text: 'nope \u202e' }), ['api']], ['a line feed in the file name', one({ file: 'passwd\n.ts' }), ['api']],
   ['unknown repo', one({ repo: 'nope' }), ['api']], ['two repos, none named', one({}), ['api', 'web']], ['an entry that is no object', '["fatal"]', ['api']], ['an entry that is null', '[null]', ['api']],
 ])('%s is bad_findings and echoes nothing', (_name, text, repos) => {
   let thrown: unknown;

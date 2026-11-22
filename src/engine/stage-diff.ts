@@ -37,6 +37,7 @@ import type { Core } from './core';
 import { message } from './errors';
 import { keepFile, note, ownDir, readKept, runPath } from './folder';
 import { type Change, type Checkout, type Committed, type Facts, stagedTree } from './git';
+import { panelRejects } from './panel';
 import { feedbackAfter } from './recovery';
 import { stopStage } from './rounds';
 import { runTo, ticketTo } from './transitions';
@@ -399,6 +400,7 @@ function raise(core: Core, ticket: Ticket, run: StageRun, title: string, all: Vi
   const lines = asked.map(v => `${v.reason}: ${shown(v.repo)}:${shown(v.path)}: ${shown(v.detail)}${v.fixed ? ' (cannot be approved)' : ''}`);
   if (all.length > asked.length) lines.push(`and ${all.length - asked.length} more, shown once these are answered`);
   if (fixed) lines.unshift(keep.hooked ? HOOK_FIXED : FIXED);
+  if (run.persona === null) lines.unshift(NO_WRITER);
   writeRec(ticket, run, { ...keep, asked });
   closeWaitOver(core, run.id); // the time the human takes is not held against the pane
   repo.atomically(() => {
@@ -494,6 +496,7 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
       }
       writeRec(ticket, run, { base: rec.base, end, checked });
     }
+    if (await panelRejects(core, ticket, run, stage)) return; // a panel's blocking verdict is applied only now, on a diff that was read and accepted (panel.ts)
     const proof = run.proof ?? 'reported';
     const summary = run.summary ?? '';
     // A gate's approval is for the trees that were judged and shown then. It stands while the run has not worked again (`approval`) and
@@ -515,6 +518,9 @@ const STALE_BODY = 'Twice in a row the worktree was not what the stage\'s check 
 const FIXED = 'Some of these cannot be approved. When their cause is gone, answer "look again" (the changes are read again; the agent is not told). Reject has the agent revert them all. Or cancel the ticket.';
 const HOOK_FIXED = 'A commit hook made these changes, they are committed, and some cannot be approved. Reject stops the stage for you to take over, or cancel the ticket.';
 const HOOK_STOP = 'a commit hook changed files that were not approved';
+const NO_WRITER = 'No agent of this stage is allowed to write: its reviewers only read. These changed in the worktrees while it ran.';
+const NO_WRITER_STOP = 'files changed while only reviewers ran';
+const NO_WRITER_BODY = 'Nobody is told to revert these: no agent of this stage may write. Revert them by hand, then answer "more rounds": the changes are read again, and no reviewer runs again.';
 
 /**
  * Carries out the answer to a diff ask, from `answer` or from recovery; each part can be repeated.
@@ -525,7 +531,8 @@ const HOOK_STOP = 'a commit hook changed files that were not approved';
  * nothing; the diff is read again, for when the human removed the cause.
  * `reject`: the run is `working` again with its round counted, and its agent is told to revert (the
  * list goes in a note: `deliveryText`) once the ticket has a slot; with no round left the stage stops
- * for the human instead. `cancel` cancels the ticket.
+ * for the human instead. `cancel` cancels the ticket. On a run without a persona (a panel's) a reject
+ * stops the stage at once: the human reverts by hand, and `more rounds` reads the changes again.
  *
  * An ask about what a commit hook put into a commit (`Rec.hooked`): `approve` takes the committed tree
  * as the stage's end and the stage goes on; `reject` stops the stage for the human (more rounds, take
@@ -545,6 +552,13 @@ export async function answerDiff(core: Core, ticket: Ticket, run: StageRun, stag
     return diffCheck(core, core.ticket(ticket.key), run, stage, proof, summary);
   }
   if (ask.answer !== 'approve') {
+    if (run.persona === null) { // a panel's run: there is no agent to send back, and running the reviewers again changes nothing
+      repo.atomically(() => {
+        logApplied(repo, ask);
+        repo.markAsk(ask.id, 'delivered'); // its answer is for nobody (asks.ts `undeliveredAnswers`)
+      });
+      return stopStage(core, ticket, run, stage, NO_WRITER_STOP, `${NO_WRITER_BODY}\n${ask.body}`);
+    }
     if (rec?.hooked || run.round >= stage.maxAttempts) {
       logApplied(repo, ask);
       return stopStage(core, ticket, run, stage, rec?.hooked ? HOOK_STOP : 'rounds used up', ask.body);
