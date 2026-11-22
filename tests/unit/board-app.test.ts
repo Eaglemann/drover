@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { type BoardIO, boardOnTerminal, keyReader, PASTE_HELD, PASTE_IGNORED, PASTE_RESUMED, RESTORE, runBoard, type Terminal } from '../../src/board/app';
 import { type BoardView, press, type Ui } from '../../src/board/keys';
 import { RpcError } from '../../src/daemon/protocol';
-import { project, sketch, ui } from './helpers-board';
+import { project, reviewing, sketch, ui } from './helpers-board';
 
 afterEach(() => { setSystemTime(); });
 
@@ -223,7 +223,7 @@ test('the detail of a ticket is fetched with its log', async () => {
     if (method === 'board') return sketch();
     if (method === 'ticket.show') return {
       ticket: { key: (params as { key: string }).key, project: 'shop', title: 'Fix', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null },
-      runs: [], tokens: null, cacheTokens: null, budget: null,
+      runs: [], tokens: null, cacheTokens: null, budget: null, prs: [], seats: [],
     };
     if (method === 'log') return [{ id: 1, ts: 0, ticket: 'SHOP-142', actor: 'human', action: 'ticket.start', reason: null, source: null }];
     return { ok: true };
@@ -375,7 +375,7 @@ function fakeTerminal() {
   const calls: [string, object][] = [];
   const answer = (method: string) => (method === 'board' ? sketch() : method === 'log' ? [] : {
     ticket: { key: 'SHOP-142', project: 'shop', title: 'Fix', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null },
-    runs: [], tokens: null, cacheTokens: null, budget: null,
+    runs: [], tokens: null, cacheTokens: null, budget: null, prs: [], seats: [],
   });
   const stdin = Object.assign(new EventEmitter(), { isTTY: true, raw: false, setRawMode(on: boolean) { this.raw = on; return this; }, setEncoding() { return this; }, pause() { return this; } });
   const stdout = Object.assign(new EventEmitter(), { written: '', columns: 80, rows: 24, write(s: string) { this.written += s; return true; } });
@@ -806,4 +806,36 @@ test('the discard notice stays while keys keep being thrown away', async () => {
   expect(io.calls.filter(c => !['board', 'ticket.show', 'log'].includes(c[0]))).toEqual([]); // none of the keys acted
   io.press('q');
   expect(await done).toBe(0);
+});
+
+test('v sends the board\'s own pane, set once at its start; a ticket without a pull request sends nothing', async () => {
+  const io = scripted(method => (method === 'board' ? reviewing() : { ok: true }));
+  const done = runBoard(io, { intervalMs: 1000, pane: 'p7' });
+  await until(() => io.screen().includes('| Reviews  api-pr-17 * (review)'), 'a frame');
+  io.press('v', 'down', 'down', 'down', 'down', 'down', 'v'); // SHOP-150 has none; SHOP-120, the sixth row, has one
+  await until(() => io.calls.some(c => c[0] === 'ticket.pr'), 'the request');
+  expect(io.lines().at(-1)!.trim()).toBe('the pull request of SHOP-120 opens in a new pane in herdr');
+  io.press('down', 'v'); // the review
+  await until(() => io.calls.filter(c => c[0] === 'ticket.pr').length === 2, 'the second request');
+  expect(io.calls.filter(c => c[0] === 'ticket.pr')).toEqual([['ticket.pr', { key: 'SHOP-120', pane: 'p7' }], ['ticket.pr', { key: 'api-pr-17', pane: 'p7' }]]);
+  io.press('q');
+  await done;
+});
+
+test('boardOnTerminal takes its pane from the terminal it runs on; outside herdr a request names none', async () => {
+  for (const [pane, want] of [['p9', { key: 'SHOP-120', pane: 'p9' }], [undefined, { key: 'SHOP-120' }]] as const) {
+    const t = fakeTerminal();
+    const call = t.term.call;
+    Object.assign(t.term, { pane, call: async (method: string, params: object) => (method === 'board' ? (t.calls.push([method, params]), reviewing()) : call(method, params)) });
+    const done = boardOnTerminal(undefined, t.term);
+    await until(() => t.stdout.written.includes('| Reviews'), 'a frame');
+    for (const k of ['j', 'j', 'j', 'j', 'j', 'v']) {
+      t.stdin.emit('data', k);
+      await tick();
+    }
+    await until(() => t.calls.some(c => c[0] === 'ticket.pr'), 'the request');
+    expect(t.calls.find(c => c[0] === 'ticket.pr')![1]).toStrictEqual(want);
+    t.stdin.emit('data', 'q');
+    await done;
+  }
 });

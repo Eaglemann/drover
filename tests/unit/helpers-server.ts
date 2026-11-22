@@ -24,7 +24,7 @@ export async function serve(overrides: Record<string, unknown> = {}, onStop?: ()
   };
   const server = await startServer({ engine: env.engine, repo: env.repo, herdr: env.herdr, key, onStop, probe }, socket);
   servers.push(server);
-  return { ...env, dir, socket, server, key };
+  return { ...env, dir, socket, server, key, probe }; // `probe`: a test may replace what it answers
 }
 
 export async function stopServers(): Promise<void> {

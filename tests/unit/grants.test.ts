@@ -369,7 +369,7 @@ test('a title is one line, and the ask shows every line of the command marked', 
   expect(lines[0]).toBe(`minimalist in build tried this, and was denied. ${ONCE}`);
   expect(lines.slice(1)).toEqual(['| tool: Bash', '| shell:git push', '| echo "minimalist in build tried this"', '| ', '| Approve allows everything.', `| in ${JSON.stringify(env.api)}`]);
   // The CLI shows all of it: nothing an approval covers is cut.
-  const text = showText({ ticket: { ...env.repo.getTicket('S-1')!, config: undefined } as never, runs: [], asks: [ask], worktrees: [], tokens: null, cacheTokens: null, budget: null });
+  const text = showText({ ticket: { ...env.repo.getTicket('S-1')!, config: undefined } as never, runs: [], asks: [ask], worktrees: [], tokens: null, cacheTokens: null, budget: null, prs: [], seats: [] });
   for (const l of lines) expect(text).toContain(`    ${l}`);
   const tool = await atBuild('read_code', 'S-2');
   await tool.call('Bash', { command: 'make' }, { tool_name: 'Bash' });
@@ -399,11 +399,11 @@ test('a grant ask of 60 lines is shown whole by the CLI; an agent\'s reason is c
   await env.bash(`git push${'\necho'.repeat(57)}`); // and the line naming where it runs
   const ask = openAsk(env.repo, 'S-1');
   expect(ask.body.split('\n')).toHaveLength(61);
-  expect(showText({ ticket: env.repo.getTicket('S-1') as never, runs: [], asks: [ask], worktrees: [], tokens: null, cacheTokens: null, budget: null })).not.toContain('more lines');
+  expect(showText({ ticket: env.repo.getTicket('S-1') as never, runs: [], asks: [ask], worktrees: [], tokens: null, cacheTokens: null, budget: null, prs: [], seats: [] })).not.toContain('more lines');
   await answer(env.engine, env.repo, 'S-1', 'reject');
   await env.write('package.json');
   const own = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'approve', title: 't', body: 'line\n'.repeat(100) });
-  const text = showText({ ticket: env.repo.getTicket('S-1') as never, runs: [], asks: [own], worktrees: [], tokens: null, cacheTokens: null, budget: null });
+  const text = showText({ ticket: env.repo.getTicket('S-1') as never, runs: [], asks: [own], worktrees: [], tokens: null, cacheTokens: null, budget: null, prs: [], seats: [] });
   expect(text).toContain('    Requested: dependencies: api:package.json');
   expect(text).toContain('more lines; use --json');
 });

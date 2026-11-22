@@ -4,7 +4,7 @@ import { loadProject } from '../../src/config/project';
 import { propose } from '../../src/engine/proposals';
 import type { InboxLineRow, StatsData } from '../../src/cli/format';
 import { boardView, type InboxRow, inboxRows, stats, ticketMark } from '../../src/engine/views';
-import type { ProjectConfig, RunState, StageRun, Ticket, TicketState } from '../../src/types';
+import type { ProjectConfig, PrRow, RunState, Seat, StageRun, Ticket, TicketState } from '../../src/types';
 import { atStage, liveRun, setup, teardown, withSupervisor } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
@@ -31,7 +31,14 @@ async function store() {
     lastOutput: null, startedAt: 0, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null, ...extra,
   });
   const flow = (...ids: string[]): ProjectConfig => ({ ...config, stages: ids.map(id => ({ ...config.stages[0]!, id })) });
-  return { ...env, config, ticket, run, flow };
+  const seat = (r: StageRun, persona: string, state: Seat['state'], extra: Partial<Seat> = {}): Seat => env.repo.insertSeat({
+    ticket: r.ticket, runId: r.id, role: 'reviewer', persona, try: 1, round: 1, paneId: null, terminalId: null, state, outcome: null, transcript: null, tokens: null, cacheTokens: null,
+    startedAt: 0, endedAt: null, ...extra,
+  });
+  const pull = (key: string, url: string | null, state: PrRow['state'], repoName = 'api'): void => env.repo.upsertPr({
+    ticket: key, repo: repoName, branch: 'b', remote: 'origin', remoteUrl: null, state, url, number: 1, head: null, seen: { comments: [], failedHead: null },
+  });
+  return { ...env, config, ticket, run, flow, seat, pull };
 }
 
 test('marks follow the spec\'s legend', async () => {
@@ -45,11 +52,11 @@ test('marks follow the spec\'s legend', async () => {
   const queued = ticket('S-5', 'queued');
   expect([working, waiting, takenOver, failed, queued].map(t => ticketMark(repo, t))).toEqual(['*', '^', '=', '!', ' ']);
   expect(boardView(repo).projects[0]!.tickets).toEqual([
-    { key: 'S-1', title: 'Title S-1', stageId: 'build', mark: '*', takenOver: false, auto: null },
-    { key: 'S-2', title: 'Title S-2', stageId: 'build', mark: '^', takenOver: false, auto: null },
-    { key: 'S-3', title: 'Title S-3', stageId: 'build', mark: '=', takenOver: true, auto: null },
-    { key: 'S-4', title: 'Title S-4', stageId: 'build', mark: '!', takenOver: false, auto: null },
-    { key: 'S-5', title: 'Title S-5', stageId: 'build', mark: ' ', takenOver: false, auto: null },
+    { key: 'S-1', title: 'Title S-1', stageId: 'build', mark: '*', takenOver: false, auto: null, prs: [], seats: 0 },
+    { key: 'S-2', title: 'Title S-2', stageId: 'build', mark: '^', takenOver: false, auto: null, prs: [], seats: 0 },
+    { key: 'S-3', title: 'Title S-3', stageId: 'build', mark: '=', takenOver: true, auto: null, prs: [], seats: 0 },
+    { key: 'S-4', title: 'Title S-4', stageId: 'build', mark: '!', takenOver: false, auto: null, prs: [], seats: 0 },
+    { key: 'S-5', title: 'Title S-5', stageId: 'build', mark: ' ', takenOver: false, auto: null, prs: [], seats: 0 },
   ]);
 });
 
@@ -117,7 +124,7 @@ test('a project with no ticket started has the default limits, no supervisor and
   const { repo } = await store();
   expect(boardView(repo)).toEqual({ projects: [{
     name: 'shop', active: 0, maxActive: 5, agents: 0, maxAgents: 8, auto: false,
-    supervisor: { persona: null, working: false, over: false, tokens: null, cap: 2_000_000 }, columns: [], tickets: [], inbox: [],
+    supervisor: { persona: null, working: false, over: false, tokens: null, cap: 2_000_000 }, columns: [], tickets: [], reviews: [], inbox: [],
   }] });
   expect(boardView(repo, 'other')).toEqual({ projects: [] });
 });
@@ -131,6 +138,57 @@ test('done, cancelled and new tickets are not on the board', async () => {
   ticket('S-5', 'queued');
   repo.queueTicket('S-4'); // last in line now
   expect(boardView(repo).projects[0]!.tickets.map(t => [t.key, t.auto])).toEqual([['S-5', null], ['S-4', true]]);
+});
+
+test('a review ticket is in reviews, not in the columns', async () => {
+  const { repo, ticket, run, flow, pull } = await store();
+  ticket('S-1', 'active');
+  run('S-1', 'working', { startedAt: 1 });
+  ticket('api-pr-17', 'active', { kind: 'review', title: 'api#17: Add cart', stageId: 'brief', config: flow('review', 'brief', 'read') });
+  run('api-pr-17', 'working', { stageId: 'brief', startedAt: 2 });
+  pull('api-pr-17', 'https://github.com/acme/api/pull/17', 'reviewing');
+  ticket('api-pr-9', 'done', { kind: 'review', stageId: 'read' }); // an ended review is off the board, as an ended ticket is
+  const view = boardView(repo).projects[0]!;
+  expect(view.tickets.map(t => t.key)).toEqual(['S-1']);
+  expect(view.reviews).toEqual([{ key: 'api-pr-17', title: 'api#17: Add cart', stageId: 'brief', mark: '*', url: 'https://github.com/acme/api/pull/17' }]);
+  expect(view.columns).toEqual(repo.getTicket('S-1')!.config!.stages.map(s => s.id)); // a review's stages are no columns
+  expect(view.active).toBe(1); // as max_active_tickets is enforced: a review takes no ticket slot
+});
+
+test('a watching ticket is marked ~ and carries its pull request', async () => {
+  const { repo, ticket, pull } = await store();
+  ticket('S-1', 'watching', { stageId: 'watch' });
+  pull('S-1', 'https://github.com/acme/api/pull/1', 'open');
+  pull('S-1', 'https://github.com/acme/web/pull/2', 'merged', 'web'); // only what is open
+  pull('S-1', null, 'pushed', 'docs');
+  const view = boardView(repo).projects[0]!;
+  expect(view.tickets[0]).toMatchObject({ mark: '~', prs: ['https://github.com/acme/api/pull/1'] });
+});
+
+test('the agents count includes live seats', async () => {
+  const { repo, ticket, run, seat } = await store();
+  ticket('S-1', 'active', { stageId: 'review' });
+  const panel = run('S-1', 'working', { stageId: 'review', persona: null });
+  seat(panel, 'skeptic', 'working');
+  seat(panel, 'security', 'working');
+  seat(panel, 'coverage', 'queued');
+  seat(panel, 'standards', 'ended', { outcome: 'done', endedAt: 1 });
+  ticket('S-2', 'active');
+  run('S-2', 'working', { startedAt: 1 });
+  const view = boardView(repo).projects[0]!;
+  expect(view.agents).toBe(3);
+  expect(view.tickets.find(t => t.key === 'S-1')!.seats).toBe(3);
+  expect(view.tickets.find(t => t.key === 'S-2')!.seats).toBe(0);
+});
+
+test('a one-off loop is a ticket on the board, in a column of its own stage', async () => {
+  const { repo, ticket, run, flow } = await store();
+  ticket('LOOP-1', 'active', { kind: 'loop', stageId: 'loop', config: flow('loop') });
+  run('LOOP-1', 'working', { stageId: 'loop' });
+  const view = boardView(repo).projects[0]!;
+  expect(view.columns).toEqual(['loop']);
+  expect(view.tickets).toMatchObject([{ key: 'LOOP-1', stageId: 'loop', mark: '*' }]);
+  expect(view.reviews).toEqual([]);
 });
 
 test('the CLI\'s own row types take the views\' shapes', () => {

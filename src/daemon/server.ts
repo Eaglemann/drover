@@ -1,6 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
+import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { kindsOf, otherWorktrees, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
 import { ConfigError, loadProject } from '../config/project';
@@ -20,6 +21,7 @@ import { boardView, inboxRows, stats } from '../engine/views';
 import { orderedWorktrees, rootPane } from '../engine/worktrees';
 import { type HerdrDriver, HerdrError } from '../herdr/driver';
 import { stateDir } from '../paths';
+import { parsePrUrl } from '../pr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { ProjectConfig, StageRun, Ticket } from '../types';
 import { MAX_LINE, type Request, type Response } from './protocol';
@@ -171,6 +173,29 @@ async function diffPane(core: Core, key: string): Promise<string> {
   return paneId;
 }
 
+/**
+ * A pane that shows the ticket's pull request (spec section 17): ghzinga on its files tab when `gzg` is installed (`viewer`), else
+ * `gh pr view`. The command is typed into a pane the human sees and is no child of the daemon; whatever the human does from there is
+ * their own act. The link is the first one drover stored for the ticket, and only in the one form drover takes (`parsePrUrl`: letters,
+ * digits, `.`, `_`, `-`, `/` and `:`, so nothing a shell reads as more than a word); it is the only thing typed that is not fixed.
+ * The pane is split off `beside`, the board's own, when herdr shows that pane, else off the ticket's root pane as a diff is. Its shell
+ * starts in the human's home, never in a worktree: an agent, or the author of a pull request under review, wrote the files there.
+ * Returns the new pane's id.
+ */
+async function prPane(core: Core, key: string, beside: string | undefined, viewer: boolean): Promise<string> {
+  const { repo, herdr } = core.deps;
+  const ticket = core.ticket(key);
+  const url = repo.prsFor(key).find(p => p.url !== null)?.url;
+  if (!url || !parsePrUrl(url)) throw new EngineError('bad_state', `ticket ${key} has no pull request link drover can open`);
+  const panes = await core.snapshot() ?? herdrDown();
+  const wt = ticket.config === null ? undefined : orderedWorktrees(repo, ticket)[0];
+  const target = beside !== undefined && panes.some(p => p.paneId === beside) ? beside : wt && present(wt, panes) ? rootPane(core, ticket, panes) : undefined;
+  if (target === undefined) throw new EngineError('bad_state', `ticket ${key} has no pane in herdr to open its pull request beside`);
+  const paneId = await herdr.splitPane(target, { cwd: homedir() });
+  await herdr.runInPane(paneId, viewer ? `gzg ${url} --tab files` : `gh pr view ${url}`);
+  return paneId;
+}
+
 export function startServer(deps: ServerDeps, socket: string): Promise<{ close(): Promise<void> }> {
   const { engine, repo } = deps;
   // An empty key would let a request with `key: ''` pass as the human.
@@ -239,6 +264,9 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       return {
         ...budgetView(repo, ticket),
         ticket: view(ticket, p),
+        kind: ticket.kind,
+        prs: repo.prsFor(ticket.key),
+        seats: repo.seatsForTicket(ticket.key),
         runs: repo.runsFor(ticket.key).map(r => ({ ...r, artifact: artifactOf(ticket.key, r) })),
         asks: repo.openAsks().filter(a => a.ticket === ticket.key),
         worktrees: repo.worktreesFor(ticket.key),
@@ -258,6 +286,12 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     'ticket.diff': p => {
       const key = str(p, 'key');
       return engine.op(core => diffPane(core, key)).then(paneId => ({ paneId }));
+    },
+    // `pane`: the board's own pane, as its `v` key sends it; the daemon keeps none.
+    'ticket.pr': p => {
+      const key = str(p, 'key'), beside = optStr(p, 'pane');
+      const viewer = (deps.probe ?? realProbe).which('gzg') !== null;
+      return engine.op(core => prPane(core, key, beside, viewer)).then(paneId => ({ paneId }));
     },
     board: p => boardView(repo, optStr(p, 'project')),
     inbox: p => inboxRows(repo, optStr(p, 'project')),

@@ -4,10 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from '../../src/cli/main';
 import { loadProject } from '../../src/config/project';
-import { projectName } from '../../src/init/init';
+import { seatHandlers } from '../../src/daemon/seats';
+import { projectName, TEMPLATE_FILES } from '../../src/init/init';
+import { seatDir } from '../../src/paths';
+import { answer, openAsk, setup, teardown, writeDefaultScope, writePrText } from './helpers';
 
 const FILES = ['drover.yaml', 'personas/planner.md', 'personas/minimalist.md', 'personas/skeptic.md', 'personas/dispatcher.md',
-  'prompts/intake.md', 'prompts/spec.md', 'prompts/build.md', 'prompts/review.md', 'prompts/manual-test.md', 'prompts/pr.md'];
+  'personas/security.md', 'personas/standards.md', 'personas/coverage.md', 'personas/scribe.md',
+  'prompts/intake.md', 'prompts/spec.md', 'prompts/build.md', 'prompts/review.md', 'prompts/manual-test.md', 'prompts/pr.md', 'prompts/review-brief.md'];
 
 const dirs: string[] = [];
 const saved = process.env.DROVER_STATE_DIR;
@@ -55,6 +59,10 @@ test('init into an empty directory writes every template file', async () => {
   const r = await run('init', dir);
   expect(r.code).toBe(0);
   for (const f of FILES) expect(existsSync(join(dir, f))).toBe(true);
+  // Nothing else is written, and nothing in the template folder is left out of the list `init` copies.
+  expect(readdirSync(dir, { recursive: true, withFileTypes: true }).filter(f => f.isFile()).map(f => join(f.parentPath, f.name).slice(dir.length + 1)).sort()).toEqual([...FILES].sort());
+  const template = join(import.meta.dir, '../../src/init/template');
+  expect(readdirSync(template, { recursive: true, withFileTypes: true }).filter(f => f.isFile()).map(f => join(f.parentPath, f.name).slice(template.length + 1)).sort()).toEqual([...TEMPLATE_FILES].sort());
 });
 
 test('the written project loads once it has one repo', async () => {
@@ -63,8 +71,8 @@ test('the written project loads once it has one repo', async () => {
   expect(() => loadProject(dir)).toThrow('repos must name at least one repo');
   addRepo(dir);
   const p = loadProject(dir);
-  expect(p.stages.map(s => s.id)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr']);
-  expect(Object.keys(p.personas).sort()).toEqual(['dispatcher', 'minimalist', 'planner', 'skeptic']);
+  expect(p.stages.map(s => s.id)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr', 'watch']);
+  expect(Object.keys(p.personas).sort()).toEqual(['coverage', 'dispatcher', 'minimalist', 'planner', 'scribe', 'security', 'skeptic', 'standards']);
   expect(p.personas.skeptic!.agent).toBe('codex');
   expect(p.stages.find(s => s.id === 'build')!.maxAttempts).toBe(3);
 });
@@ -176,4 +184,91 @@ test('a project folder named .drover takes its name from the folder above it', (
   expect(projectName('/work/My Shop/.drover')).toBe('my-shop');
   expect(projectName('/work/shop-api/.drover/')).toBe('shop-api');
   expect(projectName('/work/shop-api')).toBe('shop-api');
+});
+
+test('the template loads with a panel, a scribe pr stage, watch and the review block', async () => {
+  const dir = tmp();
+  await run('init', dir);
+  addRepo(dir);
+  const c = loadProject(dir);
+  expect(c.stages.map(s => s.id)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr', 'watch']);
+  expect(c.stages[3]!.owners).toEqual(['security', 'skeptic', 'standards', 'coverage']);
+  expect(c.review).toMatchObject({ owners: ['security', 'skeptic', 'standards', 'coverage'], brief: 'scribe' });
+  expect(c.stages[3]).toMatchObject({ owner: undefined, prompt: 'prompts/review.md', onReject: 'build' });
+  expect(c.stages[5]).toMatchObject({ id: 'pr', owner: 'scribe', gate: 'human', prompt: 'prompts/pr.md' });
+  expect(c.stages[6]).toMatchObject({ id: 'watch', onReject: 'build' });
+  expect(c.review).toEqual({ owners: ['security', 'skeptic', 'standards', 'coverage'], prompt: 'prompts/review.md', brief: 'scribe', briefPrompt: 'prompts/review-brief.md', remember: undefined });
+  expect(c.personas.scribe).toMatchObject({ agent: 'claude', model: 'haiku', can: ['read_code', 'edit_docs', 'commit', 'comment'] });
+  for (const name of ['security', 'standards', 'coverage']) expect(c.personas[name]).toMatchObject({ agent: 'claude', can: ['read_code', 'comment', 'reject_stage'] });
+  expect(c.personas.skeptic).toMatchObject({ agent: 'codex', can: ['read_code', 'comment', 'reject_stage'] }); // a different agent kind from the builder
+});
+
+test('the template\'s prompts say what drover reads back, and name the files drover writes for a review of a pull request', async () => {
+  const dir = tmp();
+  await run('init', dir);
+  const text = (f: string) => readFileSync(join(dir, f), 'utf8');
+  const yaml = text('drover.yaml');
+  for (const key of ['owners', 'script', 'goal', 'judge']) expect(yaml).toMatch(new RegExp(`^#   ${key}\\b`, 'm')); // each has its comment line
+  expect(text('prompts/pr.md')).toContain('Write pr.md in the run directory');
+  const review = text('prompts/review.md');
+  expect(review).toContain('findings file');
+  for (const f of ['notes/pr-comments.md', 'notes/pr-stats.json']) expect(review).toContain(f);
+  expect(review).not.toContain('findings.md'); // the single reviewer's file of the old template
+  const brief = text('prompts/review-brief.md');
+  expect(brief).toContain('Write brief.md in the run directory');
+  for (const part of ['Intent', 'Size and risk', 'Findings', 'Not covered', 'Questions for the author']) expect(brief).toContain(`**${part}**`);
+  for (const f of ['notes/pr-stats.json', 'notes/pr-comments.md', 'notes/previous-head.txt', 'notes/previous-findings.json']) expect(brief).toContain(f);
+  expect(brief).toMatch(/three to five/i);
+  expect(brief).toMatch(/only from the findings files/);
+  expect(brief).toMatch(/resolved/);
+  // The lens of each new reviewer (spec section 9).
+  expect(text('personas/security.md')).toMatch(/auth.*input.*secrets.*injection.*data exposure.*dependencies/is);
+  expect(text('personas/standards.md')).toMatch(/conventions.*ARCHITECTURE\.md.*decision records/is);
+  expect(text('personas/coverage.md')).toMatch(/tests.*cover.*assert nothing.*failure paths/is);
+});
+
+test('a dry run of the template goes through the panel, the skipped push and nothing to watch, and ends done', async () => {
+  const env = await setup();
+  try {
+    const dir = tmp();
+    await run('init', dir);
+    addRepo(dir);
+    const { name } = await env.engine.addProject(dir);
+    await env.engine.addTicket({ project: name, key: 'DEMO-1', title: 'First ticket', body: '' });
+    await env.engine.startTicket('DEMO-1', { dry: true });
+    const asks: string[] = [];
+    for (let i = 0; i < 40 && env.repo.getTicket('DEMO-1')!.state !== 'done'; i++) {
+      const ticket = env.repo.getTicket('DEMO-1')!;
+      if (ticket.state === 'waiting_human') {
+        const ask = openAsk(env.repo, 'DEMO-1');
+        asks.push(`${ask.type} ${ask.title}`);
+        await answer(env.engine, env.repo, 'DEMO-1', ask.type === 'task' ? 'pass' : 'approve');
+        continue;
+      }
+      expect(ticket.state).toBe('active');
+      const live = env.repo.liveRuns().find(r => r.ticket === 'DEMO-1')!;
+      if (live.persona === null) { // the panel: each reviewer writes no finding and reports, as drover's fake agent does
+        const seat = env.repo.liveSeats().find(s => s.state === 'working')!;
+        writeFileSync(join(seatDir(seat.ticket, seat.id), `findings.${seat.persona}.json`), '[]');
+        await seatHandlers(env.engine, env.repo).done!(seat, { summary: 'fake done' });
+      } else {
+        if (live.stageId === 'spec') writeDefaultScope(live);
+        if (live.stageId === 'pr') writePrText(live);
+        await env.engine.agentDone({ runId: live.id }, { status: 'pass', summary: 'ok' });
+      }
+      await env.engine.idle();
+    }
+    expect(env.repo.getTicket('DEMO-1')!.state).toBe('done');
+    expect(asks).toEqual(['approve spec ready', 'task test to do', 'approve pr ready']);
+    expect(env.repo.runsFor('DEMO-1').map(r => `${r.stageId} ${r.state} ${r.proof}`)).toEqual([
+      'intake passed reported', 'spec passed reported', 'build passed reported', 'review passed judged', 'test passed verified', 'pr passed reported', 'watch passed reported',
+    ]);
+    expect(env.repo.seatsForTicket('DEMO-1').map(s => `${s.persona} ${s.outcome}`)).toEqual(['security done', 'skeptic done', 'standards done', 'coverage done']);
+    expect(env.pr.calls.filter(c => c.method === 'push' || c.method === 'createDraft')).toEqual([]); // a dry run pushes nothing
+    expect(env.repo.logFor('DEMO-1').filter(e => e.action === 'pr.skip').map(e => e.reason)).toEqual(['dry run']);
+    expect(env.repo.prsFor('DEMO-1')).toEqual([]);
+    expect(env.repo.worktreesFor('DEMO-1')).toEqual([]); // the flow ends with watch: the clean worktree is removed with the ticket's end
+  } finally {
+    teardown();
+  }
 });

@@ -9,7 +9,10 @@
 import { plain } from '../cli/format';
 
 export type Mark = '*' | '^' | '~' | '=' | '!' | ' ';
-export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null }
+/** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended. */
+export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number }
+/** A review of someone else's pull request, in the row under the columns; `url`: the pull request's link, '' when none is stored. */
+export interface BoardReview { key: string; title: string; stageId: string; mark: Mark; url: string }
 export interface BoardAsk {
   id: number; ticket: string; type: 'approve' | 'question' | 'task' | 'choice'; title: string; body: string; options: string[]; kind: string;
   mark: '^' | '!'; proposal: { id: number; answer: string; source: string; sourceOk: boolean } | null;
@@ -17,7 +20,7 @@ export interface BoardAsk {
 export interface BoardProject {
   name: string; active: number; maxActive: number; agents: number; maxAgents: number; auto: boolean;
   supervisor: { persona: string | null; working: boolean; over: boolean; tokens: number | null; cap: number };
-  columns: string[]; tickets: BoardTicket[]; inbox: BoardAsk[];
+  columns: string[]; tickets: BoardTicket[]; reviews: BoardReview[]; inbox: BoardAsk[];
 }
 export interface BoardView { projects: BoardProject[] }
 
@@ -39,6 +42,8 @@ export interface Ui {
   stale?: string;
   /** A dropped paste's rest is being thrown away (app.ts): the status line says so, whatever the mode, until esc. */
   held?: true;
+  /** The herdr pane this board runs in (app.ts sets it once at start; none outside herdr): `v` opens a pull request beside it. */
+  pane?: string;
   /**
    * The selected item went away and the selection now rests on the one that took its row (`follow`),
    * said as `the selection moved to …`: the next key that would act on it is not acted on, so a key
@@ -60,8 +65,11 @@ export function columnsOf(p: BoardProject): { id: string; tickets: BoardTicket[]
   return cols;
 }
 
-/** The order the board's rows run in: column by column, each top to bottom. */
-export const boardOrder = (p: BoardProject): BoardTicket[] => columnsOf(p).flatMap(c => c.tickets);
+/** A review as the keys take it: a ticket whose one pull request is the one it reviews. What the view does not say of it (taken over, its own autonomous mode) reads as not set. */
+const reviewTicket = (r: BoardReview): BoardTicket => ({ key: r.key, title: r.title, stageId: r.stageId, mark: r.mark, takenOver: false, auto: null, prs: r.url ? [r.url] : [], seats: 0 });
+
+/** The order the board's rows run in: column by column, each top to bottom, then the reviews. */
+export const boardOrder = (p: BoardProject): BoardTicket[] => [...columnsOf(p).flatMap(c => c.tickets), ...p.reviews.map(reviewTicket)];
 
 const clamp = (n: number, len: number) => Math.max(0, Math.min(n, len - 1));
 
@@ -72,7 +80,7 @@ export function selection(view: BoardView, ui: Ui): { project?: BoardProject; ti
   if (ui.focus === 'inbox') {
     const row = clamp(ui.row, project.inbox.length);
     const ask = project.inbox[row];
-    return { project, ask, ticket: ask && project.tickets.find(t => t.key === ask.ticket), row };
+    return { project, ask, ticket: ask && boardOrder(project).find(t => t.key === ask.ticket), row };
   }
   const order = boardOrder(project);
   const row = clamp(ui.row, order.length);
@@ -173,7 +181,7 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
     if (key === 'down' || key === 'j') return { ui: { ...ui, scroll: (ui.scroll ?? 0) + 1 } };
     if (MOVES.has(key) || key === 'o') return { ui };
   }
-  const len = !project ? 0 : ui.focus === 'inbox' ? project.inbox.length : project.tickets.length;
+  const len = !project ? 0 : ui.focus === 'inbox' ? project.inbox.length : project.tickets.length + project.reviews.length;
   const input = (kind: 'answer' | 'edit' | 'note' | 'move', text = '') => ({ ui: { ...ui, mode: { input: kind, text } } });
   const send = (method: string, params: Record<string, unknown>) => ({ ui, send: req(method, params) });
   switch (key) {
@@ -197,12 +205,15 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
   if (!ticket) return { ui };
   const k = { key: ticket.key };
   switch (key) {
-    case 'g': return ticket.mark === ' ' || ticket.mark === '!' ? { ui } : send('ticket.focus', k); // no agent pane to go to
+    case 'g': return ticket.mark === ' ' || ticket.mark === '!' || ticket.mark === '~' ? { ui } : send('ticket.focus', k); // no agent pane to go to
     case 't': return ticket.takenOver ? send('ticket.handback', k) : ticket.mark === '*' || ticket.mark === '^' ? send('ticket.takeover', k) : { ui };
     case 'p': return send(ticket.mark === '=' ? 'ticket.resume' : 'ticket.pause', k);
     case 'x': return { ui: { ...ui, mode: { confirm: 'cancel' } } };
     case 'm': return input('move');
     case 'd': return { ui: { ...ui, status: `the diff of ${ticket.key} opens in a new pane of its workspace in herdr` }, send: req('ticket.diff', k) };
+    // The daemon opens the first link it stored for the ticket, checked there; the key only says which ticket and beside which pane.
+    case 'v': return ticket.prs.length === 0 ? { ui }
+      : { ui: { ...ui, status: `the pull request of ${ticket.key} opens in a new pane in herdr` }, send: req('ticket.pr', ui.pane === undefined ? k : { ...k, pane: ui.pane }) };
     case 'T': return (ticket.auto ?? project!.auto) ? send('auto.set', { ticket: ticket.key, on: false }) : { ui: { ...ui, mode: { confirm: 'auto-ticket' } } };
   }
   return { ui };

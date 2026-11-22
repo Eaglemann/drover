@@ -1,5 +1,5 @@
 import { SUMMARY_HEADING } from '../engine/heading';
-import type { Ask, LogEntry, StageRun, Ticket, Worktree } from '../types';
+import type { Ask, LogEntry, PrRow, Seat, StageRun, Ticket, Worktree } from '../types';
 
 export type TicketRow = Omit<Ticket, 'config'> & { runCount?: number };
 
@@ -12,7 +12,8 @@ export const plain = (text: string): string => String(text).replace(/[\x00-\x1f\
 
 const stateLabel = (t: TicketRow): string => (t.state === 'queued' && t.runCount ? 'queued (slot)' : t.state);
 
-export const ticketLine = (t: TicketRow): string => plain(`${t.key}  ${stateLabel(t)}  ${t.stageId ?? '-'}`);
+/** A ticket's key, state and stage; its kind too when it is a one-off loop or a review. */
+export const ticketLine = (t: TicketRow): string => plain(`${t.key}  ${stateLabel(t)}  ${t.stageId ?? '-'}${t.kind === 'ticket' ? '' : `  ${t.kind}`}`);
 
 export const askLine = (a: Ask): string => plain(`#${a.id}  ${a.ticket}  ${a.type}  ${a.title}`);
 
@@ -56,6 +57,12 @@ export const projectLine = (p: { name: string; path: string }): string => plain(
 
 export const runLine = (r: StageRun): string =>
   plain(`  ${String(r.n).padStart(2, '0')} ${r.stageId}  ${r.state}  ${r.proof ?? '-'}  round ${r.round}`);
+
+/** A pull request of a ticket: its repo, where drover is with it, and its link once there is one. The link is text here, shown cleaned. */
+export const prLine = (p: Pick<PrRow, 'repo' | 'state' | 'url'>): string => plain(`  ${p.repo}  ${p.state}  ${p.url ?? '-'}`);
+
+/** A reviewer or a judge of a ticket: its role and persona, its state (its outcome once it ended) and which try it is. */
+export const seatLine = (s: Pick<Seat, 'role' | 'persona' | 'state' | 'outcome' | 'try'>): string => plain(`  ${s.role} ${s.persona}  ${s.outcome ?? s.state}  try ${s.try}`);
 
 const BODY_CAP = 40;
 
@@ -106,9 +113,13 @@ export function statsText(s: StatsData): string {
 export const tokensLine = (b: { tokens: number | null; cacheTokens: number | null; budget: number | null }): string =>
   (b.tokens === null ? 'tokens unknown' : `tokens ${tokenCount(b.tokens)} of ${tokenCount(b.budget ?? 0)} (cache ${tokenCount(b.cacheTokens ?? 0)})`);
 
-export function showText(s: { ticket: TicketRow; runs: StageRun[]; asks: Ask[]; worktrees: Worktree[]; tokens: number | null; cacheTokens: number | null; budget: number | null }): string {
+export function showText(s: {
+  ticket: TicketRow; runs: StageRun[]; asks: Ask[]; worktrees: Worktree[]; tokens: number | null; cacheTokens: number | null; budget: number | null; prs: PrRow[]; seats: Seat[];
+}): string {
   const lines = [ticketLine({ ...s.ticket, runCount: s.runs.length }), tokensLine(s)];
+  if (s.prs.length) lines.push('pull requests:', ...s.prs.map(prLine));
   if (s.runs.length) lines.push('runs:', ...s.runs.map(runLine));
+  if (s.seats.length) lines.push('reviewers and judges:', ...s.seats.map(seatLine));
   if (s.asks.length) lines.push('asks:', ...s.asks.flatMap(a => [`  ${askLine(a)}`, ...(a.state === 'open' ? bodyLines(a) : [])]));
   if (s.worktrees.length) lines.push('worktrees:', ...s.worktrees.map(w => plain(`  ${w.repo}  ${w.path}`)));
   return lines.join('\n');

@@ -3,7 +3,7 @@ import type { BoardView } from '../../src/board/keys';
 import type * as Board from '../../src/board/keys';
 import { detailMax, fit, proposalFits, render, type TicketDetail } from '../../src/board/render';
 import type * as Views from '../../src/engine/views';
-import { ask, project, sketch, ticket, ui } from './helpers-board';
+import { ask, project, review, reviewing, sketch, ticket, ui } from './helpers-board';
 
 const width = (l: string) => Bun.stringWidth(l.replace(/\x1b\[[0-9;]*m/g, ''));
 const LEGEND = '  * agent working   ^ waiting on you   ~ watching   = paused   ! failed';
@@ -20,7 +20,8 @@ function view300Tickets(): BoardView {
     { title: NASTY[i % NASTY.length]! }));
   const inbox = Array.from({ length: 120 }, (_, i) => ask(i + 1, `SHOP-${i}`, (['approve', 'question', 'task', 'choice'] as const)[i % 4]!, NASTY[i % NASTY.length]!,
     { body: NASTY.join('\n'), proposal: i % 3 ? null : { id: i, answer: NASTY[(i + 1) % NASTY.length]!, source: NASTY[i % NASTY.length]!, sourceOk: i % 2 === 0 } }));
-  return { projects: [project({ name: 'shop\x1b[31m漢', columns: [...stages, 'st\x1b]0;x\x07age'], tickets, inbox, auto: true, supervisor: { persona: 'd', working: true, over: true, tokens: 1, cap: 1 } })] };
+  const reviews = Array.from({ length: 40 }, (_, i) => review(`api-pr-${i}${NASTY[i % NASTY.length]!.slice(0, 6)}`, NASTY[(i + 3) % NASTY.length]!, (['*', '^', '!'] as const)[i % 3]!));
+  return { projects: [project({ name: 'shop\x1b[31m漢', columns: [...stages, 'st\x1b]0;x\x07age'], tickets, reviews, inbox, auto: true, supervisor: { persona: 'd', working: true, over: true, tokens: 1, cap: 1 } })] };
 }
 
 const clean = (lines: string[]) => {
@@ -66,7 +67,7 @@ test('a proposal whose source was not found says so', () => {
 
 test.each([[40, 10], [80, 24], [200, 60], [20, 5], [20, 8], [33, 7]])('every line is exactly %i cells and there are at most %i lines', (cols, rows) => {
   const v = view300Tickets();
-  for (const u of [ui(), ui({ focus: 'inbox', row: 77 }), ui({ row: 250 }), ui({ focus: 'inbox', row: 5, mode: 'detail' }), ui({ focus: 'inbox', mode: { input: 'answer', text: 'x'.repeat(300) } }),
+  for (const u of [ui(), ui({ focus: 'inbox', row: 77 }), ui({ row: 250 }), ui({ row: 300 }), ui({ row: 317 }), ui({ row: 339 }), ui({ focus: 'inbox', row: 5, mode: 'detail' }), ui({ focus: 'inbox', mode: { input: 'answer', text: 'x'.repeat(300) } }),
     ui({ mode: { confirm: 'cancel' } }), ui({ status: NASTY.join(' ') })]) {
     const lines = render(v, u, cols, rows);
     expect(lines.length).toBeLessThanOrEqual(rows);
@@ -157,6 +158,8 @@ test('detail of an ask shows its body; of a ticket its runs, artifacts, log and 
           startedAt: 2, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null, artifact: null },
       ],
       tokens: 1204331, cacheTokens: 5, budget: 3_000_000,
+      prs: [{ ticket: 'SHOP-142', repo: 'api', branch: 'b', remote: 'origin', remoteUrl: null, state: 'open', url: 'https://github.com/acme/api/pull/1', number: 1, head: null, seen: { comments: [], failedHead: null } }],
+      seats: [{ id: 1, ticket: 'SHOP-142', runId: 2, role: 'judge', persona: 'skep\x1b[2Jtic', try: 2, round: 1, paneId: null, terminalId: null, state: 'working', outcome: null, transcript: null, tokens: null, cacheTokens: null, startedAt: 0, endedAt: null }],
     },
     log: Array.from({ length: 30 }, (_, i) => ({ id: i, ts: Date.UTC(2026, 10, 21, 0, 0, i), ticket: 'SHOP-142', actor: 'daemon' as const, action: `step${i}`, reason: i === 29 ? 'evil \x1b[2J' : null, source: null })),
   };
@@ -167,6 +170,9 @@ test('detail of an ask shows its body; of a ticket its runs, artifacts, log and 
   expect(t.some(l => l.includes('01 spec  passed  verified  round 1'))).toBe(true);
   expect(t.some(l => l.includes('artifact: /w/spec.md'))).toBe(true);
   expect(t.some(l => l.includes('02 build  working  -  round 2'))).toBe(true);
+  expect(t.some(l => l.includes('| pull requests:'))).toBe(true);
+  expect(t.some(l => l.includes('api  open  https://github.com/acme/api/pull/1'))).toBe(true);
+  expect(t.some(l => l.includes('judge skep?[2Jtic  working  try 2'))).toBe(true);
   expect(t.some(l => l.includes('step9 '))).toBe(false); // the last 20 only
   expect(t.some(l => l.includes('step10 '))).toBe(true);
   expect(t.some(l => l.includes('step29  evil ?[2J'))).toBe(true);
@@ -239,4 +245,45 @@ test('no daemon: one line', () => {
   expect(lines[0]).toStartWith('drover daemon is not running; retrying');
   expect(lines).toHaveLength(1);
   expect(width(lines[0]!)).toBe(60);
+});
+
+test('the review row and the ~ mark are drawn, every line exactly the width', () => {
+  const lines = render(reviewing(), ui({ focus: 'inbox' }), 80, 24);
+  expect(lines.filter(l => l.startsWith('| Reviews  api-pr-17 * (review)'))).toHaveLength(1);
+  const row = lines.findIndex(l => l.startsWith('| Reviews'));
+  expect(lines[row + 1]).toStartWith('+ INBOX (3) -'); // under the columns, above the inbox
+  const watch = lines[1]!.indexOf(' watch');
+  expect(lines[2]!.slice(watch)).toStartWith(' SHOP-120 ~'); // in the watch column
+  expect(lines).toHaveLength(13); // the sketch's twelve and the review row
+  for (const l of lines) expect(width(l)).toBe(80);
+  expect(render(reviewing(), ui(), 200, 24).at(-2)).toContain('  d diff  v pull request  A auto project');
+  expect(render(sketch(), ui(), 80, 24).some(l => l.includes('Reviews'))).toBe(false); // no review, no row
+});
+
+test('the selected review alone is in reverse video; a row of more reviews than fit starts at the selected one', () => {
+  const v = reviewing();
+  v.projects[0]!.reviews.push(review('web-pr-3', 'brief', '^'));
+  const lines = render(v, ui({ row: 7 }), 80, 24); // six tickets, then the reviews
+  expect(lines.filter(l => l.includes('\x1b'))).toEqual([`| Reviews  api-pr-17 * (review)  \x1b[7mweb-pr-3 ^ (brief)\x1b[0m${' '.repeat(28)}|`]);
+  expect(render(v, ui({ row: 6 }), 80, 24).find(l => l.includes('\x1b'))).toStartWith('| Reviews  \x1b[7mapi-pr-17 * (review)\x1b[0m  web-pr-3 ^ (brief) ');
+  for (let i = 0; i < 12; i++) v.projects[0]!.reviews.push(review(`docs-pr-${i}`, 'review', '*'));
+  const far = render(v, ui({ row: 6 + 13 }), 80, 24).find(l => l.startsWith('| Reviews'))!;
+  expect(far).toStartWith('| Reviews  \x1b[7mdocs-pr-11 * (review)\x1b[0m');
+  expect(width(far)).toBe(80);
+  const cut = render(v, ui(), 80, 24).find(l => l.startsWith('| Reviews'))!;
+  expect(cut).toEndWith('…|');
+  expect(width(cut)).toBe(80);
+  // With the inbox in focus no review is marked, whatever the row.
+  expect(render(v, ui({ focus: 'inbox', row: 0 }), 80, 24).find(l => l.startsWith('| Reviews'))).not.toContain('\x1b');
+});
+
+test('a review\'s key and stage are cleaned like any agent-influenced text', () => {
+  const v = reviewing();
+  v.projects[0]!.reviews = [review('api\x1b[2J-pr-1', 'bri\u202eef', '*'), review('x\u0007', 'st\nage', '^')];
+  for (const u of [ui(), ui({ row: 6 }), ui({ row: 7 })]) {
+    const lines = render(v, u, 60, 20);
+    clean(lines);
+    expect(lines.find(l => l.includes('Reviews'))!.replace(/\x1b\[(7|0)m/g, '')).toStartWith('| Reviews  api?[2J-pr-1 * (bri?ef)  x? ^ (st?age) ');
+    for (const l of lines) expect(width(l)).toBe(60);
+  }
 });

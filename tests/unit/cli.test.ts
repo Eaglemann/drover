@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { ctlDir, prepareRun, turnCtl, turnDir } from '../../src/agents/channel';
 import { main } from '../../src/cli/main';
+import { call } from '../../src/daemon/client';
 import { PROPOSAL_NEEDED } from '../../src/daemon/server';
 import { ticketDir } from '../../src/paths';
 import { inboxLine, plain, showText, ticketLine } from '../../src/cli/format';
@@ -11,6 +13,7 @@ import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { turnHandlers } from '../../src/daemon/turns';
 import { acquireLock } from '../../src/daemon/lock';
 import type { Repo } from '../../src/store/repo';
+import type { PrRow, Seat } from '../../src/types';
 import { liveRun, openAsk, runDirOf, teardown, tempProject, withSupervisor, writeDefaultScope } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
@@ -321,7 +324,7 @@ test('ticket show prints a block ask whole: the screen\'s last line and the answ
     kind: 'block', subject: null, appliedAt: null, deliveredAt: null, deferredAt: null,
   } as const;
   const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'waiting_human', stageId: 'review', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null } as const;
-  const lines = showText({ ticket, runs: [], asks: [{ ...ask, options: [] }], worktrees: [], tokens: null, cacheTokens: null, budget: null }).split('\n');
+  const lines = showText({ ticket, runs: [], asks: [{ ...ask, options: [] }], worktrees: [], tokens: null, cacheTokens: null, budget: null, prs: [], seats: [] }).split('\n');
   expect(lines.slice(-3)).toEqual(['    | s39', '    ', `    ${hint}`]);
   expect(lines).toContain('    | s0');
   expect(lines.join('\n')).not.toContain('more lines');
@@ -721,4 +724,83 @@ test('a loop reads each registered project once to find its repo, and its own pr
   expect(paths.filter(p => p === 'all')).toHaveLength(1); // the search, for the preflight
   expect(paths.filter(p => p === 'other')).toHaveLength(1); // the start, in the queue: the project found
   expect(repo.getTicket('LOOP-1')!.project).toBe('other');
+});
+
+const pull = (ticket: string, url: string | null, state: PrRow['state'] = 'open', repo = 'api'): PrRow =>
+  ({ ticket, repo, branch: 'b', remote: 'origin', remoteUrl: null, state, url, number: 1, head: null, seen: { comments: [], failedHead: null } });
+
+test('ticket.pr types only the viewer command with a parsed link', async () => {
+  const env = await withStartedTicket();
+  const { repo, herdr, probe } = env;
+  const noAuto = { autoStart: false };
+  const since = (n: number, ...methods: string[]) => herdr.calls.slice(n).filter(c => methods.includes(c.method)).map(c => [c.method, ...c.args]);
+  const boardPane = (await herdr.openWorktree(env.projectRoot)).rootPaneId; // a pane herdr has that is none of the ticket's
+  const root = repo.worktreesFor('SHOP-1')[0]!.rootPaneId;
+  let before = herdr.calls.length;
+  // No pull request stored, and a stored link that is not one: refused, nothing split, nothing typed.
+  await expect(call('ticket.pr', { key: 'SHOP-1', pane: boardPane }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no pull request link drover can open' });
+  for (const url of ['https://github.com/acme/api/pull/1; rm -rf ~', 'https://github.com/acme/api/pull/1\nrm -rf ~', 'https://github.com/acme/$(id)/pull/1', 'http://github.com/acme/api/pull/1', 'https://github.com/acme/api/pull/1/files',
+    'https://github.com.evil.io/acme/api/pull/1', 'https://github.com/acme/../pull/1', '--web']) {
+    repo.upsertPr(pull('SHOP-1', url));
+    await expect(call('ticket.pr', { key: 'SHOP-1', pane: boardPane }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no pull request link drover can open' });
+  }
+  expect(since(before, 'splitPane', 'runInPane', 'startAgent', 'prompt', 'openPluginPane')).toEqual([]);
+  await expect(call('ticket.pr', { key: 'NOPE-1' }, noAuto)).rejects.toMatchObject({ code: 'unknown_ticket' });
+  await expect(call('ticket.pr', { key: 'SHOP-1', pane: 7 }, noAuto)).rejects.toMatchObject({ code: 'bad_params' });
+
+  // A good one, no gzg on the daemon's PATH: gh's own viewer, in a pane split off the board's, started in the human's home, not in a worktree.
+  repo.upsertPr(pull('SHOP-1', 'https://github.com/acme/api/pull/1'));
+  const asked: string[] = [];
+  probe.which = bin => (asked.push(bin), null);
+  const { paneId } = await call<{ paneId: string }>('ticket.pr', { key: 'SHOP-1', pane: boardPane }, noAuto);
+  expect(since(before, 'splitPane', 'runInPane')).toEqual([['splitPane', boardPane, { cwd: homedir() }], ['runInPane', paneId, 'gh pr view https://github.com/acme/api/pull/1']]);
+  expect(asked).toEqual(['gzg']);
+
+  // gzg installed: ghzinga on the files tab.
+  before = herdr.calls.length;
+  probe.which = bin => `/usr/local/bin/${bin}`;
+  const second = await call<{ paneId: string }>('ticket.pr', { key: 'SHOP-1', pane: boardPane }, noAuto);
+  expect(since(before, 'splitPane', 'runInPane')).toEqual([['splitPane', boardPane, { cwd: homedir() }], ['runInPane', second.paneId, 'gzg https://github.com/acme/api/pull/1 --tab files']]);
+
+  // No pane in the request, or one herdr does not show (a board that is gone, or a made-up id): split from the ticket's root pane.
+  for (const params of [{ key: 'SHOP-1' }, { key: 'SHOP-1', pane: 'w99:p1' }, { key: 'SHOP-1', pane: '; rm -rf ~' }]) {
+    before = herdr.calls.length;
+    const r = await call<{ paneId: string }>('ticket.pr', params, noAuto);
+    expect(since(before, 'splitPane', 'runInPane')).toEqual([['splitPane', root, { cwd: homedir() }], ['runInPane', r.paneId, 'gzg https://github.com/acme/api/pull/1 --tab files']]);
+  }
+
+  // The first row that has a link is the one opened, whatever came after it; a row without one is passed over.
+  repo.upsertPr(pull('SHOP-1', null, 'pushed'));
+  repo.upsertPr(pull('SHOP-1', 'https://github.com/acme/web/pull/22', 'open', 'web'));
+  before = herdr.calls.length;
+  await call('ticket.pr', { key: 'SHOP-1' }, noAuto);
+  expect(since(before, 'runInPane').map(c => c[2])).toEqual(['gzg https://github.com/acme/web/pull/22 --tab files']);
+
+  // Neither the board's pane nor a worktree of the ticket in herdr: nowhere to open it.
+  for (const wt of repo.worktreesFor('SHOP-1')) await herdr.removeWorktree(wt.workspaceId);
+  before = herdr.calls.length;
+  await expect(call('ticket.pr', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no pane in herdr to open its pull request beside' });
+  expect(since(before, 'splitPane', 'runInPane')).toEqual([]);
+  expect((await call<{ paneId: string }>('ticket.pr', { key: 'SHOP-1', pane: boardPane }, noAuto)).paneId).toStartWith(boardPane.split(':')[0]!); // beside the board it still opens
+});
+
+test('ticket show gives the kind, the pull requests and the reviewers and judges; ticket list says a kind that is not ticket', async () => {
+  const { repo } = await withStartedTicket();
+  expect((await run('ticket', 'list')).out).toBe('SHOP-1  active  intake\n');
+  expect((await run('loop', 'x', '--until', 'true', '--persona', 'minimalist', '--repo', 'api', '--dry')).code).toBe(0);
+  expect((await run('ticket', 'list')).out).toBe('SHOP-1  active  intake\nLOOP-1  active  loop  loop\n');
+  expect((await run('ticket', 'show', 'LOOP-1')).out).toStartWith('LOOP-1  active  loop  loop\n');
+  expect(JSON.parse((await run('ticket', 'show', 'LOOP-1', '--json')).out)).toMatchObject({ kind: 'loop', prs: [], seats: [] });
+  const seat: Omit<Seat, 'id'> = { ticket: 'SHOP-1', runId: liveRun(repo).id, role: 'judge', persona: 'skep\x1btic', try: 2, round: 1, paneId: null, terminalId: null, state: 'ended', outcome: 'timed_out', transcript: null, tokens: 5, cacheTokens: 0, startedAt: 0, endedAt: 1 };
+  repo.insertSeat(seat);
+  repo.insertSeat({ ...seat, persona: 'security', role: 'reviewer', try: 1, outcome: 'done' });
+  repo.upsertPr(pull('SHOP-1', 'https://github.com/acme/api/pull/1'));
+  repo.upsertPr(pull('SHOP-1', null, 'pushed', 'web'));
+  const shown = JSON.parse((await run('ticket', 'show', 'SHOP-1', '--json')).out);
+  expect(shown).toMatchObject({ kind: 'ticket', prs: [{ repo: 'api', state: 'open', url: 'https://github.com/acme/api/pull/1' }, { repo: 'web', state: 'pushed', url: null }], seats: [{ persona: 'skep\x1btic', outcome: 'timed_out' }, { persona: 'security', outcome: 'done' }] });
+  const text = (await run('ticket', 'show', 'SHOP-1')).out;
+  expect(text).toContain('pull requests:\n  api  open  https://github.com/acme/api/pull/1\n  web  pushed  -\nruns:\n');
+  expect(text).toContain('reviewers and judges:\n  judge skep?tic  timed_out  try 2\n  reviewer security  done  try 1\n');
+  expect(text).not.toContain('\x1b');
+  expect(ticketLine({ key: 'api-pr-17', project: 'p', title: 't', state: 'active', stageId: 'brief', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'review', flow: null })).toBe('api-pr-17  active  brief  review');
 });

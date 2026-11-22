@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { type BoardView, follow, press, type Ui } from '../../src/board/keys';
-import { ask, project, sketch, ticket, ui } from './helpers-board';
+import { ask, project, review, reviewing, sketch, ticket, ui } from './helpers-board';
 
 /** One project with an inbox of every kind of ask and a board holding a taken-over ticket. */
 const world = (): BoardView => ({
@@ -26,6 +26,24 @@ const boardOn = (what: string): [Ui, BoardView] => {
   const v = world();
   const row = { 'SHOP-160': 0, 'SHOP-150': 1, 'SHOP-142': 2, 'taken over': 3, 'SHOP-131': 3 }[what]!;
   return [ui({ row }), v];
+};
+
+/**
+ * The board with pull requests, run from pane p7: SHOP-120 watches its own, SHOP-142 has none, api-pr-17 and api-pr-18 are reviews of
+ * someone else's (the second with no link stored), and the first review's brief waits in the inbox.
+ */
+const prWorld = (): BoardView => ({
+  projects: [project({
+    tickets: [ticket('SHOP-142', 'build', '*'), ticket('SHOP-120', 'watch', '~', { prs: ['https://github.com/acme/api/pull/1', 'https://github.com/acme/web/pull/2'] })],
+    reviews: [review('api-pr-17', 'read', '^'), review('api-pr-18', 'review', '*', '')],
+    inbox: [ask(7, 'api-pr-17', 'task', 'Review brief: api#17', { kind: 'human_stage' }), ask(8, 'SHOP-142', 'question', 'Which queue?')],
+  })],
+});
+
+/** The board's rows: the columns' tickets, then the reviews. */
+const prOn = (what: string): [Ui, BoardView] => {
+  const row = { 'SHOP-142 without': 0, 'SHOP-120 with a PR': 1, 'the review api-pr-17': 2, 'a review with no link': 3 }[what]!;
+  return [ui({ row, pane: 'p7' }), prWorld()];
 };
 
 const on = ([u, v]: [Ui, BoardView], key: string) => press(u, key, v);
@@ -322,4 +340,58 @@ test('a confirm to turn the project\'s autonomous mode on follows the project, n
   gone.projects[0]!.tickets.splice(0, 1); // the selected ticket goes
   expect(follow({ ...asking, row: 0 }, before, gone).mode).toEqual({ confirm: 'auto-project' });
   expect(follow(asking, empty, { projects: [project({ name: 'blog' })] })).toEqual(ui({ status: 'project shop is no longer on the board' }));
+});
+
+test.each([
+  ['v', prOn('SHOP-120 with a PR'), { method: 'ticket.pr', params: { key: 'SHOP-120', pane: 'p7' } }],
+  ['v', prOn('SHOP-142 without'), undefined],
+  ['v', prOn('the review api-pr-17'), { method: 'ticket.pr', params: { key: 'api-pr-17', pane: 'p7' } }],
+  ['v', prOn('a review with no link'), undefined],
+  ['v', [ui({ focus: 'inbox', row: 0, pane: 'p7' }), prWorld()] as [Ui, BoardView], { method: 'ticket.pr', params: { key: 'api-pr-17', pane: 'p7' } }], // from the brief's ask
+  ['v', [ui({ focus: 'inbox', row: 1, pane: 'p7' }), prWorld()] as [Ui, BoardView], undefined],
+] as const)('%s sends %j', (key, [u, view], want) => expect(press(u, key, view).send).toEqual(want));
+
+test('v outside herdr names no pane, and says where the pull request opens', () => {
+  const v = prWorld();
+  const r = press(ui({ row: 1 }), 'v', v);
+  expect(r.send).toStrictEqual({ method: 'ticket.pr', params: { key: 'SHOP-120' } });
+  expect(r.ui.status).toBe('the pull request of SHOP-120 opens in a new pane in herdr');
+  expect(press(ui({ row: 0 }), 'v', v).ui.status).toBeNull();
+});
+
+test('the reviews are rows of the board after the tickets: moved to, opened, cancelled after y', () => {
+  const v = prWorld();
+  expect(keys(ui(), v, 'j', 'j', 'j', 'j', 'j').ui.row).toBe(3); // two tickets, two reviews
+  const at = keys(ui(), v, 'j', 'j').ui;
+  expect(press(at, 'o', v).ui.mode).toBe('detail');
+  expect(keys(at, v, 'x', 'y').send).toEqual({ method: 'ticket.cancel', params: { key: 'api-pr-17' } });
+  expect(keys(at, v, 'x', 'n').send).toBeUndefined();
+  expect(press(at, 'g', v).send).toEqual({ method: 'ticket.focus', params: { key: 'api-pr-17' } }); // waiting on you: the brief agent's pane may still be there
+});
+
+test('a watching ticket has no agent pane to go to and nothing to take over', () => {
+  const [u, v] = prOn('SHOP-120 with a PR');
+  expect(press(u, 'g', v)).toEqual({ ui: u });
+  expect(press(u, 't', v)).toEqual({ ui: u });
+});
+
+test('v is held back once after the selection moved: no pull request is opened for the item that slid into the row', () => {
+  const before = prWorld();
+  const after = prWorld();
+  after.projects[0]!.reviews.shift(); // api-pr-17 was read elsewhere: api-pr-18 takes its row
+  after.projects[0]!.reviews[0]!.url = 'https://github.com/acme/api/pull/18';
+  const moved = follow(ui({ row: 2, pane: 'p7' }), before, after);
+  expect(moved.status).toBe('api-pr-17 is no longer on the board');
+  const held = press(moved, 'v', after);
+  expect(held.send).toBeUndefined();
+  expect(held.ui.status).toBe('the selection moved to api-pr-18; press the key again');
+  expect(press(held.ui, 'v', after).send).toEqual({ method: 'ticket.pr', params: { key: 'api-pr-18', pane: 'p7' } });
+  // The ticket whose pull request was merged left the board: the review that took its row is not opened unseen either.
+  const merged = prWorld();
+  merged.projects[0]!.tickets.pop();
+  const slid = follow(ui({ row: 1, pane: 'p7' }), before, merged);
+  expect(press(slid, 'v', merged).send).toBeUndefined();
+  // In a line being typed, v is a letter.
+  expect(keys(ui({ row: 1, pane: 'p7' }), before, 'm', 'v').ui.mode).toEqual({ input: 'move', text: 'v' });
+  expect(reviewing().projects[0]!.reviews).toHaveLength(1);
 });

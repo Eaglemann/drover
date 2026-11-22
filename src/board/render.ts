@@ -5,13 +5,13 @@
  * and cuts it to its cell, so the only escape sequences printed are the reverse video of the
  * selection and its reset.
  */
-import { logLine, plain, runLine, type TicketRow, tokensLine } from '../cli/format';
-import type { LogEntry, StageRun } from '../types';
+import { logLine, plain, prLine, runLine, seatLine, type TicketRow, tokensLine } from '../cli/format';
+import type { LogEntry, PrRow, Seat, StageRun } from '../types';
 import { type BoardAsk, type BoardProject, type BoardView, columnsOf, selection, type Ui } from './keys';
 
 /** What `ticket.show` and the end of `log` give for the detail of a ticket. */
 export interface TicketDetail {
-  show: { ticket: TicketRow; runs: (StageRun & { artifact: string | null })[]; tokens: number | null; cacheTokens: number | null; budget: number | null };
+  show: { ticket: TicketRow; runs: (StageRun & { artifact: string | null })[]; tokens: number | null; cacheTokens: number | null; budget: number | null; prs: PrRow[]; seats: Seat[] };
   log: LogEntry[];
 }
 
@@ -125,13 +125,33 @@ function boardLines(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols
   return lines;
 }
 
+/**
+ * The row of reviews under the columns: `Reviews`, then each as `<key> <mark> (<stage>)`, the selected one in reverse video. When the
+ * reviews up to the selected one do not fit, the row starts at the selected one.
+ */
+function reviewLine(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols: number): string {
+  const label = ' Reviews  ';
+  const cells = p.reviews.map(r => plain(`${r.key} ${r.mark} (${r.stageId})`));
+  const at = ui.focus === 'board' ? p.reviews.findIndex(r => r.key === ticketKey) : -1;
+  const room = cols - 2 - Bun.stringWidth(label);
+  const lead = (from: number) => cells.slice(from, Math.max(at, 0)).map(c => `${c}  `).join('');
+  const from = at > 0 && Bun.stringWidth(lead(0) + cells[at]!) > room ? at : 0;
+  const before = label + lead(from);
+  const rest = cells.slice(at < 0 ? from : at + 1).join('  ');
+  if (at < 0) return `|${fit(before + rest, cols - 2)}|`;
+  const used = Bun.stringWidth(before) + Bun.stringWidth(cells[at]!);
+  // A pane too narrow for the selected review whole: the row is cut as one, all of it marked.
+  if (used > cols - 2) return `|${REVERSE}${fit(before + cells[at]!, cols - 2)}${RESET}|`;
+  return `|${before}${REVERSE}${cells[at]!}${RESET}${fit(rest && `  ${rest}`, cols - 2 - used)}|`;
+}
+
 function keyHint(ui: Ui): string {
   if (ui.held) return '  esc go on';
   if (ui.stale !== undefined) return '  esc close   nothing here can be sent';
   if (typeof ui.mode === 'object') return 'input' in ui.mode ? '  enter send   esc drop' : '  y yes   any other key no';
   if (ui.mode === 'detail') return ui.focus === 'inbox' ? '  j/k scroll  esc back  enter accept  a answer  e edit proposal  r reject/fail  q quit' : '  j/k scroll  esc back  g go to its pane  q quit';
   return ui.focus === 'board'
-    ? '  j/k move  tab inbox  [ ] project  o open  g go to  t take over/hand back  p pause/resume  x cancel  m move  d diff  A auto project  T auto ticket  q quit'
+    ? '  j/k move  tab inbox  [ ] project  o open  g go to  t take over/hand back  p pause/resume  x cancel  m move  d diff  v pull request  A auto project  T auto ticket  q quit'
     : '  j/k move  tab board  enter accept  a answer  e edit proposal  r reject/fail  o open  g go to  q quit';
 }
 
@@ -183,10 +203,12 @@ function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { 
     title: `+ TICKET ${key} `,
     lines: [
       `${t.key}  ${t.title}`,
-      `${t.state}  ${t.stageId ?? '-'}${t.takenOver ? '  taken over' : ''}`,
+      `${t.state}  ${t.stageId ?? '-'}${t.takenOver ? '  taken over' : ''}${t.kind === 'ticket' ? '' : `  ${t.kind}`}`,
       tokensLine(d.show),
+      ...(d.show.prs.length ? ['pull requests:', ...d.show.prs.map(prLine)] : []),
       'runs:',
       ...d.show.runs.flatMap(r => [runLine(r), ...(r.artifact === null ? [] : [`     artifact: ${r.artifact}`])]),
+      ...(d.show.seats.length ? ['reviewers and judges:', ...d.show.seats.map(seatLine)] : []),
       'log:',
       ...d.log.slice(-LOG_LINES).map(e => `  ${logLine(e)}`),
     ],
@@ -227,15 +249,16 @@ export function render(view: BoardView | null, ui: Ui, cols: number, rows: numbe
     const from = Math.min(ui.scroll ?? 0, Math.max(0, lines.length - room));
     return [rule(d.title, '+', cols), ...lines.slice(from, from + room).map(l => boxed(l, cols)), ...footer].slice(0, rows);
   }
-  // Seven lines are fixed: the header, the column ids, the inbox's title and the footer. The rest goes to the board, then the inbox, each at least half when both want more.
-  const room = Math.max(0, rows - 7);
+  // Seven lines are fixed: the header, the column ids, the inbox's title and the footer; and the row of reviews when there are any. The rest goes to the board, then the inbox, each at least half when both want more.
+  const reviews = project.reviews.length ? [reviewLine(project, ui, ticket?.key, cols)] : [];
+  const room = Math.max(0, rows - 7 - reviews.length);
   const deepest = Math.max(0, ...columnsOf(project).map(c => c.tickets.length));
   const depth = Math.min(deepest, Math.max(Math.floor(room / 2), room - project.inbox.length));
   const shown = Math.min(project.inbox.length, room - depth);
   const from = ui.focus === 'inbox' ? scroll(row, shown) : 0;
   const inbox = project.inbox.slice(from, from + shown).map(a => boxed(inboxText(a), cols, ui.focus === 'inbox' && a.id === ask?.id));
   return [
-    header(project, cols), ...boardLines(project, ui, ticket?.key, cols, depth),
+    header(project, cols), ...boardLines(project, ui, ticket?.key, cols, depth), ...reviews,
     rule(`+ INBOX (${project.inbox.length}) `, '+', cols), ...inbox, ...footer,
   ].slice(0, rows);
 }

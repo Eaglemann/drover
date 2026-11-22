@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { stats } from '../../src/engine/views';
 import type { Repo } from '../../src/store/repo';
-import type { RunState, StageRun } from '../../src/types';
+import type { RunState, Seat, StageRun } from '../../src/types';
 import { setup, teardown, tempProject } from './helpers';
 
 afterEach(teardown);
@@ -31,6 +31,30 @@ test('a persona and stage row counts runs, passes, rejects, rounds, tokens and t
     { persona: 'minimalist', stage: 'build', runs: 2, passes: 1, rejects: 0, attempts: 4, tokens: null, ms: 1_000, proof: { verified: 1, judged: 0, reported: 0 } },
     expect.objectContaining({ persona: 'skeptic', stage: 'review' }),
   ]);
+  expect(stats(repo, 'other').personas).toEqual([]);
+});
+
+const seatOf = (repo: Repo, run: StageRun, role: Seat['role'], persona: string, extra: Partial<Seat> = {}): Seat => repo.insertSeat({
+  ticket: run.ticket, runId: run.id, role, persona, try: 1, round: 1, paneId: null, terminalId: null, state: 'ended', outcome: 'done', transcript: null, tokens: null, cacheTokens: null,
+  startedAt: 0, endedAt: null, ...extra,
+});
+
+test('reviewer and judge seats are counted for their persona and stage', async () => {
+  const { repo, engine } = await setup();
+  await engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: '' });
+  const panel = runOf(repo, 'S-1', 'review', null, 'passed', { proof: 'judged', startedAt: 0, endedAt: 5_000 }); // the panel's own run has no persona: no row
+  seatOf(repo, panel, 'reviewer', 'skeptic', { tokens: 40, startedAt: 2_000, endedAt: 3_000 });
+  seatOf(repo, panel, 'reviewer', 'planner2', { outcome: 'timed_out', tokens: 10, startedAt: 0, endedAt: 500 });
+  seatOf(repo, panel, 'reviewer', 'coverage', { state: 'working', outcome: null }); // still at work: a run, no tokens or time yet
+  const built = runOf(repo, 'S-1', 'build', 'minimalist', 'passed', { proof: 'judged', tokens: 100, startedAt: 0, endedAt: 1_000 });
+  seatOf(repo, built, 'judge', 'skeptic', { tokens: 5, startedAt: 0, endedAt: 200 });
+  const row = (persona: string, stage: string) => stats(repo).personas.find(r => r.persona === persona && r.stage === stage);
+  expect(row('skeptic', 'review')).toMatchObject({ runs: 1, passes: 1, tokens: 40, ms: 1000 });
+  expect(row('skeptic', 'review')).toEqual({ persona: 'skeptic', stage: 'review', runs: 1, passes: 1, rejects: 0, attempts: 0, tokens: 40, ms: 1000, proof: { verified: 0, judged: 0, reported: 0 } });
+  expect(row('planner2', 'review')).toMatchObject({ runs: 1, passes: 0, tokens: 10 });
+  expect(row('coverage', 'review')).toMatchObject({ runs: 1, passes: 0, tokens: null, ms: 0 });
+  expect(row('skeptic', 'build')).toMatchObject({ runs: 1, passes: 1, tokens: 5 });
+  expect(row('minimalist', 'build')).toMatchObject({ runs: 1, passes: 1, tokens: 100, proof: { verified: 0, judged: 1, reported: 0 } }); // the judged run itself is the builder's
   expect(stats(repo, 'other').personas).toEqual([]);
 });
 

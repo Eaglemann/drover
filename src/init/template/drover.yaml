@@ -23,12 +23,19 @@ supervisor: dispatcher
 # The flow. A ticket moves through these stages in order.
 #   owner         a persona from personas/, or `human`. A persona's file names its agent (claude, codex, opencode,
 #                 cursor, fake) and its powers (`can:`); without --dry, claude and codex agents really run (see README, Real agents)
+#   owners        instead of owner: a review panel of 1 to 8 read-only personas, each a reviewer in its own pane. drover
+#                 computes the verdict from their findings files: a blocking finding sends the ticket to on_reject
 #   prompt        what the owner is told (instructions: the text shown to a human owner)
 #   check         a command per repo, run in the worktree; it must exit 0 for the stage to pass
+#   goal          with judge: a condition in words. The stage's agent goes on, round after round, until the judge says it is met
+#   judge         with goal: the read-only persona that decides whether the goal is met, and cites its evidence
+#   script        a file of this project that drover runs with bun, on a stage of its own or after an owner's stage has
+#                 passed its gate; exit 0 passes. For example:  - {id: notify, script: scripts/notify.ts}
 #   gate: human   after the stage passes, you must approve before the ticket moves on
 #   on_reject     the stage the ticket returns to when this one rejects
 #   max_attempts  rounds before the ticket waits for you with a choice: more rounds, take over, or cancel (default 3)
 #   timeout       minutes of agent work per round (default 60)
+# Three stage ids have a fixed meaning: `spec` (its gate approves the scope), `pr` and `watch` (below).
 stages:
   - id: intake
     owner: planner
@@ -43,10 +50,13 @@ stages:
     owner: minimalist
     prompt: prompts/build.md
     # check: {api: "just test"}   # keys must match the repo names above
+    # goal: Every acceptance criterion of the spec has a test that would fail without the change.
+    # judge: skeptic
     max_attempts: 3
 
+  # The review panel: four reviewers read the change at once, each through one lens.
   - id: review
-    owner: skeptic
+    owners: [security, skeptic, standards, coverage]
     prompt: prompts/review.md
     on_reject: build
 
@@ -55,7 +65,22 @@ stages:
     instructions: prompts/manual-test.md
     on_reject: build
 
+  # scribe writes the pull request's text. Once you approve this gate, drover pushes the ticket's branches and opens
+  # draft pull requests (not on a dry run, and not for a repo without a remote named origin).
   - id: pr
-    owner: planner
+    owner: scribe
     prompt: prompts/pr.md
     gate: human
+
+  # drover's own stage: it reads the ticket's pull requests every minute until they are merged or closed. Failing
+  # checks or a new comment send the ticket back to on_reject; it passes the pr gate again before anything is pushed.
+  - id: watch
+    on_reject: build
+
+# `drover review <pr-url>`: a panel reads someone else's pull request and you get a brief. Nothing is written to the
+# pull request. Every persona named here is launched read-only, whatever its file says.
+review:
+  owners: [security, skeptic, standards, coverage]   # the panel
+  prompt: prompts/review.md                          # what each reviewer is told
+  brief: scribe                                      # the persona that writes the brief
+  brief_prompt: prompts/review-brief.md

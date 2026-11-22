@@ -167,11 +167,12 @@ const unreachable = (e: unknown) => GONE_CODES.includes((e as { code?: unknown }
 /** A daemon's refusal as it said it; anything else is the board's own error, said as one. */
 const message = (e: unknown) => (e instanceof RpcError ? e.message : `the board hit an error: ${e instanceof Error ? e.message : String(e)}`);
 
-export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs?: number } = {}): Promise<number> {
+/** `pane`: the herdr pane this board runs in, when it runs in one (Ui.pane). */
+export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs?: number; pane?: string } = {}): Promise<number> {
   let view: BoardView | null = null;
   let seen: BoardView | null = null; // the last view drawn, kept while the daemon is away
   let detail: TicketDetail | undefined;
-  let ui: Ui = { project: 0, focus: 'board', row: 0, mode: 'list', status: null };
+  let ui: Ui = { project: 0, focus: 'board', row: 0, mode: 'list', status: null, ...(opts.pane === undefined ? {} : { pane: opts.pane }) };
   let statusUntil = 0;
   let done = false;
   let note: string | null = null; // said once the daemon is back
@@ -317,9 +318,13 @@ export interface Terminal {
   stdout: Pick<NodeJS.WriteStream, 'write' | 'columns' | 'rows' | 'on' | 'off'>;
   process: Pick<NodeJS.Process, 'on' | 'off' | 'exit'>;
   call: BoardIO['call'];
+  /** The herdr pane this process runs in (herdr sets HERDR_PANE_ID in its panes); none outside herdr. */
+  pane?: string;
 }
 
-const realTerminal = (): Terminal => ({ stdin: process.stdin, stdout: process.stdout, process, call: (method, params) => call(method, params) });
+const realTerminal = (): Terminal => ({
+  stdin: process.stdin, stdout: process.stdout, process, call: (method, params) => call(method, params), pane: process.env.HERDR_PANE_ID || undefined,
+});
 
 /**
  * `drover board`: the loop on this process's terminal, stdin in raw mode. The terminal is given back
@@ -384,7 +389,7 @@ export async function boardOnTerminal(project?: string, term: Terminal = realTer
   stdin.on('end', onEnd);
   stdout.on('resize', onResize);
   try {
-    return await runBoard({ call: term.call, out: s => void stdout.write(s), keys, size: () => ({ cols: stdout.columns || 80, rows: stdout.rows || 24 }) }, { project });
+    return await runBoard({ call: term.call, out: s => void stdout.write(s), keys, size: () => ({ cols: stdout.columns || 80, rows: stdout.rows || 24 }) }, { project, pane: term.pane });
   } finally {
     clearTimeout(escTimer);
     clearTimeout(pasteTimer);

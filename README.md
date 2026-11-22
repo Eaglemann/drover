@@ -13,6 +13,7 @@ Running several coding agents today makes you the message bus. You spot the stuc
 - macOS or Linux
 - git 2.34 or later
 - For real agents: Claude Code 2.1.295 or later, Codex CLI 0.145.0 or later, logged in. See [Real agents](#real-agents).
+- For a flow with a `pr` or `watch` stage (the template has both) and for `drover review`: `gh`, the GitHub CLI, any 2.x, logged in. A dry run needs none of it.
 - A POSIX shell (`sh`, `bash`, `zsh`) as the shell of your herdr panes, and zsh for a flow with a Codex stage (see [Real agents](#real-agents)). drover starts the fake agent by typing a command line of single-quoted paths. fish and other shells that read this differently do not work.
 
 ## Install from source
@@ -41,7 +42,7 @@ $ drover project add my-shop
 error: could not start the drover daemon: error: herdr is not running (start it with: herdr) (see <state directory>/daemon.log)
 ```
 
-Create a project folder. `init` writes a flow, three personas and the stage prompts. It does not contact the daemon.
+Create a project folder. `init` writes a flow, eight personas and the prompts: a planner, a builder, a panel of four reviewers (security, skeptic, standards, coverage), a scribe for the pull request's text and for review briefs, and a dispatcher as the supervisor. It does not contact the daemon.
 
 ```
 $ drover init my-shop
@@ -91,7 +92,7 @@ $ drover accept 1
 ask 1 answered
 ```
 
-Build and review run next. Then the test stage, which is owned by a human, raises a task. `drover inbox` shows only titles. `drover ticket show DEMO-1` shows what a task or question asks, under its line in the `asks:` list.
+Build runs next, then the review panel: four reviewers at once, each in a pane of its own (on a dry run each is the fake agent, and finds nothing). A panel's verdict is drover's, from what the reviewers found (see The review panel). Then the test stage, which is owned by a human, raises a task. `drover inbox` shows only titles. `drover ticket show DEMO-1` shows what a task or question asks, under its line in the `asks:` list.
 
 ```
 $ drover inbox
@@ -113,7 +114,7 @@ Valid answers depend on the ask type:
 
 `accept` is the shortcut for `approve` on an approve ask and `pass` on a task ask. On a question or a choice it applies the supervisor's proposal (see The supervisor).
 
-The `pr` stage ends in a second gate. Its ask shows where each branch would be pushed and the pull request's title and text; in a dry run nothing is pushed and no pull request is opened (see Pull requests):
+The `pr` stage ends in a second gate. Its ask shows where each branch would be pushed and the pull request's title and text; in a dry run nothing is pushed and no pull request is opened (see Pull requests). The last stage, `watch`, would then watch the ticket's pull requests until they are merged or closed. A dry run has none, so it passes at once and the ticket is done:
 
 ```
 $ drover inbox
@@ -121,23 +122,28 @@ $ drover inbox
 $ drover answer 3 approve --note "looks good"
 ask 3 answered
 $ drover ticket list
-DEMO-1  done  pr
+DEMO-1  done  watch
 ```
 
 Look at what happened:
 
 ```
 $ drover ticket show DEMO-1
-DEMO-1  done  pr
+DEMO-1  done  watch
+tokens unknown
 runs:
   01 intake  passed  reported  round 1
   02 spec  passed  reported  round 1
   03 build  passed  reported  round 1
-  04 review  passed  reported  round 1
+  04 review  passed  judged  round 1
   05 test  passed  verified  round 1
   06 pr  passed  reported  round 1
-worktrees:
-  api  <path of the worktree>
+  07 watch  passed  reported  round 1
+reviewers and judges:
+  reviewer security  done  try 1
+  reviewer skeptic  done  try 1
+  reviewer standards  done  try 1
+  reviewer coverage  done  try 1
 $ drover log DEMO-1
 <timestamp>  human  ticket.add
 <timestamp>  human  ticket.start
@@ -148,7 +154,9 @@ Every command takes `--json` and then prints one JSON document: the result, or `
 
 ### Clean up after the walkthrough
 
-A done ticket keeps what it made in your repo: one git worktree per repo, the ticket's branch, and an open herdr workspace for each worktree (a flow that ends with a `watch` stage removes the clean worktrees itself: see Watching). A done ticket cannot be cancelled. To remove the worktrees, close the ticket:
+The template's flow ends with a `watch` stage, so when DEMO-1 ended drover removed its worktree itself, through herdr, because it was clean (see Watching); `drover ticket show` lists no worktree any more. The ticket's branch stays in your repo: delete it with git when you no longer want it.
+
+A ticket of a flow without a `watch` stage keeps what it made in your repo when it is done: one git worktree per repo, the ticket's branch, and an open herdr workspace for each worktree. So does a worktree with uncommitted changes, in any flow. A done ticket cannot be cancelled. To remove the worktrees, close the ticket:
 
 ```
 $ drover ticket close DEMO-1
@@ -250,8 +258,9 @@ It is a client of the daemon like any other command: it polls every second, star
 ```
 + BOARD - shop ---------------------------------------------- 3/5 active, 2/8 agents +
 | intake      spec        build       review      test        pr          watch      |
-|             SHOP-150 ^  SHOP-142 *  SHOP-139 ^  SHOP-131 ^              SHOP-120   |
+|             SHOP-150 ^  SHOP-142 *  SHOP-139 ^  SHOP-131 ^              SHOP-120 ~ |
 |                         SHOP-147 *                                                 |
+| Reviews  api-pr-17 * (review)  web-pr-3 ^ (read)                                   |
 + INBOX (3) -------------------------------------------------------------------------+
 | ^ SHOP-131 task     Test checkout on a real iPhone                                 |
 | ^ SHOP-150 approve  Spec ready, 2 open questions                                   |
@@ -260,29 +269,32 @@ It is a client of the daemon like any other command: it polls every second, star
   * agent working   ^ waiting on you   ~ watching   = paused   ! failed
 ```
 
-The header counts the project's active tickets and running agents against its limits, and says `auto` when autonomous mode is on for the project and `supervisor over budget` when its supervisor has spent its tokens. A ticket shows as `<key> <mark>` in the column of its stage. An inbox line is `<mark> <key> <type> <title>`, with the supervisor's proposal after it (`proposed (no source):` when its source was not found). The selected ticket or ask is in reverse video; the inbox scrolls to it. Under the legend are the keys that apply now and a status line, which shows a refused request's error for five seconds, or the line you are typing. Text from tickets and agents is shown with its control and invisible characters replaced by `?` and cut to fit.
+The header counts the project's active tickets and running agents against its limits, and says `auto` when autonomous mode is on for the project and `supervisor over budget` when its supervisor has spent its tokens. A ticket shows as `<key> <mark>` in the column of its stage; one that watches its pull requests is marked `~`, and a one-off loop is a ticket in a column of its own, `loop`. Reviews of someone else's pull request (`drover review`) are not in the columns: when there are any, they are in one row under them, `Reviews`, each as `<key> <mark> (<stage>)`; when the row is too long for the pane it is cut, and starts at the selected review. The agents in the header include the reviewers and judges at work, and the active tickets do not include reviews, which take no ticket slot. An inbox line is `<mark> <key> <type> <title>`, with the supervisor's proposal after it (`proposed (no source):` when its source was not found). The selected ticket or ask is in reverse video; the inbox scrolls to it. Under the legend are the keys that apply now and a status line, which shows a refused request's error for five seconds, or the line you are typing. Text from tickets and agents is shown with its control and invisible characters replaced by `?` and cut to fit.
 
 | Key | What it does |
 |---|---|
-| `up`/`k`, `down`/`j` | Move the selection (the board runs column by column); in an open ask or ticket, scroll. |
+| `up`/`k`, `down`/`j` | Move the selection (the board runs column by column, then through the reviews); in an open ask or ticket, scroll. |
 | `tab` | Switch between the board and the inbox. |
 | `[`, `]` | The previous or next project. |
 | `enter` | On an ask: accept it (`drover accept`: approve, pass, or the supervisor's proposal). A proposal to `cancel` a stopped stage, a stage stopped for its rejects or a failed ticket waits for a `y`, as `x` does. A proposal cut off on its row opens the ask first, so you read all of it; `enter` there accepts, but only while the proposal's line is all on screen and it is still the proposal the ask showed when you opened it (if not, nothing is sent and the status line says why). The proposal accepted is the one you were shown: if the supervisor's proposal was replaced meanwhile, the daemon refuses and you look again. |
 | `a` | Answer the ask: type the answer, `enter` sends it. |
 | `e` | Edit the supervisor's proposal: the line starts with it, but only when the line can show all of it; a longer one you accept from its detail (`o`, then `enter`) or answer in your own words (`a`). Sent unchanged, it is accepted (the agent reads it from a note, as with `enter`); changed, it is your answer, sent only while the line still shows all of it. |
 | `r` | Reject an approve ask, or fail a task, with a note you type (it may be empty). |
-| `o`, `esc` | Open the selection, and back: an ask's whole body, options and proposal with its source; a ticket's runs with their proof and artifact, its last 20 log lines and its tokens. |
+| `o`, `esc` | Open the selection, and back: an ask's whole body, options and proposal with its source; a ticket's pull requests, its runs with their proof and artifact, its reviewers and judges, its last 20 log lines and its tokens. |
 | `g` | Go to the ticket's agent pane in herdr. |
 | `t` | Take over the ticket, or hand it back when it is taken over. |
 | `p` | Pause the ticket, or resume it when it is paused. |
 | `x` then `y` | Cancel the ticket; any other key after `x` keeps it. |
 | `m` | Move the ticket to the stage you type. |
 | `d` | Open a pane with the diff of the ticket's latest stage, in the ticket's workspace in herdr (the status line says so). drover first looks at the files a new shell reads in the worktree, as before an agent's launch, and opens no shell when one differs from the last commit. |
+| `v` | Open the pull request of the ticket (its first, when it has several), or the one a review is about, in a new pane beside the board: `gzg <link> --tab files` when ghzinga's `gzg` is on the daemon's `PATH`, else `gh pr view <link>`. Does nothing for a ticket with no open pull request. See below. |
 | `A` | Turn autonomous mode off for the project, or on after a `y` (any other key leaves it off). |
 | `T` | Turn autonomous mode off for the ticket, or on after a `y` (from its own setting, else its project's). |
 | `q` | Quit. `ctrl-c` quits too. |
 
 The keys on a ticket act on the selected ticket on the board, or on the selected ask's ticket in the inbox. In a line you are typing, `backspace` deletes, `enter` sends and `esc` drops it. The board takes one key per read of the terminal: a read that brings more than one key, or a line feed, is a paste, whether or not the terminal marked it as one (bracketed paste, whose markers are honoured when the terminal sends them), and so is typing that reaches the board faster than it reads. Pasted text goes into the line you are typing (its line breaks as spaces) and does nothing anywhere else: no pasted `y`, line break or letter confirms, sends or runs anything. Keys that arrive together in one read count as pasted, and outside a line the status line says they were not taken; the keys that come right after them are thrown away too, until nothing has come for 300 ms. A paste that gets nothing for two seconds before its end is dropped. Everything that arrives after that, however late, is thrown away until the paste's end marker comes or you press `esc` (an ESC with more bytes right behind it is taken as part of the paste), and none of it is read as keys; `ctrl-c` still quits. Meanwhile, whatever is open, the status line says `paste dropped: press esc to go on` and the key hint `esc go on`; after `esc` the line you were typing or the ask you had open is as you left it. Turning autonomous mode on, like cancelling a ticket, also waits for a `y`. A key that does not apply does nothing. When the selected ask or ticket goes away (answered from another terminal, say), the status line says so, and the selection rests on the one that took its row; the next key that would act on it does nothing but say `the selection moved to …; press the key again` (a move does not count). If you were typing for it or reading it, or the proposal you are editing was replaced, or the daemon went away meanwhile, the line or the open ask stays on screen but can no longer send anything; `esc` closes it.
+
+What `v` does, exactly. The board sends the daemon the ticket's key and its own pane; the link is not the board's to send. The daemon takes the first link it stored for that ticket (a pull request it opened itself, or the one `drover review` was given), and opens nothing unless it is exactly `https://github.com/<owner>/<repo>/pull/<number>`. It splits a pane off the board's pane, or off the ticket's first worktree's root pane when the board does not run in herdr, and types the one viewer command there; that link is the only part of the command that is not fixed. The new pane's shell starts in your home folder, never in a worktree, so no file an agent or a pull request's author wrote is read by it. The viewer is a program you run in a pane you see, with your own `gh` login: whatever you post or merge from there is your own act. drover itself still never writes to a pull request. Neither ghzinga nor a herdr plugin is needed.
 
 ## Commands
 
@@ -296,8 +308,8 @@ The keys on a ticket act on the selected ticket on the board, or on the selected
 | `drover daemon stop` | Stop the daemon. |
 | `drover ticket add <key> --project <p> --title <t> [--body-file <f>]` | Add a ticket. `--body-file -` reads the body from stdin. |
 | `drover ticket start <key> [--dry]` | Start a ticket. `--dry` runs the fake agent in every stage. Without it, a flow with real agents starts only when the preflight finds nothing (see Real agents). |
-| `drover ticket list` | List tickets with state and stage. |
-| `drover ticket show <key>` | Show runs, asks (with the body of each open ask) and worktrees. |
+| `drover ticket list` | List tickets with state and stage, and the kind of one that is a `loop` or a `review`. |
+| `drover ticket show <key>` | Show pull requests, runs, reviewers and judges, asks (with the body of each open ask) and worktrees. With `--json` also `kind`, `prs` and `seats`. |
 | `drover ticket pause <key>` | Pause a ticket. Not for a ticket that is watching its pull requests. |
 | `drover ticket resume <key>` | Resume a paused ticket. |
 | `drover ticket take-over <key>` | Take over a ticket's agent pane: timers stop, its tool calls are still judged. |
@@ -312,17 +324,18 @@ The keys on a ticket act on the selected ticket on the board, or on the selected
 | `drover accept <ask-id> [<proposal-id>]` | Answer `approve` on an approve ask, `pass` on a task ask, or on a question or choice the supervisor's proposal whose id `drover inbox` shows (`proposed #<id>`); refused when that proposal is not the ask's open one. |
 | `drover auto on\|off (--project <p> \| --ticket <k>)` | Turn autonomous mode on or off for a project, or for one ticket over its project. |
 | `drover log <ticket>` | Show the ticket's event log. |
-| `drover stats [--project <p>]` | Per persona and stage: runs, passes, rejects, attempts (rounds), tokens and time; then per project its supervisor's turns, proposals, applied proposals and tokens. |
+| `drover stats [--project <p>]` | Per persona and stage: runs, passes, rejects, attempts (rounds), tokens and time; then per project its supervisor's turns, proposals, applied proposals and tokens. A reviewer or a judge counts in the row of its persona and the stage it sat on: one run each time it was started, a pass when it finished, its tokens and its time. |
 | `drover plugin link` | Link drover's herdr plugin into herdr (see In herdr). |
 | `drover board [--project <p>]` | Run the board in this terminal (see The board); with `--project`, that project only. Starts the daemon if it is not running. |
 | `drover board --open` | Open drover's board pane beside the herdr pane you are in. Needs the plugin linked. |
 | `<run's drover> done --status pass\|reject (--summary <text> \| --summary-file <file>) [--artifact <path>]` | Used by agents: finish the current stage. |
 | `<run's drover> ask --type approve\|question\|task\|choice --title <t> [--body-file <f>] [--option <o>]...` | Used by agents: raise an ask. |
+| `<seat's drover> done --status pass --summary <text>` | Used by reviewers and judges: say that the findings file or the verdict is written. The status is ignored; drover reads the file. |
 | `<turn's drover> propose <ask-id> (--answer <text> --source <file> \| --none)` | Used by supervisor turns: propose an answer, or none. |
 | `<turn's drover> pause --reason <text>` | Used by supervisor turns holding `pause_ticket`: pause the ticket. |
 | `<turn's drover> restart` | Used by supervisor turns holding `restart_agent`: restart a stage whose agent timed out. |
 
-All commands also accept `--json`. `done` and `ask` are for agents only, and `propose`, `pause` and `restart` for supervisor turns only: each stage run and each turn gets its own `drover` command, whose path is in the agent's prompt, and a call counts for the run or turn whose command it is. They take no run id and do not use the socket. `--summary-file` and `--body-file` name a file in the stage-run directory. Exit codes: 0 success, 1 failure, 2 usage error.
+All commands also accept `--json`. `done` and `ask` are for agents only, and `propose`, `pause` and `restart` for supervisor turns only: each stage run, each reviewer or judge (a seat) and each turn gets its own `drover` command, whose path is in the agent's prompt, and a call counts for the run, seat or turn whose command it is. A seat's command takes `done` and nothing else. They take no run id and do not use the socket. `--summary-file` and `--body-file` name a file in the stage-run directory. Exit codes: 0 success, 1 failure, 2 usage error.
 
 ## How it works
 
@@ -534,10 +547,10 @@ What happens:
 - **drover runs nothing of the pull request, and refuses a repository where making the worktree would.** The review's config has no `setup`, no `check` and no script, whatever the project has: reviewers read tests, they do not run them. Nobody may write the worktree: every persona of a review holds `read_code` alone, reviewers are seats in their own directories (see Real agents, "Reviewers and judges"), and the brief's agent is started in its own run directory, the one place its sandbox may write, not in the worktree. What is left is git itself: creating the worktree is a checkout of the author's files, and a checkout runs your repository's `post-checkout` hook and any smudge or process filter your git config defines, outside any sandbox (a hook that runs `npm install` would run the pull request's install scripts; git-lfs would read the pull request's `.lfsconfig`). So before it reads the pull request, drover asks git, in the repo's main checkout and as a plain `git worktree add` there would read its config (your own `~/.gitconfig` included): is there an executable `post-checkout` hook, where `core.hooksPath` points or in the repository's hooks folder, and is there any `filter.<name>.smudge` or `filter.<name>.process`. If so the review is refused (`unsafe_checkout`), and it is refused the same way when git cannot say. **A repository with git-lfs set up, or with a `post-checkout` hook, cannot use `drover review` yet.** Not covered: a herdr server started with another `HOME` or `XDG_CONFIG_HOME` than the daemon reads another git config than the one drover asked about; and other hooks of yours that git runs on any ref change (`reference-transaction`) run as they do for every fetch, in the main checkout.
 - Before a reviewer or the brief's agent starts, the worktree must still be at the commit the review was opened for. If the branch `drover/review/<key>` was moved meanwhile (a second `drover review` of a pull request that moved, started at the same moment), the ticket fails with `the worktree of <key> is not at the commit this review was opened for ...`: cancel it and run `drover review` again. A reviewer started again after its first try failed is not checked a second time.
 - **A pull request that changes a file an agent or a shell would load is refused** (`unsafe_pr`, `... changes files an agent or a shell would load (<paths>): review it by hand`), before the branch is made. Those are drover's agent and config files anywhere in the tree (`CLAUDE.md`, `AGENTS.md`, `.claude/`, `.codex/`, `.mcp.json`, `.envrc`, `.mise.toml`, `.tool-versions`, hook managers' files, `.gitattributes`, `.gitmodules` and the rest of that list) and, at the top, `.env`, `.env.local` and what shell add-ons load on entering a folder: `.venv`, `.autoenv`, `.autoenv.zsh`, `.autoenv_leave.zsh`, `.env.leave`, `.env.zsh`, `.shadowenv.d`. The reason: in a worktree at the pull request's head those files are its author's, and an agent's program, or the shell of a pane opened there (direnv, mise), would load them. drover reads what the pull request changes with git, from its merge base with the base branch to its head, not from GitHub's file list, which is capped. When there is no merge base, or git cannot list the changes, it is refused the same way (`drover cannot tell what ... changes`).
-- The pull request's title, description, comments and file names are its author's and other people's text. They are never typed into a pane and never run. Agents get them as files drover writes into the ticket folder: `ticket.md` (the title and the description), `notes/pr-comments.md` (each comment and review with its author and time, every line of a body marked `| `; inline comments on the diff are not read, the note gives the link), `notes/pr-stats.json` (files, lines added and deleted, the changed migrations and dependency files, and the `ask_first` categories touched) and `notes/pr-base.txt` (the merge base). Your project's `review` prompts should point the personas at those files. Control characters are replaced where the text is shown.
+- The pull request's title, description, comments and file names are its author's and other people's text. They are never typed into a pane and never run. Agents get them as files drover writes into the ticket folder: `ticket.md` (the title and the description), `notes/pr-comments.md` (each comment and review with its author and time, every line of a body marked `| `; inline comments on the diff are not read, the note gives the link), `notes/pr-stats.json` (files, lines added and deleted, the changed migrations and dependency files, and the `ask_first` categories touched) and `notes/pr-base.txt` (the merge base). Your project's `review` prompts should point the personas at those files; the template's `prompts/review.md` and `prompts/review-brief.md` do. Control characters are replaced where the text is shown.
 - The panel runs as in The review panel, with two differences. What a reviewer is given as "what changed" is the pull request's change: from the merge base to its head. And a blocking finding sends nothing back, since there is no builder: the stage passes as `judged` and the findings go into the brief.
 - The `brief` persona then writes `brief.md` in its run directory (at most 256 KiB; a `done` without it is refused, `bad_brief`). drover keeps the text it read at that `done` and writes `<ticket folder>/brief.md` from it: first `## Findings as checked by drover`, with every blocking and `raise` finding that points at a file and line that exist, as `<severity> <repo>:<file>:<line> (<reviewer>): <text>` (at most 50, each text cut to 300 characters) and the number of nits; then `## The reviewer's brief` and the agent's text. drover's list comes first so that nothing the agent wrote can pass for it.
-- The brief lands in your inbox as a task, `Review brief: <repo>#<number>`, with that file as its body. Marking it done (`pass`) ends the review and removes the worktree; `fail` raises the task again.
+- The brief lands in your inbox as a task, `Review brief: <repo>#<number>`, with that file as its body. On the board the review is in the `Reviews` row, and `v`, on the review or on its brief's ask, opens the pull request in a pane (see The board). Marking it done (`pass`) ends the review and removes the worktree; `fail` raises the task again.
 - **Rounds.** Running `drover review` again on the same pull request is refused while a review of it is open (`review_open`), and when its head is still the commit the last finished round reviewed (`nothing_new`). After new commits it starts a new ticket, `<key>-r2`, then `-r3`: its `notes/` also hold `previous-findings.json` (the last finished round's checked findings, by reviewer) and `previous-head.txt`, for the brief to say what changed and which findings are resolved.
 - A review counts against `max_agents` and has its own token budget, like any ticket. It does not count against `max_active_tickets`: it starts when the project's ticket slots are full, and takes none.
 - A review with real agents is preflighted as `ticket start` is (see Real agents). That check asks for Claude Code's trust in the repository even though no agent of a review starts in a worktree.
