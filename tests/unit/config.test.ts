@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
-import { ConfigError, flowConfig, loadProject, parsePersona, unsupportedFields } from '../../src/config/project';
+import { ConfigError, flowConfig, loadProject, parsePersona } from '../../src/config/project';
 import { ensureFixtureRepos, FIXTURE, removeTempProjects, writeTempProject } from './helpers-config';
 
 beforeAll(ensureFixtureRepos);
@@ -72,16 +72,6 @@ test('unknown keys, judge and supervisor must be valid', () => {
   expect(p).toMatch(/supervisor: unknown persona nobody/);
   expect(p).toMatch(/unknown judge persona ghost/);
   expect(p).toMatch(/unknown key extra/);
-});
-
-test('unsupportedFields names stage and field', () => {
-  const root = writeTempProject({ stages: [{ id: 'review', owners: ['skeptic'], prompt: 'prompts/review.md' }, { id: 'loop', owner: 'planner', goal: 'done', judge: 'skeptic' }] });
-  // A panel and a judge of drover's fake agent run; with a reviewer or a judge of a real kind they do not yet, unless the ticket is a dry run.
-  expect(unsupportedFields(loadProject(root), false)).toEqual([]);
-  writeFileSync(join(root, 'personas/skeptic.md'), '---\nagent: claude\ncan: [read_code]\n---\nYou review.\n');
-  expect(unsupportedFields(loadProject(root), false)).toEqual(['stage review: owners', 'stage loop: goal', 'stage loop: judge']);
-  expect(unsupportedFields(loadProject(root), true)).toEqual([]);
-  expect(unsupportedFields(loadProject(FIXTURE), false)).toEqual([]);
 });
 
 const dirs: string[] = [];
@@ -378,8 +368,3 @@ test('resume and the limit keys take what the project gives', () => {
   expect(loadProject(project({ limits: { warn_at: 1 } })).limits.warnAt).toBe(1);
 });
 
-test('a flow with watch is no longer refused at start', () => {
-  const configWithWatch = loadProject(project({ stages: [...six(), WATCH] }));
-  expect(unsupportedFields(configWithWatch, false)).not.toContain('stage watch: watch');
-  expect(unsupportedFields(configWithWatch, false)).toEqual([]);
-});

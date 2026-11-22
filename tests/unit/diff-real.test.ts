@@ -1052,3 +1052,45 @@ test('a sparse checkout: a file outside its cone, on disk when the stage started
   expect(sh(api, 'show', '--name-status', '--format=', 'HEAD')).toBe('D\tdocs/d.md\nM\tsrc/a.ts\n');
   expect(sh(api, 'ls-tree', '-r', '--name-only', 'HEAD', 'docs')).toBe('docs/e.md\n'); // absent at the base: kept, no deletion
 });
+
+test('a real reviewer is given the builder\'s change as a file the daemon wrote, a new file nobody staged included', async () => {
+  const stages = [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }, { id: 'review', owners: ['skeptic'], on_reject: 'build' }];
+  const env = await real('build', mainApi => {
+    const personas = join(mainApi, '../../personas');
+    writeFileSync(join(personas, 'minimalist.md'), '---\nagent: fake\ncan: [read_code, edit_code]\n---\nSmall.\n'); // no `commit`: its work stays in the worktree
+    writeFileSync(join(personas, 'skeptic.md'), '---\nagent: claude\ncan: [read_code, comment, reject_stage]\n---\nYou review.\n');
+  }, { stages });
+  write(env.api, { 'src/cart.js': 'export const total = (a, tax) => a - tax;\n', 'src/a.ts': 'export const a = 2;\n' });
+  expect(sh(env.api, 'status', '--porcelain')).toContain('?? src/cart.js'); // untracked: `git diff <base>` would not show it
+  await done(env);
+  const seat = env.repo.seatsForTicket('S-1')[0]!;
+  expect(seat).toMatchObject({ role: 'reviewer', state: 'working' });
+  const typed = String(env.herdr.calls.find(c => c.method === 'prompt')!.args[1]);
+  const file = /What changed is in (\S+), written by drover/.exec(typed)![1]!;
+  expect(file.startsWith(join(ticketDir('S-1'), 'notes/'))).toBe(true);
+  expect(typed).not.toMatch(/\bgit\b/);
+  const text = readFileSync(file, 'utf8');
+  const [api, web] = text.split(`== web ${env.web} ==\n`);
+  expect(api).toStartWith(`== api ${env.api} ==\nM src/a.ts\nA src/cart.js\n\ndiff --git a/src/a.ts b/src/a.ts\n`);
+  expect(api).toContain('+++ b/src/cart.js\n@@ -0,0 +1 @@\n+export const total = (a, tax) => a - tax;\n');
+  expect(api).toContain('-export const a = 1;\n+export const a = 2;\n');
+  expect(web).toBe('(no change)\n\n');
+  expect(sh(env.api, 'status', '--porcelain')).toContain('?? src/cart.js'); // reading it staged nothing
+});
+
+test('diffTrees gives the diff of two trees and cuts it at its limit', async () => {
+  const main = repository({ 'a.txt': 'first line\n' });
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  const shot = async () => (await realGit.snapshot(co, join(tmp('drover-idx-'), 'index')))!.tree;
+  const before = await shot();
+  write(wt, { 'a.txt': 'first line\nsecond line\n', 'new.txt': 'x'.repeat(5000) + '\n' });
+  const after = await shot();
+  const whole = (await realGit.diffTrees(co, before, after, 1024 * 1024))!;
+  expect(whole.cut).toBe(false);
+  expect(whole.text).toContain('+second line');
+  expect(whole.text).toContain('+++ b/new.txt');
+  const cut = (await realGit.diffTrees(co, before, after, 100))!;
+  expect(cut).toEqual({ text: whole.text.slice(0, 100), cut: true });
+  expect(await realGit.diffTrees(co, before, 'no-such-tree', 100)).toBeNull();
+});

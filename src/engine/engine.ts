@@ -1,5 +1,5 @@
 import { cliPath, ctlDir, prepareRun } from '../agents/channel';
-import { loadProject, unsupportedFields } from '../config/project';
+import { loadProject } from '../config/project';
 import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
 import type { PrDriver } from '../pr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
@@ -167,10 +167,6 @@ export class Engine {
       const project = repo.getProject(ticket.project);
       if (!project) throw new EngineError('unknown_project', `unknown project: ${ticket.project}`);
       const config = loadProject(project.path);
-      const unsupported = unsupportedFields(config, opts.dry ?? false);
-      if (unsupported.length) {
-        throw new EngineError('unsupported_flow', `ticket ${key} uses what this version cannot run: ${unsupported.join(', ')}`);
-      }
       await opts.vet?.(config);
       repo.updateTicket(key, { config, dry: opts.dry ?? false });
       repo.log({ ticket: key, actor: 'human', action: 'ticket.start' });

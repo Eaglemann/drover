@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { kindsOf, otherWorktrees, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
-import { ConfigError, loadProject, unsupportedFields } from '../config/project';
+import { ConfigError, loadProject } from '../config/project';
 import { agentFileDrift, driftError } from '../engine/agent-files';
 import { budgetView } from '../engine/budget';
 import { takeOver } from '../engine/control';
@@ -57,7 +57,7 @@ const int = (p: Params, name: string): number => (Number.isInteger(p[name]) ? p[
  * problem is said at once. It is asked outside the engine's queue (its probes start programs and may
  * take seconds), on the project as it is read here; the returned text is that reading, which the
  * start, in the queue, must find unchanged. Undefined when there is nothing to ask: the ticket is not
- * new, is unknown, or its flow cannot run at all, which the start itself says; a start that then finds
+ * new or is unknown, which the start itself says; a start that then finds
  * a flow with real agents refuses it (the state changed between the two reads). The agents' homes are
  * made first, so that what a refusal tells the human to run (a login for drover's Claude Code folder)
  * has its folder; what was taken out of them is logged (`home.clean`).
@@ -67,7 +67,6 @@ async function vetRealAgents(probe: Probe, repo: Repo, key: string): Promise<str
   const project = ticket?.state === 'new' ? repo.getProject(ticket.project) : undefined;
   if (!project) return undefined;
   const config = loadProject(project.path);
-  if (unsupportedFields(config, false).length) return undefined;
   const homes = prepareHomes(kindsOf(config));
   if (homes.removed.length) repo.log({ ticket: key, actor: 'daemon', action: 'home.clean', reason: homes.removed.join(', ') });
   const problems = await preflight(config, probe, stateDir(), homes, otherWorktrees(repo, key));
@@ -175,8 +174,8 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     'ticket.start': async p => {
       const dry = p.dry === true;
       const vetted = dry ? undefined : await vetRealAgents(deps.probe ?? realProbe, repo, str(p, 'key'));
-      // What the start finds must be what was checked; a flow with real agents that was not checked at all (the ticket was not new yet, or the
-      // flow could not run, when it was read above) does not start unchecked.
+      // What the start finds must be what was checked; a flow with real agents that was not checked at all (the ticket was not new yet
+      // when it was read above) does not start unchecked.
       await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : config => {
         if (vetted === undefined ? kindsOf(config).length > 0 : JSON.stringify(config) !== vetted) {
           throw new EngineError('preflight_failed', 'the project changed while it was being checked; start the ticket again');

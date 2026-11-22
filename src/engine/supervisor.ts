@@ -236,11 +236,11 @@ function codexBinary(): string | null {
 }
 
 /**
- * `codex features list` for supervisor turns, kept per engine (this daemon) for the codex it was read
+ * `codex features list` for supervisor turns and seats (seat-launch.ts), kept per engine (this daemon) for the codex it was read
  * for (`codexBinary`): asked again when that changed (an upgrade may switch a new feature on), or was
  * not found, or the last listing failed.
  */
-async function codexFeatures(core: Core): Promise<string[] | null> {
+export async function codexFeatures(core: Core): Promise<string[] | null> {
   const binary = codexBinary();
   const kept = listed.get(core);
   if (binary !== null && kept?.binary === binary) return kept.on;

@@ -1,9 +1,10 @@
-import { cliPath, turnCli, turnDir } from '../agents/channel';
+import { cliPath, seatCli, seatDir, turnCli, turnDir } from '../agents/channel';
+import { overBudget } from '../engine/budget';
 import { runPath } from '../engine/folder';
 import { orderedWorktrees } from '../engine/worktrees';
 import { stateDir, ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
-import type { Persona, StageRun, SupervisorRun, Ticket } from '../types';
+import type { Persona, Seat, StageRun, SupervisorRun, Ticket } from '../types';
 import type { RunPolicy } from './evaluate';
 import { readApproved } from './scope';
 
@@ -47,5 +48,23 @@ export function supervisorPolicy(repo: Repo, ticket: Ticket, turn: SupervisorRun
     agent: config.personas[turn.persona]!.agent, can: ['read_code'], cli: turnCli(turn.id), cwd: turnDir(ticket.key, turn.id),
     stateDir: stateDir(), ticketDir: ticketDir(ticket.key), runDir: turnDir(ticket.key, turn.id), projectRoot: config.root, worktrees,
     fence: {}, askFirst: {}, approved: [], neverAutoExtra: config.neverAuto, grants: [], overBudget: false,
+  };
+}
+
+/**
+ * The policy of a reviewer's or a judge's seat: as a supervisor turn's, with the seat's own directory as
+ * its run directory and where it works, and its own command (`seatCli`). It holds `read_code` whatever
+ * its persona says. At the ticket's token budget, or while an over-budget ask is open (as `decide` has
+ * it for a run, daemon/agents.ts), it is denied everything but that command.
+ */
+export function seatPolicy(repo: Repo, ticket: Ticket, seat: Seat): RunPolicy {
+  const config = ticket.config!;
+  const worktrees = orderedWorktrees(repo, ticket).map(w => ({ repo: w.repo, path: w.path }));
+  const dir = seatDir(ticket.key, seat.id);
+  return {
+    agent: config.personas[seat.persona]!.agent, can: ['read_code'], cli: seatCli(seat.id), cwd: dir,
+    stateDir: stateDir(), ticketDir: ticketDir(ticket.key), runDir: dir, projectRoot: config.root, worktrees,
+    fence: {}, askFirst: {}, approved: [], neverAutoExtra: config.neverAuto, grants: [],
+    overBudget: overBudget(repo, ticket) || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'budget'),
   };
 }

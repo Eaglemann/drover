@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { parse, stringify } from 'yaml';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { openRun } from '../../src/engine/control';
@@ -96,6 +97,7 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     // `from` may be a head, as at a launch (agent-files.ts): the tree it committed, the first tree for the head a worktree starts with.
     changes: async (co, from, to) => between(co.path, from === 'h0' ? 't0' : from === head(co.path).sha ? head(co.path).tree : from, to).flatMap(t => t.changes),
     addedLines: async (co, from, to) => between(co.path, from, to).flatMap(t => t.added),
+    diffTrees: async (co, from, to) => ({ text: between(co.path, from, to).flatMap(t => [...t.changes.map(c => `+++ b/${c.path}`), ...t.added.map(l => `+${l}`)]).join('\n'), cut: false }),
     merges: async () => 0,
     ahead: async () => ({ commits: 0, files: 0, added: 0, deleted: 0 }),
     tops: async () => ['src', 'lib', 'docs', 'package.json', 'README.md', 'fixed.txt'],
@@ -302,6 +304,48 @@ export async function realSupervisor(agent: AgentKind = 'claude', can = 'read_co
   const raise = (type: 'question' | 'choice' = 'question') =>
     env.engine.raiseAsk({ runId: liveRun(env.repo).id }, type === 'choice' ? { type, title: 'Which queue?', options: ['jobs', 'mail'] } : { type, title: 'Which queue?' });
   return { ...env, before, raise };
+}
+
+/** A home folder of the test's own, with a Codex login file for drover's Codex home to link to; `teardown` removes it and puts `HOME` back. */
+export function ownHome(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'drover-home-')));
+  dirs.push(dir);
+  mkdirSync(join(dir, '.codex'));
+  writeFileSync(join(dir, '.codex', 'auth.json'), '{}');
+  const had = process.env.HOME;
+  restores.push(() => void (process.env.HOME = had));
+  process.env.HOME = dir;
+  return dir;
+}
+
+export const SEAT_GOAL = 'The cart total is right';
+
+/**
+ * S-1 started, in a home of the test's own, on a flow of build (the fake `minimalist`; with `judge`, its goal `SEAT_GOAL` judged by
+ * `skeptic`) and, unless `panel` is null, a review panel of `panel` (by default `skeptic` alone) that sends back to build. `skeptic` is an
+ * `agent` persona holding a reviewer's powers, `planner2` a fake reader; each worktree has `a.txt`, two lines. `built` has the builder
+ * report a pass and waits for what follows, a real seat's launch and its prompt included.
+ */
+export async function realSeats(agent: AgentKind = 'claude', o: { judge?: boolean; panel?: string[] | null; title?: string } = {}) {
+  ownHome();
+  const env = await setup();
+  writeFileSync(`${env.projectRoot}/personas/skeptic.md`, `---\nagent: ${agent}\ncan: [read_code, comment, reject_stage]\n---\nYou review.\n`);
+  writeFileSync(`${env.projectRoot}/personas/planner2.md`, '---\nagent: fake\ncan: [read_code]\n---\nYou review.\n');
+  const file = join(env.projectRoot, 'drover.yaml'); // read again when the ticket starts
+  writeFileSync(file, stringify({ ...parse(readFileSync(file, 'utf8')), stages: [
+    { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', ...(o.judge ? { goal: SEAT_GOAL, judge: 'skeptic', max_attempts: 3 } : {}) },
+    ...(o.panel === null ? [] : [{ id: 'review', owners: o.panel ?? ['skeptic'], prompt: 'prompts/review.md', on_reject: 'build', max_attempts: 3 }]),
+  ] }));
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: o.title ?? 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  for (const wt of env.repo.worktreesFor('S-1')) writeFileSync(join(wt.path, 'a.txt'), 'one\ntwo\n');
+  const built = async (summary = 'built'): Promise<void> => {
+    await env.engine.agentDone({ runId: env.repo.liveRuns().find(r => r.stageId === 'build')!.id }, { status: 'pass', summary });
+    await env.engine.idle();
+  };
+  /** The latest seat of `role` on S-1. */
+  const seatOf = (role: SeatRole, persona = 'skeptic'): Seat => env.repo.seatsForTicket('S-1').findLast(s => s.role === role && s.persona === persona)!;
+  return { ...env, built, seatOf };
 }
 
 export function openAsk(repo: Repo, ticket: string): Ask {

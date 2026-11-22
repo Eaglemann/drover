@@ -4,8 +4,9 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { cliPath, codexHookCommand, codexHookFile, ctlDir, hookArgv, hookScript, turnCtl, turnDir } from '../../src/agents/channel';
-import { agentHomes, codexLogin, KEPT_FEATURES, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, prepareLaunch, type Probe, realProbe, TOOL_ENV } from '../../src/agents/launch';
+import { agentHomes, codexLogin, KEPT_FEATURES, kindsOf, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, prepareLaunch, type Probe, realProbe, TOOL_ENV } from '../../src/agents/launch';
 import { parsePersona } from '../../src/config/persona';
+import { loadProject } from '../../src/config/project';
 import { agentHandlers, ASTRAY, decide, REWRAPPED } from '../../src/daemon/agents';
 import { startJudge } from '../../src/daemon/judge';
 import { agentFileDrift, CC_WRITES } from '../../src/engine/agent-files';
@@ -20,6 +21,7 @@ import type { AgentKind, Persona, Power, ProjectConfig } from '../../src/types';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
 import { checks, fakeGit, liveRun, openAsk, setup, teardown } from './helpers';
+import { writeTempProject } from './helpers-config';
 
 const temps: string[] = [];
 const HOME = process.env.HOME;
@@ -1668,4 +1670,26 @@ test('while the worktrees are looked through for a launch, other tickets\' opera
   await env.engine.idle();
   expect(env.herdr.calls.some(c => c.method === 'startAgent' || c.method === 'splitPane')).toBe(false);
   expect(env.repo.getTicket('S-1')!.state).toBe('cancelled');
+});
+
+test('kindsOf counts reviewers, judges and the review block', () => {
+  // The builder is the fake agent; skeptic (claude) reviews in a panel, judge (codex) judges a stage, scribe (claude) writes the review block's brief.
+  const stages = [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', goal: 'It works', judge: 'judge' }, { id: 'review', owners: ['skeptic'] }];
+  const root = writeTempProject({ stages, review: { owners: ['skeptic'], brief: 'scribe' } });
+  const reader = (agent: string) => `---\nagent: ${agent}\ncan: [read_code]\n---\nYou read.\n`;
+  for (const [name, agent] of [['skeptic', 'claude'], ['judge', 'codex'], ['scribe', 'claude']]) writeFileSync(join(root, 'personas', `${name}.md`), reader(agent!));
+  const config = loadProject(root);
+  expect(config.stages.map(s => s.owner && config.personas[s.owner]!.agent)).toEqual(['fake', undefined]); // no stage is owned by a real agent
+  expect(kindsOf(config).sort()).toEqual(['claude', 'codex']);
+  expect(kindsOf({ ...config, stages: config.stages.map(s => ({ ...s, judge: undefined, goal: undefined })) }).sort()).toEqual(['claude']);
+  // Each place alone is enough to have its kind checked at `ticket start`.
+  const none = { ...config, review: undefined, stages: config.stages.map(s => ({ ...s, judge: undefined, goal: undefined, owners: undefined })) };
+  expect(kindsOf(none)).toEqual([]);
+  expect(kindsOf({ ...none, stages: config.stages.map(s => ({ ...s, judge: undefined, goal: undefined })) })).toEqual(['claude']); // owners
+  expect(kindsOf({ ...none, stages: config.stages.map(s => ({ ...s, owners: undefined })) })).toEqual(['codex']); // judge
+  writeFileSync(join(root, 'personas', 'skeptic.md'), reader('fake'));
+  expect(kindsOf({ ...loadProject(root), stages: none.stages })).toEqual(['claude']); // review.brief
+  writeFileSync(join(root, 'personas', 'scribe.md'), reader('fake'));
+  writeFileSync(join(root, 'personas', 'skeptic.md'), reader('codex'));
+  expect(kindsOf({ ...loadProject(root), stages: none.stages })).toEqual(['codex']); // review.owners
 });

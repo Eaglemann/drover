@@ -168,7 +168,8 @@ function insertBudgetAsk(core: Core, ticket: Ticket, runId: number | null): void
  * own; a failed send is logged.
  *
  * A ticket with a queued seat held at the cap (`seatsPass`, seats.ts) is asked about whatever its run's
- * state, or the seat would wait for ever. For such a `checking` run, and for a run without a persona (a
+ * state, or the seat would wait for ever; and so is one whose real judge is starting or at work, which the
+ * hook denies everything but its `done` at the cap (daemon/seats.ts): it would sit out its time first. For such a `checking` run, and for a run without a persona (a
  * panel's: it has no agent), the ask is raised without a run and nothing of the run is stopped: there is
  * no agent to tell the answer, and the approval lets the ticket go on as it is (`startHeld`).
  */
@@ -176,7 +177,7 @@ export async function raiseBudget(core: Core, key: string): Promise<void> {
   const { repo, herdr } = core.deps;
   const ticket = core.ticket(key);
   const run = repo.runsFor(key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
-  const held = repo.liveSeats().some(s => s.ticket === key && s.state === 'queued');
+  const held = repo.liveSeats().some(s => s.ticket === key && (s.state === 'queued' || (s.role === 'judge' && !fakeRun(ticket, s.persona))));
   if (!run || (run.state === 'checking' && !held) || !overBudget(repo, ticket) || hasOpenAsk(repo, key) || (ticket.state !== 'active' && ticket.state !== 'paused')) return;
   const untold = run.state === 'checking' || run.persona === null;
   repo.atomically(() => {

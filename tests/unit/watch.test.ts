@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { loadProject, unsupportedFields } from '../../src/config/project';
+import { loadProject } from '../../src/config/project';
 import { Engine } from '../../src/engine/engine';
 import { ticketTo } from '../../src/engine/transitions';
 import { ticketMark } from '../../src/engine/views';
@@ -41,8 +41,6 @@ test('a ticket at watch is watching, holds no slot, and is marked ~', async () =
 test('a flow with watch is no longer refused at start', () => {
   const configWithWatch = loadProject(tempProject(withWatchStage()));
   expect(configWithWatch.stages.map(s => s.id)).toEqual(['build', 'pr', 'watch']);
-  expect(unsupportedFields(configWithWatch, false)).not.toContain('stage watch: watch');
-  expect(unsupportedFields(configWithWatch, false)).toEqual([]);
 });
 
 test('polls once a minute, not on every tick', async () => {

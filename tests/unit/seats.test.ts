@@ -18,7 +18,7 @@ import { evaluate } from '../../src/policy/evaluate';
 import { policyFor } from '../../src/policy/run-policy';
 import { FakePr } from '../../src/pr/fake';
 import type { Seat, StageRun } from '../../src/types';
-import { answer, asPanel, checks, fakeGit, liveRun, seated, started, teardown, withSettler, withVetter } from './helpers';
+import { answer, asPanel, checks, fakeGit, liveRun, ownHome, seated, started, teardown, withSettler, withVetter } from './helpers';
 
 const channels: { stop(): unknown }[] = [];
 
@@ -175,19 +175,21 @@ test('a real seat whose agent exited ends interrupted; while something runs in i
   expect(repo.seatsForRun(run.id)).toHaveLength(1); // it was the last try
 });
 
-test('a seat of a real agent kind ends failed until real seats arrive, and is retried once', async () => {
+test('a seat of a real agent kind is started as that agent, and is at work once its input box shows', async () => {
+  ownHome();
   const env = await started('S-1');
   const { repo } = env;
   const config = repo.getTicket('S-1')!.config!;
   repo.updateTicket('S-1', { config: { ...config, personas: { ...config.personas, skeptic: { ...config.personas.skeptic!, agent: 'codex' } } } });
-  const before = (await paneIds(env)).length;
-  const [first] = await seated(env, 'S-1', 'judge', ['skeptic']);
-  expect(first).toMatchObject({ state: 'ended', outcome: 'failed', paneId: null });
-  await env.engine.tick(); // its retry starts on the next pass
-  expect(repo.seatsForRun(liveRun(repo).id).map(s => [s.try, s.state, s.outcome])).toEqual([[1, 'ended', 'failed'], [2, 'ended', 'failed']]);
-  expect(logged(env, 'seat.end').map(e => e.reason)).toEqual(Array(2).fill('judge skeptic: failed: real reviewer and judge agents arrive with Task 9'));
-  expect((await paneIds(env)).length).toBe(before);
-  expect(env.herdr.calls.filter(c => c.method === 'startAgent')).toEqual([]);
+  const [first] = await seated(env, 'S-1', 'reviewer', ['skeptic']);
+  // Its agent is up, its input box not yet seen: `starting`, so no pass takes a pane whose agent is still coming up for one whose agent left.
+  expect(first).toMatchObject({ state: 'starting', outcome: null });
+  expect(env.herdr.calls.filter(c => c.method === 'startAgent').map(c => c.args.slice(0, 2))).toEqual([[first!.paneId, 'codex']]);
+  await env.engine.idle();
+  expect(repo.getSeat(first!.id)).toMatchObject({ state: 'working', outcome: null });
+  await env.engine.tick();
+  await env.engine.tick();
+  expect(repo.seatsForRun(liveRun(repo).id).map(s => [s.try, s.state])).toEqual([[1, 'working']]); // and it stays so: no try is spent
 });
 
 test('a seat that cannot start ends failed and its pane is closed', async () => {

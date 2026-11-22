@@ -73,7 +73,7 @@ const HOOK = resolve(import.meta.dir, 'hook.ts');
  * other tickets' worktrees; `loaded`: the paths of `loadedPaths`; `features`: what `codex features
  * list` shows on; `envNames`: the names of the variables in the daemon's environment. `inRunDir`:
  * the agent starts in its run directory, the one place its sandbox may write, not in the first
- * worktree (a supervisor turn: it may write no worktree, whatever its kind).
+ * worktree (a supervisor turn, a reviewer's or a judge's seat: it may write no worktree, whatever its kind).
  */
 export interface LaunchInput {
   persona: Persona; runDir: string; ctl: string; stateDir: string; ticketDir: string; home: string; agentHome: string; inRunDir?: boolean;
@@ -495,10 +495,10 @@ const NO_CODEX_LOGIN = (home: string): string => `codex is not logged in for dro
   + 'If `codex login status` already says you are logged in, your login is kept in the system keyring: set cli_auth_credentials_store = "file" in ~/.codex/config.toml and run codex login again';
 
 /**
- * `launch` for a stage run or a supervisor turn on this machine, every path by its real path, its files
- * written into its control directory `ctl` (daemon-only: `ctlDir` of a run, `turnCtl` of a turn).
+ * `launch` for a stage run, a supervisor turn or a seat on this machine, every path by its real path, its files
+ * written into its control directory `ctl` (daemon-only: `ctlDir` of a run, `turnCtl` of a turn, `seatCtl` of a seat).
  * `features`: as `codex features list` gave them just before.
- * `removed`: what `prepareHomes` took out of the agent's home. `inRunDir`: a supervisor turn's
+ * `removed`: what `prepareHomes` took out of the agent's home. `inRunDir`: a supervisor turn's or a seat's
  * (`LaunchInput`).
  */
 export async function prepareLaunch(o: {
@@ -576,11 +576,12 @@ const NOT_ZSH = (account: string | null, pane: string | undefined): string => `C
   + 'Codex runs drover\'s hook through those shells, and bash and sh obey BASH_ENV, SHELLOPTS and PS4 and read start files that can run code before that hook, which drover cannot stop; '
   + 'make zsh your login shell (chsh -s /bin/zsh) and start herdr\'s server and the drover daemon with SHELL set to it, or give the stage to a claude persona';
 
-/** The real agent kinds that own a stage of the flow, or are its supervisor. */
+/** The real agent kinds that own a stage of the flow, review it in a panel (`owners`) or judge it, are its supervisor, or are named by the `review` block. */
 export const kindsOf = (config: ProjectConfig): AgentKind[] => [...new Set([
-  ...config.stages.flatMap(s => (s.owner === undefined || s.owner === 'human' ? [] : [config.personas[s.owner]?.agent])),
-  ...(config.supervisor === undefined ? [] : [config.personas[config.supervisor]?.agent]),
-].filter((k): k is AgentKind => k !== undefined && k !== 'fake'))];
+  ...config.stages.flatMap(s => [...(s.owner === undefined || s.owner === 'human' ? [] : [s.owner]), ...(s.owners ?? []), ...(s.judge === undefined ? [] : [s.judge])]),
+  ...(config.supervisor === undefined ? [] : [config.supervisor]),
+  ...(config.review === undefined ? [] : [...config.review.owners, config.review.brief]),
+].map(name => config.personas[name]?.agent).filter((k): k is AgentKind => k !== undefined && k !== 'fake'))];
 
 /**
  * Every reason a ticket of this project cannot run its real agents here; empty when there is none.

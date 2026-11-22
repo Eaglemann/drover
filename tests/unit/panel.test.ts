@@ -2,7 +2,6 @@ import { afterEach, expect, test } from 'bun:test';
 import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
-import { loadProject, unsupportedFields } from '../../src/config/project';
 import { seatHandlers } from '../../src/daemon/seats';
 import { Engine } from '../../src/engine/engine';
 import { runPath } from '../../src/engine/folder';
@@ -604,20 +603,18 @@ test('a human\'s answer about a reviewer that a stopped daemon never carried out
   expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'judged' });
 });
 
-test('a non-dry ticket with a real reviewer is still refused at start', async () => {
+test('a non-dry ticket with a real reviewer starts; on a dry run its reviewers are the fake agent', async () => {
   const env = await panelEnv({ personas: { skeptic: READER('claude') } });
   await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
-  await expect(env.engine.startTicket('S-1')).rejects.toMatchObject({ code: 'unsupported_flow', message: expect.stringContaining('stage review: owners') });
-  expect(env.repo.getTicket('S-1')!.state).toBe('new');
-  await env.engine.startTicket('S-1', { dry: true });
-  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', dry: true });
-  const config = loadProject(env.projectRoot);
-  expect(unsupportedFields(config, false)).toEqual(['stage review: owners']);
-  expect(unsupportedFields(config, true)).toEqual([]);
+  await env.engine.startTicket('S-1'); // refused until real seats arrived (seat-launch.test.ts has what a real reviewer is started with)
+  expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', dry: false });
+  await env.engine.cancelTicket('S-1');
+  await start(env, 'S-2', { dry: true });
+  expect(env.repo.getTicket('S-2')).toMatchObject({ state: 'active', dry: true });
   // On the dry run the reviewers are drover's fake agent, whatever their persona files say.
-  for (const wt of env.repo.worktreesFor('S-1')) writeFileSync(join(wt.path, 'a.txt'), 'one\ntwo\n');
-  await build(env);
-  expect(env.repo.seatsForRun(reviewRun(env).id).map(s => [s.persona, s.state])).toEqual([['skeptic', 'working'], ['planner2', 'working']]);
+  await build(env, 'S-2');
+  expect(env.repo.seatsForRun(reviewRun(env, 'S-2').id).map(s => [s.persona, s.state])).toEqual([['skeptic', 'working'], ['planner2', 'working']]);
+  expect(env.herdr.calls.filter(c => c.method === 'startAgent')).toEqual([]);
 });
 
 test('a review ticket\'s blocking finding does not reject: nobody is there to fix someone else\'s pull request', async () => {

@@ -302,19 +302,6 @@ export function loadProject(rootArg: string): ProjectConfig {
   };
 }
 
-/**
- * What the flow uses that this version cannot run. A panel (`owners`) and a judge (`goal` with `judge`) run with drover's fake agent only so far:
- * each is reported when one of its personas is of a real kind, unless the ticket is a dry run (`dry`), where every persona is the fake one.
- */
-export function unsupportedFields(config: ProjectConfig, dry: boolean): string[] {
-  const out: string[] = [];
-  for (const s of config.stages) {
-    if (s.owners !== undefined && !dry && s.owners.some(o => config.personas[o]!.agent !== 'fake')) out.push(`stage ${s.id}: owners`);
-    if (s.judge !== undefined && !dry && config.personas[s.judge]!.agent !== 'fake') out.push(`stage ${s.id}: goal`, `stage ${s.id}: judge`);
-  }
-  return out;
-}
-
 /** The config a ticket of flow `name` takes with it: that flow alone, as its stages and its one flow. Null when there is no such flow. */
 export function flowConfig(config: ProjectConfig, name: string): ProjectConfig | null {
   if (!has(config.flows, name)) return null;

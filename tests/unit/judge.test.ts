@@ -803,16 +803,15 @@ test('a judged stage with a gate reaches it only after a verdict of met', async 
   expect(buildRun(env)).toMatchObject({ state: 'passed', proof: 'judged' });
 });
 
-test('a non-dry ticket whose judge is of a real kind is refused at start; a dry one starts', async () => {
+test('a non-dry ticket whose judge is of a real kind starts; on a dry run its judge is the fake agent', async () => {
   const env = await setup({ stages: [BUILD] });
   const { engine, repo } = env;
   writeFileSync(`${env.projectRoot}/personas/skeptic.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou judge.\n');
+  await engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
+  await engine.startTicket('S-2'); // refused until real seats arrived (seat-launch.test.ts has what a real judge is started with)
+  expect(repo.getTicket('S-2')).toMatchObject({ state: 'active', dry: false });
+  await engine.cancelTicket('S-2');
   await engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
-  const err = await engine.startTicket('S-1').catch(e => e);
-  expect(err).toMatchObject({ code: 'unsupported_flow' });
-  expect(err.message).toContain('stage build: goal');
-  expect(err.message).toContain('stage build: judge');
-  expect(repo.getTicket('S-1')).toMatchObject({ state: 'new', config: null });
   await engine.startTicket('S-1', { dry: true });
   for (const wt of repo.worktreesFor('S-1')) writeFileSync(join(wt.path, 'a.txt'), 'one\ntwo\n');
   await pass(env);

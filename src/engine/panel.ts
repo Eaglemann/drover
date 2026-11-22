@@ -119,7 +119,7 @@ export const vetFindings: Vetter = (core, ticket, seat) => {
 const baseNote = (ticket: Ticket, run: StageRun): string => join(ticketDir(ticket.key), 'notes', `${String(run.n).padStart(2, '0')}-review-base.txt`);
 
 /** The base tree, in `name`'s worktree, of the ticket's earliest run that recorded one: where the ticket's work started. */
-function firstBase(repo: Repo, ticket: Ticket, name: string): string {
+export function firstBase(repo: Repo, ticket: Ticket, name: string): string {
   for (const run of repo.runsFor(ticket.key)) {
     const { base } = runTrees(ticket, run, name);
     if (base !== null) return base;

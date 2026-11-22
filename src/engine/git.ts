@@ -53,6 +53,8 @@ export interface GitReader {
   changes(co: Checkout, from: string, to: string): Promise<Change[] | null>;
   /** The lines added to `files` from tree `from` to tree `to`, without their `+`. */
   addedLines(co: Checkout, from: string, to: string, files: string[]): Promise<string[] | null>;
+  /** The diff from tree `from` to tree `to` as text, its first `max` bytes (`cut` when there was more); null when git fails or takes too long. */
+  diffTrees(co: Checkout, from: string, to: string, max: number): Promise<{ text: string; cut: boolean } | null>;
   /** How many merge commits `toHead` has that `fromHead` has not. */
   merges(co: Checkout, fromHead: string, toHead: string): Promise<number | null>;
   /** The commits `head` has that `base` has not, and what they change from where the two parted: files, lines added, lines deleted. Null when git fails. */
@@ -149,12 +151,12 @@ function withConfig(env: Record<string, string>, pairs: [string, string][]): Rec
 }
 
 /** `magic`: the command does not take `--literal-pathspecs` (`check-ignore`); a name it reads as pathspec magic makes it fail. */
-interface Opts { index?: string; filters?: string[]; stdin?: string | Buffer; plain?: boolean; max?: number; magic?: boolean }
+interface Opts { index?: string; filters?: string[]; stdin?: string | Buffer; plain?: boolean; max?: number; magic?: boolean; cut?: boolean }
 
 const base = (co: Checkout, magic = false): string[] => ['git', '--no-pager', ...(magic ? [] : ['--literal-pathspecs']), ...(co.gitDir ? [`--git-dir=${co.gitDir}`, `--work-tree=${co.path}`] : [])];
 
-/** One git command on the checkout; `code` is -1 when it could not run, was killed, ran out of time or printed more than `max`. */
-async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: number; out: Buffer }> {
+/** One git command on the checkout; `code` is -1 when it could not run, was killed, ran out of time or printed more than `max` (with `cut`, that is no failure: its first `max` bytes are returned, marked `cut`). */
+async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: number; out: Buffer; cut?: boolean }> {
   const failed = { code: -1, out: Buffer.alloc(0) };
   const timeout = co.until === undefined ? TIMEOUT_MS : co.until - Date.now();
   if (timeout <= 0 || co.signal?.aborted) return failed;
@@ -175,7 +177,8 @@ async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: 
       size += chunk.length;
       if (size > (o.max ?? MAX_OUTPUT)) {
         proc.kill();
-        return failed;
+        if (!o.cut) return failed;
+        return { code: 0, out: Buffer.concat([...chunks, chunk.subarray(0, chunk.length - (size - o.max!))]), cut: true };
       }
       chunks.push(chunk);
     }
@@ -450,6 +453,12 @@ export const realGit: GitReader = {
       changes.push(c);
     }
     return changes;
+  },
+
+  // Tree against tree, as text for an agent to read: no external diff program, no conversion, no colour.
+  async diffTrees(co, from, to, max) {
+    const r = await run(co, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', from, to], { max, cut: true });
+    return r.code === 0 ? { text: r.out.toString('utf8'), cut: r.cut === true } : null;
   },
 
   // `--text`: a NUL byte or a `-diff` attribute in the worktree does not turn a file into "binary files differ".

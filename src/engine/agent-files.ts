@@ -1,9 +1,9 @@
 import { lstatSync, mkdirSync, rmdirSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { ticketDir, turnDir } from '../paths';
+import { seatDir, ticketDir, turnDir } from '../paths';
 import { agentFile } from '../policy/never';
-import { policyFor, supervisorPolicy } from '../policy/run-policy';
-import type { StageRun, SupervisorRun, Ticket } from '../types';
+import { policyFor, seatPolicy, supervisorPolicy } from '../policy/run-policy';
+import type { Seat, StageRun, SupervisorRun, Ticket } from '../types';
 import type { Core } from './core';
 import { ownDir, runPath } from './folder';
 import { CC_WRITES, ccWritesHere, type GitReader } from './git';
@@ -57,7 +57,7 @@ export async function dropCcWrites(git: GitReader, main: string, path: string, t
  * worktree's branch, as `<repo>:<path>`, or that a worktree could not be read. For a Codex agent also
  * any `.codex` or `.agents` folder, committed or not: Codex loads from it settings, hooks and command
  * rules that run outside its sandbox. Empty when nothing stands in the way. `run` is a stage run, or
- * a supervisor turn (judged by its own policy, `supervisorPolicy`).
+ * a supervisor turn or a seat (each judged by its own policy, `supervisorPolicy`, `seatPolicy`).
  *
  * An agent's program loads these files when it starts, some as instructions and some as settings or
  * as commands it runs outside its sandbox. A committed one is the repository's own, or went through a
@@ -67,10 +67,11 @@ export async function dropCcWrites(git: GitReader, main: string, path: string, t
  * loaded all the same. Not counted on Linux: an empty read-only file at one of `PLACEHOLDERS`.
  * `look` names its index file, so that the diff pane's look and a launch's look of one run never share one.
  */
-export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun | SupervisorRun, platform: string = process.platform, look: 'launch' | 'diff' = 'launch'): Promise<string[]> {
+export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun | SupervisorRun | Seat, platform: string = process.platform, look: 'launch' | 'diff' = 'launch'): Promise<string[]> {
   const { repo, git } = core.deps;
-  const stage = 'stageId' in run;
-  const policy = stage ? policyFor(core.deps, ticket, run, false) : supervisorPolicy(repo, ticket, run);
+  const policy = 'stageId' in run ? policyFor(core.deps, ticket, run, false) : 'role' in run ? seatPolicy(repo, ticket, run) : supervisorPolicy(repo, ticket, run);
+  // Its index files are named after the caller's own directory, so no two looks share one.
+  const own = 'stageId' in run ? basename(runPath(ticket.key, run.n, run.stageId)) : basename('role' in run ? seatDir(ticket.key, run.id) : turnDir(ticket.key, run.id));
   const seen = await watchedFiles(policy, [], { until: Date.now() + LOOK_MS });
   const watched = 'files' in seen ? seen.files : null;
   const found: string[] = [];
@@ -84,7 +85,7 @@ export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun |
       unread();
       continue;
     }
-    const index = join(ticketDir(ticket.key), 'diffs', `${stage ? basename(runPath(ticket.key, run.n, run.stageId)) : basename(turnDir(ticket.key, run.id))}.${wt.repo}.${look}.index`);
+    const index = join(ticketDir(ticket.key), 'diffs', `${own}.${wt.repo}.${look}.index`);
     mkdirSync(dirname(index), { recursive: true });
     const shot = await git.snapshot(co, index, { keepLock: true }); // a look: a lock is the run's own snapshots' to clear (git.ts `stage`)
     rmSync(index, { force: true });
@@ -107,7 +108,7 @@ export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun |
   return found;
 }
 
-/** What `agentFileDrift` found, as the error a launch fails with; the human reads it in the ticket's `failed` ask. `retry`: false for a supervisor turn, which is not retried. */
+/** What `agentFileDrift` found, as the error a launch fails with; the human reads it in the ticket's `failed` ask. `retry`: false for a supervisor turn or a seat, which the human does not retry. */
 export function driftError(drift: string[], retry = true): Error {
   return new Error(`agent or config files differ from the last commit of the ticket's branch, and an agent started now would load them: ${drift.slice(0, 20).join(', ')}`
     + `${drift.length > 20 ? `, and ${drift.length - 20} more` : ''}. Revert them, or commit them on that branch yourself${retry ? ', then retry' : ''}`);

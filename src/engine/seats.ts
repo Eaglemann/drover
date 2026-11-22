@@ -10,7 +10,7 @@
  * store and one snapshot: it closes what ended seats left open, ends the seats that must end, starts the
  * queued ones that have a slot, and then has the role's settler look at each run whose seats of the
  * present round have all ended. A seat that timed out, was interrupted or failed gets one successor
- * (`MAX_TRIES`). Only drover's fake agent runs in a seat so far; real ones arrive with Task 9.
+ * (`MAX_TRIES`). A seat runs drover's fake agent or a real one (seat-launch.ts).
  */
 import { join } from 'node:path';
 import { prepareSeat } from '../agents/channel';
@@ -26,6 +26,7 @@ import { keepFile, readKept } from './folder';
 import { ours, present } from './ownership';
 import { settlers, vetters } from './seat-roles';
 import { hasOpenAsk } from './recovery';
+import { startRealSeat } from './seat-launch'; // a cycle: it ends and splits seats through this module
 import { treesNow } from './stage-diff';
 import { seatTo } from './transitions';
 import { orderedWorktrees, rootPane, writeWorktreeList } from './worktrees';
@@ -117,7 +118,9 @@ function endsWhy(core: Core, seat: Seat, panes: PaneInfo[] | null): [SeatOutcome
 /**
  * A real seat whose pane is still its own but shows no agent and runs nothing but its shell: its agent
  * exited. While herdr cannot tell, nothing is concluded. (The fake agent is a plain program herdr shows
- * no status for, and may not have started yet when the next pass looks: it is not asked about.)
+ * no status for, and may not have started yet when the next pass looks: it is not asked about.) Only a
+ * `working` seat is asked about: a real one is `working` once its agent's input box was seen
+ * (seat-launch.ts), so a pane whose agent is still coming up is never taken for one whose agent left.
  */
 async function agentGone(core: Core, seat: Seat, panes: PaneInfo[] | null): Promise<[SeatOutcome, string] | null> {
   const pane = seat.state === 'working' && panes ? seatPane(core, seat, panes) : undefined;
@@ -205,17 +208,27 @@ export async function closeSeatPane(core: Core, seat: Seat, panes: PaneInfo[] | 
   return mine;
 }
 
+/** A pane split from `root` for the seat, recorded on it with its terminal, from a snapshot. */
+export async function splitSeat(core: Core, seat: Seat, root: string, opts?: { cwd: string; env: Record<string, string> }): Promise<string> {
+  const paneId = await core.deps.herdr.splitPane(root, opts);
+  const seen = await core.snapshot();
+  core.deps.repo.updateSeat(seat.id, { paneId, terminalId: seen?.find(p => p.paneId === paneId)?.terminalId ?? null });
+  return paneId;
+}
+
 /**
- * Starts a queued seat: recorded `starting`, its directories made (`prepareSeat`), and drover's fake agent
- * typed its command line in a pane split from the root pane of the ticket's first worktree, whose
- * terminal is recorded from a snapshot; then it is `working`. A judge's seat first has the worktrees' trees taken and kept (`seatedOn`). A persona of a real kind (on a ticket
- * that is no dry run) fails here until Task 9. Any failure ends the seat `failed`, its pane closed.
+ * Starts a queued seat: recorded `starting`, its directories made (`prepareSeat`), and its agent in a pane
+ * split from the root pane of the ticket's first worktree (`splitSeat`). A judge's seat first has the
+ * worktrees' trees taken and kept (`seatedOn`): inside the queue, since they must be on disk before any
+ * agent of the seat exists, and a real seat's launch reads the worktrees in the queue anyway (its
+ * agent-file look, seat-launch.ts). drover's fake agent is typed its command line, and the seat is
+ * `working`. A real agent is launched by `startRealSeat`, and the seat stays `starting` until its
+ * input box shows. Any failure ends the seat `failed`, its pane closed.
  */
 async function startSeat(core: Core, ticket: Ticket, seat: Seat, panes: PaneInfo[]): Promise<void> {
   const { repo, herdr, clock } = core.deps;
   seatTo(repo, seat.id, 'starting', { startedAt: clock.now() });
   try {
-    if (!fakeRun(ticket, seat.persona)) throw new Error('real reviewer and judge agents arrive with Task 9');
     const first = orderedWorktrees(repo, ticket)[0];
     if (!first || !present(first, panes)) throw new Error(`ticket ${ticket.key} has no worktree to start the ${seat.role} in`);
     const dir = seatDir(ticket.key, seat.id);
@@ -226,10 +239,9 @@ async function startSeat(core: Core, ticket: Ticket, seat: Seat, panes: PaneInfo
       keepFile(join(seatCtl(seat.id), 'trees.json'), trees ?? '');
       if (trees === null) throw new Error('the worktrees could not be read to seat the judge on');
     }
-    const paneId = await herdr.splitPane(rootPane(core, ticket, panes));
-    const seen = await core.snapshot();
-    repo.updateSeat(seat.id, { paneId, terminalId: seen?.find(p => p.paneId === paneId)?.terminalId ?? null });
-    await herdr.runInPane(paneId, core.deps.fakeAgentCommand(dir, seatCtl(seat.id)));
+    const root = rootPane(core, ticket, panes);
+    if (!fakeRun(ticket, seat.persona)) return await startRealSeat(core, ticket, repo.getRun(seat.runId)!, repo.getSeat(seat.id)!, root);
+    await herdr.runInPane(await splitSeat(core, seat, root), core.deps.fakeAgentCommand(dir, seatCtl(seat.id)));
     seatTo(repo, seat.id, 'working');
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'seat.start', reason: `${seat.role} ${seat.persona} try ${seat.try}` });
   } catch (e) {
