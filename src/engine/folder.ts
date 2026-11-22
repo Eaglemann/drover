@@ -3,7 +3,7 @@ import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, open
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { ticketDir } from '../paths';
 import { EngineError } from './errors';
-import type { Proof } from '../types';
+import type { Ask, Proof } from '../types';
 
 export function validKey(key: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(key) && !key.includes('..');
@@ -44,6 +44,17 @@ export const resultFile = (key: string, n: number, stageId: string): string =>
   join(ticketDir(key), 'results', `${basename(runPath(key, n, stageId))}.json`);
 export const feedbackFile = (key: string, n: number, stageId: string): string =>
   join(ticketDir(key), 'feedback', `${basename(runPath(key, n, stageId))}.md`);
+
+/** Where the daemon writes an ask for its supervisor turn to read (`writeAskFile`); nothing is written. */
+export const askFile = (key: string, askId: number): string => join(ticketDir(key), 'asks', `${askId}.md`);
+
+/** Writes the ask, as its supervisor turn reads it, to its `askFile` in the daemon's part of the ticket folder; returns the path. */
+export function writeAskFile(key: string, ask: Ask): string {
+  const file = askFile(key, ask.id);
+  const options = ask.type === 'choice' ? ['Options:', ...ask.options] : [];
+  keepFile(file, [`Ask ${ask.id} (${ask.type}, ${ask.kind})`, `Title: ${ask.title}`, ...options, 'Body:', ask.body].join('\n') + '\n');
+  return file;
+}
 
 /** One of the daemon's files in the ticket folder (`keepFile`), or undefined when there is none. */
 export function readKept(file: string): string | undefined {

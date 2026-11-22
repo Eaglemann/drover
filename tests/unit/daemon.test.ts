@@ -12,7 +12,7 @@ import { HerdrError } from '../../src/herdr/driver';
 import { createHerdr } from '../../src/herdr/index';
 import { MockHerdr } from '../../src/herdr/mock';
 import { RealHerdr } from '../../src/herdr/real';
-import { liveRun, teardown } from './helpers';
+import { liveRun, runDirOf, teardown } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const MAIN = resolve(import.meta.dir, '../../src/daemon/main.ts');
@@ -232,7 +232,7 @@ test('two requests on one connection are answered in order', async () => {
     { id: 'a', method: 'project.list', params: {}, key }, { id: 'b', method: 'ping', params: {} }, { id: 'c', method: 'inbox', params: {}, key },
   ].map(r => `${JSON.stringify(r)}\n`).join(''), 3);
   expect(lines.map(l => JSON.parse(l))).toEqual([
-    { id: 'a', result: [{ name: 'shop', path: projectRoot }] }, { id: 'b', result: { type: 'pong' } }, { id: 'c', result: [] },
+    { id: 'a', result: [{ name: 'shop', path: projectRoot, auto: false, supervisorTokens: 2000000 }] }, { id: 'b', result: { type: 'pong' } }, { id: 'c', result: [] },
   ]);
 });
 
@@ -248,9 +248,9 @@ test.each(['agent.done', 'agent.ask', 'agent.context'])('%s is not on the socket
 });
 
 test('a server is not started with an empty key', async () => {
-  const { engine, repo, dir } = await serve();
+  const { engine, repo, herdr, dir } = await serve();
   const socket = join(dir, 'other.sock');
-  await expect(startServer({ engine, repo, key: '' }, socket)).rejects.toThrow('the daemon cannot serve without its human key');
+  await expect(startServer({ engine, repo, herdr, key: '' }, socket)).rejects.toThrow('the daemon cannot serve without its human key');
   expect(existsSync(socket)).toBe(false);
 });
 
@@ -267,12 +267,12 @@ test('a line over 1 MiB closes that connection', async () => {
 });
 
 test('the socket is mode 0600 and a missing state directory is created 0700', async () => {
-  const { socket, engine, repo } = await serve();
+  const { socket, engine, repo, herdr } = await serve();
   expect(statSync(socket).mode & 0o777).toBe(0o600);
   const parent = mkdtempSync('/tmp/drv-');
   try {
     const nested = join(parent, 'sub');
-    const server = await startServer({ engine, repo, key: 'k' }, join(nested, 's.sock'));
+    const server = await startServer({ engine, repo, herdr, key: 'k' }, join(nested, 's.sock'));
     try {
       expect(statSync(nested).mode & 0o777).toBe(0o700);
     } finally {
@@ -284,8 +284,8 @@ test('the socket is mode 0600 and a missing state directory is created 0700', as
 });
 
 test('a socket path that is too long fails clearly', async () => {
-  const { engine, repo, key } = await serve();
-  await expect(startServer({ engine, repo, key }, `/tmp/${'a'.repeat(120)}.sock`)).rejects.toThrow(/too long/);
+  const { engine, repo, herdr, key } = await serve();
+  await expect(startServer({ engine, repo, herdr, key }, `/tmp/${'a'.repeat(120)}.sock`)).rejects.toThrow(/too long/);
 });
 
 test('ticket.list and ticket.show omit the config snapshot unless asked', async () => {
@@ -319,6 +319,142 @@ test('inbox and ask.answer round-trip an agent\'s ask', async () => {
   expect(repo.getTicket('SHOP-1')!.stageId).toBe('spec');
   const log = await call<any[]>('log', { ticket: 'SHOP-1' }, noAuto);
   expect(log.map(e => e.action)).toContain('ticket.start');
+});
+
+test('ticket.focus refuses a ticket with no agent pane', async () => {
+  const { repo, herdr } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await expect(call('ticket.focus', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no agent pane' });
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const run = liveRun(repo);
+  expect(await call('ticket.focus', { key: 'SHOP-1' }, noAuto)).toEqual({ ok: true });
+  expect(herdr.calls.filter(c => c.method === 'focusPane').map(c => c.args)).toEqual([[run.paneId]]);
+  herdr.recyclePane(run.paneId!); // its id now names a pane elsewhere: not the ticket's
+  await expect(call('ticket.focus', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no agent pane' });
+  expect(herdr.calls.filter(c => c.method === 'focusPane')).toHaveLength(1);
+  await expect(call('ticket.focus', { key: 'NOPE' }, noAuto)).rejects.toMatchObject({ code: 'unknown_ticket' });
+});
+
+test('ticket.show gives each run its artifact', async () => {
+  const { repo, engine } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const run = liveRun(repo);
+  const file = join(runDirOf(run), 'notes.md');
+  writeFileSync(file, 'what intake found');
+  await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok', artifact: file });
+  await engine.idle();
+  const show = await call<any>('ticket.show', { key: 'SHOP-1' }, noAuto);
+  expect(show.runs.map((r: { stageId: string; artifact: string | null }) => [r.stageId, r.artifact])).toEqual([['intake', realpathSync(file)], ['spec', null]]);
+  expect(show.ticket.takenOver).toBe(false);
+});
+
+/** SHOP-1 started on a git whose snapshots give the tree `now()` names; `since` lists herdr's calls of a method after a point. */
+async function diffable(now: () => string) {
+  const env = await serve();
+  const snapshot = env.git.snapshot;
+  env.git.snapshot = async (co, ...rest) => ({ ...(await snapshot(co, ...rest))!, tree: now() });
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  const since = (n: number, method: string) => env.herdr.calls.slice(n).filter(c => c.method === method).map(c => c.args);
+  return { ...env, since };
+}
+
+const BASE = 'ab12'.repeat(10);
+const END = 'cd34'.repeat(16); // a sha256 id
+
+test('ticket.diff types no path: from the run\'s base tree to the worktree\'s tree now', async () => {
+  let tree = BASE;
+  const env = await diffable(() => tree);
+  await expect(call('ticket.diff', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state' });
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  tree = END; // what the agent made of the worktree since its base
+  const [api] = env.repo.worktreesFor('SHOP-1');
+  const before = env.herdr.calls.length, shots = env.git.calls.length;
+  const { paneId } = await call<{ paneId: string }>('ticket.diff', { key: 'SHOP-1' }, noAuto);
+  expect(env.git.calls.slice(shots).filter(c => c.startsWith('snapshot'))).toEqual([...env.repo.worktreesFor('SHOP-1').map(w => `snapshot ${w.path}`), `snapshot ${api!.path}`]); // the look at the files a shell reads, then the tree now
+  expect(env.since(before, 'splitPane')).toEqual([[api!.rootPaneId, { cwd: api!.path }]]);
+  const typed = env.since(before, 'runInPane');
+  expect(typed).toEqual([[paneId, `git --no-pager diff --no-color --no-ext-diff --no-textconv ${BASE} ${END} | cat -v`]]);
+  expect(typed[0]![1]).not.toContain('/');
+
+  // A diff plugin herdr has, by its id or by its name: its first pane opens in the first worktree, and nothing is typed.
+  env.herdr.addPlugin('herdr-reviewr', ['review', 'other']);
+  const plugin = await call<{ paneId: string }>('ticket.diff', { key: 'SHOP-1' }, noAuto);
+  env.herdr.addPlugin('herdr-reviewr', []);
+  env.herdr.addPlugin('x.annotate', ['notes']);
+  const list = env.herdr.plugins.bind(env.herdr);
+  env.herdr.plugins = async () => (await list()).map(p => (p.pluginId === 'x.annotate' ? { ...p, name: 'herdr-annotate' } : p));
+  await call('ticket.diff', { key: 'SHOP-1' }, noAuto);
+  expect(env.since(before, 'openPluginPane')).toEqual([
+    ['herdr-reviewr', 'review', { targetPaneId: api!.rootPaneId, cwd: api!.path, placement: 'split' }],
+    ['x.annotate', 'notes', { targetPaneId: api!.rootPaneId, cwd: api!.path, placement: 'split' }],
+  ]);
+  expect(plugin.paneId).not.toBe(paneId);
+  expect(env.since(before, 'runInPane')).toHaveLength(1);
+});
+
+test('ticket.diff opens no shell in a worktree whose files a new shell reads are not as committed', async () => {
+  let tree = BASE;
+  const env = await diffable(() => tree);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  tree = END;
+  const [api] = env.repo.worktreesFor('SHOP-1');
+  writeFileSync(join(api!.path, '.envrc'), 'export X=1\n'); // an agent wrote it, and git ignores it: your shell's direnv-style hook would load it
+  env.git.ignored = async (_path, files) => files.filter(f => f === '.envrc');
+  const indexes: string[] = [];
+  const snapshot = env.git.snapshot.bind(env.git);
+  env.git.snapshot = async (co, index, opts) => (indexes.push(index), snapshot(co, index, opts));
+  const before = env.herdr.calls.length;
+  await expect(call('ticket.diff', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({
+    code: 'bad_state',
+    message: 'agent or config files differ from the last commit of the ticket\'s branch, and an agent started now would load them: api:.envrc. Revert them, or commit them on that branch yourself',
+  });
+  expect(env.herdr.calls.slice(before).filter(c => c.method === 'splitPane' || c.method === 'runInPane')).toEqual([]);
+  // Its look has an index file of its own: a launch's look of the same run may be writing the launch one.
+  expect(indexes.length).toBeGreaterThan(0);
+  for (const i of indexes) expect(i).toMatch(/\.(api|web)\.diff\.index$/);
+});
+
+test('ticket.diff takes the judged end the record holds, from the latest run whatever its state', async () => {
+  const env = await diffable(() => BASE);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const run = liveRun(env.repo);
+  const file = join(stateDirOf(), 'tickets', 'SHOP-1', 'diffs', `01-${run.stageId}.json`);
+  const rec = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...rec, end: { api: { ...rec.base.api, tree: END } } }));
+  env.repo.setRunState(run.id, 'failed'); // a stopped or failed run is the one a human most wants to look at
+  const before = env.herdr.calls.length, shots = env.git.calls.length;
+  await call('ticket.diff', { key: 'SHOP-1' }, noAuto);
+  expect(env.since(before, 'runInPane').map(a => a[1])).toEqual([`git --no-pager diff --no-color --no-ext-diff --no-textconv ${BASE} ${END} | cat -v`]);
+  expect(env.git.calls.slice(shots).filter(c => c.startsWith('snapshot'))).toHaveLength(env.repo.worktreesFor('SHOP-1').length); // only the look at the files a shell reads: the tree now was not needed
+});
+
+test.each([
+  ['a recorded base', 't0', BASE, 'ticket SHOP-1 has no recorded base to diff against'],
+  ['the tree now', BASE, 'zz', 'ticket SHOP-1: the worktree\'s tree to diff against could not be read'],
+])('ticket.diff refuses %s that is not a hex tree id, and splits and types nothing', async (_, base, now, message) => {
+  let tree = base;
+  const env = await diffable(() => tree);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  tree = now;
+  const before = env.herdr.calls.length;
+  await expect(call('ticket.diff', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message });
+  expect(env.herdr.calls.slice(before).filter(c => c.method === 'splitPane' || c.method === 'runInPane')).toEqual([]);
+});
+
+test('board, inbox and stats take a project', async () => {
+  const { engine, repo } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const board = await call<any>('board', {}, noAuto);
+  expect(board.projects.map((p: { name: string }) => p.name)).toEqual(['shop']);
+  expect(board.projects[0].tickets).toMatchObject([{ key: 'SHOP-1', mark: '*', stageId: 'intake' }]);
+  expect(await call('board', { project: 'other' }, noAuto)).toEqual({ projects: [] });
+  await engine.raiseAsk({ runId: liveRun(repo).id }, { type: 'question', title: 'Which?' });
+  expect(await call<any[]>('inbox', { project: 'shop' }, noAuto)).toMatchObject([{ title: 'Which?', mark: '^' }]);
+  expect(await call('inbox', { project: 'other' }, noAuto)).toEqual([]);
+  expect(await call('stats', { project: 'shop' }, noAuto)).toMatchObject({ personas: [{ persona: 'planner', stage: 'intake', runs: 1 }], supervisors: [{ project: 'shop' }] });
+  await expect(call('board', { project: 3 }, noAuto)).rejects.toMatchObject({ code: 'bad_params' });
 });
 
 test('daemon.stop answers ok first and then calls onStop', async () => {

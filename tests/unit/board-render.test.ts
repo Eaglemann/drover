@@ -1,0 +1,242 @@
+import { expect, test } from 'bun:test';
+import type { BoardView } from '../../src/board/keys';
+import type * as Board from '../../src/board/keys';
+import { detailMax, fit, proposalFits, render, type TicketDetail } from '../../src/board/render';
+import type * as Views from '../../src/engine/views';
+import { ask, project, sketch, ticket, ui } from './helpers-board';
+
+const width = (l: string) => Bun.stringWidth(l.replace(/\x1b\[[0-9;]*m/g, ''));
+const LEGEND = '  * agent working   ^ waiting on you   ~ watching   = paused   ! failed';
+
+/** Agent-written text that tries to drive the terminal, or to break the layout. */
+const NASTY = [
+  'red \x1b[31mtitle\x1b[0m', 'bell\u0007', 'bidi \u202eevil', 'link \x1b]8;;https://x.test\x07click\x1b]8;;\x07', 'CSI \x9b31m', 'line\u2028sep',
+  '漢字の題名', 'é and e\u0301', 'emoji 👍🏽 👨\u200d👩\u200d👧 🇯🇵', 'clear \x1b[2J\x1b[H', 'x'.repeat(5000), '\x1b[?1049h alt', 'tab\there',
+];
+
+function view300Tickets(): BoardView {
+  const stages = ['intake', 'spec', 'build', 'review', 'test', 'pr', 'watch'];
+  const tickets = Array.from({ length: 300 }, (_, i) => ticket(`SHOP-${i}${NASTY[i % NASTY.length]!.slice(0, 3)}`, stages[i % 7]!, (['*', '^', '=', '!', ' '] as const)[i % 5]!,
+    { title: NASTY[i % NASTY.length]! }));
+  const inbox = Array.from({ length: 120 }, (_, i) => ask(i + 1, `SHOP-${i}`, (['approve', 'question', 'task', 'choice'] as const)[i % 4]!, NASTY[i % NASTY.length]!,
+    { body: NASTY.join('\n'), proposal: i % 3 ? null : { id: i, answer: NASTY[(i + 1) % NASTY.length]!, source: NASTY[i % NASTY.length]!, sourceOk: i % 2 === 0 } }));
+  return { projects: [project({ name: 'shop\x1b[31m漢', columns: [...stages, 'st\x1b]0;x\x07age'], tickets, inbox, auto: true, supervisor: { persona: 'd', working: true, over: true, tokens: 1, cap: 1 } })] };
+}
+
+const clean = (lines: string[]) => {
+  for (const l of lines) expect(l.replace(/\x1b\[(7|0)?m/g, '')).not.toMatch(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202e\u200d]/);
+};
+
+test('the board view the daemon serves is what the board takes', () => {
+  const takes = (v: Views.BoardView): Board.BoardView => v;
+  expect(takes).toBeDefined();
+});
+
+test('the sketch of the spec at 80 columns', () => {
+  const lines = render(sketch(), ui({ focus: 'inbox', row: 1 }), 80, 24);
+  expect(lines[0]).toStartWith('+ BOARD - shop -');
+  expect(lines[0]).toEndWith(' 3/5 active, 2/8 agents +');
+  expect(lines[1]).toStartWith('| intake     spec       build      review     test       pr         watch');
+  expect(lines[1]).toEndWith('|');
+  expect(lines.some(l => l.includes('SHOP-142 *'))).toBe(true);
+  expect(lines[2]).toContain(' SHOP-150 ^ ');
+  expect(lines[3]).toContain(' SHOP-147 *');
+  expect(lines.find(l => l.includes('Cache'))).toContain('choice   Cache in Redis or in-process?  proposed: in-process');
+  expect(lines).toContain('| ^ SHOP-131 task     Test checkout on a real iPhone'.padEnd(79) + '|');
+  expect(lines.find(l => l.startsWith('+ INBOX (3) -'))).toEndWith('-+');
+  expect(lines).toContain(`+${'-'.repeat(78)}+`);
+  expect(lines).toContain(LEGEND.padEnd(80));
+  expect(lines).toHaveLength(12);
+  for (const l of lines) expect(width(l)).toBe(80);
+});
+
+test('the header says auto and an over-budget supervisor', () => {
+  const v = sketch();
+  v.projects[0]!.auto = true;
+  expect(render(v, ui(), 100, 24)[0]).toEndWith(' 3/5 active, 2/8 agents, auto +');
+  v.projects[0]!.supervisor.over = true;
+  expect(render(v, ui(), 100, 24)[0]).toEndWith(' 3/5 active, 2/8 agents, auto, supervisor over budget +');
+});
+
+test('a proposal whose source was not found says so', () => {
+  const v = sketch();
+  v.projects[0]!.inbox[2]!.proposal!.sourceOk = false;
+  expect(render(v, ui(), 100, 24).find(l => l.includes('Cache'))).toContain('Cache in Redis or in-process?  proposed (no source): in-process');
+});
+
+test.each([[40, 10], [80, 24], [200, 60], [20, 5], [20, 8], [33, 7]])('every line is exactly %i cells and there are at most %i lines', (cols, rows) => {
+  const v = view300Tickets();
+  for (const u of [ui(), ui({ focus: 'inbox', row: 77 }), ui({ row: 250 }), ui({ focus: 'inbox', row: 5, mode: 'detail' }), ui({ focus: 'inbox', mode: { input: 'answer', text: 'x'.repeat(300) } }),
+    ui({ mode: { confirm: 'cancel' } }), ui({ status: NASTY.join(' ') })]) {
+    const lines = render(v, u, cols, rows);
+    expect(lines.length).toBeLessThanOrEqual(rows);
+    for (const l of lines) expect(width(l)).toBe(cols);
+    clean(lines);
+    expect(lines.join('').replace(/\x1b\[(7|0)?m/g, '')).not.toContain('\x1b');
+  }
+});
+
+test('the only escape sequences in a line are reverse video around the selection and its reset', () => {
+  const lines = render(sketch(), ui({ focus: 'inbox', row: 1 }), 80, 24);
+  const selected = lines.filter(l => l.includes('\x1b'));
+  expect(selected).toHaveLength(1);
+  expect(selected[0]).toBe(`|\x1b[7m${' ^ SHOP-150 approve  Spec ready, 2 open questions'.padEnd(78)}\x1b[0m|`);
+  const board = render(sketch(), ui({ row: 1 }), 80, 24).filter(l => l.includes('\x1b'));
+  expect(board).toEqual([expect.stringContaining('\x1b[7m SHOP-142 *\x1b[0m')]);
+});
+
+test('fit cuts by whole characters, ends a cut in …, and pads to the width in cells', () => {
+  expect(fit('abc', 5)).toBe('abc  ');
+  expect(fit('abcdef', 5)).toBe('abcd…');
+  expect(fit('漢字漢字', 5)).toBe('漢字…');
+  expect(fit('漢字漢字', 4)).toBe('漢… ');
+  expect(width(fit('漢字漢字', 4))).toBe(4);
+  expect(fit('👨\u200d👩\u200d👧', 3)).toBe('👨…'); // the joiner is cleaned, so the family is three people
+  expect(fit('e\u0301e\u0301', 2)).toBe('e\u0301e\u0301');
+  expect(fit('a\x1b[31mb', 10)).toBe('a?[31mb   ');
+  expect(fit('anything', 0)).toBe('');
+  expect(fit('ab', 1)).toBe('…');
+});
+
+test('the inbox scrolls to the selected row', () => {
+  const v = sketch();
+  v.projects[0]!.inbox = Array.from({ length: 40 }, (_, i) => ask(i + 1, 'SHOP-142', 'question', `Question ${i + 1}`));
+  const top = render(v, ui({ focus: 'inbox', row: 0 }), 80, 20);
+  expect(top.some(l => l.includes('Question 1 '))).toBe(true);
+  expect(top.some(l => l.includes('Question 30'))).toBe(false);
+  const low = render(v, ui({ focus: 'inbox', row: 29 }), 80, 20);
+  expect(low.filter(l => l.includes('\x1b[7m'))).toEqual([expect.stringContaining('Question 30 ')]);
+  expect(low.some(l => l.includes('Question 1 '))).toBe(false);
+  expect(low.length).toBe(20);
+  const last = render(v, ui({ focus: 'inbox', row: 99 }), 80, 20); // past the end: the last row
+  expect(last.filter(l => l.includes('\x1b[7m'))).toEqual([expect.stringContaining('Question 40 ')]);
+});
+
+test('the board scrolls to the selected ticket', () => {
+  const v = sketch();
+  v.projects[0]!.tickets = Array.from({ length: 50 }, (_, i) => ticket(`SHOP-${i}`, 'build', '*'));
+  const lines = render(v, ui({ row: 45 }), 80, 20);
+  expect(lines.filter(l => l.includes('\x1b[7m'))).toEqual([expect.stringContaining('SHOP-45 *')]);
+  expect(lines.some(l => l.includes('SHOP-0 '))).toBe(false);
+});
+
+test('an input, a confirm and an error show on the status line', () => {
+  const v = sketch();
+  const at = (u: Parameters<typeof render>[1]) => render(v, u, 80, 24).at(-1)!;
+  expect(at(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'Redis' } }))).toBe('answer ask 3: Redis'.padEnd(80));
+  expect(at(ui({ focus: 'inbox', row: 2, mode: { input: 'edit', text: 'in-proc' } }))).toBe('edit the proposal for ask 3: in-proc'.padEnd(80));
+  expect(at(ui({ focus: 'inbox', row: 1, mode: { input: 'note', text: 'no' } }))).toBe('reject ask 2, note: no'.padEnd(80));
+  expect(at(ui({ focus: 'inbox', row: 0, mode: { input: 'note', text: '' } }))).toBe('fail ask 1, note: '.padEnd(80));
+  expect(at(ui({ row: 1, mode: { input: 'move', text: 'sp' } }))).toBe('move SHOP-142 to stage: sp'.padEnd(80));
+  expect(at(ui({ row: 1, mode: { confirm: 'cancel' } }))).toBe('cancel SHOP-142? y to cancel it, any other key to keep it'.padEnd(80));
+  expect(render(v, ui({ row: 1, mode: { confirm: 'auto-ticket' } }), 100, 24).at(-1)).toBe('turn autonomous mode on for SHOP-142? y to turn it on, any other key to leave it off'.padEnd(100));
+  expect(render(v, ui({ row: 1, mode: { confirm: 'auto-project' } }), 100, 24).at(-1)).toBe('turn autonomous mode on for project shop? y to turn it on, any other key to leave it off'.padEnd(100));
+  expect(at(ui({ status: 'bad answer \x1b[2J' }))).toBe('bad answer ?[2J'.padEnd(80));
+  expect(at(ui({ focus: 'inbox', mode: { input: 'answer', text: `${'x'.repeat(100)}END` } }))).toEndWith('xxEND'); // a long input shows its end
+});
+
+test('detail of an ask shows its body; of a ticket its runs, artifacts, log and tokens', () => {
+  const v = sketch();
+  const a = render(v, ui({ focus: 'inbox', row: 2, mode: 'detail' }), 80, 24);
+  expect(a[0]).toStartWith('+ ASK 3 - SHOP-139 -');
+  expect(a.some(l => l.includes('^ SHOP-139 choice  Cache in Redis or in-process?'))).toBe(true);
+  expect(a.some(l => l.includes('options: Redis | in-process'))).toBe(true);
+  expect(a.some(l => l.includes('proposed: in-process (source: notes/cache.md)'))).toBe(true);
+  expect(a.some(l => l.includes('We need a cache.'))).toBe(true);
+  expect(a.some(l => l.includes('Which one?'))).toBe(true);
+  expect(a.some(l => l.includes('INBOX'))).toBe(false);
+  for (const l of a) expect(width(l)).toBe(80);
+
+  const detail: TicketDetail = {
+    show: {
+      ticket: { key: 'SHOP-142', project: 'shop', title: 'Fix \x1b[31m', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false },
+      runs: [
+        { id: 1, ticket: 'SHOP-142', stageId: 'spec', n: 1, round: 1, persona: 'planner', paneId: null, state: 'passed', proof: 'verified', summary: null, lastOutput: null,
+          startedAt: 0, endedAt: 1, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, artifact: '/w/spec.md' },
+        { id: 2, ticket: 'SHOP-142', stageId: 'build', n: 2, round: 2, persona: 'minimalist', paneId: 'p', state: 'working', proof: null, summary: null, lastOutput: null,
+          startedAt: 2, endedAt: null, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, artifact: null },
+      ],
+      tokens: 1204331, cacheTokens: 5, budget: 3_000_000,
+    },
+    log: Array.from({ length: 30 }, (_, i) => ({ id: i, ts: Date.UTC(2026, 10, 21, 0, 0, i), ticket: 'SHOP-142', actor: 'daemon' as const, action: `step${i}`, reason: i === 29 ? 'evil \x1b[2J' : null, source: null })),
+  };
+  const t = render(v, ui({ row: 1, mode: 'detail' }), 80, 40, detail);
+  expect(t[0]).toStartWith('+ TICKET SHOP-142 -');
+  expect(t.some(l => l.includes('SHOP-142  Fix ?[31m'))).toBe(true);
+  expect(t.some(l => l.includes('tokens 1,204,331 of 3,000,000 (cache 5)'))).toBe(true);
+  expect(t.some(l => l.includes('01 spec  passed  verified  round 1'))).toBe(true);
+  expect(t.some(l => l.includes('artifact: /w/spec.md'))).toBe(true);
+  expect(t.some(l => l.includes('02 build  working  -  round 2'))).toBe(true);
+  expect(t.some(l => l.includes('step9 '))).toBe(false); // the last 20 only
+  expect(t.some(l => l.includes('step10 '))).toBe(true);
+  expect(t.some(l => l.includes('step29  evil ?[2J'))).toBe(true);
+  clean(t);
+  for (const l of t) expect(width(l)).toBe(80);
+  expect(render(v, ui({ row: 0, mode: 'detail' }), 80, 24, detail).some(l => l.includes('loading'))).toBe(true); // a detail of another ticket
+});
+
+test('an input that fits shows no …', () => {
+  const v = sketch();
+  const label = 'answer ask 1: ';
+  const text = 'x'.repeat(80 - label.length);
+  expect(render(v, ui({ focus: 'inbox', mode: { input: 'answer', text } }), 80, 24).at(-1)).toBe(label + text);
+  expect(render(v, ui({ focus: 'inbox', mode: { input: 'answer', text: `${text}y` } }), 80, 24).at(-1)).toBe(`${label}…${text.slice(2)}y`);
+});
+
+test('the detail wraps long lines and scrolls; past its end it shows its last lines', () => {
+  const v = sketch();
+  const a = v.projects[0]!.inbox[2]!;
+  a.proposal!.answer = `${'p'.repeat(150)}END`;
+  a.body = Array.from({ length: 40 }, (_, i) => `body line ${i}`).join('\n');
+  const u = ui({ focus: 'inbox', row: 2, mode: 'detail' });
+  const top = render(v, u, 60, 20);
+  expect(top.join('\n')).toContain('proposed: ppp');
+  expect(top.map(l => l.slice(2, -1).trimEnd()).join('')).toContain(`proposed: ${'p'.repeat(150)}END (source: notes/cache.md)`); // whole, wrapped
+  expect(top.some(l => l.includes('body line 39'))).toBe(false);
+  const max = detailMax(v, u, 60, 20);
+  expect(max).toBeGreaterThan(20);
+  const end = render(v, { ...u, scroll: max }, 60, 20);
+  expect(end.some(l => l.includes('body line 39'))).toBe(true);
+  expect(render(v, { ...u, scroll: max + 50 }, 60, 20)).toEqual(end);
+  expect(render(v, { ...u, scroll: 5 }, 60, 20)[1]).toBe(top[6]);
+  for (const l of [...top, ...end]) expect(width(l)).toBe(60);
+  expect(render(v, { ...u, scroll: max }, 60, 20)).toHaveLength(20);
+});
+
+test('whether a row shows its proposal whole', () => {
+  const a = sketch().projects[0]!.inbox[2]!;
+  const line = ' ^ SHOP-139 choice   Cache in Redis or in-process?  proposed: in-process';
+  expect(proposalFits(a, line.length + 2)).toBe(true);
+  expect(proposalFits(a, line.length + 1)).toBe(false);
+});
+
+test('a stale input or detail says why and that nothing was sent', () => {
+  const v = sketch();
+  const typing = ui({ focus: 'inbox', mode: { input: 'answer', text: 'hi' }, stale: 'ask 1 is no longer open' });
+  expect(render(v, typing, 80, 24).at(-1)).toBe('ask 1 is no longer open: nothing was sent; esc drops what you typed'.padEnd(80));
+  const reading = render(v, ui({ focus: 'inbox', mode: 'detail', stale: 'the daemon was away' }), 80, 24);
+  expect(reading[0]).toStartWith('+ DETAIL -');
+  expect(reading[1]).toContain('the daemon was away: esc goes back');
+});
+
+test('held, every mode shows the held word and the esc hint', () => {
+  const v = sketch();
+  for (const mode of ['list', 'detail', { input: 'answer', text: 'hi' }, { confirm: 'cancel' }, { confirm: 'auto-project' }] as const) {
+    const lines = render(v, ui({ focus: 'inbox', mode, held: true, status: 'something else' }), 80, 24);
+    expect(lines.at(-1)).toBe('paste dropped: press esc to go on'.padEnd(80));
+    expect(lines.at(-2)).toBe('  esc go on'.padEnd(80));
+  }
+});
+
+test('no projects: the board says how to add one', () => {
+  const lines = render({ projects: [] }, ui(), 60, 10);
+  expect(lines.some(l => l.includes('no project yet: drover project add <path>'))).toBe(true);
+  for (const l of lines) expect(width(l)).toBe(60);
+});
+
+test('no daemon: one line', () => {
+  const lines = render(null, ui(), 60, 5);
+  expect(lines[0]).toStartWith('drover daemon is not running; retrying');
+  expect(lines).toHaveLength(1);
+  expect(width(lines[0]!)).toBe(60);
+});

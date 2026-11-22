@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { ctlDir } from '../agents/channel';
 import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
-import type { Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, TicketState } from '../types';
+import type { Actor, Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, TicketState } from '../types';
 import { answersAsFeedback, applyGateAnswer, logApplied, unapplied, undeliveredAnswers } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
@@ -12,8 +12,9 @@ import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
 import { closeAwaited, forgetCarried } from './stage-diff';
+import { closeTurnPane, endTurn } from './supervisor'; // a cycle (supervisor.ts imports this file): both use the other's functions only when called, never at load
 import { runTo, ticketTo } from './transitions';
-import { createWorktrees, type Removal, removeWorktree } from './worktrees';
+import { closeMainWorkspaces, createWorktrees, type Removal, removeWorktree } from './worktrees';
 
 const OPEN_RUN: RunState[] = ['starting', 'working', 'checking', 'waiting_gate'];
 
@@ -79,6 +80,12 @@ function requireState(ticket: Ticket, allowed: TicketState[], what: string): voi
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `cannot ${what} ticket ${ticket.key}: it is ${ticket.state}`);
 }
 
+/** An agent's `done` and `ask` need its ticket active; while a human has taken it over (`takeOver`) they are refused as such. */
+export function requireAtWork(ticket: Ticket): void {
+  if (ticket.takenOver) throw new EngineError('bad_state', `a human has taken over ticket ${ticket.key}; wait until it is handed back`);
+  if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
+}
+
 /** Whether the persona is drover's fake agent by its own `agent: fake`. */
 export const fakePersona = (config: ProjectConfig, persona: string): boolean => config.personas[persona]?.agent === 'fake';
 
@@ -117,13 +124,14 @@ export async function promptRun(core: Core, ticket: Ticket, run: StageRun, text:
  * Closes a pane recorded for the ticket, if `panes` (a snapshot the caller has, else one is taken)
  * shows it as the ticket's own. A pane that is gone, or whose id now names something else, is left
  * alone, and so is every pane while herdr cannot be read. Returns whether it was closed: false also
- * when herdr failed to split or close (logged), so a later pass tries again.
+ * when herdr failed to split or close (logged, unless `quiet`: the caller said it already), so a later
+ * pass tries again.
  *
  * herdr closes a workspace with its last pane. When the pane is the last one of its worktree's
  * workspace (the root pane was closed by hand), a fresh pane is split off first and recorded as the
  * root, so the worktree stays open for the next stage, or for its removal.
  */
-export async function closePane(core: Core, ticketKey: string, paneId: string, panes?: PaneInfo[] | null): Promise<boolean> {
+export async function closePane(core: Core, ticketKey: string, paneId: string, panes?: PaneInfo[] | null, quiet = false): Promise<boolean> {
   const { repo, herdr } = core.deps;
   const seen = panes === undefined ? await core.snapshot() : panes;
   const pane = seen && ours(repo, core.foreign, ticketKey, paneId, seen);
@@ -137,7 +145,7 @@ export async function closePane(core: Core, ticketKey: string, paneId: string, p
     }
     await herdr.closePane(paneId);
   } catch (e) {
-    repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `close pane ${paneId}: ${message(e)}` });
+    if (!quiet) repo.log({ ticket: ticketKey, actor: 'daemon', action: 'herdr.error', reason: `close pane ${paneId}: ${message(e)}` });
     return false;
   }
   return true;
@@ -145,7 +153,8 @@ export async function closePane(core: Core, ticketKey: string, paneId: string, p
 
 /**
  * A ticket that ends (cancelled or done) closes every pane still recorded on its runs: a pass closes
- * its own pane, but rejected, failed and interrupted runs may have left theirs open for inspection.
+ * its own pane, but rejected, failed and interrupted runs may have left theirs open for inspection;
+ * so does every pane an ended supervisor turn still names (its close failed, supervisor.ts).
  * Only panes that are still the ticket's own are closed (`closePane`). Returns those.
  */
 export async function closeLeftPanes(core: Core, ticketKey: string, panes?: PaneInfo[] | null): Promise<string[]> {
@@ -156,6 +165,11 @@ export async function closeLeftPanes(core: Core, ticketKey: string, panes?: Pane
     if (!(await closePane(core, ticketKey, run.paneId, seen))) continue;
     closed.push(run.paneId);
     seen = await core.snapshot(); // what is left decides whether the next one is a workspace's last pane
+  }
+  for (const turn of core.deps.repo.turnsWithPane().filter(t => t.ticket === ticketKey)) {
+    if (!(await closeTurnPane(core, turn, seen))) continue;
+    closed.push(turn.paneId!);
+    seen = await core.snapshot();
   }
   return closed;
 }
@@ -188,29 +202,72 @@ export async function restartStage(core: Core, ticket: Ticket, run: StageRun, wh
 }
 
 /**
- * Stops the ticket's timers; panes and open asks stay as they are. `answered` is the stopped-stage
- * ask whose `take over` this carries out (see `logApplied`).
+ * Stops the ticket's timers; panes and open asks stay as they are. `answered` is the ask whose
+ * answer this carries out (a reject-limit `take over`, a budget reject; see `logApplied`). `reason`
+ * is logged: the supervisor's, when it paused the ticket (proposals.ts).
  */
-export function pause(core: Core, ticket: Ticket, answered?: Ask): void {
+export function pause(core: Core, ticket: Ticket, answered?: Ask, actor: Actor = 'human', reason?: string): void {
   const { repo } = core.deps;
   requireState(ticket, ['queued', 'active', 'waiting_human'], 'pause');
   const run = openRun(repo, ticket.key);
   if (run) core.dropTimers(run.id);
   ticketTo(repo, ticket.key, 'paused');
-  repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.pause' });
+  repo.log({ ticket: ticket.key, actor, action: 'ticket.pause', reason });
+  if (answered) logApplied(repo, answered);
+}
+
+const noPane = (ticket: Ticket) => new EngineError('bad_state', `ticket ${ticket.key} has no agent pane to take over`);
+
+/**
+ * The open run a human can take over, as the store has it: the ticket is active or waiting on the
+ * human, and its open run has a pane and is not waiting at its gate (its agent is done: the gate's
+ * answer is what it waits for).
+ */
+function runToTake(repo: Repo, ticket: Ticket): StageRun {
+  const run = openRun(repo, ticket.key);
+  if ((ticket.state !== 'active' && ticket.state !== 'waiting_human') || !run?.paneId) throw noPane(ticket);
+  if (run.state === 'waiting_gate') throw new EngineError('bad_state', `cannot take over ticket ${ticket.key}: its ${run.stageId} stage waits at its gate; answer the gate ask instead`);
+  return run;
+}
+
+/** `runToTake`, with the run's pane its own in a snapshot (ownership.ts). Refused before anything changes. */
+export async function paneToTake(core: Core, ticket: Ticket): Promise<StageRun> {
+  const run = runToTake(core.deps.repo, ticket);
+  const panes = await core.snapshot();
+  if (!panes) throw new HerdrError('failed', `cannot take over ${ticket.key}: herdr cannot be read; try again`);
+  if (!core.runPane(ticket, run, panes)) throw noPane(ticket);
+  return run;
+}
+
+/**
+ * The human takes over the agent's pane (spec section 11, "Taking over"): as `pause`, and the ticket
+ * is marked `takenOver`. While it is, the agent's tool calls are still judged by the policy and its
+ * denials asked about (daemon/agents.ts), its `done` and `ask` are refused (`requireAtWork`), and no
+ * supervisor turn runs for it. `resume` (hand back) ends it, as does any move out of `paused`
+ * (transitions.ts). `answered` is the stopped-stage ask whose `take over` this carries out: its
+ * caller looked at the pane (`paneToTake`) before recording the answer, so only the store is checked
+ * here, with nothing awaited between the answer and the state write (see `logApplied`).
+ */
+export async function takeOver(core: Core, ticket: Ticket, answered?: Ask): Promise<void> {
+  const { repo } = core.deps;
+  const run = answered ? runToTake(repo, ticket) : await paneToTake(core, ticket);
+  core.dropTimers(run.id);
+  ticketTo(repo, ticket.key, 'paused', { takenOver: true });
+  repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.takeover' });
   if (answered) logApplied(repo, answered);
 }
 
 /**
- * Back to the open run. A run with an open ask, or waiting at a gate, waits on the human again, and
- * so does a ticket stopped for its rejects (its open reject-limit ask is on an ended run); the
- * answer copes with a pane that is gone. Otherwise the agent works on in its pane with a fresh round
- * count (and any answer it was not given yet) once there is a slot, or, when the pane is gone or the
- * run never got its launch prompt (paused during its setup, or while its prompt waited), the stage
- * starts again, with the answers it was never given as feedback and its pane closed. A run whose pane
+ * Back to the open run; also the hand back of a ticket taken over (`takeOver`). A run with an open
+ * ask, or waiting at a gate, waits on the human again, and so does a ticket stopped for its rejects
+ * (its open reject-limit ask is on an ended run); the answer copes with a pane that is gone.
+ * Otherwise the agent works on in its pane with a fresh round count (and any answer it was not given
+ * yet) once there is a slot, or, when the pane is gone or the run never got its launch prompt
+ * (paused during its setup, or while its prompt waited), the stage starts again, with the answers it was never given as feedback and its pane closed. A run whose pane
  * the daemon closed, or meant to close, for its commit goes on with the commit. A ticket paused without an open run was
  * waiting for a slot and waits again.
  * An answer not delivered yet goes as it is: delivery copes with a gone pane by passing it on.
+ * When the pane must be looked at and herdr cannot be read, the resume is refused and nothing changes.
  */
 export async function resume(core: Core, ticket: Ticket): Promise<void> {
   const { repo } = core.deps;
@@ -218,6 +275,12 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   // No agent starts while a worktree is missing (worktree-recovery.ts).
   if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const run = openRun(repo, ticket.key);
+  const committing = run?.state === 'checking' && (run.paneId === null || closeAwaited(core, run.id));
+  // Whether the agent works on in its pane (the last case below): that pane is looked at before anything changes.
+  const inPane = run !== undefined && run.state !== 'waiting_gate' && !repo.openAsks().some(a => a.runId === run.id)
+    && !(run.state === 'starting' && !undelivered(repo, run)) && !undeliveredAnswers(repo, run).length && !committing;
+  const panes = inPane ? await core.snapshot() : null;
+  if (inPane && !panes) throw new HerdrError('failed', `cannot resume ${ticket.key}: herdr cannot be read; try again`);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.resume' });
   if (!run && repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'reject_limit')) {
     ticketTo(repo, ticket.key, 'waiting_human');
@@ -241,20 +304,19 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   // Any answer still waiting (deferred for a slot, or held at the token budget) is delivered by `proceed`, which copes with a gone pane.
   // A `checking` run without a pane had it closed by the daemon for its commit, and one whose pane is meant to go for it (stage-diff.ts):
   // nothing is gone and nothing starts again; the next review goes on with the commit.
-  if (!undeliveredAnswers(repo, run).length && !(run.state === 'checking' && (run.paneId === null || closeAwaited(core, run.id)))) {
-    const panes = await core.snapshot();
-    if (panes && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone at resume', answersAsFeedback(core, ticket, run));
-    repo.updateRun(run.id, { round: 1, lastOutput: null });
-  }
+  if (inPane && !core.runPane(ticket, run, panes!)) return restartStage(core, ticket, run, 'pane gone at resume', answersAsFeedback(core, ticket, run));
+  // The agent goes on with its run, also when an answer waits for it (a grant approved while taken over, say): a fresh round count.
+  // (A pane gone by then restarts the stage on a fresh run as the answer is delivered.)
+  if (!committing) repo.updateRun(run.id, { round: 1, lastOutput: null });
   if (slotFree(repo, ticket)) await proceed(core, ticket);
   else park(repo, ticket.key);
 }
 
 /**
  * State first, cleanup after: the open run ends, open asks are superseded and the ticket is cancelled
- * with nothing awaited in between; only then are its panes closed and the worktrees herdr reports
- * clean removed, best-effort. A daemon that dies during the cleanup leaves a cancelled ticket, whose
- * leftovers recovery tidies (recovery.ts). `answered` is the ask whose answer this carries out (a
+ * with nothing awaited in between; only then are its live supervisor turn ended, its panes closed and
+ * the worktrees herdr reports clean removed, best-effort. A daemon that dies during the cleanup leaves
+ * a cancelled ticket, whose leftovers recovery tidies (recovery.ts). `answered` is the ask whose answer this carries out (a
  * stop's `cancel`, a missing worktree's `reject`; see `logApplied`).
  */
 export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promise<void> {
@@ -267,9 +329,11 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   ticketTo(repo, ticket.key, 'cancelled');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
   if (answered) logApplied(repo, answered);
+  for (const turn of repo.liveTurns().filter(t => t.ticket === ticket.key)) await endTurn(core, turn, 'superseded', 'ticket cancelled');
   await closeLeftPanes(core, ticket.key);
   const panes = await core.snapshot(); // after the panes were closed: a workspace may have closed with its last pane
   for (const wt of repo.worktreesFor(ticket.key)) await removeWorktree(core.deps, wt, 'ticket cancelled', panes);
+  if (panes) await closeMainWorkspaces(core, panes);
 }
 
 export interface CloseReport { worktrees: { repo: string; path: string; outcome: Removal }[] }
@@ -291,6 +355,7 @@ export async function close(core: Core, ticket: Ticket): Promise<CloseReport> {
   for (const wt of repo.worktreesFor(ticket.key)) {
     worktrees.push({ repo: wt.repo, path: wt.path, outcome: await removeWorktree(core.deps, wt, 'ticket closed', panes) });
   }
+  await closeMainWorkspaces(core, panes);
   return { worktrees };
 }
 

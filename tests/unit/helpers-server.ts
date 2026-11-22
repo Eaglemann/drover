@@ -22,7 +22,7 @@ export async function serve(overrides: Record<string, unknown> = {}, onStop?: ()
     exists: path => path.endsWith('/.codex/auth.json') || path === '/bin/zsh', env: name => (name === 'SHELL' ? '/bin/zsh' : undefined), codexFeatures: async () => ['hooks', 'shell_tool'], tempRoots: () => [realpathSync('/tmp')],
     accountShell: async () => '/bin/zsh',
   };
-  const server = await startServer({ engine: env.engine, repo: env.repo, key, onStop, probe }, socket);
+  const server = await startServer({ engine: env.engine, repo: env.repo, herdr: env.herdr, key, onStop, probe }, socket);
   servers.push(server);
   return { ...env, dir, socket, server, key };
 }

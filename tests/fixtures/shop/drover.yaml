@@ -3,7 +3,6 @@ repos:
   api: repos/api
   web: repos/web
 branch: "feat/{key}-{slug}"
-supervisor: planner
 stages:
   - id: intake
     owner: planner

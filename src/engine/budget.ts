@@ -51,6 +51,22 @@ export function overBudget(repo: Repo, ticket: Ticket): boolean {
   return usage !== null && ticket.config !== null && usage.tokens >= cap(ticket);
 }
 
+/** The project's supervisor tokens, summed over its turns with a number; null when no turn has one (unknown usage: no cap applies). */
+export function supervisorUsage(repo: Repo, project: string): Usage | null {
+  const turns = repo.turnsForProject(project).filter(t => t.tokens !== null);
+  if (!turns.length) return null;
+  return { tokens: turns.reduce((n, t) => n + t.tokens!, 0), cache: turns.reduce((n, t) => n + (t.cacheTokens ?? 0), 0) };
+}
+
+/** What the project's supervisor may spend: `limits.supervisor_tokens` as stored at `project add`. */
+export const supervisorCap = (repo: Repo, project: string): number => repo.getProject(project)?.supervisorTokens ?? 2_000_000;
+
+/** Whether the project's known supervisor tokens reached its cap. */
+export function supervisorOver(repo: Repo, project: string): boolean {
+  const usage = supervisorUsage(repo, project);
+  return usage !== null && usage.tokens >= supervisorCap(repo, project);
+}
+
 /** `ticket.show` and `ticket.list`: the tokens, the cache-read tokens and the cap; all null while usage is unknown. */
 export function budgetView(repo: Repo, ticket: Ticket): { tokens: number | null; cacheTokens: number | null; budget: number | null } {
   const usage = ticketUsage(repo, ticket.key);
@@ -59,42 +75,54 @@ export function budgetView(repo: Repo, ticket: Ticket): { tokens: number | null;
 }
 
 /**
- * Reads the session records of live runs, and once more those of runs that ended since the last pass (again
- * on every pass while the reader is still behind in one: a large record is read a part at a time), and
- * stores what they say (never less than what is stored: see above); then has the engine look at every
- * such ticket that is over its cap with no open ask (`checkBudget`). Called on every daemon tick. It
- * does not throw: a failure is logged once while it lasts, and the next tick tries again.
+ * Reads the session records of live runs and supervisor turns, and once more those that ended since the
+ * last pass (again on every pass while the reader is still behind in one: a large record is read a part
+ * at a time), and stores what they say on the run or the turn (never less than what is stored: see
+ * above); then has the engine look at every such ticket that is over its cap with no open ask
+ * (`checkBudget`). A turn's tokens count for its project's supervisor (`supervisorUsage`), never for its
+ * ticket; ending a turn over that cap is `supervise`'s. Called on every daemon tick. It does not throw:
+ * a failure is logged once while it lasts, and the next tick tries again.
  */
 export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget'>, reader = new UsageReader()): { refresh(): Promise<void> } {
-  let last: number[] = [];
-  const behind = new Set<number>(); // runs whose record was last read only in part
+  let last: string[] = []; // `r<id>` of a run, `t<id>` of a turn
+  const behind = new Set<string>(); // records last read only in part
   let failing = false;
-  const unread = new Set<number>(); // runs whose read failed, said once
+  const unread = new Set<string>(); // records whose read failed, said once
   const fail = (what: string, e: unknown) => console.error(`drover: ${what} failed: ${message(e)}`);
+  /** Reads one record of `agent` and stores its numbers with `store` when they grew. */
+  const take = (key: string, agent: string | undefined, had: { transcript: string | null; tokens: number | null; cacheTokens: number | null },
+    store: (n: { tokens: number; cacheTokens: number }) => void): void => {
+    if (!had.transcript || (agent !== 'claude' && agent !== 'codex')) return;
+    const usage = reader.read(agent, had.transcript);
+    unread.delete(key);
+    if (usage?.behind) behind.add(key);
+    else behind.delete(key);
+    if (!usage) return;
+    // Behind, the number counts a first part of the file only; caught up, a smaller one (a file shrunk or replaced) is not stored either.
+    const tokens = Math.max(usage.tokens, had.tokens ?? 0);
+    const cacheTokens = Math.max(usage.cache, had.cacheTokens ?? 0);
+    if (tokens !== had.tokens || cacheTokens !== had.cacheTokens) store({ tokens, cacheTokens });
+  };
   return {
     async refresh() {
       try {
-        const live = repo.liveRuns().map(r => r.id);
+        const live = [...repo.liveRuns().map(r => `r${r.id}`), ...repo.liveTurns().map(t => `t${t.id}`)];
         const tickets = new Set<string>();
-        for (const id of new Set([...live, ...last])) {
+        for (const key of new Set([...live, ...last])) {
+          const id = Number(key.slice(1));
           try {
+            if (key.startsWith('t')) {
+              const turn = repo.getTurn(id);
+              if (turn) take(key, repo.getTicket(turn.ticket)?.config?.personas[turn.persona]?.agent, turn, n => repo.updateTurn(id, n));
+              continue;
+            }
             const run = repo.getRun(id);
             if (!run?.persona) continue;
             tickets.add(run.ticket); // a new run's ticket may be over its cap from earlier runs
-            const agent = repo.getTicket(run.ticket)?.config?.personas[run.persona]?.agent;
-            if (!run.transcript || (agent !== 'claude' && agent !== 'codex')) continue;
-            const usage = reader.read(agent, run.transcript);
-            unread.delete(id);
-            if (usage?.behind) behind.add(id);
-            else behind.delete(id);
-            if (!usage) continue;
-            // Behind, the number counts a first part of the file only; caught up, a smaller one (a file shrunk or replaced) is not stored either.
-            const tokens = Math.max(usage.tokens, run.tokens ?? 0);
-            const cacheTokens = Math.max(usage.cache, run.cacheTokens ?? 0);
-            if (tokens !== run.tokens || cacheTokens !== run.cacheTokens) repo.updateRun(run.id, { tokens, cacheTokens });
+            take(key, repo.getTicket(run.ticket)?.config?.personas[run.persona]?.agent, run, n => repo.updateRun(id, n));
           } catch (e) {
-            if (!unread.has(id)) fail(`reading the token usage of run ${id}`, e);
-            unread.add(id);
+            if (!unread.has(key)) fail(`reading the token usage of ${key.startsWith('t') ? 'supervisor run' : 'run'} ${id}`, e);
+            unread.add(key);
           }
         }
         last = [...new Set([...live, ...behind])];

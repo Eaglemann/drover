@@ -14,12 +14,18 @@
  * later run of the same stage carries on where the last stopped. A `write` step is followed at once
  * by the next step; a write that is refused or fails is reported as a reject. Before a pass of stage
  * `spec` it writes the stage's `scope.json` (`writeScope`).
+ *
+ * Started in a supervisor turn's directory (`sup-<n>`, `supervisor`), it takes its steps from
+ * `fake.json["@supervisor"]` instead, one per turn, counted across turns as a stage's are: `propose`
+ * sends exactly what it holds, `none` proposes nothing, `hang` does nothing; an exhausted list means
+ * `none`. The ask it proposes for is the one its `context` names.
  */
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { type AgentMethod, agentCall } from './channel';
+import { turnIdOf } from '../paths';
 import { realNearest } from '../policy/actions';
 import type { AskType } from '../types';
 
@@ -27,13 +33,18 @@ export type Step = 'pass' | 'reject'
   | { ask: { type: AskType; title: string; options?: string[] } }
   | { write: { file: string; text: string } };
 
+export type SupervisorStep = { propose: { answer: string; source: string } } | 'none' | 'hang';
+
 export interface FakeContext { ticket: string; stageId: string; runDir: string; ticketDir: string; worktrees: { repo: string; path: string }[] }
 
 export interface FakeDeps {
   call(method: AgentMethod, params: object): Promise<unknown>;
   lines: AsyncIterable<string> | Iterable<string>;
   print(line: string): void;
+  supervisor?: boolean; // started in a supervisor turn's directory
 }
+
+const SUPERVISOR = '@supervisor';
 
 const WORKTREE = 'WORKTREE:';
 const CALL_TIMEOUT_MS = 30_000;
@@ -91,8 +102,21 @@ function writeScope(ctx: FakeContext): void {
 }
 
 /** Runs one turn; an error is printed and the agent waits for the next line. */
-export async function runFake({ call, lines, print }: FakeDeps): Promise<void> {
+export async function runFake({ call, lines, print, supervisor }: FakeDeps): Promise<void> {
   let ctx: FakeContext | undefined;
+  const propose = async () => {
+    const { askId, ticketDir } = await call('context', {}) as { askId: number; ticketDir: string };
+    const step = peekStep(ticketDir, SUPERVISOR) as Step | SupervisorStep;
+    if (step === 'hang') print('hanging');
+    else if (typeof step === 'object' && step && 'propose' in step) {
+      await call('propose', { askId, ...step.propose });
+      print(`proposed: ${step.propose.answer}`);
+    } else if (step === 'none' || step === 'pass') {
+      await call('propose', { askId, none: true });
+      print('no proposal');
+    } else throw new Error(`unknown step in fake.json: ${JSON.stringify(step)}`);
+    takeStep(ticketDir, SUPERVISOR);
+  };
   const done = async (status: 'pass' | 'reject', summary: string) => {
     try {
       await call('done', { status, summary });
@@ -135,7 +159,7 @@ export async function runFake({ call, lines, print }: FakeDeps): Promise<void> {
       return;
     }
   };
-  const safeTurn = () => turn().catch(e => print(`error: ${message(e)}`));
+  const safeTurn = () => (supervisor ? propose() : turn()).catch(e => print(`error: ${message(e)}`));
   print('started');
   // Taken before the first turn: a line that arrives while it waits for the daemon is not lost.
   const rest = Symbol.asyncIterator in lines ? lines[Symbol.asyncIterator]() : lines[Symbol.iterator]();
@@ -157,5 +181,6 @@ if (import.meta.main) {
     call: (method, params) => agentCall(runDir, ctl, method, params, CALL_TIMEOUT_MS),
     lines: createInterface({ input: process.stdin }),
     print: line => console.log(`drover fake agent: ${line}`),
+    supervisor: turnIdOf(runDir) !== null,
   });
 }

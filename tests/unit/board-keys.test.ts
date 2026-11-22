@@ -1,0 +1,325 @@
+import { expect, test } from 'bun:test';
+import { type BoardView, follow, press, type Ui } from '../../src/board/keys';
+import { ask, project, sketch, ticket, ui } from './helpers-board';
+
+/** One project with an inbox of every kind of ask and a board holding a taken-over ticket. */
+const world = (): BoardView => ({
+  projects: [project({
+    tickets: [ticket('SHOP-142', 'build', '*'), ticket('SHOP-131', 'test', '=', { takenOver: true }), ticket('SHOP-150', 'spec', '^'), ticket('SHOP-160', 'intake', ' ')],
+    inbox: [
+      ask(3, 'SHOP-150', 'question', 'Which queue?', { proposal: { id: 1, answer: 'the job queue', source: 'ticket.md', sourceOk: true } }),
+      ask(4, 'SHOP-150', 'approve', 'Spec ready', { kind: 'gate' }),
+      ask(5, 'SHOP-142', 'task', 'Test on a phone', { kind: 'human_stage' }),
+      ask(6, 'SHOP-142', 'choice', 'Redis or not?', { options: ['Redis', 'no'] }),
+    ],
+  }), project({ name: 'blog', auto: true, tickets: [ticket('BLOG-1', 'build', '*')] })],
+});
+
+const inboxOn = (what: string): [Ui, BoardView] => {
+  const v = world();
+  const row = { 'question with proposal': 0, approve: 1, task: 2, 'choice without proposal': 3 }[what]!;
+  return [ui({ focus: 'inbox', row }), v];
+};
+
+/** The board's rows run column by column (intake, spec, build, ..., test): SHOP-160, SHOP-150, SHOP-142, SHOP-131. */
+const boardOn = (what: string): [Ui, BoardView] => {
+  const v = world();
+  const row = { 'SHOP-160': 0, 'SHOP-150': 1, 'SHOP-142': 2, 'taken over': 3, 'SHOP-131': 3 }[what]!;
+  return [ui({ row }), v];
+};
+
+const on = ([u, v]: [Ui, BoardView], key: string) => press(u, key, v);
+
+/** Presses the keys in turn; the result of the last. */
+const keys = (start: Ui, view: BoardView, ...ks: string[]) => {
+  let r: ReturnType<typeof press> = { ui: start };
+  for (const k of ks) r = press(r.ui, k, view);
+  return r;
+};
+
+test.each([
+  ['enter', inboxOn('question with proposal'), { method: 'ask.accept', params: { id: 3, proposal: 1 } }],
+  ['enter', inboxOn('approve'), { method: 'ask.accept', params: { id: 4 } }],
+  ['enter', inboxOn('task'), { method: 'ask.accept', params: { id: 5 } }],
+  ['g', boardOn('SHOP-142'), { method: 'ticket.focus', params: { key: 'SHOP-142' } }],
+  ['g', inboxOn('task'), { method: 'ticket.focus', params: { key: 'SHOP-142' } }],
+  ['t', boardOn('SHOP-142'), { method: 'ticket.takeover', params: { key: 'SHOP-142' } }],
+  ['t', boardOn('taken over'), { method: 'ticket.handback', params: { key: 'SHOP-131' } }],
+  ['p', boardOn('SHOP-142'), { method: 'ticket.pause', params: { key: 'SHOP-142' } }],
+  ['p', boardOn('taken over'), { method: 'ticket.resume', params: { key: 'SHOP-131' } }],
+  ['d', boardOn('SHOP-142'), { method: 'ticket.diff', params: { key: 'SHOP-142' } }],
+] as const)('%s sends %j', (key, [u, view], want) => expect(press(u, key, view).send).toEqual(want));
+
+test('up, down, j and k move within the list; tab switches board and inbox; [ and ] change project', () => {
+  const v = world();
+  expect(press(ui(), 'down', v).ui.row).toBe(1);
+  expect(keys(ui(), v, 'j', 'j', 'j', 'j', 'j').ui.row).toBe(3); // four tickets
+  expect(keys(ui({ row: 2 }), v, 'k', 'up', 'up').ui.row).toBe(0);
+  expect(press(ui({ row: 2 }), 'tab', v).ui).toMatchObject({ focus: 'inbox', row: 0 });
+  expect(press(ui({ focus: 'inbox' }), 'tab', v).ui.focus).toBe('board');
+  expect(press(ui({ row: 2 }), ']', v).ui).toMatchObject({ project: 1, row: 0 });
+  expect(keys(ui(), v, ']', ']').ui.project).toBe(1);
+  expect(keys(ui(), v, ']', '[', '[').ui.project).toBe(0);
+});
+
+test('a answers in a line input; printable keys, backspace, enter sends, esc drops it', () => {
+  const [u, v] = inboxOn('choice without proposal');
+  const typing = keys(u, v, 'a', 'R', 'e', 'x', 'backspace', 'd', 'i', 's');
+  expect(typing.ui.mode).toEqual({ input: 'answer', text: 'Redis' });
+  expect(typing.send).toBeUndefined();
+  const sent = press(typing.ui, 'enter', v);
+  expect(sent.send).toEqual({ method: 'ask.answer', params: { id: 6, answer: 'Redis' } });
+  expect(sent.ui.mode).toBe('list');
+  expect(press(typing.ui, 'esc', v)).toEqual({ ui: { ...typing.ui, mode: 'list' } });
+  // In an input q, j and the action keys are text; control and format characters are not taken.
+  expect(keys(u, v, 'a', 'q', 'j', 'x', '\u202e', 'tab').ui.mode).toEqual({ input: 'answer', text: 'qjx' });
+  expect(keys(u, v, 'a', 'enter').send).toBeUndefined(); // nothing typed: nothing sent
+});
+
+test('e prefills the proposal; enter sends ask.answer with the edited text', () => {
+  const [u, v] = inboxOn('question with proposal');
+  const editing = press(u, 'e', v);
+  expect(editing.ui.mode).toEqual({ input: 'edit', text: 'the job queue' });
+  const r = keys(editing.ui, v, 'backspace', 'backspace', 'backspace', 'backspace', 'backspace', 'f', 'i', 'l', 'e', 'enter');
+  expect(r.send).toEqual({ method: 'ask.answer', params: { id: 3, answer: 'the job file' } });
+  expect(on(inboxOn('choice without proposal'), 'e').ui.mode).toBe('list'); // no proposal: nothing to edit
+});
+
+test('e then enter with the proposal unchanged sends ask.accept, not ask.answer', () => {
+  const [u, v] = inboxOn('question with proposal');
+  expect(keys(u, v, 'e', 'enter').send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 1 } });
+  expect(keys(u, v, 'e', 'x', 'backspace', 'enter').send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 1 } }); // edited back to it
+});
+
+test('T toggles the ticket from its own auto, else its project\'s; A the project; turning either on waits for y', () => {
+  const v = world();
+  const on = (u: Ui, k: string) => keys(u, v, k, 'y').send;
+  v.projects[0]!.auto = true;
+  expect(press(ui({ row: 2 }), 'T', v).send).toEqual({ method: 'auto.set', params: { ticket: 'SHOP-142', on: false } }); // ticket.auto null, project on: off at once
+  v.projects[0]!.tickets[0]!.auto = false;
+  const asking = press(ui({ row: 2 }), 'T', v);
+  expect(asking).toEqual({ ui: ui({ row: 2, mode: { confirm: 'auto-ticket' } }) }); // on: asks first
+  expect(on(ui({ row: 2 }), 'T')).toEqual({ method: 'auto.set', params: { ticket: 'SHOP-142', on: true } });
+  v.projects[0]!.tickets[0]!.auto = true;
+  v.projects[0]!.auto = false;
+  expect(press(ui({ row: 2 }), 'T', v).send).toEqual({ method: 'auto.set', params: { ticket: 'SHOP-142', on: false } });
+  expect(press(ui({ row: 2 }), 'A', v)).toEqual({ ui: ui({ row: 2, mode: { confirm: 'auto-project' } }) });
+  expect(on(ui({ row: 2 }), 'A')).toEqual({ method: 'auto.set', params: { project: 'shop', on: true } });
+  expect(press(ui({ project: 1 }), 'A', v).send).toEqual({ method: 'auto.set', params: { project: 'blog', on: false } }); // off: one key
+  // Anything but y drops the confirm and sends nothing: a stray A (from a split arrow, say) turns nothing on.
+  for (const k of ['A', 'T', 'n', 'enter', 'esc', 'paste:y', 'Y']) {
+    expect(keys(ui({ row: 2 }), v, 'A', k)).toEqual({ ui: ui({ row: 2 }) });
+    expect(keys(ui({ row: 2 }), v, 'A', k, 'y').send).toBeUndefined();
+  }
+});
+
+test('x asks to confirm; y cancels the ticket; anything else drops it', () => {
+  const [u, v] = boardOn('SHOP-142');
+  const asking = press(u, 'x', v);
+  expect(asking.ui.mode).toEqual({ confirm: 'cancel' });
+  expect(asking.send).toBeUndefined();
+  expect(press(asking.ui, 'y', v)).toEqual({ ui: { ...u, mode: 'list' }, send: { method: 'ticket.cancel', params: { key: 'SHOP-142' } } });
+  for (const k of ['n', 'q', 'enter', 'esc', 'Y']) expect(press(asking.ui, k, v)).toEqual({ ui: { ...u, mode: 'list' } });
+});
+
+test('r on an approve ask asks for a note and sends reject with it', () => {
+  const [u, v] = inboxOn('approve');
+  const noting = keys(u, v, 'r', 'n', 'o');
+  expect(noting.ui.mode).toEqual({ input: 'note', text: 'no' });
+  expect(press(noting.ui, 'enter', v).send).toEqual({ method: 'ask.answer', params: { id: 4, answer: 'reject', note: 'no' } });
+  expect(keys(u, v, 'r', 'enter').send).toEqual({ method: 'ask.answer', params: { id: 4, answer: 'reject' } }); // no note
+  expect(keys(...inboxOn('task'), 'r', 'x', 'enter').send).toEqual({ method: 'ask.answer', params: { id: 5, answer: 'fail', note: 'x' } });
+  expect(on(inboxOn('question with proposal'), 'r').ui.mode).toBe('list'); // a question is not rejected
+});
+
+test('m moves the ticket to the stage typed', () => {
+  const [u, v] = boardOn('SHOP-142');
+  expect(keys(u, v, 'm', 's', 'p', 'e', 'c', 'enter').send).toEqual({ method: 'ticket.move', params: { key: 'SHOP-142', stage: 'spec' } });
+});
+
+test('o opens the detail of the selection, esc goes back, q quits', () => {
+  const [u, v] = boardOn('SHOP-142');
+  const open = press(u, 'o', v);
+  expect(open.ui.mode).toBe('detail');
+  expect(press(open.ui, 'down', v).ui).toEqual({ ...open.ui, scroll: 1 }); // the detail scrolls; its selection does not move
+  expect(press(open.ui, 'esc', v).ui.mode).toBe('list');
+  expect(press(open.ui, 'g', v).send).toEqual({ method: 'ticket.focus', params: { key: 'SHOP-142' } });
+  expect(press(open.ui, 'q', v).quit).toBe(true);
+  expect(press(u, 'q', v).quit).toBe(true);
+});
+
+test('keys that do not apply send nothing', () => {
+  const empty: BoardView = { projects: [project()] };
+  for (const k of ['enter', 'a', 'e', 'r', 'o', 'g', 't', 'p', 'x', 'm', 'd', 'T', 'up', 'down', '[', ']', 'z', 'left', 'resize']) {
+    expect(press(ui({ focus: 'inbox' }), k, empty)).toEqual({ ui: ui({ focus: 'inbox' }) }); // an empty inbox
+    expect(press(ui(), k, { projects: [] }).send).toBeUndefined(); // no projects at all
+  }
+  expect(on(boardOn('SHOP-160'), 'g').send).toBeUndefined(); // a queued ticket has no agent pane
+  expect(on(boardOn('SHOP-160'), 't').send).toBeUndefined();
+  expect(on(inboxOn('choice without proposal'), 'enter').send).toBeUndefined(); // nothing to accept
+  expect(on(boardOn('SHOP-142'), 'enter').send).toBeUndefined();
+  expect(on(boardOn('SHOP-142'), 'r').send).toBeUndefined();
+});
+
+test('a poll keeps the selection on the same ask or ticket as rows come and go', () => {
+  const before = sketch();
+  const after = sketch();
+  after.projects[0]!.inbox.shift(); // ask 1 answered elsewhere
+  expect(follow(ui({ focus: 'inbox', row: 2 }), before, after)).toEqual(ui({ focus: 'inbox', row: 1 })); // still ask 3
+  after.projects[0]!.tickets.unshift(ticket('SHOP-151', 'intake', ' '));
+  expect(follow(ui({ row: 1 }), before, after)).toEqual(ui({ row: 2 })); // still SHOP-142
+  const two = { projects: [project({ name: 'blog' }), ...after.projects] };
+  expect(follow(ui({ row: 1 }), before, two)).toEqual(ui({ project: 1, row: 2 }));
+});
+
+test('when the selected ask or ticket goes, the status line says so; an input or detail on it goes stale, a confirm closes', () => {
+  const before = sketch();
+  const gone = sketch();
+  gone.projects[0]!.inbox.pop();
+  const typing = follow(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'Re' } }), before, gone);
+  expect(typing).toEqual(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'Re' }, stale: 'ask 3 is no longer open', status: 'ask 3 is no longer open' }));
+  // A stale input sends nothing and takes no keys, so what was being typed runs no command; esc closes it.
+  for (const k of ['enter', 'x', 'y', 'q', 'A', 'paste:hello']) expect(press(typing, k, gone)).toEqual({ ui: typing });
+  expect(press(typing, 'esc', gone)).toEqual({ ui: ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open' }) });
+  const reading = follow(ui({ focus: 'inbox', row: 2, mode: 'detail', scroll: 3 }), before, gone);
+  expect(reading).toMatchObject({ mode: 'detail', stale: 'ask 3 is no longer open' });
+  expect(press(reading, 'enter', gone).send).toBeUndefined();
+  expect(press(reading, 'q', gone).quit).toBe(true);
+  expect(press(reading, 'esc', gone).ui).toEqual(ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open' }));
+  expect(follow(typing, gone, sketch())).toEqual({ ...typing, row: 1 }); // stale stays stale; the selection follows what it is on (ask 2)
+  // A list just says so: the next row slid under the selection.
+  expect(follow(ui({ focus: 'inbox', row: 2 }), before, gone)).toEqual(ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open', moved: 'the selection moved to ask 2' }));
+  const changed = sketch();
+  changed.projects[0]!.inbox[2]!.proposal = { id: 10, answer: 'in-process', source: 'x', sourceOk: true }; // the same text, another proposal
+  expect(follow(ui({ focus: 'inbox', row: 2, mode: { input: 'edit', text: 'in-process' } }), before, changed))
+    .toMatchObject({ stale: 'the proposal for ask 3 changed', status: 'the proposal for ask 3 changed' });
+  expect(follow(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'x' } }), before, changed)).toEqual(ui({ focus: 'inbox', row: 2, mode: { input: 'answer', text: 'x' } }));
+  const off = sketch();
+  off.projects[0]!.tickets.splice(1, 1); // SHOP-142 done
+  expect(follow(ui({ row: 1, mode: { confirm: 'cancel' } }), before, off)).toEqual(ui({ row: 1, status: 'SHOP-142 is no longer on the board', moved: 'the selection moved to SHOP-147' }));
+  // So the next acting key is held back once: p does not pause SHOP-147 at once.
+  const after = press(follow(ui({ row: 1, mode: { confirm: 'cancel' } }), before, off), 'p', off);
+  expect(after.send).toBeUndefined();
+  expect(after.ui.status).toBe('the selection moved to SHOP-147; press the key again');
+  expect(press(after.ui, 'p', off).send).toEqual({ method: 'ticket.pause', params: { key: 'SHOP-147' } });
+});
+
+test('after the selected item goes, the next key that would act is held back once: the item that slid into its row is not acted on unseen', () => {
+  const before = sketch();
+  const answered = sketch();
+  answered.projects[0]!.inbox.shift(); // ask 1 answered elsewhere: the gate, ask 2, takes its row
+  const inbox = follow(ui({ focus: 'inbox', row: 0 }), before, answered);
+  const held = press(inbox, 'enter', answered);
+  expect(held.send).toBeUndefined();
+  expect(held.ui.status).toBe('the selection moved to ask 2; press the key again');
+  expect(press(held.ui, 'enter', answered).send).toEqual({ method: 'ask.accept', params: { id: 2 } });
+  const done = sketch();
+  done.projects[0]!.tickets.splice(1, 1); // SHOP-142 done: SHOP-147 takes its row
+  const board = follow(ui({ row: 1 }), before, done);
+  for (const [key, method] of [['p', 'ticket.pause'], ['t', 'ticket.takeover'], ['d', 'ticket.diff']] as const) {
+    const r = press(board, key, done);
+    expect(r.send).toBeUndefined();
+    expect(r.ui.status).toBe('the selection moved to SHOP-147; press the key again');
+    expect(press(r.ui, key, done).send).toEqual({ method, params: { key: 'SHOP-147' } });
+  }
+  expect(press(press(board, 'k', done).ui, 'p', done).send).toEqual({ method: 'ticket.pause', params: { key: 'SHOP-150' } }); // a move clears it
+  expect(press(board, 'paste:x', done).ui.moved).toBe('the selection moved to SHOP-147'); // a key that does nothing keeps it
+  expect(press(board, 'q', done).quit).toBe(true);
+});
+
+test('accepting a proposed cancel of one of the daemon\'s own choices waits for y', () => {
+  const v = sketch();
+  v.projects[0]!.inbox[2] = { ...v.projects[0]!.inbox[2]!, kind: 'stopped_stage', options: ['retry', 'cancel'], proposal: { id: 9, answer: 'cancel', source: 'ticket.md', sourceOk: true } };
+  const at = ui({ focus: 'inbox', row: 2 });
+  const asked = press(at, 'enter', v);
+  expect(asked.send).toBeUndefined();
+  expect(asked.ui.mode).toEqual({ confirm: 'accept-cancel' });
+  expect(press(asked.ui, 'y', v).send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 9 } });
+  expect(press(asked.ui, 'n', v)).toEqual({ ui: { ...at, mode: 'list' } });
+  const replaced = structuredClone(v);
+  replaced.projects[0]!.inbox[2]!.proposal!.id = 10;
+  expect(follow(asked.ui, v, replaced)).toMatchObject({ mode: 'list', status: 'the proposal for ask 3 changed' }); // no y accepts a proposal not shown
+  const agents = sketch(); // an agent's own option named cancel is its choice, not drover's cancel: one key
+  agents.projects[0]!.inbox[2]!.proposal!.answer = 'cancel';
+  expect(press(at, 'enter', agents).send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 9 } });
+});
+
+test('e then enter on a proposed cancel of a daemon choice, unchanged, waits for y too; changed text is an answer', () => {
+  const v = sketch();
+  v.projects[0]!.inbox[2] = { ...v.projects[0]!.inbox[2]!, kind: 'stopped_stage', options: ['retry', 'cancel'], proposal: { id: 9, answer: 'cancel', source: 'ticket.md', sourceOk: true } };
+  const at = ui({ focus: 'inbox', row: 2 });
+  const editing = press(at, 'e', v).ui;
+  expect(editing.mode).toEqual({ input: 'edit', text: 'cancel' });
+  const asked = press(editing, 'enter', v);
+  expect(asked.send).toBeUndefined();
+  expect(asked.ui).toEqual({ ...at, mode: { confirm: 'accept-cancel' }, shown: 9 });
+  expect(press(asked.ui, 'y', v).send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 9 } });
+  expect(press(asked.ui, 'x', v).send).toBeUndefined();
+  const retry = keys(editing, v, 'backspace', 'backspace', 'backspace', 'backspace', 'backspace', 'backspace', 'r', 'e', 't', 'r', 'y', 'enter');
+  expect(retry.send).toEqual({ method: 'ask.answer', params: { id: 3, answer: 'retry' } });
+});
+
+test('d says where the diff opens', () => {
+  const [u, v] = boardOn('SHOP-142');
+  expect(press(u, 'd', v).ui.status).toBe('the diff of SHOP-142 opens in a new pane of its workspace in herdr');
+});
+
+test('a paste is text in an input and nothing anywhere else', () => {
+  const [u, v] = inboxOn('choice without proposal');
+  expect(keys(u, v, 'a', 'paste:looks fine\r\nxy\ry\x1b[2J\u202e').ui.mode).toEqual({ input: 'answer', text: 'looks fine xy y[2J' });
+  for (const k of ['paste:y', 'paste:x', 'paste:\r', 'paste:A']) {
+    expect(press(u, k, v)).toEqual({ ui: u });
+    expect(press(ui({ row: 2, mode: { confirm: 'cancel' } }), k, v)).toEqual({ ui: ui({ row: 2 }) }); // a confirm takes only y
+  }
+});
+
+test('the detail scrolls with up and down, and enter accepts from the detail of an ask', () => {
+  const [u, v] = inboxOn('question with proposal');
+  const open = press(u, 'o', v).ui;
+  expect(open).toEqual(ui({ focus: 'inbox', mode: 'detail', scroll: 0, shown: 1 }));
+  expect(keys(open, v, 'down', 'j', 'down', 'k').ui).toEqual({ ...open, scroll: 2 });
+  expect(keys(open, v, 'up').ui.scroll).toBe(0);
+  expect(press(open, 'enter', v)).toEqual({ ui: open, send: { method: 'ask.accept', params: { id: 3, proposal: 1 } } });
+  expect(press({ ...open, scroll: 4 }, 'esc', v).ui).toEqual(ui({ focus: 'inbox' }));
+});
+
+test('a stale input or detail still follows its item and project; only its mode stays', () => {
+  const before = sketch();
+  const stale = ui({ focus: 'inbox', row: 1, mode: { input: 'note', text: 'no' }, stale: 'the daemon was away', status: null });
+  const after = sketch();
+  after.projects[0]!.inbox.shift(); // ask 1 answered: ask 2 is now row 0
+  const two: BoardView = { projects: [project({ name: 'blog' }), ...after.projects] };
+  const moved = follow(stale, before, two);
+  expect(moved).toEqual({ ...stale, project: 1, row: 0 });
+  expect(press(moved, 'esc', two).ui).toEqual(ui({ focus: 'inbox', project: 1, row: 0 })); // back on ask 2
+  const gone = sketch();
+  gone.projects[0]!.inbox.splice(1, 1);
+  expect(follow(stale, before, gone)).toEqual({ ...stale, status: 'ask 2 is no longer open' }); // and says when it went
+});
+
+test('the detail of an ask accepts only the proposal it showed when it opened', () => {
+  const v = sketch();
+  const open = press(ui({ focus: 'inbox', row: 2 }), 'o', v).ui;
+  expect(open.shown).toBe(9);
+  const replaced = sketch();
+  replaced.projects[0]!.inbox[2]!.proposal = { id: 12, answer: 'Redis', source: 'x', sourceOk: true };
+  expect(press(open, 'enter', replaced)).toEqual({ ui: { ...open, stale: 'the proposal for ask 3 changed', status: 'the proposal for ask 3 changed' } });
+  expect(follow(open, v, replaced)).toMatchObject({ stale: 'the proposal for ask 3 changed' });
+  const none = sketch();
+  none.projects[0]!.inbox[2]!.proposal = null;
+  const empty = press(ui({ focus: 'inbox', row: 2 }), 'o', none).ui;
+  expect(empty.shown).toBeNull();
+  expect(follow(empty, none, v)).toMatchObject({ stale: 'the proposal for ask 3 changed' }); // one that appeared while it was read
+  expect(press(open, 'enter', v).send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 9 } });
+});
+
+test('a confirm to turn the project\'s autonomous mode on follows the project, not a row', () => {
+  const empty: BoardView = { projects: [project()] };
+  const asking = press(ui(), 'A', empty).ui;
+  expect(follow(asking, empty, empty)).toEqual(asking); // nothing selected: still open
+  const before = sketch();
+  const gone = sketch();
+  gone.projects[0]!.tickets.splice(0, 1); // the selected ticket goes
+  expect(follow({ ...asking, row: 0 }, before, gone).mode).toEqual({ confirm: 'auto-project' });
+  expect(follow(asking, empty, { projects: [project({ name: 'blog' })] })).toEqual(ui({ status: 'project shop is no longer on the board' }));
+});

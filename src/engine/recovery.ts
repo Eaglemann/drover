@@ -19,6 +19,7 @@ import { present } from './ownership';
 import { sendPrompt } from './pending';
 import { answerDiff, closeAwaited, resumeCommit } from './stage-diff';
 import { discardPendingFeedback, park, pendingFeedback, slotFree } from './schedule';
+import { reconcileTurns } from './supervisor';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, worktreeAsks } from './worktree-recovery';
 import { pruneWorktrees, removeWorktree } from './worktrees';
@@ -100,6 +101,7 @@ export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'star
       repo.log({ ticket: key, actor: 'daemon', action: 'recover.error', reason: message(e) });
     }
   }
+  if (cause === 'start') await reconcileTurns(core, snapshot); // open proposals stay as stored (spec section 14)
 }
 
 async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<void> {
@@ -129,7 +131,9 @@ async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<voi
  * the last ask of the ticket's latest run, since nothing starts on a ticket between an answer and the
  * reconcile after it.
  * A missing worktree's `reject` and a stop's `cancel` cancel the ticket and `take over` pauses it,
- * each logged `recover.apply`. Carrying out is idempotent: on a ticket that is already there (the
+ * each logged `recover.apply`. A take over cut short by a crash comes back as a plain pause, not
+ * taken over (control.ts `takeOver`): its agent's calls are all denied, which fails closed, and the
+ * human takes it over again (`ticket take-over`) to drive it. Carrying out is idempotent: on a ticket that is already there (the
  * daemon died between the state write and its `ask.apply`, or the store is older than `ask.apply`)
  * the ask is only marked applied (`logApplied`). The same goes for a worktree `approve` whose
  * worktree is there and for a gate's or human stage's answer whose run has ended; while those two

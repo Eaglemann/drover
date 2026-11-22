@@ -9,7 +9,7 @@ import { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
-import type { Ask, StageRun } from '../../src/types';
+import type { AgentKind, Ask, StageRun } from '../../src/types';
 import { removeTempProjects, writeTempProject } from './helpers-config';
 
 const dirs: string[] = [];
@@ -43,17 +43,21 @@ export interface FakeGit extends GitReader {
   revert(path: string): void;
   /** The next commits in the worktree end like this, in order; after them a commit succeeds. */
   refuse(path: string, ...results: Committed[]): void;
+  /** What the worktree's snapshots give as `presentSkip` from now on. */
+  presentSkip(path: string, paths: string[]): void;
 }
 
 /**
  * A git that answers, for a path, the branch recorded for the worktree at that path (null for any
  * other), and for the diff check a worktree nothing changed in: one tree, one head, no ignored file.
- * `edit`, `revert` and `refuse` script it; `overrides` replace methods.
+ * `edit`, `revert`, `refuse` and `presentSkip` script it; `overrides` replace methods. `commitInfo` knows the commits it made.
  */
 export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit {
   const trees = new Map<string, { id: string; changes: Change[]; added: string[] }[]>(); // per worktree: its trees, oldest first
   const heads = new Map<string, { sha: string; tree: string }>();
   const refusals = new Map<string, Committed[]>();
+  const presentSkip = new Map<string, string[]>();
+  const made = new Map<string, { parents: string[]; subject: string; tree: string }>();
   const calls: string[] = [];
   let n = 0;
   const branchOf = (path: string) => repo.listTickets().flatMap(t => repo.worktreesFor(t.key)).find(w => w.path === path)?.branch ?? null;
@@ -75,13 +79,14 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     },
     revert: path => void of(path).pop(),
     refuse: (path, ...results) => void refusals.set(path, [...(refusals.get(path) ?? []), ...results]),
+    presentSkip: (path, paths) => void presentSkip.set(path, paths),
     branch: async path => branchOf(path),
     ignored: async () => [],
     gitDir: async (_main, path) => join(path, '.git'),
     facts: async co => ({ head: head(co.path).sha, branch: branchOf(co.path), hooksPath: null }),
     snapshot: async co => {
       calls.push(`snapshot ${co.path}`);
-      return { tree: of(co.path).at(-1)!.id, ignored: [], submodules: [] };
+      return { tree: of(co.path).at(-1)!.id, ignored: [], submodules: [], presentSkip: presentSkip.get(co.path) ?? [] };
     },
     // `from` may be a head, as at a launch (agent-files.ts): the tree it committed, the first tree for the head a worktree starts with.
     changes: async (co, from, to) => between(co.path, from === 'h0' ? 't0' : from === head(co.path).sha ? head(co.path).tree : from, to).flatMap(t => t.changes),
@@ -97,9 +102,12 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
       const moved = await before?.();
       if (moved) return { ok: false, changed: true, output: moved };
       if (head(co.path).tree === tree) return { ok: true, sha: null, tree };
-      heads.set(co.path, { sha: `c${++n}`, tree });
-      return { ok: true, sha: head(co.path).sha, tree };
+      const sha = `c${++n}`;
+      made.set(sha, { parents: [head(co.path).sha], subject: message, tree });
+      heads.set(co.path, { sha, tree });
+      return { ok: true, sha, tree };
     },
+    commitInfo: async (_co, sha) => made.get(sha) ?? null,
     ...overrides,
   };
   return git;
@@ -205,6 +213,25 @@ export async function atStage(key: string, stageId: string, runCheck?: CheckRunn
   const run = env.repo.liveRuns()[0];
   if (run?.stageId === 'spec' && run.persona !== null) writeDefaultScope(run);
   return env;
+}
+
+/** The drover.yaml override that names the fixture's `dispatcher` (a fake agent) as the supervisor: `atStage(key, stage, undefined, withSupervisor())`. */
+export const withSupervisor = (): Record<string, unknown> => ({ supervisor: 'dispatcher' });
+
+/**
+ * S-1 at its one stage, build (a fake agent), with the fixture's dispatcher, as an `agent` persona that
+ * holds `can` (by default only `read_code`), as its supervisor. `raise` has the build run ask a question (or a choice of jobs and
+ * mail), which starts the supervisor's turn; `before` counts herdr's calls until then.
+ */
+export async function realSupervisor(agent: AgentKind = 'claude', can = 'read_code') {
+  const env = await setup({ ...withSupervisor(), stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  writeFileSync(`${env.projectRoot}/personas/dispatcher.md`, `---\nagent: ${agent}\ncan: [${can}]\n---\nYou draft the answer from the ticket's files.\n`);
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  const before = env.herdr.calls.length;
+  const raise = (type: 'question' | 'choice' = 'question') =>
+    env.engine.raiseAsk({ runId: liveRun(env.repo).id }, type === 'choice' ? { type, title: 'Which queue?', options: ['jobs', 'mail'] } : { type, title: 'Which queue?' });
+  return { ...env, before, raise };
 }
 
 export function openAsk(repo: Repo, ticket: string): Ask {

@@ -1,22 +1,48 @@
 import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, rmSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { kindsOf, otherWorktrees, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
 import { ConfigError, loadProject, unsupportedFields } from '../config/project';
+import { agentFileDrift, driftError } from '../engine/agent-files';
 import { budgetView } from '../engine/budget';
+import { takeOver } from '../engine/control';
+import type { Core } from '../engine/core';
 import { EngineError } from '../engine/errors';
+import { readKept, resultFile } from '../engine/folder';
+import { present } from '../engine/ownership';
+import { accept, setAuto } from '../engine/proposals';
 import type { Engine } from '../engine/engine';
-import { HerdrError } from '../herdr/driver';
+import { runTrees, treeNow } from '../engine/stage-diff';
+import { boardView, inboxRows, stats } from '../engine/views';
+import { orderedWorktrees, rootPane } from '../engine/worktrees';
+import { type HerdrDriver, HerdrError } from '../herdr/driver';
 import { stateDir } from '../paths';
-import type { Repo } from '../store/repo';
-import type { ProjectConfig, Ticket } from '../types';
+import { LIVE_RUN_STATES, type Repo } from '../store/repo';
+import type { ProjectConfig, StageRun, Ticket } from '../types';
 import { MAX_LINE, type Request, type Response } from './protocol';
 
 /** `probe`: what the preflight asks of this machine; the installed programs when left out. */
-export interface ServerDeps { engine: Engine; repo: Repo; key: string; onStop?: () => void; probe?: Probe }
+export interface ServerDeps { engine: Engine; repo: Repo; herdr: HerdrDriver; key: string; onStop?: () => void; probe?: Probe }
+
+const DROVER_ROOT = resolve(import.meta.dir, '../..'); // this checkout of drover, where herdr-plugin.toml is
+const PLUGIN_ID = 'drover'; // the manifest's `id`
+const DIFF_PLUGINS = ['herdr-reviewr', 'herdr-annotate']; // herdr plugins that show a diff, by plugin id or name (spec section 17)
+const TREE_ID = /^[0-9a-f]{40,64}$/; // a git object id (sha1 or sha256)
+
+/**
+ * The one command typed into a diff pane, or null unless both trees are plain object ids. Tree against
+ * tree, so files the stage created show and files untracked at its base are not taken as deleted; no
+ * external diff or textconv driver runs, whatever the repository's config and the worktree's
+ * `.gitattributes` name; `cat -v` makes any control character a file holds visible instead of acting on the human's terminal.
+ */
+export const diffCommand = (base: string, end: string): string | null =>
+  (TREE_ID.test(base) && TREE_ID.test(end) ? `git --no-pager diff --no-color --no-ext-diff --no-textconv ${base} ${end} | cat -v` : null);
 
 const SOCKET_PATH_LIMIT = 100; // bytes; macOS allows 104, Linux 108
+
+/** Accepting a question or choice names the proposal accepted, so that only one the human was shown is. */
+export const PROPOSAL_NEEDED = 'a question or choice is accepted with the id of its proposal, as drover inbox shows it: drover accept <ask-id> <proposal-id>';
 
 export class BadParams extends Error {}
 export type Params = Record<string, unknown>;
@@ -65,6 +91,55 @@ const view = (t: Ticket, p: Params): Partial<Ticket> => {
   const { config: _config, ...rest } = t;
   return rest;
 };
+
+/** The artifact the run's last `done` named, from its result in the ticket folder; null when it named none or has no result. */
+function artifactOf(key: string, run: StageRun): string | null {
+  const kept = readKept(resultFile(key, run.n, run.stageId));
+  return kept === undefined ? null : JSON.parse(kept).artifact ?? null;
+}
+
+const herdrDown = (): never => { throw new EngineError('herdr_failed', 'herdr cannot be read; try again'); };
+
+/** Brings the pane of the ticket's live run to the front in herdr, while the snapshot shows it as the ticket's own. */
+async function focusAgent(core: Core, key: string): Promise<void> {
+  const ticket = core.ticket(key);
+  const run = core.deps.repo.runsFor(key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
+  const panes = run?.paneId ? await core.snapshot() ?? herdrDown() : [];
+  if (!run || !core.runPane(ticket, run, panes)) throw new EngineError('bad_state', `ticket ${key} has no agent pane`);
+  await core.deps.herdr.focusPane(run.paneId!);
+}
+
+/**
+ * A pane split off the ticket's first worktree's root pane that shows its latest run's diff there,
+ * whatever that run's state (a stopped or failed one too): a diff plugin's first pane when herdr has
+ * one (`DIFF_PLUGINS`), else a shell started in the worktree (its path is herdr's, so it is passed as
+ * the pane's `cwd`, never typed) that runs `diffCommand` from the run's recorded base tree to its
+ * judged end tree, or with none recorded to the worktree's tree now; both checked before anything is
+ * split, and so are the files that shell reads (`agentFileDrift`). Returns the new pane's id.
+ */
+async function diffPane(core: Core, key: string): Promise<string> {
+  const { repo, herdr } = core.deps;
+  const ticket = core.ticket(key);
+  const wt = ticket.config === null ? undefined : orderedWorktrees(repo, ticket)[0];
+  if (!wt) throw new EngineError('bad_state', `ticket ${key} has no worktree`);
+  const panes = await core.snapshot() ?? herdrDown();
+  if (!present(wt, panes)) throw new EngineError('bad_state', `the worktree for ${wt.repo} of ticket ${key} is not open in herdr`);
+  // A plugin's pane runs the plugin's own command, not a shell of yours: no start file of the worktree is read for it.
+  const plugin = (await herdr.plugins()).find(p => (DIFF_PLUGINS.includes(p.pluginId) || DIFF_PLUGINS.includes(p.name)) && p.panes.length > 0);
+  if (plugin) return herdr.openPluginPane(plugin.pluginId, plugin.panes[0]!, { targetPaneId: rootPane(core, ticket, panes), cwd: wt.path, placement: 'split' });
+  const run = repo.runsFor(key).at(-1);
+  const trees = run === undefined ? null : runTrees(ticket, run, wt.repo);
+  if (!run || trees?.base == null || !TREE_ID.test(trees.base)) throw new EngineError('bad_state', `ticket ${key} has no recorded base to diff against`);
+  // The shell is yours, unsandboxed, in a worktree an agent may just have written: the files a new pane's shell reads must be as committed, as for an agent's launch.
+  const drift = await agentFileDrift(core, ticket, run, process.platform, 'diff'); // its own index: a launch's look of the run may be running
+  if (drift.length) throw new EngineError('bad_state', driftError(drift, false).message);
+  const end = trees.end ?? await treeNow(core, ticket, run, wt);
+  const command = end === null ? null : diffCommand(trees.base, end);
+  if (command === null) throw new EngineError('bad_state', `ticket ${key}: the worktree's tree to diff against could not be read`);
+  const paneId = await herdr.splitPane(rootPane(core, ticket, panes), { cwd: wt.path });
+  await herdr.runInPane(paneId, command);
+  return paneId;
+}
 
 export function startServer(deps: ServerDeps, socket: string): Promise<{ close(): Promise<void> }> {
   const { engine, repo } = deps;
@@ -115,24 +190,62 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       return {
         ...budgetView(repo, ticket),
         ticket: view(ticket, p),
-        runs: repo.runsFor(ticket.key),
+        runs: repo.runsFor(ticket.key).map(r => ({ ...r, artifact: artifactOf(ticket.key, r) })),
         asks: repo.openAsks().filter(a => a.ticket === ticket.key),
         worktrees: repo.worktreesFor(ticket.key),
       };
     },
     'ticket.pause': async p => (await engine.pauseTicket(str(p, 'key')), ok),
     'ticket.resume': async p => (await engine.resumeTicket(str(p, 'key')), ok),
+    'ticket.takeover': async p => (await engine.op(core => takeOver(core, core.ticket(str(p, 'key')))), ok),
+    'ticket.handback': async p => (await engine.resumeTicket(str(p, 'key')), ok),
     'ticket.cancel': async p => (await engine.cancelTicket(str(p, 'key')), ok),
     'ticket.move': async p => (await engine.moveTicket(str(p, 'key'), str(p, 'stage')), ok),
     'ticket.close': p => engine.closeTicket(str(p, 'key')),
-    inbox: () => repo.openAsks(),
-    // Failed tickets with why they failed (their last `stage.fail` or `ticket.fail`); failing also raises a `failed` ask.
-    failed: () => repo.ticketRows().filter(t => t.state === 'failed').map(t => ({
+    'ticket.focus': p => {
+      const key = str(p, 'key');
+      return engine.op(core => focusAgent(core, key)).then(() => ok);
+    },
+    'ticket.diff': p => {
+      const key = str(p, 'key');
+      return engine.op(core => diffPane(core, key)).then(paneId => ({ paneId }));
+    },
+    board: p => boardView(repo, optStr(p, 'project')),
+    inbox: p => inboxRows(repo, optStr(p, 'project')),
+    stats: p => stats(repo, optStr(p, 'project')),
+    // Failed tickets with why they failed (their last `stage.fail` or `ticket.fail`), but those whose `failed` ask is open: the inbox shows that one.
+    failed: () => repo.ticketRows().filter(t => t.state === 'failed' && !repo.openAsks().some(a => a.ticket === t.key && a.kind === 'failed')).map(t => ({
       key: t.key, stageId: repo.getTicket(t.key)!.stageId,
       reason: repo.logFor(t.key).filter(e => e.action === 'stage.fail' || e.action === 'ticket.fail').at(-1)?.reason ?? '',
     })),
     'ask.answer': async p => (await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note') }), ok),
+    // `proposal`: the id of the proposal the human was shown, needed for a question or choice; another one open is refused (proposals.ts `accept`).
+    'ask.accept': async p => {
+      const id = int(p, 'id');
+      const type = repo.getAsk(id)?.type;
+      if ((type === 'question' || type === 'choice') && p.proposal === undefined) throw new BadParams(PROPOSAL_NEEDED);
+      await engine.op(core => accept(core, id, p.proposal === undefined ? undefined : int(p, 'proposal')));
+      return ok;
+    },
+    'auto.set': async p => {
+      const project = optStr(p, 'project'), ticket = optStr(p, 'ticket');
+      if ((project === undefined) === (ticket === undefined)) throw new BadParams('give project or ticket, one of them');
+      const on = typeof p.on === 'boolean' ? p.on : bad('on', 'true or false');
+      await engine.op(core => setAuto(core, project !== undefined ? { project } : { ticket: ticket! }, on));
+      return ok;
+    },
     log: p => repo.logFor(str(p, 'ticket')),
+    'plugin.link': () => deps.herdr.linkPlugin(DROVER_ROOT),
+    // The board pane split off the human's pane (`pane`, herdr's HERDR_PANE_ID), else in a tab of `workspace` (HERDR_WORKSPACE_ID), else of herdr's active workspace.
+    'board.open': async p => {
+      const pane = optStr(p, 'pane'), workspace = optStr(p, 'workspace');
+      if (!(await deps.herdr.plugins()).some(x => x.pluginId === PLUGIN_ID)) {
+        throw new EngineError('bad_state', 'the drover plugin is not linked to herdr; run drover plugin link');
+      }
+      const where = pane !== undefined ? { targetPaneId: pane, placement: 'split' as const }
+        : { ...(workspace === undefined ? {} : { workspaceId: workspace }), placement: 'tab' as const };
+      return { paneId: await deps.herdr.openPluginPane(PLUGIN_ID, 'board', where) };
+    },
   };
 
   const fail = (id: string, code: string, message: string): Response => ({ id, error: { code, message } });

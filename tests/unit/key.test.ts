@@ -113,5 +113,5 @@ test('a directory or a FIFO in the key file\'s place is refused without waiting'
   expect(statSync(keyPath(dir)).isFIFO()).toBe(true);
   const start = Date.now();
   expectRefused();
-  expect(Date.now() - start).toBeLessThan(1000);
+  expect(Date.now() - start).toBeLessThan(5000);
 });

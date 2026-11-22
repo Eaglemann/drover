@@ -62,7 +62,7 @@ test('a background child holding the output does not turn a pass into a timeout'
   const started = Date.now();
   const r = await runCheck('sleep 3.17 & echo hi; exit 0', tmp, 2000).result;
   expect(r).toEqual({ code: 0, output: 'hi\n', timedOut: false });
-  expect(Date.now() - started).toBeLessThan(1000);
+  expect(Date.now() - started).toBeLessThan(2000); // inside the check's own 2 s limit, and long before the background sleep ends
   expect(await stillRunning('sleep 3.17')).toBe(false);
 });
 

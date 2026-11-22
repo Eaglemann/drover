@@ -3,7 +3,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 
 const TEMPLATE = join(import.meta.dir, 'template');
 
-export const TEMPLATE_FILES = ['drover.yaml', 'personas/planner.md', 'personas/minimalist.md', 'personas/skeptic.md',
+export const TEMPLATE_FILES = ['drover.yaml', 'personas/planner.md', 'personas/minimalist.md', 'personas/skeptic.md', 'personas/dispatcher.md',
   'prompts/intake.md', 'prompts/spec.md', 'prompts/build.md', 'prompts/review.md', 'prompts/manual-test.md', 'prompts/pr.md'];
 
 export class InitRefused extends Error {}

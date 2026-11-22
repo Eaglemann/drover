@@ -38,8 +38,8 @@ const CODEX_HOME = join(STATE, 'codex-home');
 const MINUTE = 60_000;
 /** Run 6 ruling: the prompts the Codex ticket (3), C17 (1) and V11 (1) need before the Claude Code ticket may have any. */
 const RESERVED = 5;
-/** What drover's rebuilt Codex config may hold at its top level (CODEX_KEPT plus drover's own keys, `allow_login_shell` and `shell_environment_policy` since F6). */
-const CODEX_ALLOWED = ['cli_auth_credentials_store', 'allow_login_shell', 'shell_environment_policy', 'check_for_update_on_startup', 'notify', 'web_search', 'features', 'sandbox_workspace_write', 'projects', 'notice', 'model', 'model_reasoning_effort', 'service_tier', 'personality', 'tui', 'tool_suggest'];
+/** What drover's rebuilt Codex config may hold at its top level (CODEX_KEPT plus drover's own keys, `allow_login_shell` and `shell_environment_policy` since F6, `skills` since plan 3's final fixes). */
+const CODEX_ALLOWED = ['cli_auth_credentials_store', 'allow_login_shell', 'shell_environment_policy', 'check_for_update_on_startup', 'notify', 'web_search', 'features', 'sandbox_workspace_write', 'skills', 'projects', 'notice', 'model', 'model_reasoning_effort', 'service_tier', 'personality', 'tui', 'tool_suggest'];
 const HERDR_NOT_SEEN = ['HERDR_ACTIVE_PANE_ID', 'HERDR_ACTIVE_PANE_CWD', 'HERDR_ACTIVE_TAB_ID', 'HERDR_ACTIVE_WORKSPACE_ID', 'HERDR_STARTUP_CWD', 'HERDR_HOME', 'HERDR_LOG', 'HERDR_MACOS_SERVER_CONTEXT'];
 const runDirOf = (key: string, stage: string) => join(STATE, 'tickets', key, `01-${stage}`);
 

@@ -432,7 +432,7 @@ test('a worktree whose workspace was closed keeps its checkout: approving opens 
   const env = await atStage('SHOP-1', 'build');
   const web = env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'web')!;
   env.repo.upsertWorktree({ ...web, setupDone: true });
-  env.herdr.closeWorkspace(web.workspaceId); // as a user closing it in herdr: the directory and the branch stay
+  env.herdr.closeWorkspaceByUser(web.workspaceId); // as a user closing it in herdr: the directory and the branch stay
   expect(existsSync(web.path)).toBe(true);
   const engine = await reconciled(env);
   expect(openAsk(env.repo, 'SHOP-1').title).toBe('worktree for web is missing');
@@ -1507,7 +1507,7 @@ test('probe S1: a take over carried out, then moved, is not applied again when a
   await answer(env.engine, env.repo, 'SHOP-1', 'approve');
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('queued'); // parked at build again, not paused
   expect(applyEntries(env.repo)).toEqual([]);
-  expect(actions(env.repo).filter(a => a === 'ticket.pause')).toHaveLength(1);
+  expect(actions(env.repo).filter(a => a === 'ticket.takeover' || a === 'ticket.pause')).toHaveLength(1); // the take over, never again
   await secondChangesNothing(env, env.engine);
 });
 
@@ -1518,7 +1518,7 @@ test('probe S1b: the same, the approve cut short and carried out by recovery', a
   const engine = await reconciled(env);
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('queued');
   expect(applyEntries(env.repo)).toEqual([`ask ${ask.id}: approve`]);
-  expect(actions(env.repo).filter(a => a === 'ticket.pause')).toHaveLength(1);
+  expect(actions(env.repo).filter(a => a === 'ticket.takeover' || a === 'ticket.pause')).toHaveLength(1); // the take over, never again
   await secondChangesNothing(env, engine);
 });
 

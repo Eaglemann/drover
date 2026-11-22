@@ -63,12 +63,12 @@ function seedV1(file: string): void {
 const dump = (db: Database) =>
   ['tickets', 'stage_runs', 'asks', 'worktrees', 'log', 'grants'].map(t => db.query(`SELECT * FROM ${t} ORDER BY rowid`).all());
 
-test('a fresh store is version 2', () => expect(openDb(':memory:').query('PRAGMA user_version').get()).toEqual({ user_version: 2 }));
+test('a fresh store is version 3', () => expect(openDb(':memory:').query('PRAGMA user_version').get()).toEqual({ user_version: 3 }));
 
-test('a version 1 store is migrated and keeps its rows', () => {
+test('a version 1 store goes through both migrations and keeps its rows', () => {
   const file = tmpFile(); seedV1(file);
   const db = openDb(file);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 2 });
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 3 });
   const r = new Repo(db);
   expect(r.getTicket('S-1')).toMatchObject({ title: 't', state: 'waiting_human', queuedSeq: 7, budgetGrants: 0 });
   expect(r.getAsk(1)).toMatchObject({ kind: 'gate', subject: null, appliedAt: 1700000000500, answer: 'approve' });
@@ -137,7 +137,7 @@ test('a run\'s entries end where the ticket\'s next run starts', () => {
 test('queueTicket on a migrated store comes after the migrated tickets', () => {
   const file = tmpFile(); seedV1(file);
   const r = new Repo(openDb(file));
-  r.insertTicket({ key: 'S-2', project: 'shop', title: 't', state: 'new', stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0 });
+  r.insertTicket({ key: 'S-2', project: 'shop', title: 't', state: 'new', stageId: null, dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false });
   r.queueTicket('S-2');
   expect(r.getTicket('S-2')!.queuedSeq).toBeGreaterThan(r.getTicket('S-1')!.queuedSeq!);
 });
@@ -155,7 +155,7 @@ test('migrating twice changes nothing', () => {
   const first = openDb(file); const before = dump(first); first.close();
   const again = openDb(file);
   expect(dump(again)).toEqual(before);
-  expect(again.query('PRAGMA user_version').get()).toEqual({ user_version: 2 });
+  expect(again.query('PRAGMA user_version').get()).toEqual({ user_version: 3 });
 });
 
 test('a failed migration leaves version 1 untouched', () => {
@@ -170,6 +170,65 @@ test('a failed migration leaves version 1 untouched', () => {
 });
 
 test('a newer store is refused', () => {
-  const file = tmpFile(); const db = new Database(file); db.run('PRAGMA user_version = 3'); db.close();
-  expect(() => openDb(file)).toThrow('this drover state was written by a newer drover (schema 3); this one reads up to 2');
+  const file = tmpFile(); const db = new Database(file); db.run('PRAGMA user_version = 4'); db.close();
+  expect(() => openDb(file)).toThrow('this drover state was written by a newer drover (schema 4); this one reads up to 3');
+});
+
+const v2 = (file: string): Database => {
+  const db = new Database(file);
+  db.exec(readFileSync('tests/fixtures/schema-v2.sql', 'utf8'));
+  db.run('PRAGMA user_version = 2');
+  return db;
+};
+
+function seedV2(file: string): void {
+  const db = v2(file);
+  db.run(`INSERT INTO projects (name, path) VALUES ('shop', '/p')`);
+  db.run(`INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at, queued_seq, budget_grants) VALUES ('S-1', 'shop', 't', 'active', 'build', 0, NULL, 1, 3, 1)`);
+  db.run(`INSERT INTO stage_runs (id, ticket, stage_id, n, round, persona, state, started_at) VALUES (1, 'S-1', 'build', 1, 1, 'maker', 'working', 1)`);
+  db.run(`INSERT INTO asks (id, ticket, run_id, type, title, body, options_json, state, created_at) VALUES (1, 'S-1', 1, 'question', 'which db?', '', '[]', 'open', 1)`);
+  db.run(`INSERT INTO grants (id, ticket, run_id, kind, key, detail, state, ask_id, created_at) VALUES (1, 'S-1', 1, 'once', 'shell:ls', '{}', 'granted', NULL, 1)`);
+  db.run(`INSERT INTO worktrees (ticket, repo, path, workspace_id, root_pane_id, branch, setup_done, kept) VALUES ('S-1', 'api', '/wt/api', 'w1', 'w1:p1', 'drover/S-1', 1, 0)`);
+  db.run(`INSERT INTO log (ts, ticket, actor, action, reason, source) VALUES (5, 'S-1', 'daemon', 'stage.start', 'build run 1', NULL)`);
+  db.run(`INSERT INTO meta (key, value) VALUES ('herdr_session', 'drover-test')`);
+  db.close();
+}
+
+test('a version 2 store is migrated and keeps its rows', () => {
+  const file = tmpFile(); seedV2(file);
+  const db = openDb(file);
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 3 });
+  const r = new Repo(db);
+  expect(r.getProject('shop')).toEqual({ name: 'shop', path: '/p', auto: false, supervisorTokens: null });
+  expect(r.getTicket('S-1')).toMatchObject({ state: 'active', auto: null, takenOver: false, queuedSeq: 3, budgetGrants: 1 });
+  expect(r.openAsks().length).toBe(1);
+  expect(r.getRun(1)).toMatchObject({ persona: 'maker', state: 'working' });
+  expect(r.liveTurns()).toEqual([]);
+  expect(r.mainWorkspaces()).toEqual([]);
+  expect(r.grantsForTicket('S-1')).toMatchObject([{ id: 1, runId: 1, kind: 'once', key: 'shell:ls', state: 'granted' }]);
+  expect(r.worktreesFor('S-1')).toMatchObject([{ repo: 'api', path: '/wt/api', branch: 'drover/S-1', setupDone: true, kept: false }]);
+  expect(r.logFor('S-1')).toMatchObject([{ action: 'stage.start', reason: 'build run 1' }]);
+  expect(r.getMeta('herdr_session')).toBe('drover-test');
+});
+
+test('a version 2 store migrates to main_workspaces with terminal_id', () => {
+  const file = tmpFile(); seedV2(file);
+  const db = openDb(file);
+  expect((db.query('PRAGMA table_info(main_workspaces)').all() as { name: string }[]).map(c => c.name)).toEqual(['repo_path', 'workspace_id', 'terminal_id']);
+  const r = new Repo(db);
+  r.recordMainWorkspace('/r/api', 'w3', 'term_7');
+  expect(r.mainWorkspaces()).toEqual([{ repoPath: '/r/api', workspaceId: 'w3', terminalId: 'term_7' }]);
+  // The supervisor's tables come with the indexes `supervise` and the board read them by, as in a new store.
+  const indexes = (db.query(`SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_proposals_ask', 'idx_turns_project', 'idx_turns_ask') ORDER BY name`).all() as { name: string }[]).map(i => i.name);
+  expect(indexes).toEqual(['idx_proposals_ask', 'idx_turns_ask', 'idx_turns_project']);
+});
+
+test('a failed version 2 migration leaves version 2 untouched', () => {
+  const file = tmpFile(); seedV2(file);
+  const db = new Database(file); db.run('ALTER TABLE tickets ADD COLUMN auto INTEGER'); db.close();
+  expect(() => openDb(file)).toThrow();
+  const after = new Database(file);
+  expect(after.query('PRAGMA user_version').get()).toEqual({ user_version: 2 });
+  expect(after.query(`SELECT name FROM sqlite_master WHERE name = 'proposals'`).get()).toBeNull();
+  expect((after.query('PRAGMA table_info(projects)').all() as { name: string }[]).map(c => c.name)).toEqual(['name', 'path']);
 });

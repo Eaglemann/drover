@@ -20,9 +20,12 @@ export const FAKE_CONTINUE = 'drover-continue';
 export const KEY_NAMES = ['enter', 'esc', 'tab', 'space', 'backspace', 'up', 'down', 'left', 'right'] as const;
 export const isKey = (k: string): boolean => /^[A-Za-z0-9]$/.test(k) || (KEY_NAMES as readonly string[]).includes(k);
 
-/** `agent_blocked`: herdr refused a prompt because the agent is blocked, before any input was sent. */
+/**
+ * `agent_blocked`: herdr refused a prompt because the agent is blocked, before any input was sent.
+ * `in_use`: herdr refused to close a main checkout's workspace while a worktree workspace is linked to it.
+ */
 export class HerdrError extends Error {
-  constructor(public code: 'not_running' | 'protocol_mismatch' | 'dirty' | 'agent_blocked' | 'failed', message: string) {
+  constructor(public code: 'not_running' | 'protocol_mismatch' | 'dirty' | 'agent_blocked' | 'in_use' | 'failed', message: string) {
     super(message);
     this.name = 'HerdrError';
   }
@@ -48,4 +51,11 @@ export interface HerdrDriver {
   onChange(cb: () => void): void; // fired on any event and after events_lost
   onReconnect(cb: () => void): void; // fired when the event connection was lost and is back: herdr may have restarted
   socketPath(): Promise<string>; // the socket of the herdr session this driver talks to
+  focusPane(paneId: string): Promise<void>;
+  closeWorkspace(workspaceId: string): Promise<void>; // no error if already gone; the checkout stays on disk; HerdrError('in_use') when herdr keeps it for a linked worktree workspace
+  paneIdle(paneId: string): Promise<boolean>; // whether the pane runs nothing but its shell (only the shell in the foreground); throws when herdr cannot tell
+  linkPlugin(dir: string): Promise<{ pluginId: string; warnings: string[] }>; // `dir`: absolute, holds herdr-plugin.toml
+  plugins(): Promise<{ pluginId: string; name: string; panes: string[] }[]>; // panes: entrypoint ids
+  // Split and zoomed plugin panes need `targetPaneId`; a tab opens in `workspaceId`, else in herdr's active workspace. Returns the new pane id.
+  openPluginPane(pluginId: string, entrypoint: string, opts: { targetPaneId?: string; workspaceId?: string; cwd?: string; placement: 'split' | 'tab' }): Promise<string>;
 }

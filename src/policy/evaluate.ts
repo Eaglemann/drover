@@ -37,6 +37,7 @@
  * 2000 files, is denied before the work is done.
  */
 import { basename, dirname, join } from 'node:path';
+import { turnIdOf } from '../paths';
 import type { AgentKind, Power } from '../types';
 import { type Action, actionKey, findUnder, inside, kindOf, looksInto, lookups, MAX_COMMAND, Over, patchActions, real, realNearest, realPaths } from './actions';
 import { fold, globBase, matches } from './glob';
@@ -84,7 +85,7 @@ const tidy = (entry: string): string => entry.replace(/^\.\/+/, '').replace(/\/+
 /** `entry` of a fence is `path` or a folder containing it. */
 const covers = (entry: string, path: string): boolean => inside(tidy(entry), path);
 const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt'];
-const TICKET_FOLDERS = ['notes', 'feedback', 'results'];
+const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks'];
 const FILE_FLAGS = ['--summary-file', '--body-file', '--artifact'];
 
 /** Whether `text` spells one of `dirs` out, other than as the start of one of `except`. Case is ignored; option letters may be glued on in front. */
@@ -145,6 +146,8 @@ function judge(p: RunPolicy, a: Action): Verdict {
   const worktrees = p.worktrees.map(w => ({ repo: w.repo, path: real(w.path) }));
   const never = { cwd, worktrees: worktrees.map(w => w.path), runDir: run, projectRoot: p.projectRoot, extra: p.neverAutoExtra, secretFiles: p.secretFiles, searchIgnores: p.searchIgnores, ticketDir: ticket };
   const ownRun = dirname(run) === ticket ? /^(\d+)-/.exec(basename(run)) : null;
+  // A supervisor turn's directory (`sup-<n>`): the turn may read every stage run directory of its ticket.
+  const turn = dirname(run) === ticket && turnIdOf(run) !== null;
   // In the ticket's own folder the refusal says what may be read and where to write.
   const own = (path: string): Verdict => hard(inside(ticket, path)
     ? `${OWN}${path}. Of this ticket's folder you may read ${TICKET_FILES.join(', ')}, ${TICKET_FOLDERS.map(f => `${f}/`).join(', ')} and the run directories so far; write only inside ${run}.`
@@ -152,8 +155,9 @@ function judge(p: RunPolicy, a: Action): Verdict {
 
   /**
    * What a path may do in drover's own folder; null when it has nothing to do with it. Readable: the
-   * ticket's own text and notes, and the run directories up to this run. Writable: this run's
-   * directory. `deep`: everything under the path is reached (a search, a recursive command, a wildcard).
+   * ticket's own text, notes and asks, and the run directories up to this run (every one, for a turn).
+   * Writable: this run's directory. `deep`: everything under the path is reached (a search, a recursive
+   * command, a wildcard).
    */
   const ownFiles = (path: string, write: boolean, deep: boolean, whole = false): 'allow' | 'deny' | null => {
     const reach = globBase(path) ?? path;
@@ -164,7 +168,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
     const [top = '', ...rest] = reach.slice(ticket.length + 1).split('/');
     const earlier = /^(\d+)-/.exec(top);
     if (TICKET_FOLDERS.includes(top) || (rest.length === 0 && TICKET_FILES.includes(top))) return 'allow';
-    return inside(run, reach) || (ownRun && earlier && Number(earlier[1]) <= Number(ownRun[1])) ? 'allow' : 'deny';
+    return inside(run, reach) || (earlier && (turn || (ownRun && Number(earlier[1]) <= Number(ownRun[1])))) ? 'allow' : 'deny';
   };
 
   const worktreeOf = (path: string, whole = false) => worktrees.filter(w => inside(w.path, path) && (whole || w.path !== path)).sort((x, y) => y.path.length - x.path.length)[0];
@@ -251,8 +255,10 @@ function judge(p: RunPolicy, a: Action): Verdict {
   }
   const parsed = parse(a.command, p.cli, cwd, run);
   if (a.cwd !== undefined) parsed.cds.push(cwd);
-  const alone = `Run ${p.cli} done or ${p.cli} ask alone, with its arguments in plain single or double quotes: no $(...), backticks, redirection or second`
-    + ` command. Long text goes in a file in your run directory: done --summary-file <file>, ask --body-file <file>.`;
+  const alone = turn
+    ? `Run ${p.cli} propose alone, with its arguments in plain single or double quotes: no $(...), backticks, redirection or second command.`
+    : `Run ${p.cli} done or ${p.cli} ask alone, with its arguments in plain single or double quotes: no $(...), backticks, redirection or second`
+      + ` command. Long text goes in a file in your run directory: done --summary-file <file>, ask --body-file <file>.`;
   if (parsed.cls === 'drover') {
     // Its file arguments are read by the command, outside any sandbox: only files of the run directory.
     const args = parsed.commands[0]!.args;

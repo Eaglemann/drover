@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentKind } from '../types';
@@ -18,6 +18,8 @@ export class MockHerdr implements HerdrDriver {
   private dirs: string[] = [];
   private listeners: (() => void)[] = [];
   private failures = new Map<string, Error>();
+  private pluginList: { pluginId: string; name: string; panes: string[] }[] = [];
+  private busy = new Set<string>(); // panes running something besides their shell
 
   private record(method: string, args: unknown[]) {
     this.calls.push({ method, args });
@@ -54,6 +56,8 @@ export class MockHerdr implements HerdrDriver {
 
   async createWorktree(repoPath: string, branch: string) {
     this.record('createWorktree', [repoPath, branch]);
+    const open = (p: string) => [...this.paths].some(([id, x]) => x === p && [...this.panes.values()].some(q => q.workspaceId === id));
+    if (this.opensMainCheckout && !open(repoPath)) this.workspace(repoPath);
     const path = mkdtempSync(join(tmpdir(), 'drover-mock-wt-'));
     this.dirs.push(path);
     return this.workspace(path);
@@ -94,9 +98,16 @@ export class MockHerdr implements HerdrDriver {
     this.panes.delete(paneId);
   }
 
+  /** What a started agent draws, as Claude Code and Codex draw their input boxes (engine/launching.ts `INPUT_BOX`); a test may clear it. */
+  startScreen: Partial<Record<AgentKind, string>> = {
+    claude: '╭───╮\n│ > │\n╰───╯\n  ⏵⏵ don\'t ask on (shift+tab to cycle)', codex: '│ >_ OpenAI Codex (v0.145.0) │\n│ model: gpt /model to change │\n› Explain this codebase',
+  };
+
   async startAgent(paneId: string, kind: Exclude<AgentKind, 'fake'>, args: string[]): Promise<void> {
     this.record('startAgent', [paneId, kind, args]);
     this.pane(paneId).status = 'idle';
+    const drawn = this.startScreen[kind];
+    if (drawn !== undefined) this.history(paneId).lines.push(drawn);
   }
 
   async runInPane(paneId: string, command: string): Promise<void> {
@@ -147,7 +158,54 @@ export class MockHerdr implements HerdrDriver {
     return this.socket;
   }
 
+  async focusPane(paneId: string): Promise<void> {
+    this.record('focusPane', [paneId]);
+    this.pane(paneId);
+  }
+
+  async paneIdle(paneId: string): Promise<boolean> {
+    this.record('paneIdle', [paneId]);
+    this.pane(paneId);
+    return !this.busy.has(paneId);
+  }
+
+  async closeWorkspace(workspaceId: string): Promise<void> {
+    this.record('closeWorkspace', [workspaceId]);
+    this.closeWorkspaceByUser(workspaceId);
+  }
+
+  /** Links the plugin whose manifest is in `dir`. */
+  async linkPlugin(dir: string): Promise<{ pluginId: string; warnings: string[] }> {
+    this.record('linkPlugin', [dir]);
+    const m = Bun.TOML.parse(readFileSync(join(dir, 'herdr-plugin.toml'), 'utf8')) as { id: string; panes?: { id: string }[] };
+    this.addPlugin(m.id, (m.panes ?? []).map(p => p.id));
+    return { pluginId: m.id, warnings: [] };
+  }
+
+  async plugins(): Promise<{ pluginId: string; name: string; panes: string[] }[]> {
+    this.record('plugins', []);
+    return this.pluginList.map(p => ({ ...p, panes: [...p.panes] }));
+  }
+
+  async openPluginPane(pluginId: string, entrypoint: string, opts: { targetPaneId?: string; workspaceId?: string; cwd?: string; placement: 'split' | 'tab' }): Promise<string> {
+    this.record('openPluginPane', [pluginId, entrypoint, opts]);
+    if (!this.pluginList.some(p => p.pluginId === pluginId && p.panes.includes(entrypoint))) throw new HerdrError('failed', 'plugin not found');
+    const workspaceId = opts.targetPaneId ? this.pane(opts.targetPaneId).workspaceId : opts.workspaceId ?? [...this.panes.values()][0]?.workspaceId;
+    if (!workspaceId || ![...this.panes.values()].some(p => p.workspaceId === workspaceId)) throw new HerdrError('failed', 'no workspace to open the pane in');
+    return this.addPane(workspaceId);
+  }
+
   // test controls
+  /** As herdr's `worktree create` does, `createWorktree` also opens a workspace for the main checkout, unless one is open for it. */
+  opensMainCheckout = false;
+  addPlugin(pluginId: string, panes: string[]) {
+    this.pluginList = [...this.pluginList.filter(p => p.pluginId !== pluginId), { pluginId, name: pluginId, panes }];
+  }
+  /** The pane runs something besides its shell (a program the human started in it): `paneIdle` says false. */
+  setBusy(paneId: string, busy = true) {
+    if (busy) this.busy.add(paneId);
+    else this.busy.delete(paneId);
+  }
   setStatus(paneId: string, status: AgentStatus) {
     this.pane(paneId).status = status;
   }
@@ -155,11 +213,15 @@ export class MockHerdr implements HerdrDriver {
   show(paneId: string, text: string) {
     this.history(paneId).lines.push(text);
   }
+  /** The program in the pane redrew its whole screen as `text`: what it showed before is gone from `read`. */
+  redraw(paneId: string, text: string) {
+    this.history(paneId).lines = [text];
+  }
   killPane(paneId: string) {
     this.panes.delete(paneId);
   }
-  /** Closes a workspace as a user would in herdr: its panes go, the checkout stays on disk. */
-  closeWorkspace(workspaceId: string) {
+  /** Closes a workspace as a user would in herdr: its panes go, the checkout stays on disk. Not recorded. */
+  closeWorkspaceByUser(workspaceId: string) {
     for (const [id, p] of this.panes) if (p.workspaceId === workspaceId) this.panes.delete(id);
   }
   /**
@@ -173,7 +235,7 @@ export class MockHerdr implements HerdrDriver {
   }
   /** herdr reused a workspace id: it now names a workspace opened for `path`, with one pane. */
   recycleWorkspace(workspaceId: string, path = '/somewhere/else'): string {
-    this.closeWorkspace(workspaceId);
+    this.closeWorkspaceByUser(workspaceId);
     this.paths.set(workspaceId, path);
     return this.addPane(workspaceId);
   }

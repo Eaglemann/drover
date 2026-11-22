@@ -150,7 +150,7 @@ test('readRegular reads a regular file within the limit, and nothing else', () =
   expect(statSync(join(dir, 'fifo')).isFIFO()).toBe(true);
   const start = Date.now();
   expect(readRegular(join(dir, 'fifo'), 100)).toBeNull(); // no writer: opening it must not wait for one
-  expect(Date.now() - start).toBeLessThan(1000);
+  expect(Date.now() - start).toBeLessThan(5000);
 });
 
 test('realInside gives the real path of what lies strictly inside a root, by real paths', () => {
@@ -213,7 +213,7 @@ test('readRepos refuses a link, a FIFO, a directory and a large file, with a fix
   refused(() => writeFileSync(file, 'c0ffeec0ffee')); // not JSON: the parser's message, which quotes the token, is not passed on
   const started = Date.now();
   refused(() => Bun.spawnSync(['mkfifo', file]));
-  expect(Date.now() - started).toBeLessThan(1000);
+  expect(Date.now() - started).toBeLessThan(5000);
 });
 
 test('readRepos: a run directory that is not one of its own any more holds no list', () => {

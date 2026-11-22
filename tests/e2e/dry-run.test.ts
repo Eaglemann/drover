@@ -7,8 +7,9 @@ import { call } from '../../src/daemon/client';
 import { RealHerdr } from '../../src/herdr/real';
 import type { Ask, StageRun, Ticket, TicketState, Worktree } from '../../src/types';
 import { writeTempProject } from '../unit/helpers-config';
+import { HERDR, isolated } from './isolate';
 import {
-  clearSession, exited, herdr, herdrConfig, noneLeft, type Server, SERVER_PATTERN, SESSION, skip, startServer, stopServer, timed, waitFor,
+  clearSession, exited, herdr, noneLeft, type Server, SERVER_PATTERN, SESSION, skip, startServer, stopServer, timed, waitFor,
 } from './helpers';
 
 // The whole system on a real herdr server (session drover-test), with the fake agent in every stage.
@@ -16,10 +17,10 @@ if (skip) console.log(`skipping the dry-run e2e tests: ${skip}`);
 
 const MAIN = resolve(import.meta.dir, '../../src/daemon/main.ts');
 const git = ['git', '-c', 'user.name=test', '-c', 'user.email=test@example.com'];
-const ENV = ['DROVER_STATE_DIR', 'DROVER_HERDR_SESSION', 'HERDR_CONFIG_PATH', 'GIT_CONFIG_GLOBAL'] as const;
+const ENV = ['DROVER_STATE_DIR', 'DROVER_HERDR_SESSION', 'GIT_CONFIG_GLOBAL'] as const;
 const savedEnv = Object.fromEntries(ENV.map(k => [k, process.env[k]]));
 
-let root = ''; // herdr config and worktrees
+let root = ''; // the empty global git config
 let state = ''; // drover state dir, short: the socket path is limited
 let project = '';
 let server: Server | undefined;
@@ -101,7 +102,7 @@ function makeProject(): string {
     // A local git user: the daemon commits each passing build as the repository's user.
     const local = [['user.name', 'test'], ['user.email', 'test@example.com']].map(([k, v]) => ['git', '-C', repo, 'config', k!, v!]);
     for (const cmd of [['git', 'init', '-q', '-b', 'main', repo], ...local, [...git, '-C', repo, 'commit', '-q', '--allow-empty', '-m', 'init']]) {
-      if (Bun.spawnSync(cmd, { timeout: GIT_MS }).exitCode !== 0) throw new Error(`${cmd.join(' ')} failed`);
+      if (Bun.spawnSync(cmd, { timeout: GIT_MS, env: isolated() }).exitCode !== 0) throw new Error(`${cmd.join(' ')} failed`);
     }
   }
   return dir;
@@ -125,7 +126,7 @@ const socketId = (): string | null => {
  */
 async function startDaemon(stale: string | null = null): Promise<void> {
   const log = openSync(join(state, 'daemon.log'), 'a');
-  daemon = Bun.spawn([process.execPath, MAIN], { env: { ...process.env }, stdout: log, stderr: log });
+  daemon = Bun.spawn([process.execPath, MAIN], { env: isolated(), stdout: log, stderr: log });
   closeSync(log);
   await waitFor(() => ![null, stale].includes(socketId()), 10_000, 'the daemon socket');
   await waitFor(async () => rpc('ping', {}, 1000).then(() => true, () => false), 5000, 'the daemon');
@@ -164,7 +165,7 @@ async function finishAll(keys: string[], ms: number): Promise<void> {
  * workspaces: each ticket still has both worktrees and their root panes stay open.
  */
 async function expectPanesClosed(keys: string[]): Promise<void> {
-  const h = new RealHerdr({ session: SESSION });
+  const h = new RealHerdr({ session: SESSION, bin: HERDR });
   const runPanes = new Set<string>();
   const roots = new Set<string>();
   for (const key of keys) {
@@ -194,14 +195,13 @@ describe.skipIf(Boolean(skip))('dry run', () => {
   beforeAll(() => timed('dry-run beforeAll', async () => {
     root = mkdtempSync(join(tmpdir(), 'drover-dry-'));
     state = mkdtempSync(join(tmpdir(), 'drv-'));
-    const config = herdrConfig(root);
     // An empty global git config for the test's own git, the herdr server's and the daemon's: the developer's is neither used nor at risk.
     writeFileSync(join(root, 'gitconfig'), '');
     process.env.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
     clearSession();
-    server = await startServer(config);
+    server = await startServer();
     project = makeProject();
-    Object.assign(process.env, { DROVER_STATE_DIR: state, DROVER_HERDR_SESSION: SESSION, HERDR_CONFIG_PATH: config });
+    Object.assign(process.env, { DROVER_STATE_DIR: state, DROVER_HERDR_SESSION: SESSION });
     await startDaemon();
     await rpc('project.add', { path: project }, HOOK_RPC_MS);
   }), 120_000);
@@ -250,7 +250,7 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     expect(runs.find(r => r.stageId === 'intake')!.proof).toBe('reported');
     // The daemon committed the build's work on the ticket branch; nothing is left uncommitted, and nothing needed an approval.
     const api = (await show('SHOP-1')).worktrees.find(w => w.repo === 'api')!.path;
-    const inApi = (...args: string[]) => Bun.spawnSync(['git', '-C', api, ...args], { timeout: GIT_MS }).stdout.toString();
+    const inApi = (...args: string[]) => Bun.spawnSync(['git', '-C', api, ...args], { timeout: GIT_MS, env: isolated() }).stdout.toString();
     expect(inApi('log', '-1', '--format=%s')).toBe('SHOP-1: build\n');
     expect(inApi('status', '--porcelain')).toBe('');
     expect(inApi('show', '--name-only', '--format=', 'HEAD')).toBe('fixed.txt\n');
@@ -301,7 +301,7 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     await rpc('ask.answer', { id: missing.id, answer: 'approve' });
     const reopened = await apiOf('W-1');
     expect(realpathSync(reopened.path)).toBe(realpathSync(api.path)); // the same checkout, opened again
-    expect((await new RealHerdr({ session: SESSION }).snapshot()).some(p => p.workspaceId === reopened.workspaceId)).toBe(true);
+    expect((await new RealHerdr({ session: SESSION, bin: HERDR }).snapshot()).some(p => p.workspaceId === reopened.workspaceId)).toBe(true);
     expect((await asksOf('W-1')).map(a => a.id)).toEqual([gate.id]); // the gate is still there
     expect((await show('W-1')).ticket.state).toBe('waiting_human');
     await rpc('ask.answer', { id: gate.id, answer: 'approve' });
@@ -359,10 +359,10 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     const { ticket, worktrees } = await show('C-1');
     expect(ticket.state).toBe('done');
     expect(worktrees.map(w => w.repo)).toEqual(['api']);
-    const open = new Set((await new RealHerdr({ session: SESSION }).snapshot()).map(p => p.workspaceId));
+    const open = new Set((await new RealHerdr({ session: SESSION, bin: HERDR }).snapshot()).map(p => p.workspaceId));
     expect(open.has(web!.workspaceId)).toBe(false);
     expect(open.has(api!.workspaceId)).toBe(true);
-    const branches = (repo: string) => Bun.spawnSync(['git', '-C', join(project, 'repos', repo), 'branch', '--list', web!.branch], { timeout: GIT_MS }).stdout.toString();
+    const branches = (repo: string) => Bun.spawnSync(['git', '-C', join(project, 'repos', repo), 'branch', '--list', web!.branch], { timeout: GIT_MS, env: isolated() }).stdout.toString();
     expect(branches('web')).toContain(web!.branch); // the worktree is gone, its branch is not
     rmSync(join(api!.path, 'left.txt'));
     expect((await rpc<typeof closed>('ticket.close', { key: 'C-1' }, 30_000)).worktrees.map(w => `${w.repo} ${w.outcome}`)).toEqual(['api removed']);
@@ -377,9 +377,9 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     const api = await apiOf('H-1');
     const pid = daemon!.pid;
     await stopServer(server);
-    server = await startServer(join(root, 'config.toml')); // the session comes back: same ids, new terminals
+    server = await startServer(); // the session comes back: same ids, new terminals
     // The driver reconnects with backoff, and the daemon reconciles; nothing of the parked ticket changes.
-    const h = new RealHerdr({ session: SESSION });
+    const h = new RealHerdr({ session: SESSION, bin: HERDR });
     await waitFor(async () => (await h.snapshot()).some(p => p.workspaceId === api.workspaceId), 10_000, 'the restored workspace');
     await Bun.sleep(3000);
     expect(exited(daemon!)).toBe(false);

@@ -443,9 +443,27 @@ test('an agent that opened on a dialog is a block: its keys go first, then the l
   expect(sentKeys(env.herdr)).toEqual([[env.paneId, ['1', 'enter']]]);
   expect(env.repo.getRun(run.id)!.state).toBe('starting');
   env.herdr.setStatus(env.paneId, 'idle');
+  env.herdr.redraw(env.paneId, env.herdr.startScreen.claude!); // the dialog answered: Claude Code shows its input box
   await tick(env, 1_000);
   expect(env.repo.getRun(run.id)!.state).toBe('working');
   expect(env.herdr.prompts(env.paneId)).toHaveLength(1);
+});
+
+test('a waiting launch prompt is not sent while a dialog herdr does not call blocked is on screen; it goes once the input box is back', async () => {
+  const env = await atBuild([], {}, h => h.failNext('prompt', AGENT_BLOCKED()));
+  const run = liveRun(env.repo);
+  await blocked(env);
+  await answer(env.engine, env.repo, 'S-1', 'enter');
+  env.herdr.setStatus(env.paneId, 'idle'); // a second dialog that herdr calls idle
+  env.herdr.redraw(env.paneId, ' Try the new renderer?\n ❯ 1. Yes\n   2. Not now\n Enter to confirm · Esc to cancel');
+  await tick(env, 1_000);
+  await tick(env, 1_000);
+  expect(env.herdr.calls.filter(c => c.method === 'prompt')).toHaveLength(1); // only the refused first try
+  expect(env.repo.getRun(run.id)!.state).toBe('starting');
+  env.herdr.redraw(env.paneId, env.herdr.startScreen.claude!);
+  await tick(env, 1_000);
+  expect(env.herdr.prompts(env.paneId)).toHaveLength(1);
+  expect(env.repo.getRun(run.id)!.state).toBe('working');
 });
 
 test('a run left starting with its launch prompt waiting is restarted by the next daemon', async () => {

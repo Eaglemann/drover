@@ -16,9 +16,24 @@ export const ticketLine = (t: TicketRow): string => plain(`${t.key}  ${stateLabe
 
 export const askLine = (a: Ask): string => plain(`#${a.id}  ${a.ticket}  ${a.type}  ${a.title}`);
 
+const PROPOSAL_CAP = 60;
+
+/** What an inbox line shows of a row (engine/views.ts `InboxRow`; the CLI an agent runs loads no engine code). */
+export type InboxLineRow = Pick<Ask, 'id' | 'ticket' | 'type' | 'title'> & { mark: string; proposal: { id: number; answer: string; sourceOk: boolean } | null };
+
+/**
+ * An inbox row: its mark, the ask, and the supervisor's open proposal with its id (what `drover accept`
+ * takes) cut to PROPOSAL_CAP characters, said when its source was not found.
+ */
+export function inboxLine(r: InboxLineRow): string {
+  const p = r.proposal;
+  const answer = p === null ? '' : [...p.answer].length > PROPOSAL_CAP ? `${[...p.answer].slice(0, PROPOSAL_CAP - 1).join('')}…` : p.answer;
+  return plain(`${r.mark} #${r.id}  ${r.ticket}  ${r.type}  ${r.title}${p === null ? '' : `  proposed #${p.id}${p.sourceOk ? '' : ' (no source)'}: ${answer}`}`);
+}
+
 export interface FailedRow { key: string; stageId: string | null; reason: string }
 
-/** A failed ticket in the inbox: it raised no ask, so this line is how the human hears of it. */
+/** A failed ticket in the inbox with no open `failed` ask, so this line is how the human hears of it. */
 export const failedLine = (f: FailedRow): string => plain(`!  ${f.key}  failed  ${f.reason}`);
 
 export interface CloseRow { repo: string; path: string; outcome: 'removed' | 'gone' | 'dirty' | 'failed' | 'unread' }
@@ -65,6 +80,27 @@ function bodyLines(ask: Ask): string[] {
 
 /** Token counts as the CLI and the budget asks show them: `1,204,331`. */
 export const tokenCount = (x: number): string => x.toLocaleString('en-US');
+
+/** A duration as `1h 02m`. */
+const duration = (ms: number): string => `${Math.floor(ms / 3_600_000)}h ${String(Math.floor(ms / 60_000) % 60).padStart(2, '0')}m`;
+
+/** What `drover stats` shows (engine/views.ts `stats`). */
+export interface StatsData {
+  personas: { persona: string; stage: string; runs: number; passes: number; rejects: number; attempts: number; tokens: number | null; ms: number }[];
+  supervisors: { project: string; turns: number; proposals: number; applied: number; tokens: number | null }[];
+}
+
+const STAT_HEAD = ['persona', 'stage', 'runs', 'passes', 'rejects', 'attempts', 'tokens', 'time'];
+
+/** `drover stats`: a table of the persona and stage rows (none: no table), then one line per project's supervisor. */
+export function statsText(s: StatsData): string {
+  const known = (n: number | null) => (n === null ? 'unknown' : tokenCount(n));
+  const cells = [STAT_HEAD, ...s.personas.map(r => [r.persona, r.stage, ...[r.runs, r.passes, r.rejects, r.attempts].map(String), known(r.tokens), duration(r.ms)])];
+  const widths = STAT_HEAD.map((_, i) => Math.max(...cells.map(c => c[i]!.length)));
+  const table = s.personas.length ? cells.map(c => c.map((x, i) => (i === c.length - 1 ? x : x.padEnd(widths[i]!))).join('  ')) : [];
+  const sup = s.supervisors.map(x => `supervisor ${x.project}: ${x.turns} turns, ${x.proposals} proposals, ${x.applied} applied, ${known(x.tokens)} tokens`);
+  return [...table, ...sup].map(plain).join('\n');
+}
 
 /** The ticket's tokens against its budget (cache reads shown, not counted), or that they are not known. */
 export const tokensLine = (b: { tokens: number | null; cacheTokens: number | null; budget: number | null }): string =>

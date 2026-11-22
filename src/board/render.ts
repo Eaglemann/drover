@@ -1,0 +1,241 @@
+/**
+ * The board and inbox pane drawn (spec section 11 "Board and inbox pane"): pure, from the board view
+ * and the UI state to at most `rows` lines of exactly `cols` cells. Titles, bodies, proposals and
+ * stage ids are agent-influenced: every piece of text goes through `fit`, which cleans it (`plain`)
+ * and cuts it to its cell, so the only escape sequences printed are the reverse video of the
+ * selection and its reset.
+ */
+import { logLine, plain, runLine, type TicketRow, tokensLine } from '../cli/format';
+import type { LogEntry, StageRun } from '../types';
+import { type BoardAsk, type BoardProject, type BoardView, columnsOf, selection, type Ui } from './keys';
+
+/** What `ticket.show` and the end of `log` give for the detail of a ticket. */
+export interface TicketDetail {
+  show: { ticket: TicketRow; runs: (StageRun & { artifact: string | null })[]; tokens: number | null; cacheTokens: number | null; budget: number | null };
+  log: LogEntry[];
+}
+
+/** The status line while a dropped paste's rest is thrown away (Ui.held). */
+export const PASTE_HELD = 'paste dropped: press esc to go on';
+export const NO_DAEMON = 'drover daemon is not running; retrying (start it: drover daemon ensure)';
+const LEGEND = '  * agent working   ^ waiting on you   ~ watching   = paused   ! failed';
+const REVERSE = '\x1b[7m';
+const RESET = '\x1b[0m';
+const LOG_LINES = 20;
+const graphemes = new Intl.Segmenter();
+
+/** `text` cleaned and made exactly `width` cells: cut between whole characters, a cut ending in `…`, or padded with spaces. */
+export function fit(text: string, width: number): string {
+  if (width <= 0) return '';
+  const kept: [string, number][] = [];
+  let used = 0;
+  let cut = false;
+  for (const { segment } of graphemes.segment(plain(text))) {
+    const w = Bun.stringWidth(segment);
+    if (used + w > width) {
+      cut = true;
+      break;
+    }
+    kept.push([segment, w]);
+    used += w;
+  }
+  if (cut) {
+    while (used > width - 1) used -= kept.pop()![1];
+    kept.push(['…', 1]);
+    used++;
+  }
+  return kept.map(k => k[0]).join('') + ' '.repeat(width - used);
+}
+
+/** The end of `text` in `width` cells, a cut starting with `…`: an input line shows what is being typed. */
+function tail(text: string, width: number): string {
+  if (Bun.stringWidth(plain(text)) <= width) return fit(text, width);
+  const all = [...graphemes.segment(plain(text))].map(g => g.segment);
+  let used = 0;
+  let from = all.length;
+  while (from > 0 && used + Bun.stringWidth(all[from - 1]!) <= width - 1) used += Bun.stringWidth(all[--from]!);
+  return from === 0 ? fit(text, width) : `…${all.slice(from).join('')}${' '.repeat(width - 1 - used)}`;
+}
+
+/** `text` cleaned and cut into lines of at most `width` cells, between whole characters; an empty text is one empty line. */
+function wrap(text: string, width: number): string[] {
+  const lines = [''];
+  let used = 0;
+  for (const { segment } of graphemes.segment(plain(text))) {
+    const w = Bun.stringWidth(segment);
+    if (used + w > width && used > 0) {
+      lines.push('');
+      used = 0;
+    }
+    lines[lines.length - 1] += segment;
+    used += w;
+  }
+  return lines;
+}
+
+/** `left`, a run of `-`, then `right`, in `cols` cells; when they do not fit, both cut together. */
+function rule(left: string, right: string, cols: number): string {
+  const l = plain(left), r = plain(right);
+  const fill = cols - Bun.stringWidth(l) - Bun.stringWidth(r);
+  return fill < 1 ? fit(l + r, cols) : l + '-'.repeat(fill) + r;
+}
+
+const boxed = (text: string, cols: number, selected = false) => {
+  const inner = fit(` ${text}`, cols - 2);
+  return `|${selected ? REVERSE + inner + RESET : inner}|`;
+};
+
+/** The first row to show so that `row` is among `shown` rows. */
+const scroll = (row: number, shown: number) => Math.max(0, row - shown + 1);
+
+function header(p: BoardProject, cols: number): string {
+  const counts = `${p.active}/${p.maxActive} active, ${p.agents}/${p.maxAgents} agents${p.auto ? ', auto' : ''}${p.supervisor.over ? ', supervisor over budget' : ''}`;
+  return rule(`+ BOARD - ${p.name} `, ` ${counts} +`, cols);
+}
+
+/** Whether the ask's inbox line shows its proposal whole at this width; `enter` on a row that does not opens its detail instead. */
+export const proposalFits = (a: BoardAsk, cols: number): boolean => Bun.stringWidth(plain(` ${inboxText(a)}`)) <= cols - 2;
+
+const editLabel = (id: number | undefined): string => `edit the proposal for ask ${id}: `;
+/** Whether the edit line, as `statusLine` draws it, shows all of `text` with room for the cursor: `e` puts a proposal there only then. */
+export const editFits = (id: number, text: string, cols: number): boolean => Bun.stringWidth(plain(editLabel(id) + text)) < cols;
+/** What the status line says when `e` would put a proposal there that it cannot show whole. */
+export const EDIT_TOO_LONG = 'this proposal is longer than the line: o, then enter, accepts it from its detail; a answers in your own words';
+
+function inboxText(a: BoardAsk): string {
+  const p = a.proposal;
+  return `${a.mark} ${a.ticket} ${a.type.padEnd(8)} ${a.title}${p ? `  proposed${p.sourceOk ? '' : ' (no source)'}: ${p.answer}` : ''}`;
+}
+
+/** The board's column header and `depth` lines of tickets, scrolled to the selected ticket. */
+function boardLines(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols: number, depth: number): string[] {
+  const columns = columnsOf(p);
+  const w = Math.floor((cols - 2) / columns.length);
+  const rest = ' '.repeat(cols - 2 - w * columns.length);
+  const at = columns.map(c => c.tickets.findIndex(t => t.key === ticketKey)).find(i => i >= 0) ?? 0;
+  const from = ui.focus === 'board' ? scroll(at, depth) : 0;
+  const lines = [`|${columns.map(c => fit(` ${c.id}`, w)).join('')}${rest}|`];
+  for (let i = from; i < from + depth; i++) {
+    lines.push(`|${columns.map(c => {
+      const t = c.tickets[i];
+      const cell = fit(t ? ` ${t.key} ${t.mark}` : '', w);
+      return ui.focus === 'board' && t !== undefined && t.key === ticketKey ? REVERSE + cell + RESET : cell;
+    }).join('')}${rest}|`);
+  }
+  return lines;
+}
+
+function keyHint(ui: Ui): string {
+  if (ui.held) return '  esc go on';
+  if (ui.stale !== undefined) return '  esc close   nothing here can be sent';
+  if (typeof ui.mode === 'object') return 'input' in ui.mode ? '  enter send   esc drop' : '  y yes   any other key no';
+  if (ui.mode === 'detail') return ui.focus === 'inbox' ? '  j/k scroll  esc back  enter accept  a answer  e edit proposal  r reject/fail  q quit' : '  j/k scroll  esc back  g go to its pane  q quit';
+  return ui.focus === 'board'
+    ? '  j/k move  tab inbox  [ ] project  o open  g go to  t take over/hand back  p pause/resume  x cancel  m move  d diff  A auto project  T auto ticket  q quit'
+    : '  j/k move  tab board  enter accept  a answer  e edit proposal  r reject/fail  o open  g go to  q quit';
+}
+
+function statusLine(view: BoardView, ui: Ui, cols: number): string {
+  const { project, ask, ticket } = selection(view, ui);
+  const mode = ui.mode;
+  if (ui.held) return fit(PASTE_HELD, cols);
+  if (typeof mode === 'object' && 'confirm' in mode) {
+    return fit({
+      cancel: `cancel ${ticket?.key}? y to cancel it, any other key to keep it`,
+      'accept-cancel': `accept the proposal to cancel ${ticket?.key ?? ask?.ticket}? y to cancel it, any other key to keep it`,
+      'auto-project': `turn autonomous mode on for project ${project?.name}? y to turn it on, any other key to leave it off`,
+      'auto-ticket': `turn autonomous mode on for ${ticket?.key}? y to turn it on, any other key to leave it off`,
+    }[mode.confirm], cols);
+  }
+  if (typeof mode !== 'object') return fit(ui.status ?? '', cols);
+  if (ui.stale !== undefined) return fit(`${ui.stale}: nothing was sent; esc drops what you typed`, cols);
+  const label = {
+    answer: `answer ask ${ask?.id}: `,
+    edit: editLabel(ask?.id),
+    note: `${ask?.type === 'approve' ? 'reject' : 'fail'} ask ${ask?.id}, note: `,
+    move: `move ${ticket?.key} to stage: `,
+  }[mode.input];
+  const w = Bun.stringWidth(plain(label));
+  return w >= cols ? fit(label + mode.text, cols) : plain(label) + tail(mode.text, cols - w);
+}
+
+function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { title: string; lines: string[] } {
+  if (ui.stale !== undefined) return { title: '+ DETAIL ', lines: [`${ui.stale}: esc goes back`] };
+  const { ask, ticket } = selection(view, ui);
+  if (ui.focus === 'inbox' && ask) {
+    const p = ask.proposal;
+    return {
+      title: `+ ASK ${ask.id} - ${ask.ticket} `,
+      lines: [
+        `${ask.mark} ${ask.ticket} ${ask.type}  ${ask.title}`,
+        ...(ask.options.length ? [`options: ${ask.options.join(' | ')}`] : []),
+        ...(p ? [`proposed: ${p.answer} (source${p.sourceOk ? '' : ' not found'}: ${p.source})`] : []),
+        '',
+        ...ask.body.split(/\r\n|\r|\n/),
+      ],
+    };
+  }
+  const key = ticket?.key ?? '';
+  const d = detail?.show.ticket.key === key ? detail : undefined;
+  if (!d) return { title: `+ TICKET ${key} `, lines: ['loading…'] };
+  const t = d.show.ticket;
+  return {
+    title: `+ TICKET ${key} `,
+    lines: [
+      `${t.key}  ${t.title}`,
+      `${t.state}  ${t.stageId ?? '-'}${t.takenOver ? '  taken over' : ''}`,
+      tokensLine(d.show),
+      'runs:',
+      ...d.show.runs.flatMap(r => [runLine(r), ...(r.artifact === null ? [] : [`     artifact: ${r.artifact}`])]),
+      'log:',
+      ...d.log.slice(-LOG_LINES).map(e => `  ${logLine(e)}`),
+    ],
+  };
+}
+
+/** The last first line the detail can scroll to: its lines, wrapped to the pane, less the rows it has. */
+export function detailMax(view: BoardView, ui: Ui, cols: number, rows: number, detail?: unknown): number {
+  const lines = detailOf(view, ui, detail as TicketDetail | undefined).lines.flatMap(l => wrap(l, cols - 3)).length;
+  return Math.max(0, lines - Math.max(0, rows - 5));
+}
+
+/** Whether the detail of an ask shows all of its proposal's line now, as `render` draws it: `enter` there accepts only then. */
+export function proposalOnScreen(view: BoardView, ui: Ui, cols: number, rows: number): boolean {
+  const { ask } = selection(view, ui);
+  if (!ask?.proposal || ui.mode !== 'detail' || ui.focus !== 'inbox' || ui.stale !== undefined) return false;
+  const wrapped = detailOf(view, ui, undefined).lines.map(l => wrap(l, cols - 3).length);
+  const at = ask.options.length ? 2 : 1; // the ask's line, its options, then its proposal (detailOf)
+  const start = wrapped.slice(0, at).reduce((a, b) => a + b, 0);
+  const room = Math.max(0, rows - 5);
+  const from = Math.min(ui.scroll ?? 0, Math.max(0, wrapped.reduce((a, b) => a + b, 0) - room));
+  return from <= start && start + wrapped[at]! <= from + room;
+}
+
+export function render(view: BoardView | null, ui: Ui, cols: number, rows: number, detail?: unknown): string[] {
+  if (rows <= 0 || cols <= 0) return [];
+  // No view: the daemon is away, unless an error of the board's own came before any view (app.ts clears the status while the daemon is away).
+  if (view === null) return [fit(ui.status ?? NO_DAEMON, cols)];
+  if (cols < 4) return [fit('', cols)];
+  const bottom = `+${'-'.repeat(cols - 2)}+`;
+  const footer = [bottom, fit(LEGEND, cols), fit(keyHint(ui), cols), statusLine(view, ui, cols)];
+  const { project, ticket, ask, row } = selection(view, ui);
+  if (!project) return [rule('+ BOARD ', '+', cols), boxed('no project yet: drover project add <path>', cols), ...footer].slice(0, rows);
+  if (ui.mode === 'detail') {
+    const d = detailOf(view, ui, detail as TicketDetail | undefined);
+    const lines = d.lines.flatMap(l => wrap(l, cols - 3));
+    const room = Math.max(0, rows - 5);
+    const from = Math.min(ui.scroll ?? 0, Math.max(0, lines.length - room));
+    return [rule(d.title, '+', cols), ...lines.slice(from, from + room).map(l => boxed(l, cols)), ...footer].slice(0, rows);
+  }
+  // Seven lines are fixed: the header, the column ids, the inbox's title and the footer. The rest goes to the board, then the inbox, each at least half when both want more.
+  const room = Math.max(0, rows - 7);
+  const deepest = Math.max(0, ...columnsOf(project).map(c => c.tickets.length));
+  const depth = Math.min(deepest, Math.max(Math.floor(room / 2), room - project.inbox.length));
+  const shown = Math.min(project.inbox.length, room - depth);
+  const from = ui.focus === 'inbox' ? scroll(row, shown) : 0;
+  const inbox = project.inbox.slice(from, from + shown).map(a => boxed(inboxText(a), cols, ui.focus === 'inbox' && a.id === ask?.id));
+  return [
+    header(project, cols), ...boardLines(project, ui, ticket?.key, cols, depth),
+    rule(`+ INBOX (${project.inbox.length}) `, '+', cols), ...inbox, ...footer,
+  ].slice(0, rows);
+}

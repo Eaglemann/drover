@@ -3,24 +3,90 @@ import { type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Ticket, Worktree } from '../types';
+import type { Core } from './core';
 import { branchName, writeAtomic } from './folder';
-import { present } from './ownership';
+import { message } from './errors';
+import { ours, panesOf, present, samePath } from './ownership';
 
 interface Deps { repo: Repo; herdr: HerdrDriver }
 
 /** What became of a worktree that was to be removed: `dirty` and `failed` keep it, `gone` and `unread` found nothing to ask herdr for. */
 export type Removal = 'removed' | 'gone' | 'dirty' | 'failed' | 'unread';
 
-/** One worktree per project repo, in config order, all on the ticket's branch. Repos that already have one are skipped. */
+/**
+ * One worktree per project repo, in config order, all on the ticket's branch. Repos that already have one are skipped.
+ * herdr also opens a workspace for the repo's main checkout, or reuses one that is open: one the snapshots
+ * before and after show it opened is recorded (`recordMainWorkspace`), for `closeMainWorkspaces`. When
+ * either snapshot cannot be read nothing is recorded.
+ */
 export async function createWorktrees({ repo, herdr }: Deps, ticket: Ticket): Promise<void> {
   const config = ticket.config!;
   const branch = branchName(config.branch, ticket.key, ticket.title);
   const existing = new Set(repo.worktreesFor(ticket.key).map(w => w.repo));
+  const snapshot = () => herdr.snapshot().catch(() => null);
   for (const [name, path] of Object.entries(config.repos)) {
     if (existing.has(name)) continue;
+    const before = await snapshot();
     const wt = await herdr.createWorktree(path, branch);
     repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false, kept: false });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${wt.path} on ${branch}` });
+    const after = before && await snapshot();
+    const opened = after?.find(p => p.workspacePath && samePath(p.workspacePath, path) && !before!.some(b => b.workspaceId === p.workspaceId));
+    if (opened?.terminalId) repo.recordMainWorkspace(path, opened.workspaceId, opened.terminalId);
+  }
+}
+
+const keptSaid = new WeakMap<Repo, Set<string>>(); // `<workspace> <path>` already logged as `workspace.keep`, per store: once per daemon run
+
+/**
+ * Closes the main-checkout workspaces drover had herdr open (`createWorktrees`) whose repo has no
+ * worktree left in the store, for any ticket. One is closed only while `panes` shows it open for that
+ * checkout with exactly one pane, the one recorded (same terminal: after a herdr restart every pane is
+ * on a new terminal, and a workspace with the same id and checkout may be the human's), no agent in it
+ * and nothing but its shell running (`paneIdle`) (`workspace.close`). Otherwise, also when herdr
+ * cannot tell what runs in it or refuses the close for a worktree workspace still linked to it, the
+ * record stays and that is logged once per daemon run (`workspace.keep`). One that is gone, or whose
+ * id names another checkout now, has its record dropped. Any other failed close is logged and the record stays.
+ */
+export async function closeMainWorkspaces(core: Core, panes: PaneInfo[]): Promise<void> {
+  const { repo, herdr } = core.deps;
+  const inUse = repo.listTickets().flatMap(t => repo.worktreesFor(t.key).map(w => t.config?.repos[w.repo]));
+  const said = keptSaid.get(repo) ?? keptSaid.set(repo, new Set()).get(repo)!;
+  for (const main of repo.mainWorkspaces()) {
+    if (inUse.some(p => p !== undefined && samePath(p, main.repoPath))) continue;
+    const own = panes.filter(p => p.workspaceId === main.workspaceId && p.workspacePath && samePath(p.workspacePath, main.repoPath));
+    if (!own.length) {
+      repo.dropMainWorkspace(main.repoPath);
+      continue;
+    }
+    const keep = (why: string) => {
+      const key = `${main.workspaceId} ${main.repoPath}`;
+      if (said.has(key)) return;
+      said.add(key);
+      repo.log({ ticket: null, actor: 'daemon', action: 'workspace.keep', reason: `${main.repoPath}: ${why} (workspace ${main.workspaceId})` });
+    };
+    const pane = own[0]!;
+    if (own.length > 1 || pane.status !== 'none') {
+      keep('something else runs in its workspace');
+      continue;
+    }
+    if (pane.terminalId !== main.terminalId) {
+      keep('its pane is not the one herdr opened for drover (herdr may have restarted)');
+      continue;
+    }
+    if (!(await herdr.paneIdle(pane.paneId).catch(() => false))) {
+      keep('its pane runs something besides its shell, or herdr cannot tell');
+      continue;
+    }
+    try {
+      await herdr.closeWorkspace(main.workspaceId);
+    } catch (e) {
+      if (e instanceof HerdrError && e.code === 'in_use') keep('herdr keeps it while a worktree workspace is linked to it');
+      else repo.log({ ticket: null, actor: 'daemon', action: 'herdr.error', reason: `close workspace ${main.workspaceId}: ${message(e)}` });
+      continue;
+    }
+    repo.dropMainWorkspace(main.repoPath);
+    repo.log({ ticket: null, actor: 'daemon', action: 'workspace.close', reason: main.repoPath });
   }
 }
 
@@ -28,6 +94,24 @@ export async function createWorktrees({ repo, herdr }: Deps, ticket: Ticket): Pr
 export function orderedWorktrees(repo: Repo, ticket: Ticket): Worktree[] {
   const order = Object.keys(ticket.config!.repos);
   return repo.worktreesFor(ticket.key).sort((a, b) => order.indexOf(a.repo) - order.indexOf(b.repo));
+}
+
+/**
+ * The pane to split for an agent of the ticket: the first worktree's root pane, as `panes` shows it
+ * (the caller made sure that worktree is there). When the recorded root pane is gone, or its id now
+ * names something else, another pane of that workspace is recorded as root and returned.
+ */
+export function rootPane(core: Core, ticket: Ticket, panes: PaneInfo[]): string {
+  const { repo } = core.deps;
+  const first = orderedWorktrees(repo, ticket)[0]!;
+  const own = panesOf(first, panes);
+  const root = (own.find(p => p.paneId === first.rootPaneId) ?? own[0]!).paneId;
+  if (root !== first.rootPaneId) {
+    ours(repo, core.foreign, ticket.key, first.rootPaneId, panes); // says so once when the id now names something else
+    repo.upsertWorktree({ ...first, rootPaneId: root });
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.root', reason: `${first.repo}: its root pane was gone, ${root} is the root now` });
+  }
+  return root;
 }
 
 /**

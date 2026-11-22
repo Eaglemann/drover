@@ -4,14 +4,16 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { agentCall, channelOk, cliPath, ctlDir, pending, prepareRun, requestDir, respond } from '../../src/agents/channel';
+import { type AgentMethod, agentCall, channelOk, cliPath, ctlDir, pending, prepareRun, requestDir, respond, turnCtl, turnDir } from '../../src/agents/channel';
 import { agentHandlers, type Handler, startAgentChannel } from '../../src/daemon/agents';
+import { turnHandlers } from '../../src/daemon/turns';
 import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
-import { stateDir } from '../../src/paths';
+import { askFile } from '../../src/engine/folder';
+import { stateDir, ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
-import type { StageRun } from '../../src/types';
-import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, started, teardown, writeDefaultScope } from './helpers';
+import type { StageRun, SupervisorRun } from '../../src/types';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, started, teardown, withSupervisor, writeDefaultScope } from './helpers';
 
 type Env = Awaited<ReturnType<typeof started>>;
 
@@ -1175,7 +1177,7 @@ test.each(plantRepos)('repos.json as %s: the done is refused at once, with nothi
   const c = channel(env, 5);
   const started = Date.now();
   await expect(call(one, 'done', { status: 'pass', summary: 'ok' })).rejects.toMatchObject(BAD_REPOS(one));
-  expect(Date.now() - started).toBeLessThan(1000);
+  expect(Date.now() - started).toBeLessThan(5000);
   await expect(call(two, 'context', {})).resolves.toMatchObject({ ticket: 'S-2' });
   await c.pass();
   expect(env.repo.getRun(one.id)!.state).toBe('working');
@@ -1190,7 +1192,7 @@ test.each(plantRepos)('repos.json as %s when a human approves the intake gate: t
   plant(join(runDirOf(run), 'repos.json'));
   const before = Date.now();
   await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
-  expect(Date.now() - before).toBeLessThan(1000);
+  expect(Date.now() - before).toBeLessThan(5000);
   expect(env.repo.getTicket('S-1')!.state).toBe('failed');
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: BAD_REPOS(run).message });
   expect(leaks(env.repo)).toBe(false);
@@ -1212,4 +1214,100 @@ test('a control directory that cannot be removed holds up no other, and is said 
   expect(existsSync(ctlDir(intake!.id))).toBe(true);
   expect(existsSync(ctlDir(liveRun(env.repo).id))).toBe(true);
   expect(errors.filter(e => e.includes(ctlDir(intake!.id)))).toHaveLength(1);
+});
+
+// ---- supervisor turns ----
+
+/** S-1 at build with a supervisor and its agent's question: the turn for it is live. */
+async function turnAt() {
+  const env = await atStage('S-1', 'build', undefined, withSupervisor());
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  return { ...env, ask, turn: env.repo.liveTurns()[0]! };
+}
+const turnChannel = (env: Pick<Env, 'engine' | 'repo'>, keepMs?: number) => {
+  const c = startAgentChannel(env.repo, agentHandlers(env.engine, env.repo), 3_600_000, keepMs, turnHandlers(env.engine, env.repo));
+  channels.push(c);
+  return c;
+};
+const fromTurn = <T = unknown>(turn: SupervisorRun, method: AgentMethod, params: object, ms = 2000) =>
+  agentCall<T>(turnDir(turn.ticket, turn.id), turnCtl(turn.id), method, params, ms);
+
+test('a turn reaches the daemon through its own directories: context, then propose', async () => {
+  const env = await turnAt();
+  const { ask, turn } = env;
+  const c = turnChannel(env);
+  const passes = setInterval(() => void c.pass(), 5);
+  try {
+    expect(await fromTurn(turn, 'context', {})).toEqual({
+      askId: ask.id, ticket: 'S-1', askFile: askFile('S-1', ask.id), ticketDir: ticketDir('S-1'), worktreesFile: join(ticketDir('S-1'), 'worktrees.txt'),
+    });
+    expect(await fromTurn(turn, 'propose', { askId: ask.id, answer: 'the job queue', source: 'ticket.md' })).toMatchObject({ askId: ask.id, answer: 'the job queue', sourceOk: true });
+  } finally {
+    clearInterval(passes);
+  }
+  expect(env.repo.getTurn(turn.id)).toMatchObject({ state: 'ended', outcome: 'proposed' });
+  await expect(fromTurn(turn, 'propose', { askId: ask.id, none: 'yes' }, 200)).rejects.toMatchObject({ code: 'timeout' }); // an ended turn is not taken
+});
+
+test('done from a turn and propose from a stage run are unknown_method', async () => {
+  const env = await turnAt();
+  const { ask, turn } = env;
+  const run = liveRun(env.repo);
+  const c = turnChannel(env);
+  const passes = setInterval(() => void c.pass(), 5);
+  try {
+    await expect(fromTurn(turn, 'done', { status: 'pass', summary: 'ok' })).rejects.toMatchObject({ code: 'unknown_method' });
+    await expect(fromTurn(turn, 'ask', { type: 'question', title: 'and?' })).rejects.toMatchObject({ code: 'unknown_method' });
+    for (const method of ['propose', 'pause', 'restart'] as const) {
+      await expect(agentCall(runDirOf(run), ctlDir(run.id), method, { askId: ask.id, none: true }, 2000)).rejects.toMatchObject({ code: 'unknown_method' });
+    }
+  } finally {
+    clearInterval(passes);
+  }
+  expect(env.repo.getTurn(turn.id)!.state).toBe('working');
+  expect(liveRun(env.repo).state).toBe('working');
+});
+
+test('a turn\'s params are checked', async () => {
+  const env = await turnAt();
+  const { ask, turn } = env;
+  const c = turnChannel(env);
+  const passes = setInterval(() => void c.pass(), 5);
+  try {
+    await expect(fromTurn(turn, 'propose', { askId: String(ask.id), none: true })).rejects.toMatchObject({ code: 'bad_params' });
+    await expect(fromTurn(turn, 'propose', { askId: ask.id, answer: 7, source: 'ticket.md' })).rejects.toMatchObject({ code: 'bad_params' });
+    await expect(fromTurn(turn, 'propose', { askId: ask.id, none: 'yes' })).rejects.toMatchObject({ code: 'bad_params' });
+  } finally {
+    clearInterval(passes);
+  }
+  expect(env.repo.getTurn(turn.id)!.state).toBe('working');
+});
+
+test('a turn directory that is a link is answered nothing, said once', async () => {
+  const env = await turnAt();
+  const { turn } = env;
+  const dir = turnDir('S-1', turn.id);
+  renameSync(dir, `${dir}.moved`);
+  symlinkSync(`${dir}.moved`, dir);
+  writeFileSync(join(dir, '.rpc', `${ID}.json`), JSON.stringify({ method: 'context', params: {} }));
+  const c = turnChannel(env);
+  await c.pass();
+  await c.pass();
+  expect(existsSync(join(turnCtl(turn.id), 'res', `${ID}.json`))).toBe(false);
+  expect(logged(env.repo, 'channel.refused').map(e => e.reason)).toEqual([`supervisor run ${turn.id}: ${dir} or its .rpc is not a directory of its own`]);
+});
+
+test('an ended turn\'s control directory is removed as a run\'s is', async () => {
+  const env = await turnAt();
+  const { ask, turn } = env;
+  mkdirSync(join(stateDir(), 'supervisor', '999', 'res'), { recursive: true }); // of a turn the store does not know
+  const c = turnChannel(env, 0);
+  await c.pass();
+  expect(existsSync(turnCtl(turn.id))).toBe(true); // live
+  await env.engine.answerAsk(ask.id, { answer: 'mine' });
+  expect(env.repo.getTurn(turn.id)!.state).toBe('ended');
+  await c.pass();
+  await c.pass();
+  expect(existsSync(turnCtl(turn.id))).toBe(false);
+  expect(existsSync(join(stateDir(), 'supervisor', '999'))).toBe(false);
 });

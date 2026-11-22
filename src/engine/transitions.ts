@@ -1,10 +1,10 @@
 import type { Repo } from '../store/repo';
-import type { RunState, StageRun, Ticket, TicketState } from '../types';
+import type { RunState, StageRun, SupervisorRun, Ticket, TicketState, TurnState } from '../types';
 import { EngineError } from './errors';
 
 /*
- * The legal state moves of tickets and runs, and the only place that writes a state: every ticket
- * and run state change goes through `ticketTo` or `runTo`.
+ * The legal state moves of tickets, runs and supervisor turns, and the only place that writes a state:
+ * every ticket, run and turn state change goes through `ticketTo`, `runTo` or `turnTo`.
  */
 
 export const TICKET_TRANSITIONS: Record<TicketState, readonly TicketState[]> = {
@@ -26,14 +26,19 @@ export const RUN_TRANSITIONS: Record<RunState, readonly RunState[]> = {
   passed: [], rejected: [], failed: [], interrupted: [],
 };
 
+export const TURN_TRANSITIONS: Record<TurnState, readonly TurnState[]> = {
+  starting: ['working', 'ended'], working: ['ended'], ended: [],
+};
+
 /**
  * Moves the ticket to `to`, writing `patch` in the same statement. A move to the state it already
- * has only applies the patch; a move not in the table throws and writes nothing.
+ * has only applies the patch; a move not in the table throws and writes nothing. Only a paused
+ * ticket is taken over (control.ts): any move to another state ends a take over.
  */
 export function ticketTo(repo: Repo, key: string, to: TicketState, patch: Omit<Partial<Ticket>, 'key' | 'state'> = {}): void {
   const from = repo.getTicket(key)!.state;
   if (from !== to && !TICKET_TRANSITIONS[from].includes(to)) throw new EngineError('illegal_transition', `ticket ${key}: ${from} -> ${to}`);
-  repo.setTicketState(key, to, patch);
+  repo.setTicketState(key, to, to === 'paused' ? patch : { ...patch, takenOver: false });
 }
 
 /**
@@ -45,4 +50,11 @@ export function runTo(repo: Repo, id: number, to: RunState, patch: Omit<Partial<
   const from = repo.getRun(id)!.state;
   if (from !== to && !RUN_TRANSITIONS[from].includes(to)) throw new EngineError('illegal_transition', `run ${id}: ${from} -> ${to}`);
   repo.setRunState(id, to, to === 'working' ? { ...patch, gateAt: null } : patch);
+}
+
+/** As `ticketTo`, for a supervisor turn. */
+export function turnTo(repo: Repo, id: number, to: TurnState, patch: Omit<Partial<SupervisorRun>, 'id' | 'state'> = {}): void {
+  const from = repo.getTurn(id)!.state;
+  if (from !== to && !TURN_TRANSITIONS[from].includes(to)) throw new EngineError('illegal_transition', `turn ${id}: ${from} -> ${to}`);
+  repo.setTurnState(id, to, patch);
 }

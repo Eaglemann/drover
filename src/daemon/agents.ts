@@ -1,6 +1,8 @@
 import { readdirSync, rmSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, pendingHooks, respond, runsDir } from '../agents/channel';
+import {
+  type AgentMethod, type AgentRequest, type AgentResponse, answered, channelOk, ctlDir, pending, pendingHooks, respond, runsDir, turnCtl, turnDir, turnsDir,
+} from '../agents/channel';
 import { HOOK_LIMIT_MS } from '../agents/hook';
 import { agentHomes, MISPLACED } from '../agents/launch';
 import { fakeRun } from '../engine/control';
@@ -12,12 +14,14 @@ import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
 import { orderedWorktrees } from '../engine/worktrees';
 import { ticketDir } from '../paths';
 import { realNearest } from '../policy/actions';
+import type { RunPolicy } from '../policy/evaluate';
 import { policyFor } from '../policy/run-policy';
 import { widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
-import type { StageRun } from '../types';
-import { type Judge, JUDGE_DEADLINE_MS } from './judge';
+import type { AgentKind, StageRun, SupervisorRun, Ticket } from '../types';
+import { type Judge, type Judged, JUDGE_DEADLINE_MS } from './judge';
 import { bad, BadParams, optStr, type Params, str } from './server';
+import type { TurnHandler } from './turns';
 
 const oneOf = <T extends string>(p: Params, name: string, values: readonly T[]): T =>
   (values as readonly unknown[]).includes(p[name]) ? p[name] as T : bad(name, `one of ${values.join(', ')}`);
@@ -31,12 +35,12 @@ const optStrings = (p: Params, name: string): string[] | undefined => {
 export type Handler = (run: StageRun, params: Params) => unknown | Promise<unknown>;
 
 export type Decision = { decision: 'allow' } | { decision: 'deny'; message: string };
-export interface HookDeps { repo: Repo; engine: Pick<Engine, 'raiseGrantAsk' | 'failAgent'>; judge: Judge }
+export interface HookDeps { repo: Repo; engine: Pick<Engine, 'raiseGrantAsk' | 'failAgent' | 'op'>; judge: Judge }
 
 const WAIT = 'wait for the answer to the ask already raised for this run. Do nothing else until you are told.';
 const PAUSED = 'this ticket is paused by a human; the action is denied. Do nothing until you are told.';
 const NOT_LIVE = 'this stage run is not at work; the action is denied. Do nothing until you are told.';
-const UNREADABLE = 'the tool call could not be read; the action is denied.';
+export const UNREADABLE = 'the tool call could not be read; the action is denied.';
 const NOT_JUDGED = 'the request could not be judged in time; write the command plainly. The action is denied.';
 const STUCK = 'the daemon could not judge this call: an earlier policy check of this run is still stuck. The action is denied.';
 const JAMMED = 'the daemon cannot judge tool calls right now: too many policy checks are stuck. The action is denied.';
@@ -56,7 +60,66 @@ const MAX_TITLE = 200;
 const MAX_UNASKED = 20;
 const MAX_QUEUED = 16; // hook calls of one run waiting for their turn; one over is denied
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
-const unknownUsage = new WeakMap<Repo, Set<number>>(); // per store: runs whose usage was logged as unknown
+const unknownUsage = new WeakMap<Repo, Set<string>>(); // per store: runs (`r<id>`) and turns (`t<id>`) whose usage was logged as unknown
+/** What the agent is told of a call that was not judged (judge.ts). */
+export const UNJUDGED: Record<'busy' | 'stuck' | 'jammed' | 'time' | 'error', string> = { busy: BUSY, stuck: STUCK, jammed: JAMMED, time: NOT_JUDGED, error: NOT_JUDGED };
+
+/** A hook call that may be judged: its agent's input, the tool it names, and the folder its agent's session records must lie in. */
+export interface Screened { agent: 'claude' | 'codex'; payload: Record<string, unknown>; tool: string; records: string }
+
+/**
+ * What `decide` and `decideTurn` (turns.ts) check of a hook call of an agent of `kind` before it is
+ * judged: the request's shape and agent kind (`unreadable` when wrong), and that the agent is the one
+ * drover started (`misfit`, with the reason and what showed it): its session record in drover's home,
+ * Claude Code's permission mode, a working directory in one of `dirs` (a stage run's: the ticket's
+ * worktrees; a turn's: its own directory), else `astray`.
+ */
+export function screen(kind: AgentKind, dirs: string[], params: Params, astray = ASTRAY): Screened | { unreadable: true } | { misfit: string; source: string } {
+  const payload = params.payload as Record<string, unknown> | null;
+  if ((kind !== 'claude' && kind !== 'codex') || params.agent !== kind || typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+    return { unreadable: true };
+  }
+  const agent = kind;
+  const tool = typeof payload.tool_name === 'string' ? payload.tool_name : '';
+  // The agent keeps its session record in its home. One kept elsewhere, or none named, means the agent is not in drover's home (a variable or
+  // an alias of the user's shell overrode what was set on the pane), and so not in drover's settings. Codex creates its record before it asks a
+  // hook, so an interactive session in drover's home names one too. The path is compared as written, never opened.
+  const records = agent === 'claude' ? join(agentHomes().claude, 'projects') : join(agentHomes().codex, 'sessions');
+  const given = payload.transcript_path;
+  const inHome = typeof given === 'string' && isAbsolute(given) && [records, realNearest(records)].some(dir => resolve(given).startsWith(`${dir}/`));
+  if (!inHome) return { misfit: MISPLACED, source: 'home' };
+  // Claude Code says its permission mode in every hook call: drover starts it in `dontAsk`; any other was set by what stands between herdr and it.
+  if (agent === 'claude' && payload.permission_mode !== 'dontAsk') return { misfit: REWRAPPED, source: 'mode' };
+  // Claude Code's sandbox writes its working directory, and Codex's its workspace root: a `cd` in the user's shell start files would have
+  // moved that out of `dirs` (to the home folder, say). Compared as written, against each as stored and by its real path.
+  const cwd = payload.cwd;
+  const trees = dirs.flatMap(d => [d, realNearest(d)]);
+  if (typeof cwd !== 'string' || !isAbsolute(cwd) || !trees.some(dir => resolve(cwd) === dir || resolve(cwd).startsWith(`${dir}/`))) return { misfit: astray, source: 'cwd' };
+  return { agent, payload, tool, records };
+}
+
+/**
+ * Judges a screened call under `policy`, off this thread (judge.ts), with the ticket's folder for its
+ * secret files and its main checkouts; the session record is looked for only while none is stored.
+ * `id` keeps the judge's workers apart per caller. Nothing here follows a path the agent gave.
+ */
+export function judgeCall(deps: HookDeps, id: number, s: Screened, policy: RunPolicy, ticket: Ticket, stored: string | null): Promise<Judged> {
+  const mains = Object.fromEntries(deps.repo.worktreesFor(ticket.key).map(w => [w.path, ticket.config!.repos[w.repo]!]));
+  const transcript = stored === null ? { path: s.payload.transcript_path, session: s.payload.session_id, under: s.records } : undefined;
+  return deps.judge.judge(id, { agent: s.agent, tool: s.tool, input: s.payload.tool_input, cwd: s.payload.cwd, policy, owner: ticketDir(ticket.key), transcript, mains });
+}
+
+/**
+ * The session record a judged call found, stored once (`store`) while none is; else said once per caller
+ * (`key`) and daemon: its tokens stay unknown, and its budget does not apply, until a call names one.
+ */
+export function keepTranscript(repo: Repo, who: { key: string; label: string; ticket: string }, s: Screened, found: string | null, stored: string | null, store: (path: string) => void): void {
+  if (stored !== null) return;
+  if (found !== null) return store(found);
+  if (unknownUsage.get(repo)?.has(who.key)) return;
+  unknownUsage.set(repo, (unknownUsage.get(repo) ?? new Set()).add(who.key));
+  repo.log({ ticket: who.ticket, actor: 'daemon', action: 'usage.unknown', reason: `${who.label}: the hook named no ${s.agent} session record of its own session under ${s.records}` });
+}
 
 /**
  * What a grant ask shows of the call: the tool and exactly the action an approval covers (the grant's
@@ -75,15 +138,18 @@ function shown(tool: string, key: string): string | null {
  * one synchronous step. One call of a run is decided at a time (`agentHandlers`), so no two calls
  * spend one grant. Only `allow` lets the action run, and only the policy or a human's grant for
  * exactly that action gives it. A call that cannot be decided is denied: no such run at work, a
- * ticket that is neither active nor waiting on its human (paused included), an unreadable request,
- * a judge that is late, failed, busy or stuck. A ticket at its token budget (budget.ts) is denied
- * everything but its run's own drover command, from the stored total alone.
+ * ticket that is neither active nor waiting on its human (paused included, unless a human has taken
+ * it over: then the calls are judged as on an active ticket, the human driving the agent), an
+ * unreadable request, a judge that is late, failed, busy or stuck. A ticket at its token budget
+ * (budget.ts) is denied everything but its run's own drover command, from the stored total alone.
  *
  * A denial a human could lift records a pending grant: for a never-auto action, one outside the
  * persona's powers or outside the fence, the engine is asked to raise its approve ask (queued, not
  * awaited) and the agent is told to wait; for an important change (`ask_first`) the agent is told to
- * raise the ask itself, saying why. While the ticket has an open ask, or one is on its way, nothing
- * more is recorded and the agent is told to wait. Messages to the agent are fixed sentences with
+ * raise the ask itself, saying why, except while the ticket is taken over: its `ask` is refused then
+ * (control.ts), so the daemon raises that ask too. An ask raised on a paused ticket leaves it paused,
+ * and its answer is told at the hand back. While the ticket has an open ask, or one is on its way,
+ * nothing more is recorded and the agent is told to wait. Messages to the agent are fixed sentences with
  * values the daemon built, and may quote the agent's own command or path back.
  */
 export async function decide(deps: HookDeps, called: StageRun, params: Params): Promise<Decision> {
@@ -92,8 +158,8 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     const run = repo.getRun(called.id);
     const ticket = run && repo.getTicket(run.ticket);
     const persona = ticket?.config?.personas[run!.persona ?? ''];
-    return run && ticket && persona && LIVE_RUN_STATES.includes(run.state) && (ticket.state === 'active' || ticket.state === 'waiting_human')
-      ? { run, ticket, persona } : null;
+    const atWork = ticket?.state === 'active' || ticket?.state === 'waiting_human' || (ticket?.state === 'paused' && ticket.takenOver);
+    return run && ticket && persona && LIVE_RUN_STATES.includes(run.state) && atWork ? { run, ticket, persona } : null;
   };
   const denied = (text: string, reason: string, source: string): Decision => {
     repo.log({ ticket: called.ticket, actor: `persona:${called.persona}`, action: 'hook.deny', reason: reason.slice(0, 300), source });
@@ -103,55 +169,26 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
 
   const at = live();
   if (!at) return notLive();
-  const { persona } = at;
-  const agent = persona.agent;
-  const payload = params.payload as Record<string, unknown> | null;
-  if ((agent !== 'claude' && agent !== 'codex') || params.agent !== agent || typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
-    return denied(UNREADABLE, `run ${called.id}`, 'request');
-  }
-  const tool = typeof payload.tool_name === 'string' ? payload.tool_name : '';
   // An agent that is not what drover started: nothing of it is allowed, and the run fails with the reason (its pane is closed: engine.ts).
   const misfit = (reason: string, source: string): Decision => {
     void deps.engine.failAgent(called.id, reason).catch(e => console.error(`drover: failing run ${called.id} failed: ${message(e)}`));
     return denied(`${reason}. The action is denied.`, `run ${called.id}`, source);
   };
-  // The agent keeps its session record in its home. One kept elsewhere, or none named, means the agent is not in drover's home (a variable or
-  // an alias of the user's shell overrode what was set on the pane), and so not in drover's settings. Codex creates its record before it asks a
-  // hook, so an interactive session in drover's home names one too. The path is compared as written, never opened.
-  const records = agent === 'claude' ? join(agentHomes().claude, 'projects') : join(agentHomes().codex, 'sessions');
-  const given = payload.transcript_path;
-  const inHome = typeof given === 'string' && isAbsolute(given) && [records, realNearest(records)].some(dir => resolve(given).startsWith(`${dir}/`));
-  if (!inHome) return misfit(MISPLACED, 'home');
-  // Claude Code says its permission mode in every hook call: drover starts it in `dontAsk`; any other was set by what stands between herdr and it.
-  if (agent === 'claude' && payload.permission_mode !== 'dontAsk') return misfit(REWRAPPED, 'mode');
-  // Claude Code's sandbox writes its working directory, and Codex's its workspace root: a `cd` in the user's shell start files would have
-  // moved that out of the worktrees (to the home folder, say). Compared as written, against each worktree as stored and by its real path.
-  const cwd = payload.cwd;
-  const trees = repo.worktreesFor(at.ticket.key).flatMap(w => [w.path, realNearest(w.path)]);
-  if (typeof cwd !== 'string' || !isAbsolute(cwd) || !trees.some(dir => resolve(cwd) === dir || resolve(cwd).startsWith(`${dir}/`))) return misfit(ASTRAY, 'cwd');
+  const s = screen(at.persona.agent, repo.worktreesFor(at.ticket.key).map(w => w.path), params);
+  if ('unreadable' in s) return denied(UNREADABLE, `run ${called.id}`, 'request');
+  if ('misfit' in s) return misfit(s.misfit, s.source);
+  const { tool } = s;
   // The stored token total (budget.ts), and an over-budget ask still open: only a human's answer lifts it.
   const over = overBudget(repo, at.ticket) || repo.openAsks().some(a => a.ticket === at.ticket.key && a.kind === 'budget');
   const base = policyFor(deps, at.ticket, at.run, over);
-  // Nothing here follows a path the agent gave: its working directory and its transcript are looked at by the judge, off this thread.
-  const mains = Object.fromEntries(repo.worktreesFor(at.ticket.key).map(w => [w.path, at.ticket.config!.repos[w.repo]!]));
-  const transcript = at.run.transcript === null
-    ? { path: payload.transcript_path, session: payload.session_id, under: records }
-    : undefined;
-  const judged = await deps.judge.judge(at.run.id, { agent, tool, input: payload.tool_input, cwd: payload.cwd, policy: base, owner: ticketDir(at.ticket.key), transcript, mains });
+  const judged = await judgeCall(deps, at.run.id, s, base, at.ticket, at.run.transcript);
 
   // The store may have changed while the call was judged: everything below reads it again and writes in one step.
   const now = live();
   if (!now) return notLive();
   const { run, ticket } = now;
-  if ('failed' in judged) {
-    return denied({ busy: BUSY, stuck: STUCK, jammed: JAMMED, time: NOT_JUDGED, error: NOT_JUDGED }[judged.failed], tool, judged.failed);
-  }
-  if (judged.transcript !== null && run.transcript === null) repo.updateRun(run.id, { transcript: judged.transcript }); // once per run
-  else if (run.transcript === null && !unknownUsage.get(repo)?.has(run.id)) {
-    // Said once per run (and daemon): its tokens stay unknown, and the budget does not apply, until a call names its session record.
-    unknownUsage.set(repo, (unknownUsage.get(repo) ?? new Set()).add(run.id));
-    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'usage.unknown', reason: `run ${run.id}: the hook named no ${agent} session record of its own session under ${transcript!.under}` });
-  }
+  if ('failed' in judged) return denied(UNJUDGED[judged.failed], tool, judged.failed);
+  keepTranscript(repo, { key: `r${run.id}`, label: `run ${run.id}`, ticket: ticket.key }, s, judged.transcript, run.transcript, path => repo.updateRun(run.id, { transcript: path })); // once per run
   const v = judged.verdict;
   if (v.decision === 'allow') {
     const granted = repo.grantsForRun(run.id).filter(g => g.state === 'granted');
@@ -161,11 +198,11 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     return { decision: 'allow' };
   }
   if (v.reason === 'hard') return denied(v.message, tool, 'hard');
-  if (ticket.state !== 'active' || repo.openAsks().some(a => a.ticket === ticket.key) || unraised(repo, run.id).length) return denied(WAIT, v.key, v.reason);
+  if ((ticket.state !== 'active' && !ticket.takenOver) || repo.openAsks().some(a => a.ticket === ticket.key) || unraised(repo, run.id).length) return denied(WAIT, v.key, v.reason);
   const insert = (kind: 'once' | 'file', detail: GrantDetail) =>
     repo.insertGrant({ ticket: ticket.key, runId: run.id, kind, key: v.key, detail: JSON.stringify(detail), state: 'pending', askId: null });
 
-  if (v.reason === 'ask_first') {
+  if (v.reason === 'ask_first' && !ticket.takenOver) {
     if (widenProblem({ path: v.path })) return denied(BAD_NAME, v.key, v.reason);
     const waiting = unasked(repo, run.id);
     if (!waiting.some(g => g.key === v.key)) {
@@ -175,17 +212,20 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     return denied(`${v.repo}:${v.path} is an important change (${v.category}) that the approved spec did not declare. Raise the ask yourself and say why: `
       + `${base.cli} ask --type approve --title "${v.category}: ${v.path}" --body-file <a file holding your reason>. Then stop and wait.`, v.key, v.reason);
   }
-  const file = v.reason === 'fence' && v.repo !== null ? { repo: v.repo, path: v.path } : null;
+  // An important change while a human has taken over: the agent's own ask is refused (control.ts), so the daemon raises it, as for a fence.
+  const important = v.reason === 'ask_first' ? v.category : undefined;
+  const file = (v.reason === 'fence' || v.reason === 'ask_first') && v.repo !== null ? { repo: v.repo, path: v.path } : null;
   if (file && widenProblem(file)) return denied(BAD_NAME, v.key, v.reason);
   const tried = shown(tool, v.key);
   if (tried === null) return denied(TOO_LONG, v.key, v.reason);
-  const title = [...v.title.replace(UNPRINTABLE, ' ')].slice(0, MAX_TITLE).join(''); // cut between code points
+  const title = [...(v.reason === 'ask_first' ? `${v.category}: ${v.path}` : v.title).replace(UNPRINTABLE, ' ')].slice(0, MAX_TITLE).join(''); // cut between code points
   // A command's grant is the command itself: what else it writes is not judged when it runs on that grant (the diff check still is).
-  const grants = file ? `Approve adds this to the ticket's scope fence, for the rest of the ticket: ${file.repo}:${file.path}`
+  const grants = file ? `Approve adds this to the ticket's scope fence${important ? ` as an important change (${important})` : ''}, for the rest of the ticket: ${file.repo}:${file.path}`
     + (v.key.startsWith('shell:') ? ', and allows exactly this command once, in this stage run.' : '')
     : 'Approve allows exactly this action once, in this stage run.';
-  const body = `${run.persona} in ${run.stageId} tried this, and was denied. ${grants}\n${tried}`;
-  const grant = insert(file ? 'file' : 'once', { title, body, ...file });
+  const taken = important ? ' A human has taken over this ticket.' : '';
+  const body = `${run.persona} in ${run.stageId} tried this, and was denied.${taken} ${grants}\n${tried}`;
+  const grant = insert(file ? 'file' : 'once', { title, body, ...file, category: important });
   void deps.engine.raiseGrantAsk(run.id, grant.id, title, body).catch(e => {
     // No ask will come: the grant must not stay on its way, or the run is told to wait for good.
     try {
@@ -267,13 +307,18 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
 
 const KEEP_MS = 5000;
 
+/** One live caller of the channel: a stage run or a supervisor turn, with its directory, its control directory and its handlers. */
+interface Caller { key: string; ticket: string; label: string; dir: string; ctl: string; handler(method: string): ((params: Params) => unknown) | undefined }
+
 /**
  * The daemon side of the agent channel. Every `intervalMs` a pass takes each live run that has a
- * persona, lists the requests in its run directory and answers each once: a request being handled
- * (kept here, by run and request id, so no run's requests stand in another's way) or already answered
+ * persona, and each live supervisor turn (its `turnDir` and `turnCtl`, with `turns` for handlers),
+ * lists the requests in its directory and answers each once: a request being handled
+ * (kept here, by caller and request id, so no run's requests stand in another's way) or already answered
  * is skipped, and nothing in the run directory is changed. A pass never waits for the handlers of an
  * earlier one, so a slow request delays no other. A run whose directory or `.rpc` is not its own real
- * directory is answered nothing from there, and that is logged once (`channel.refused`).
+ * directory is answered nothing from there, and that is logged once (`channel.refused`). A method
+ * the caller has no handler for (`done` from a turn, `propose` from a run) is `unknown_method`.
  *
  * Hook calls come another way, from `req` in the run's control directory, which only the hook (outside
  * the sandbox) can write: `hook` is taken only from there, and nothing else is. A `hook` request found
@@ -281,37 +326,37 @@ const KEEP_MS = 5000;
  * While the run directory is not a directory of its own at its place (a link, moved away, gone), every
  * hook call is refused, which the hook prints as a denial: the policy would judge paths against it.
  *
- * A pass also removes the control directory of every run that ended, whichever way, `keepMs` after it
+ * A pass also removes the control directory of every run and turn that ended, whichever way, `keepMs` after it
  * was first seen ended (its command reads its last answer meanwhile) and never while a request of
  * it is being handled. A run waiting at a gate keeps its own: its artifact is still to be recorded.
  *
  * `stop()` ends the polling and resolves once the handlers in flight have answered.
  */
 export function startAgentChannel(
-  repo: Repo, handlers: Partial<Record<AgentMethod, Handler>>, intervalMs = 100, keepMs = KEEP_MS,
+  repo: Repo, handlers: Partial<Record<AgentMethod, Handler>>, intervalMs = 100, keepMs = KEEP_MS, turns: Partial<Record<AgentMethod, TurnHandler>> = {},
 ): { stop(): Promise<void>; pass(): Promise<void> } {
-  const refused = new Set<number>(); // runs already logged as `channel.refused`
-  const busy = new Map<string, Promise<void>>(); // `<run id>/<request id>` being handled
-  const ended = new Map<number, number>(); // run id -> when its control directory was first seen without a live run
-  const unremoved = new Set<number>(); // control directories whose removal failed, logged once
+  const refused = new Set<string>(); // callers already logged as `channel.refused`
+  const busy = new Map<string, Promise<void>>(); // `<caller key>/<request id>` being handled
+  const ended = new Map<string, number>(); // caller key -> when its control directory was first seen without a live run or turn
+  const unremoved = new Set<string>(); // control directories whose removal failed, logged once
 
-  const planted = new Set<number>(); // runs already logged as `channel.planted`
+  const planted = new Set<string>(); // callers already logged as `channel.planted`
 
   /** `hooked`: the request lay in the control directory's `req`; `whole`: the run directory is its own real directory. */
-  async function answer(run: StageRun, id: string, request: AgentRequest | null, digest: string | null, hooked: boolean, whole = true): Promise<void> {
+  async function answer(who: Caller, id: string, request: AgentRequest | null, digest: string | null, hooked: boolean, whole = true): Promise<void> {
     const fail = (code: string, text: string): AgentResponse => ({ error: { code, message: text } });
-    const handler = request && Object.hasOwn(handlers, request.method) ? handlers[request.method as AgentMethod] : undefined;
+    const handler = request ? who.handler(request.method) : undefined;
     let response: AgentResponse;
     if (!request) response = fail('bad_request', 'a request must be a JSON object {method, params}');
     else if ((request.method === 'hook') !== hooked) {
       response = fail('forbidden', hooked ? 'only hook calls are taken from here' : 'a hook call is not taken from the run directory');
-      if (!hooked && !planted.has(run.id)) repo.log({ ticket: run.ticket, actor: 'daemon', action: 'channel.planted', reason: `run ${run.id}: a hook request lay in its run directory; refused` });
-      if (!hooked) planted.add(run.id);
+      if (!hooked && !planted.has(who.key)) repo.log({ ticket: who.ticket, actor: 'daemon', action: 'channel.planted', reason: `${who.label}: a hook request lay in its run directory; refused` });
+      if (!hooked) planted.add(who.key);
     } else if (!whole) response = fail('run_directory', 'the run directory is not a directory of its own');
     else if (!handler) response = fail('unknown_method', 'unknown method');
     else {
       try {
-        response = { result: await handler(run, request.params) };
+        response = { result: await handler(request.params) };
       } catch (e) {
         if (e instanceof BadParams) response = fail('bad_params', e.message);
         else if (e instanceof EngineError) response = fail(e.code, e.message);
@@ -322,66 +367,91 @@ export function startAgentChannel(
       }
     }
     // A hook's answer carries the digest of the text that was read and judged (`agentCall`, bound); `done` and `ask` answers are as they were.
-    respond(ctlDir(run.id), id, response, request?.method === 'hook' && 'result' in response ? digest : null);
+    respond(who.ctl, id, response, request?.method === 'hook' && 'result' in response ? digest : null);
   }
 
-  /** Removes what ended runs left in `<state>/runs`; see above. */
-  function tidy(live: Set<number>): void {
+  /** Removes what ended runs (or turns: `prefix` t) left in `root`; see above. `keep`: the id is live, or must keep its directory. */
+  function tidy(root: string, prefix: string, keep: (id: number) => boolean): void {
     const now = Date.now();
-    for (const name of readdirSync(runsDir())) {
+    for (const name of readdirSync(root)) {
       if (!/^\d+$/.test(name)) continue;
       const id = Number(name);
-      const inFlight = [...busy.keys()].some(k => k.startsWith(`${id}/`));
-      if (live.has(id) || inFlight || repo.getRun(id)?.state === 'waiting_gate') {
-        ended.delete(id);
+      const key = `${prefix}${id}`;
+      const inFlight = [...busy.keys()].some(k => k.startsWith(`${key}/`));
+      if (keep(id) || inFlight) {
+        ended.delete(key);
         continue;
       }
-      const since = ended.get(id) ?? now;
-      ended.set(id, since);
+      const since = ended.get(key) ?? now;
+      ended.set(key, since);
       if (now - since < keepMs) continue;
       try {
-        rmSync(ctlDir(id), { recursive: true, force: true });
-        ended.delete(id);
+        rmSync(join(root, name), { recursive: true, force: true });
+        ended.delete(key);
       } catch (e) {
         // One that cannot be removed holds up none of the others, and is said once.
-        if (!unremoved.has(id)) console.error(`drover: removing ${ctlDir(id)} failed: ${message(e)}`);
-        unremoved.add(id);
+        if (!unremoved.has(key)) console.error(`drover: removing ${join(root, name)} failed: ${message(e)}`);
+        unremoved.add(key);
       }
     }
   }
+
+  const of = <T>(table: Partial<Record<AgentMethod, T>>, method: string): T | undefined => (Object.hasOwn(table, method) ? table[method as AgentMethod] : undefined);
+  const runCaller = (run: StageRun): Caller => ({
+    key: `r${run.id}`, ticket: run.ticket, label: `run ${run.id}`, ctl: ctlDir(run.id),
+    dir: runPath(run.ticket, run.n, run.stageId), // never created here: a directory replaced by a file is refused, not an error
+    handler: method => {
+      const h = of(handlers, method);
+      return h && (params => h(run, params));
+    },
+  });
+  const turnCaller = (turn: SupervisorRun): Caller => ({
+    key: `t${turn.id}`, ticket: turn.ticket, label: `supervisor run ${turn.id}`, ctl: turnCtl(turn.id), dir: turnDir(turn.ticket, turn.id),
+    handler: method => {
+      const h = of(turns, method);
+      return h && (params => h(turn, params));
+    },
+  });
 
   async function pass(): Promise<void> {
     const jobs: Promise<void>[] = [];
     const runs = repo.liveRuns();
-    for (const run of runs) {
-      if (run.persona === null) continue;
+    const live = repo.liveTurns();
+    const callers = [...runs.filter(r => r.persona !== null).map(runCaller), ...live.map(turnCaller)];
+    for (const who of callers) {
       try {
-        const dir = runPath(run.ticket, run.n, run.stageId); // never created here: a directory replaced by a file is refused, not an error
-        const ctl = ctlDir(run.id);
+        const { dir, ctl } = who;
         const take = (id: string, request: AgentRequest | null, digest: string | null, hooked: boolean): void => {
-          const key = `${run.id}/${id}`;
+          const key = `${who.key}/${id}`;
           // An answer that could not be written leaves its request marked: it was carried out, and is not again.
-          const job = answer(run, id, request, digest, hooked, ownDir(dir))
-            .then(() => void busy.delete(key), e => console.error(`drover: answering a request of run ${run.id} failed: ${message(e)}`));
+          const job = answer(who, id, request, digest, hooked, ownDir(dir))
+            .then(() => void busy.delete(key), e => console.error(`drover: answering a request of ${who.label} failed: ${message(e)}`));
           busy.set(key, job);
           jobs.push(job);
         };
-        const skip = (id: string): boolean => busy.has(`${run.id}/${id}`) || answered(ctl, id);
+        const skip = (id: string): boolean => busy.has(`${who.key}/${id}`) || answered(ctl, id);
         for (const { id, request, digest } of pendingHooks(ctl, skip)) take(id, request, digest, true);
         if (!channelOk(dir)) {
-          if (!refused.has(run.id)) repo.log({ ticket: run.ticket, actor: 'daemon', action: 'channel.refused', reason: `run ${run.id}: ${dir} or its .rpc is not a directory of its own` });
-          refused.add(run.id);
+          if (!refused.has(who.key)) repo.log({ ticket: who.ticket, actor: 'daemon', action: 'channel.refused', reason: `${who.label}: ${dir} or its .rpc is not a directory of its own` });
+          refused.add(who.key);
           continue;
         }
         for (const { id, request, digest } of pending(dir, skip)) take(id, request, digest, false);
       } catch (e) {
-        console.error(`drover: the agent channel of run ${run.id} failed: ${message(e)}`); // one run's trouble stops no other's
+        console.error(`drover: the agent channel of ${who.label} failed: ${message(e)}`); // one run's trouble stops no other's
       }
     }
-    try {
-      tidy(new Set(runs.map(r => r.id)));
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.error(`drover: tidying control directories failed: ${message(e)}`); // ENOENT: no run yet
+    const liveRuns = new Set(runs.map(r => r.id));
+    const liveTurns = new Set(live.map(t => t.id));
+    for (const [root, prefix, keep] of [
+      [runsDir(), 'r', (id: number) => liveRuns.has(id) || repo.getRun(id)?.state === 'waiting_gate'],
+      [turnsDir(), 't', (id: number) => liveTurns.has(id)],
+    ] as const) {
+      try {
+        tidy(root, prefix, keep);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.error(`drover: tidying control directories failed: ${message(e)}`); // ENOENT: none yet
+      }
     }
     await Promise.all(jobs);
   }

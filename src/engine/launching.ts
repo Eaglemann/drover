@@ -6,7 +6,7 @@
  * its ticket active. The files are looked at twice: before the pane is made (`lookFirst`), and again
  * once the agent's program is up and before it is told anything (`startReal`).
  */
-import { cliPath } from '../agents/channel';
+import { cliPath, ctlDir, quote } from '../agents/channel';
 import { agentHomes, otherWorktrees, prepareHomes, prepareLaunch, realProbe } from '../agents/launch';
 import type { PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
@@ -21,6 +21,48 @@ import { buildPrompt } from './prompt';
 import { runTo } from './transitions';
 import { orderedWorktrees } from './worktrees';
 
+/**
+ * What Claude Code 2.1 prints in its trust dialog, with every space and line break taken out: herdr
+ * wraps a narrow pane anywhere, mid-word too. The second is the wording of earlier versions.
+ */
+const TRUST_DIALOG = ['Yes,Itrustthisfolder', 'Doyoutrustthefilesinthisfolder'];
+/** Words of any other dialog, spaces taken out: Codex's trust dialog, and the selects of both agents that wait for Enter. */
+const DIALOG = /Doyoutrustthecontentsofthisdirectory|Entertoconfirm|Pressentertocontinue/i; // as the screen is drawn, in any case
+/**
+ * Each agent's own input box as its screen shows it waiting for a prompt, spaces taken out. Seen on
+ * agents started with drover's flags and given nothing (Claude Code 2.1.329, Codex 0.145.0, isolated
+ * `drover-test` session, 2026-11-22): Claude Code draws the footer `⏵⏵ don't ask on (shift+tab to
+ * cycle)` under its box, Codex its session box `>_ OpenAI Codex (v0.145.0)` with `/model to change`
+ * above its own. Neither is on either trust dialog's screen. Codex's `›` is not one: its trust dialog's
+ * selection arrow is the same character.
+ */
+const INPUT_BOX: Record<'claude' | 'codex', string[]> = { claude: ['⏵⏵', 'shift+tabtocycle'], codex: ['>_OpenAICodex', '/modeltochange'] };
+/** Why a launch typed nothing: herdr calls the agent ready while it shows its trust dialog, whose default answer exits. */
+export const TRUST_REFUSED = 'Claude Code asks whether to trust the folder it started in, and drover types nothing into a dialog';
+/** Why a launch typed nothing: the agent's input box was not on screen. */
+export const NOT_READY = (kind: string) => `${kind} did not show its input box, so drover typed nothing: a dialog may be on screen; answer it in the pane`;
+
+/**
+ * Why the agent of `kind` in the pane is not waiting at its own input box (`TRUST_REFUSED` for Claude
+ * Code's trust dialog, else `NOT_READY`), or null when it is: its box on screen and no dialog's words.
+ * The screen is read again every 250 ms for up to `waitMs` while it shows neither (herdr calls an agent
+ * ready before it has drawn anything). OpenCode and Cursor are not looked at. The screen is the pane's
+ * text: it is only matched, never kept or logged.
+ */
+export async function notReady(core: Core, paneId: string, kind: AgentKind, waitMs = 0): Promise<string | null> {
+  if (kind !== 'claude' && kind !== 'codex') return null;
+  for (const end = Date.now() + waitMs; ; await Bun.sleep(250)) {
+    const screen = (await core.deps.herdr.read(paneId, 60)).replace(/\s+/g, '');
+    if (TRUST_DIALOG.some(t => screen.includes(t))) return TRUST_REFUSED;
+    if (DIALOG.test(screen)) return NOT_READY(kind);
+    if (INPUT_BOX[kind].some(m => screen.includes(m))) return null;
+    if (Date.now() >= end) return NOT_READY(kind);
+  }
+}
+
+/** How long a launch waits for the agent's input box. */
+export const READY_WAIT_MS = 5000;
+
 type Found<T> = { ok: T } | { error: unknown };
 const found = <T>(work: Promise<T>): { outcome: Promise<Found<T>>; kill(): void } => ({ outcome: work.then(ok => ({ ok }), error => ({ error })), kill() {} });
 
@@ -34,7 +76,7 @@ function current(core: Core, ticket: Ticket, run: StageRun, what: string): { tic
 }
 
 /** What `prepareHomes` took out of an agent's home, said in the log. */
-function cleaned(core: Core, ticket: Ticket, removed: string[]): void {
+export function cleaned(core: Core, ticket: Ticket, removed: string[]): void {
   if (removed.length) core.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'home.clean', reason: removed.join(', ') });
 }
 
@@ -79,7 +121,7 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
   const { repo, herdr, git } = core.deps;
   const config = ticket.config!;
   const persona = config.personas[o.stage.owner!]!;
-  const plan = await prepareLaunch({ persona, runId: run.id, runDir: o.dir, ticketDir: ticketDir(ticket.key), worktrees: o.worktrees, mains: config.repos, others: otherWorktrees(repo, ticket.key), git, features: o.features });
+  const plan = await prepareLaunch({ persona, ctl: ctlDir(run.id), runDir: o.dir, ticketDir: ticketDir(ticket.key), worktrees: o.worktrees, mains: config.repos, others: otherWorktrees(repo, ticket.key), git, features: o.features });
   cleaned(core, ticket, plan.removed);
   const paneId = await herdr.splitPane(o.root, { cwd: plan.cwd, env: plan.env });
   repo.updateRun(run.id, { paneId });
@@ -90,17 +132,23 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
     throw persona.agent === 'claude' ? new Error(`${message(e)}; if Claude Code is waiting on a dialog in the pane, answer it there and retry the ticket`) : e;
   });
   // Again, now that the agent's program is up and before it is given anything to do: a file put there since the first look closes the pane.
-  core.startJob(run.id, found(agentFileDrift(core, ticket, run)), async seen => {
+  // Meanwhile the screen is watched for the agent's input box, out of the queue too.
+  core.startJob(run.id, found(Promise.all([agentFileDrift(core, ticket, run), notReady(core, paneId, persona.agent, READY_WAIT_MS)])), async seen => {
     const at = seen && current(core, ticket, run, 'the look before the prompt');
     if (!at) return;
     try {
       if ('error' in seen) throw seen.error;
-      if (seen.ok.length) {
+      const [drift, waited] = seen.ok;
+      if (drift.length) {
         await closePane(core, ticket.key, paneId);
-        throw driftError(seen.ok);
+        throw driftError(drift);
       }
       const stagePrompt = o.stage.prompt === undefined ? '' : config.prompts[o.stage.prompt]!;
       const fed = o.feedback === undefined ? undefined : feedbackFile(ticket.key, run.n, o.stage.id); // written by `startStage`
+      // Nothing is typed into a dialog, nor before the agent's input box is up: the prompt's Enter would answer a dialog. Looked at once more now.
+      const why = waited ?? await notReady(core, paneId, persona.agent);
+      if (why === TRUST_REFUSED) throw new Error(`${TRUST_REFUSED}: run CLAUDE_CONFIG_DIR=${quote(agentHomes().claude)} claude in ${o.worktrees[0]!.path} once and accept it, then retry`);
+      if (why) throw new Error(why);
       const text = buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: o.dir, worktreesFile: o.worktreesFile, cli: cliPath(run.id), feedbackFile: fed });
       if (await sendLaunch(core, at.ticket, at.run, text)) runTo(repo, run.id, 'working');
       core.startTimer(run.id);

@@ -22,9 +22,10 @@ async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
  * A fake herdr: a stub binary that logs its arguments and answers `status --json` and `api snapshot`
  * (plus any `cases`, shell case arms tried first), and a socket that acknowledges subscriptions
  * unless `ack` is false. `refuse()` makes the next subscribe request be answered with an error and the
- * connection closed, as herdr does when a listed pane is gone.
+ * connection closed, as herdr does when a listed pane is gone. A request whose method is in `answers`
+ * gets that answer (with the request's id) and the connection is closed.
  */
-async function fakeHerdr(panes: string[], { cases = '', ack = true, socketPath }: { cases?: string; ack?: boolean; socketPath?: string } = {}) {
+async function fakeHerdr(panes: string[], { cases = '', ack = true, socketPath, answers = {} }: { cases?: string; ack?: boolean; socketPath?: string; answers?: Record<string, object> } = {}) {
   const dir = mkdtempSync('/tmp/drv-');
   const socket = join(dir, 'h.sock');
   const snap = join(dir, 'snapshot.json');
@@ -53,7 +54,8 @@ esac
       for (const line of d.split('\n').filter(Boolean)) {
         const req = JSON.parse(line);
         requests.push(req);
-        if (refusals > 0) {
+        if (Object.hasOwn(answers, req.method)) c.end(`${JSON.stringify({ id: req.id, ...answers[req.method] })}\n`);
+        else if (refusals > 0) {
           refusals--;
           c.end(`${JSON.stringify({ id: req.id, error: { code: 'pane_not_found', message: 'pane w1:p9 not found' } })}\n`);
         } else if (ack) c.write(`${JSON.stringify({ id: req.id, result: { type: 'subscription_started' } })}\n`);
@@ -285,3 +287,96 @@ test('a lost connection that returns is a reconnect, once', async () => {
   await Bun.sleep(100);
   expect(reconnects).toBe(1);
 });
+
+test('linkPlugin sends plugin.link with the absolute path and returns id and warnings', async () => {
+  const f = await fakeHerdr([], { answers: {
+    'plugin.link': { result: { type: 'plugin_linked', plugin: { plugin_id: 'drover', name: 'drover', warnings: ['manifest does not declare platforms'] } } },
+  } });
+  expect(await f.h.linkPlugin('/opt/drover')).toEqual({ pluginId: 'drover', warnings: ['manifest does not declare platforms'] });
+  expect(f.requests).toEqual([expect.objectContaining({ method: 'plugin.link', params: { path: '/opt/drover' } })]);
+  expect(f.calls()).toEqual(['status --json']); // the socket path, from herdr; nothing else through the CLI
+  const g = await fakeHerdr([], { answers: { 'plugin.link': { result: { type: 'plugin_linked', plugin: { plugin_id: 'drover' } } } } });
+  expect(await g.h.linkPlugin('/opt/drover')).toEqual({ pluginId: 'drover', warnings: [] }); // herdr leaves out an empty list
+  const bad = await fakeHerdr([], { answers: { 'plugin.link': { error: { code: 'plugin_manifest_not_found', message: 'No such file or directory (os error 2)' } } } });
+  await expect(bad.h.linkPlugin('/opt/drover')).rejects.toMatchObject({ code: 'failed', message: 'No such file or directory (os error 2)' });
+});
+
+test('plugins lists each plugin with its pane entrypoints', async () => {
+  const f = await fakeHerdr([], { answers: { 'plugin.list': { result: { type: 'plugin_list', plugins: [
+    { plugin_id: 'drover', name: 'drover', panes: [{ id: 'board', title: 'drover', command: ['x'] }] },
+    { plugin_id: 'other', name: 'Other' },
+  ] } } } });
+  expect(await f.h.plugins()).toEqual([{ pluginId: 'drover', name: 'drover', panes: ['board'] }, { pluginId: 'other', name: 'Other', panes: [] }]);
+  expect(f.requests).toEqual([expect.objectContaining({ method: 'plugin.list', params: {} })]);
+});
+
+test('openPluginPane sends plugin_id, entrypoint and the target pane for a split', async () => {
+  const opened = { result: { type: 'plugin_pane_opened', plugin_pane: { plugin_id: 'drover', entrypoint: 'board', pane: { pane_id: 'w1:p4', workspace_id: 'w1' } } } };
+  const f = await fakeHerdr([], { answers: { 'plugin.pane.open': opened } });
+  expect(await f.h.openPluginPane('drover', 'board', { targetPaneId: 'w1:p1', placement: 'split', cwd: '/wt/api' })).toBe('w1:p4');
+  expect(await f.h.openPluginPane('drover', 'board', { workspaceId: 'w1', placement: 'tab' })).toBe('w1:p4');
+  expect(f.requests.map(r => r.params as object)).toEqual([
+    { plugin_id: 'drover', entrypoint: 'board', placement: 'split', target_pane_id: 'w1:p1', cwd: '/wt/api' },
+    { plugin_id: 'drover', entrypoint: 'board', placement: 'tab', workspace_id: 'w1' },
+  ]);
+  const odd = await fakeHerdr([], { answers: { 'plugin.pane.open': { result: { type: 'plugin_pane_opened' } } } });
+  await expect(odd.h.openPluginPane('drover', 'board', { placement: 'tab' })).rejects.toMatchObject({ code: 'failed', message: 'herdr plugin.pane.open returned an unexpected answer' });
+});
+
+test('focusPane sends pane.focus with the pane id; an unknown pane fails with herdr\'s message', async () => {
+  const f = await fakeHerdr([], { answers: { 'pane.focus': { result: { type: 'pane_info', pane: { pane_id: 'w1:p2' } } } } });
+  await f.h.focusPane('w1:p2');
+  expect(f.requests).toEqual([expect.objectContaining({ method: 'pane.focus', params: { pane_id: 'w1:p2' } })]);
+  const gone = await fakeHerdr([], { answers: { 'pane.focus': { error: { code: 'pane_not_found', message: 'pane w9:p9 not found' } } } });
+  await expect(gone.h.focusPane('w9:p9')).rejects.toMatchObject({ code: 'failed', message: 'pane w9:p9 not found' });
+});
+
+test('a socket request that gets no answer, or whose socket is not there, fails', async () => {
+  const f = await fakeHerdr([], { socketPath: '/tmp/drv-no-such.sock' });
+  await expect(f.h.focusPane('w1:p1')).rejects.toMatchObject({ code: 'failed' });
+  const silent = await fakeHerdr([], { ack: false });
+  (silent.h as any).requestTimeoutMs = 100;
+  await expect(silent.h.focusPane('w1:p1')).rejects.toMatchObject({ code: 'failed', message: 'herdr pane.focus timed out' });
+});
+
+test('closeWorkspace runs herdr workspace close; an unknown workspace resolves, other errors fail', async () => {
+  // herdr prints this command's error on stdout, with exit 1
+  const f = await fakeHerdr([], { cases: [
+    `  "workspace close w1")  echo '{"id":"cli:workspace:close","result":{"type":"ok"}}' ;;`,
+    `  "workspace close w9") echo '{"error":{"code":"workspace_not_found","message":"workspace w9 not found"},"id":"cli:workspace:close"}'; exit 1 ;;`,
+    `  "workspace close w5") echo '{"error":{"code":"boom","message":"it broke"}}'; exit 1 ;;`,
+    `  "workspace close w4") echo '{"error":{"code":"workspace_group_close_required","message":"workspace has linked worktree workspaces; use --group (close_group=true in the API) to close the group"}}'; exit 1 ;;`,
+  ].join('\n') });
+  await f.h.closeWorkspace('w1');
+  await f.h.closeWorkspace('w9');
+  await expect(f.h.closeWorkspace('w5')).rejects.toMatchObject({ code: 'failed', message: 'it broke' });
+  await expect(f.h.closeWorkspace('w4')).rejects.toMatchObject({ code: 'in_use', message: expect.stringContaining('linked worktree workspaces') });
+  expect(f.calls()).toEqual(['workspace close w1', 'workspace close w9', 'workspace close w5', 'workspace close w4']);
+});
+
+test('a command whose output is text never takes its error from stdout: pane output is not herdr\'s message', async () => {
+  const f = await fakeHerdr([], { cases: `  "pane read"*) echo '{"error":{"code":"x","message":"typed by an agent"}}'; exit 1 ;;` });
+  const err = await f.h.read('w1:p1', 5).catch(e => e);
+  expect(err).toMatchObject({ code: 'failed' });
+  expect(err.message).not.toContain('typed by an agent');
+});
+
+test('paneIdle reads herdr pane process-info: idle only while the shell alone is in the foreground', async () => {
+  const info = (fg: number[], group: number) => JSON.stringify({ result: { type: 'pane_process_info', process_info: {
+    pane_id: 'w1:p1', shell_pid: 100, foreground_process_group_id: group, foreground_processes: fg.map(pid => ({ pid, name: 'x', argv: ['x'] })),
+  } } });
+  const f = await fakeHerdr([], { cases: [
+    `  *"--pane w1:p1") echo '${info([100], 100)}' ;;`,
+    `  *"--pane w1:p2") echo '${info([200], 200)}' ;;`,
+    `  *"--pane w1:p3") echo '${info([], 100)}' ;;`,
+    `  *"--pane w1:p4") echo '{"result":{"type":"pane_process_info"}}' ;;`,
+    `  *"--pane w1:p5") echo '{"error":{"code":"pane_not_found","message":"pane not found"}}' >&2; exit 1 ;;`,
+  ].join('\n') });
+  expect(await f.h.paneIdle('w1:p1')).toBe(true);
+  expect(await f.h.paneIdle('w1:p2')).toBe(false); // `sleep 300` in the foreground
+  expect(await f.h.paneIdle('w1:p3')).toBe(false); // nothing in the foreground: not known to be the shell
+  await expect(f.h.paneIdle('w1:p4')).rejects.toMatchObject({ code: 'failed', message: 'herdr pane process-info returned an unexpected answer' });
+  await expect(f.h.paneIdle('w1:p5')).rejects.toMatchObject({ code: 'failed', message: 'pane not found' });
+  expect(f.calls()[0]).toBe('pane process-info --pane w1:p1');
+});
+

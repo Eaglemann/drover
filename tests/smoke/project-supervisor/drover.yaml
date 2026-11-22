@@ -1,0 +1,15 @@
+# Filled in by tests/smoke/supervisor.test.ts: the project's name, its throwaway repository and its supervisor persona.
+name: "@@NAME@@"
+repos:
+  app: "@@REPO@@"
+branch: "smoke/{key}"
+supervisor: "@@SUPERVISOR@@"
+limits:
+  max_active_tickets: 1
+  max_agents: 2
+  supervisor_tokens: 200000
+stages:
+  - id: build
+    owner: asker
+    prompt: prompts/build.md
+    max_attempts: 1

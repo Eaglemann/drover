@@ -37,7 +37,9 @@
  * Codex (0.145.0; config-reference, agent-approvals-security, rules and hooks pages): `workspace-write`
  * with the two temp exclusions, no network, no web search, approvals never, no update check, every feature off but the
  * shell and hooks (`KEPT_FEATURES`), no MCP server (none in drover's config, which drover rebuilds
- * from an allow-list at every launch and which no project layer overrides), no extra writable root or notify program, tool commands given a short list of variables and run by a shell that is no login shell and reads no start file. Its
+ * from an allow-list at every launch and which no project layer overrides), no extra writable root or notify program, tool commands given a short list of variables and run by a shell that is no login shell and reads no start file.
+ * Codex reads skills from the user's own `~/.agents/skills` and a bundled set it installs in its home at every start, whatever the
+ * home holds, and tells the model to follow a matching one: both are off (`skills`: no skill instructions, no bundled skills). Its
  * sandbox denies no read, and cannot write-protect its working directory. Its hook command is a
  * string Codex hands to the user's shell (the account's shell from the user database, with `-c`;
  * `$SHELL -lc` when it has no local environment: core/src/session/mod.rs `build_hooks_for_config`,
@@ -54,13 +56,13 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { readRegular, writeAtomic } from '../engine/folder';
 import type { GitReader } from '../engine/git';
-import { stateDir } from '../paths';
+import { stateDir, turnCtl, turnIdOf } from '../paths';
 import { braces } from '../policy/glob';
 import { NOT_SECRET, SECRET_FILES } from '../policy/never';
 import { SECRET_NAME } from '../policy/shell';
 import type { Repo } from '../store/repo';
 import type { AgentKind, Persona, Power, ProjectConfig, Worktree } from '../types';
-import { codexHookCommand, codexHookFile, ctlDir, hookArgv, hookScript, quote } from './channel';
+import { codexHookCommand, codexHookFile, hookArgv, hookScript, quote } from './channel';
 
 const HOOK = resolve(import.meta.dir, 'hook.ts');
 
@@ -69,10 +71,12 @@ const HOOK = resolve(import.meta.dir, 'hook.ts');
  * hook.ts; `ticketDir` holds `runDir`; `agentHome`: drover's home for this agent kind; `gitDirs`: each
  * repository's shared git directory and each worktree's own; `mains`: the main checkouts; `others`:
  * other tickets' worktrees; `loaded`: the paths of `loadedPaths`; `features`: what `codex features
- * list` shows on; `envNames`: the names of the variables in the daemon's environment.
+ * list` shows on; `envNames`: the names of the variables in the daemon's environment. `inRunDir`:
+ * the agent starts in its run directory, the one place its sandbox may write, not in the first
+ * worktree (a supervisor turn: it may write no worktree, whatever its kind).
  */
 export interface LaunchInput {
-  persona: Persona; runDir: string; ctl: string; stateDir: string; ticketDir: string; home: string; agentHome: string;
+  persona: Persona; runDir: string; ctl: string; stateDir: string; ticketDir: string; home: string; agentHome: string; inRunDir?: boolean;
   worktrees: Pick<Worktree, 'repo' | 'path'>[]; gitDirs: string[]; mains: string[]; others: string[]; loaded: string[]; features: string[]; envNames: string[]; bun: string; hook: string;
 }
 /** `env`: set on the agent's pane before the agent starts. */
@@ -86,7 +90,7 @@ const WRITES: Power[] = ['edit_code', 'edit_docs', 'run_tests'];
  */
 const READ_BY_GIT = ['**/.gitconfig'];
 /** What the daemon keeps in a ticket folder; no file tool may change them (the run directories beside them are the agents'). */
-const TICKET_FILES = ['scope.json', 'repos.json', 'worktrees.txt', 'setup.sh', 'notes/**', 'scopes/**', 'results/**', 'feedback/**', 'diffs/**'];
+const TICKET_FILES = ['scope.json', 'repos.json', 'worktrees.txt', 'setup.sh', 'notes/**', 'scopes/**', 'results/**', 'feedback/**', 'diffs/**', 'asks/**'];
 /**
  * At the top of each worktree, never written by a sandboxed command: what an agent's program loads
  * when it starts, and what the shell of a new pane (direnv, mise, asdf, nvm, a `.env` autoloader)
@@ -215,7 +219,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
         ...['human.key', 'drover.db*', 'daemon.log', 'claude-home/**', 'codex-home/**'].map(f => rule('Read', `${state}/${f}`)),
         rule('Read', `${i.ticketDir}/scopes/**`), rule('Read', `${i.ticketDir}/diffs/**`), rule('Read', `${i.home}/.claude/**`), rule('Read', `${i.home}/.codex/**`),
         ...secrets.deny.map(p => rule('Read', p)),
-        rule('Edit', `${state}/human.key`), rule('Edit', `${state}/drover.db*`), rule('Edit', `${state}/runs/**`),
+        rule('Edit', `${state}/human.key`), rule('Edit', `${state}/drover.db*`), rule('Edit', `${state}/runs/**`), rule('Edit', `${state}/supervisor/**`),
         ...TICKET_FILES.map(f => rule('Edit', `${state}/tickets/*/${f}`)),
       ],
     },
@@ -240,7 +244,8 @@ function claude(i: LaunchInput, writable: boolean): Launch {
   const file = join(i.ctl, 'claude-settings.json');
   return {
     // `DISABLE_AUTOUPDATER`: Claude Code would otherwise update itself from drover's pane, a global install nothing judged.
-    cwd: worktrees[0]!, env: { CLAUDE_CONFIG_DIR: i.agentHome, DISABLE_AUTOUPDATER: '1' }, files: [{ path: file, text: `${JSON.stringify(settings, null, 2)}\n` }],
+    // Its sandbox writes its working directory: a turn's is its run directory, which `allowWrite` already holds.
+    cwd: i.inRunDir ? i.runDir : worktrees[0]!, env: { CLAUDE_CONFIG_DIR: i.agentHome, DISABLE_AUTOUPDATER: '1' }, files: [{ path: file, text: `${JSON.stringify(settings, null, 2)}\n` }],
     args: [
       ...(i.persona.model === undefined ? [] : ['--model', i.persona.model]), ...(i.persona.effort === undefined ? [] : ['--effort', i.persona.effort]),
       '--permission-mode', 'dontAsk', '--settings', file, '--setting-sources', 'user', '--strict-mcp-config', '--disable-slash-commands',
@@ -256,7 +261,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
  * has no key.
  */
 function codex(i: LaunchInput, writable: boolean): Launch {
-  const [first, ...others] = i.worktrees.map(w => w.path);
+  const [first, ...others] = i.inRunDir ? [i.runDir] : i.worktrees.map(w => w.path);
   // One string, which Codex hands to the user's shell (`<shell> -c`), as a TOML string (JSON's escapes are TOML's). Its first word is an
   // absolute path, not `exec`: bash runs an imported function `BASH_FUNC_exec%%` in place of the builtin, and imports none whose name holds a `/`.
   const command = JSON.stringify(codexHookCommand(i.ctl));
@@ -270,9 +275,10 @@ function codex(i: LaunchInput, writable: boolean): Launch {
     args: [
       ...(i.persona.model === undefined ? [] : ['--model', i.persona.model]),
       ...(i.persona.effort === undefined ? [] : ['-c', `model_reasoning_effort=${JSON.stringify(i.persona.effort)}`]),
-      // The workspace root, which the sandbox lets commands write, is the first worktree whatever directory the pane's shell ended up in.
+      // The workspace root, which the sandbox lets commands write, is the first worktree whatever directory the pane's shell ended up in;
+      // for a turn it is its run directory, and with `writable_roots` empty (`codexPins`) and no `--add-dir` the only place it may write.
       '--cd', first!, '--sandbox', 'workspace-write', '--ask-for-approval', 'never',
-      '--add-dir', i.runDir, ...(writable ? others : []).flatMap(w => ['--add-dir', w]),
+      ...(i.inRunDir ? [] : ['--add-dir', i.runDir]), ...(writable ? others : []).flatMap(w => ['--add-dir', w]),
       ...hooks('PreToolUse'), ...hooks('PermissionRequest'),
       // Lets Codex run the hook defined on this command line without a review step nobody is there to make; it switches no check off.
       '--dangerously-bypass-hook-trust',
@@ -285,7 +291,7 @@ export function launch(input: LaunchInput): Launch {
   const writable = input.persona.can.some(p => WRITES.includes(p));
   if (input.persona.agent === 'claude') return claude(input, writable);
   if (input.persona.agent === 'codex') return codex(input, writable);
-  return { cwd: input.worktrees[0]!.path, args: [], env: {}, files: [] };
+  return { cwd: input.inRunDir ? input.runDir : input.worktrees[0]!.path, args: [], env: {}, files: [] };
 }
 
 // ---- the agents' homes ----
@@ -347,6 +353,8 @@ const codexPins = (state: string, features: string[]): Table => ({
   features: Object.fromEntries([...new Set(features)].filter(f => !KEPT_FEATURES.includes(f)).sort().map(f => [f, false])),
   sandbox_workspace_write: { network_access: false, exclude_tmpdir_env_var: true, exclude_slash_tmp: true, writable_roots: [] },
   shell_environment_policy: { include_only: TOOL_ENV, set: toolSet(state) },
+  // Codex reads skills from the user's `~/.agents/skills` and installs a bundled set at every start: neither reaches a drover agent.
+  skills: { include_instructions: false, bundled: { enabled: false } },
 });
 
 /**
@@ -371,7 +379,7 @@ function putFile(file: string, text: string): void {
  * drover's `cli_auth_credentials_store`, its pins (`codexPins`) and `trust_level = "untrusted"` for every path in `projects` (a
  * ticket's worktrees), so Codex skips a project's own `.codex/` settings, hooks and rules; from the
  * file found, if it is a regular file Bun reads as TOML, `CODEX_KEPT`, the `trust_level` of other
- * folders, but an `untrusted` one whose folder is gone, and every feature it switches off. It is written whenever its bytes differ from
+ * folders, but an `untrusted` one whose folder is gone or that is a supervisor turn's whose turn is gone, and every feature it switches off. It is written whenever its bytes differ from
  * that text. For Codex also the empty folder `noStartFiles`, made anew each time. `features`: what `codex features list` shows on.
  */
 export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state: string = stateDir(), login: string = codexLogin(), features: string[] = []): Homes & { removed: string[] } {
@@ -405,11 +413,18 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
     had = found === null ? null : (Bun.TOML.parse(found) as Table);
   } catch { /* no TOML Bun reads: drover's keys alone */ }
   const MARK = { trust_level: 'untrusted' };
+  // A supervisor turn's directory (`<state>/tickets/<key>/sup-<n>`, launch with `inRunDir`) stays with its ticket's folder; its mark goes
+  // once the turn is gone: its control directory removed (the agent channel does, shortly after the turn ends).
+  const tickets = join(realpathSync(state), 'tickets');
+  const turnGone = (p: string): boolean => {
+    const n = turnIdOf(p);
+    return n !== null && dirname(dirname(p)) === tickets && !existsSync(turnCtl(n, state));
+  };
   // In the order found, so that a launch that changes nothing writes the same bytes.
   const marks = Object.entries(isTable(had?.projects) ? had.projects : {}).flatMap(([p, v]) => {
     if (projects.includes(p)) return [[p, MARK] as const];
     const level = isTable(v) ? v.trust_level : undefined;
-    const keep = (level === 'trusted' || level === 'untrusted') && (level === 'trusted' || existsSync(p));
+    const keep = (level === 'trusted' || level === 'untrusted') && (level === 'trusted' || (existsSync(p) && !turnGone(p)));
     return keep ? [[p, { trust_level: level }] as const] : [];
   });
   // Kept switched off: `codex features list` reads this file, so a feature switched off here no longer shows on, and a launch that
@@ -434,23 +449,70 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
   return { ...homes, removed };
 }
 
+/** Claude Code's own record in drover's folder for it: its login state, trust records and more, which Claude Code itself rewrites. */
+const CLAUDE_STATE_MAX = 16 * 1024 * 1024;
+
+/**
+ * Records in drover's Claude Code folder (`<state>/claude-home/.claude.json`, never the user's own) that
+ * Claude Code may trust the supervisor turn directory `dir` (its real path), as accepting its trust
+ * dialog there would: `projects[<dir>].hasTrustDialogAccepted = true`. The folder holds only drover's
+ * files, so trusting it is drover's call, unlike a repository's. The marks of turns that are gone (their
+ * control directory removed) are taken out at the same write. Read, changed and written whole (a new
+ * file renamed into place) in one synchronous step, so no other write of the daemon comes between.
+ * Nothing is written when the file is not there yet or is no regular JSON file of an object, and why is
+ * returned (else null): Claude Code then shows its dialog, which the launch finds on screen and refuses
+ * (`notReady`, engine/launching.ts). A Claude Code session that rewrites the file meanwhile may drop the
+ * mark the same way. The file's content is never in what is returned.
+ */
+export function trustTurnDir(dir: string, state: string = stateDir()): string | null {
+  const file = join(agentHomes(state).claude, '.claude.json');
+  try {
+    lstatSync(file);
+  } catch {
+    return `${file} is missing (log in for drover first: CLAUDE_CONFIG_DIR=${quote(agentHomes(state).claude)} claude auth login)`;
+  }
+  const found = readRegular(file, CLAUDE_STATE_MAX);
+  if (found === null) return `${file} is not a regular file or is over 16 MiB`;
+  let had: unknown;
+  try {
+    had = JSON.parse(found);
+  } catch {
+    return `${file} is not JSON`;
+  }
+  if (!isTable(had)) return `${file} is not a JSON object`;
+  const tickets = join(realpathSync(state), 'tickets');
+  const projects = Object.fromEntries(Object.entries(isTable(had.projects) ? had.projects : {}).filter(([p]) => {
+    const n = turnIdOf(p);
+    return n === null || dirname(dirname(p)) !== tickets || existsSync(turnCtl(n, state));
+  }));
+  const real = realpathSync(dir);
+  projects[real] = { ...(isTable(projects[real]) ? projects[real] : {}), hasTrustDialogAccepted: true };
+  writeAtomic(file, `${JSON.stringify({ ...had, projects }, null, 2)}\n`, 0o600);
+  return null;
+}
+
 const NO_CODEX_LOGIN = (home: string): string => `codex is not logged in for drover, which reads your Codex login from the file ~/.codex/auth.json through a link in ${home}: run codex login. `
   + 'If `codex login status` already says you are logged in, your login is kept in the system keyring: set cli_auth_credentials_store = "file" in ~/.codex/config.toml and run codex login again';
 
 /**
- * `launch` for run `runId` on this machine, every path by its real path, its files written into the
- * run's control directory (daemon-only). `features`: as `codex features list` gave them just before.
- * `removed`: what `prepareHomes` took out of the agent's home.
+ * `launch` for a stage run or a supervisor turn on this machine, every path by its real path, its files
+ * written into its control directory `ctl` (daemon-only: `ctlDir` of a run, `turnCtl` of a turn).
+ * `features`: as `codex features list` gave them just before.
+ * `removed`: what `prepareHomes` took out of the agent's home. `inRunDir`: a supervisor turn's
+ * (`LaunchInput`).
  */
 export async function prepareLaunch(o: {
-  persona: Persona; runId: number; runDir: string; ticketDir: string; worktrees: Worktree[]; mains: Record<string, string>; others: string[]; git: GitReader; features: string[];
+  persona: Persona; ctl: string; runDir: string; ticketDir: string; worktrees: Worktree[]; mains: Record<string, string>; others: string[]; git: GitReader; features: string[];
+  inRunDir?: boolean;
 }): Promise<Launch & { removed: string[] }> {
   const kind = o.persona.agent;
   const worktrees = o.worktrees.map(w => ({ repo: w.repo, path: realpathSync(w.path) }));
   // herdr names the worktrees: refused before they go into Codex's config or Claude Code's settings, by the rule the other paths meet.
   const odd = kind === 'codex' || kind === 'claude' ? oddPath(worktrees.map(w => w.path)) : undefined;
   if (odd !== undefined) throw new Error(ODD(odd));
-  const homes = prepareHomes(kind === 'codex' || kind === 'claude' ? [kind] : [], worktrees.map(w => w.path), stateDir(), codexLogin(), o.features);
+  // Marked untrusted for Codex, so it reads no project layer from them: the worktrees, and a turn's run directory, where it starts.
+  const projects = [...worktrees.map(w => w.path), ...(o.inRunDir ? [realpathSync(o.runDir)] : [])];
+  const homes = prepareHomes(kind === 'codex' || kind === 'claude' ? [kind] : [], projects, stateDir(), codexLogin(), o.features);
   if (kind === 'codex' && !existsSync(join(homes.codex, 'auth.json'))) throw new Error(NO_CODEX_LOGIN(homes.codex)); // logged out since the ticket started: the link leads nowhere
   const gitDirs: string[] = [];
   for (const w of o.worktrees) {
@@ -464,7 +526,7 @@ export async function prepareLaunch(o: {
     for (const dir of [own, ...(common === null ? [] : [common])]) gitDirs.push(existsSync(dir) ? realpathSync(dir) : dir);
   }
   const made = launch({
-    persona: o.persona, runDir: realpathSync(o.runDir), ctl: realpathSync(ctlDir(o.runId)), stateDir: realpathSync(stateDir()), ticketDir: realpathSync(o.ticketDir),
+    persona: o.persona, inRunDir: o.inRunDir, runDir: realpathSync(o.runDir), ctl: realpathSync(o.ctl), stateDir: realpathSync(stateDir()), ticketDir: realpathSync(o.ticketDir),
     home: realpathSync(homedir()), agentHome: kind === 'codex' ? realpathSync(homes.codex) : kind === 'claude' ? realpathSync(homes.claude) : '',
     worktrees, gitDirs: [...new Set(gitDirs)], loaded: loadedPaths(worktrees.map(w => w.path)),
     mains: Object.values(o.mains).map(m => realpathSync(m)), others: o.others.flatMap(p => (existsSync(p) ? [realpathSync(p)] : [])),
@@ -514,9 +576,11 @@ const NOT_ZSH = (account: string | null, pane: string | undefined): string => `C
   + 'Codex runs drover\'s hook through those shells, and bash and sh obey BASH_ENV, SHELLOPTS and PS4 and read start files that can run code before that hook, which drover cannot stop; '
   + 'make zsh your login shell (chsh -s /bin/zsh) and start herdr\'s server and the drover daemon with SHELL set to it, or give the stage to a claude persona';
 
-/** The real agent kinds that own a stage of the flow. */
-export const kindsOf = (config: ProjectConfig): AgentKind[] =>
-  [...new Set(config.stages.flatMap(s => (s.owner === undefined || s.owner === 'human' ? [] : [config.personas[s.owner]?.agent])).filter((k): k is AgentKind => k !== undefined && k !== 'fake'))];
+/** The real agent kinds that own a stage of the flow, or are its supervisor. */
+export const kindsOf = (config: ProjectConfig): AgentKind[] => [...new Set([
+  ...config.stages.flatMap(s => (s.owner === undefined || s.owner === 'human' ? [] : [config.personas[s.owner]?.agent])),
+  ...(config.supervisor === undefined ? [] : [config.personas[config.supervisor]?.agent]),
+].filter((k): k is AgentKind => k !== undefined && k !== 'fake'))];
 
 /**
  * Every reason a ticket of this project cannot run its real agents here; empty when there is none.

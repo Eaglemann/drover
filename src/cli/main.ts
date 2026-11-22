@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { type AgentMethod, agentCall } from '../agents/channel';
+import { boardOnTerminal } from '../board/app';
 import { call } from '../daemon/client';
 import { lockPath, readLockPid } from '../daemon/lock';
 import { RpcError } from '../daemon/protocol';
@@ -11,7 +12,8 @@ import { InitRefused, initProject } from '../init/init';
 import { stateDir } from '../paths';
 import type { Ask } from '../types';
 import {
-  askLine, type CloseRow, closeText, type FailedRow, failedLine, logLine, plain, projectLine, showText, type TicketRow, ticketLine,
+  type CloseRow, closeText, type FailedRow, failedLine, type InboxLineRow, inboxLine, logLine, plain, projectLine, showText, type StatsData, statsText,
+  type TicketRow, ticketLine,
 } from './format';
 
 export interface IO { out(s: string): unknown; err(s: string): unknown; stdin?(): string | Promise<string> }
@@ -175,6 +177,13 @@ const commands: Record<string, Cmd> = {
   },
   'ticket pause': ticketCmd('ticket pause <key>', 'ticket.pause', 'paused'),
   'ticket resume': ticketCmd('ticket resume <key>', 'ticket.resume', 'resumed'),
+  'ticket take-over': {
+    usage: 'ticket take-over <key>', args: 1,
+    run: async ([key]) => (await call('ticket.takeover', { key }), {
+      data: { ok: true }, text: `${key} taken over: its agent's pane is yours; run drover ticket hand-back ${key} when you are done`,
+    }),
+  },
+  'ticket hand-back': ticketCmd('ticket hand-back <key>', 'ticket.handback', 'handed back'),
   'ticket cancel': ticketCmd('ticket cancel <key>', 'ticket.cancel', 'cancelled'),
   'ticket move': {
     usage: 'ticket move <key> <stage>', args: 2,
@@ -190,9 +199,16 @@ const commands: Record<string, Cmd> = {
   inbox: {
     usage: 'inbox', args: 0,
     run: async () => {
-      const asks = await call<Ask[]>('inbox', {});
+      const asks = await call<InboxLineRow[]>('inbox', {});
       const failed = await call<FailedRow[]>('failed', {});
-      return { data: { asks, failed }, text: [...asks.map(askLine), ...failed.map(failedLine)].join('\n') };
+      return { data: { asks, failed }, text: [...asks.map(inboxLine), ...failed.map(failedLine)].join('\n') };
+    },
+  },
+  stats: {
+    usage: 'stats [--project <p>]', args: 0, options: { project: { type: 'string' } },
+    run: async (_, v) => {
+      const s = await call<StatsData>('stats', { project: v.project });
+      return { data: s, text: statsText(s) };
     },
   },
   answer: {
@@ -203,14 +219,37 @@ const commands: Record<string, Cmd> = {
     },
   },
   accept: {
-    usage: 'accept <ask-id>', args: 1,
-    run: async ([id]) => {
+    // A question or choice needs the proposal's id (`drover inbox` shows it): only the proposal the human read is accepted.
+    usage: 'accept <ask-id> [<proposal-id>]', args: 2, optionalArg: true,
+    run: async ([id, proposal]) => {
       const n = num(id!, 'ask-id');
-      const ask = (await call<Ask[]>('inbox', {})).find(a => a.id === n);
-      if (!ask) throw new RpcError('unknown_ask', `no open ask ${n}`);
-      if (ask.type !== 'approve' && ask.type !== 'task') throw new Usage('accept only applies to approve and task asks');
-      await call('ask.answer', { id: n, answer: ask.type === 'approve' ? 'approve' : 'pass' });
+      await call('ask.accept', proposal === undefined ? { id: n } : { id: n, proposal: num(proposal, 'proposal-id') });
       return { data: { ok: true }, text: `ask ${n} answered` };
+    },
+  },
+  auto: {
+    usage: 'auto on|off (--project <p> | --ticket <k>)', args: 1, options: { project: { type: 'string' }, ticket: { type: 'string' } },
+    run: async ([state], v) => {
+      if (state !== 'on' && state !== 'off') throw new Usage('usage: drover auto on|off (--project <p> | --ticket <k>)');
+      if ((v.project === undefined) === (v.ticket === undefined)) throw new Usage('give --project or --ticket');
+      await call('auto.set', { project: v.project, ticket: v.ticket, on: state === 'on' });
+      return { data: { ok: true }, text: plain(`autonomous mode ${state} for ${v.project !== undefined ? `project ${v.project}` : `ticket ${v.ticket}`}`) };
+    },
+  },
+  'plugin link': {
+    usage: 'plugin link', args: 0,
+    run: async () => {
+      const r = await call<{ pluginId: string; warnings: string[] }>('plugin.link', {});
+      return { data: r, text: [`drover plugin linked to herdr as ${r.pluginId}`, ...r.warnings].map(plain).join('\n') };
+    },
+  },
+  board: {
+    usage: 'board [--project <p>] | board --open', args: 0, options: { open: { type: 'boolean' }, project: { type: 'string' } },
+    run: async (_, v) => {
+      if (v.open !== true) return { data: { ok: true }, text: '', code: await boardOnTerminal(v.project) };
+      // herdr sets both in its panes and in a plugin action's command
+      await call('board.open', { pane: process.env.HERDR_PANE_ID || undefined, workspace: process.env.HERDR_WORKSPACE_ID || undefined });
+      return { data: { ok: true }, text: 'board pane opened' };
     },
   },
   log: {
@@ -244,6 +283,32 @@ const commands: Record<string, Cmd> = {
       return { data: a, text: `ask ${a.id} raised. Stop here and wait; the answer will arrive as a prompt.` };
     },
   },
+  propose: {
+    usage: 'propose <ask-id> (--answer <text> --source <path> | --none)', args: 1, agent: true,
+    options: { answer: { type: 'string' }, source: { type: 'string' }, none: { type: 'boolean' } },
+    run: async ([id], v) => {
+      const askId = num(id!, 'ask-id');
+      const none = v.none === true;
+      if (none ? v.answer !== undefined || v.source !== undefined : v.answer === undefined || v.source === undefined) throw new Usage('give --answer and --source, or --none');
+      // The source goes as written: the daemon looks it up from the ticket folder (proposals.ts).
+      await fromAgent('propose', none ? { askId, none } : { askId, answer: v.answer, source: v.source });
+      return { data: { ok: true }, text: none ? `no proposal for ask ${askId}` : `proposal for ask ${askId} recorded` };
+    },
+  },
+  pause: {
+    usage: 'pause --reason <text>', args: 0, agent: true, options: { reason: { type: 'string' } },
+    run: async (_, v) => {
+      await fromAgent('pause', { reason: need(v, 'reason') });
+      return { data: { ok: true }, text: 'ticket paused' };
+    },
+  },
+  restart: {
+    usage: 'restart', args: 0, agent: true,
+    run: async () => {
+      await fromAgent('restart', {});
+      return { data: { ok: true }, text: 'stage restarted' };
+    },
+  },
 };
 
 const defaultIO: IO = { out: s => process.stdout.write(s), err: s => process.stderr.write(s) };
@@ -258,7 +323,7 @@ export async function main(argv: string[], io: IO = defaultIO): Promise<number> 
     return code;
   };
   try {
-    // An agent's `drover` command sets DROVER_RUN_DIR: from there only `done` and `ask` are served.
+    // An agent's `drover` command sets DROVER_RUN_DIR: from there only the agent commands (`done`, `ask`, `propose`, `pause`, `restart`) are served.
     if (process.env.DROVER_RUN_DIR && !cmd?.agent) throw new Usage('this command is not for agents');
     if (!cmd) throw new Usage(`unknown command${argv.length ? `: ${argv.slice(0, 2).join(' ')}` : ''}; commands: ${Object.values(commands).map(c => c.usage).join(' | ')}`);
     let parsed;
@@ -270,7 +335,7 @@ export async function main(argv: string[], io: IO = defaultIO): Promise<number> 
     } catch (e) {
       throw new Usage(`${(e as Error).message}\nusage: drover ${cmd.usage}`);
     }
-    if (parsed.positionals.length !== cmd.args && !(cmd.optionalArg && parsed.positionals.length === 0)) throw new Usage(`usage: drover ${cmd.usage}`);
+    if (parsed.positionals.length !== cmd.args && !(cmd.optionalArg && parsed.positionals.length === cmd.args - 1)) throw new Usage(`usage: drover ${cmd.usage}`);
     const r = await cmd.run(parsed.positionals, parsed.values, io);
     if (parsed.values.json) io.out(`${JSON.stringify(r.data)}\n`);
     else if (r.text) io.out(`${r.text}\n`);

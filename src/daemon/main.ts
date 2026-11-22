@@ -15,6 +15,8 @@ import { startJudge } from './judge';
 import { ensureKey } from './key';
 import { acquireLock, LockHeldError } from './lock';
 import { startServer } from './server';
+import { telegramPinger } from './telegram';
+import { turnHandlers } from './turns';
 
 const TICK_MS = 5000;
 const FAKE_AGENT = resolve(import.meta.dir, '../agents/fake.ts');
@@ -72,15 +74,17 @@ async function main(): Promise<void> {
     const herdr = createHerdr();
     await herdr.ensureReady();
     await bindSession(repo, herdr); // before anything is reconciled against this session
+    const pinger = telegramPinger(dir, process.env, fetch, line => console.error(line));
     const engine = new Engine({
       repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: (runDir, ctl) => fakeAgentCommand(runDir, ctl), git: realGit,
+      onAsk: a => pinger?.ping(a.ticket, a.title),
     });
     let stopping = false;
     let channel: ReturnType<typeof startAgentChannel> | undefined;
     // The server listens first: it narrows the process umask while the socket is made, and nothing
     // else may create a file meanwhile.
     const server = await startServer({
-      engine, repo, key,
+      engine, repo, herdr, key,
       onStop: () => void shutdown(),
     }, socketPath());
     // Queued before any request can arrive (none is read before this turn ends), so every request's
@@ -92,9 +96,9 @@ async function main(): Promise<void> {
       budget.refresh().catch(logError);
     }, TICK_MS);
     await reconciled;
-    // Agents' requests wait in their run directories until now: none is carried out before the first reconcile.
+    // Agents' and supervisor turns' requests wait in their directories until now: none is carried out before the first reconcile.
     const judge = startJudge(realGit);
-    if (!stopping) channel = startAgentChannel(repo, agentHandlers(engine, repo, judge));
+    if (!stopping) channel = startAgentChannel(repo, agentHandlers(engine, repo, judge), undefined, undefined, turnHandlers(engine, repo, judge));
     async function shutdown() {
       if (stopping) return;
       stopping = true;

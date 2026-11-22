@@ -4,6 +4,7 @@ import type { StageRun, Ticket } from '../types';
 import { budgetGate } from './budget';
 import { promptRun } from './control';
 import type { Core } from './core';
+import { notReady } from './launching';
 import { runTo } from './transitions';
 
 /*
@@ -113,11 +114,14 @@ export async function sendLaunch(core: Core, ticket: Ticket, run: StageRun, text
  * Sends the run's waiting prompts in order while herdr takes them; the caller has a snapshot that
  * shows the run's pane, not `blocked`. Only the send is done (a sent launch prompt also makes the
  * run `working`): no ticket state, timer or round changes, so the round timer still bounds the wait.
+ * A launch prompt goes only while the agent's input box is on screen (`notReady`, read once): else it
+ * goes on waiting, as behind a dialog herdr does not call blocked.
  */
 export async function sendWaiting(core: Core, ticket: Ticket, run: StageRun, panes: PaneInfo[]): Promise<void> {
   const { repo } = core.deps;
   if (core.prompts.has(run.id) && budgetGate(core, ticket, run)) return; // at the ticket's token budget nothing goes out (budget.ts)
   for (let w = core.prompts.first(run.id); w; w = core.prompts.first(run.id)) {
+    if (w.kind === 'launch' && await notReady(core, run.paneId!, ticket.config!.personas[run.persona!]!.agent)) return;
     if (!(await send(core, ticket, run, w, panes))) return;
     core.prompts.shift(run.id);
     if (w.kind === 'launch') runTo(repo, run.id, 'working');

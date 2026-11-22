@@ -1,14 +1,17 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { ctlDir, prepareRun } from '../../src/agents/channel';
+import { ctlDir, prepareRun, turnCtl, turnDir } from '../../src/agents/channel';
 import { main } from '../../src/cli/main';
+import { PROPOSAL_NEEDED } from '../../src/daemon/server';
 import { ticketDir } from '../../src/paths';
-import { plain, showText, ticketLine } from '../../src/cli/format';
+import { inboxLine, plain, showText, ticketLine } from '../../src/cli/format';
+import { propose } from '../../src/engine/proposals';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
+import { turnHandlers } from '../../src/daemon/turns';
 import { acquireLock } from '../../src/daemon/lock';
 import type { Repo } from '../../src/store/repo';
-import { liveRun, openAsk, runDirOf, teardown, writeDefaultScope } from './helpers';
+import { liveRun, openAsk, runDirOf, teardown, withSupervisor, writeDefaultScope } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const AGENT_ENV = ['DROVER_RUN_DIR', 'DROVER_CTL_DIR', 'DROVER_TEST', 'DROVER_AGENT_TIMEOUT_MS'] as const;
@@ -116,6 +119,19 @@ test('ticket start, show, pause, resume, move, cancel', async () => {
   expect((await run('log', 'SHOP-1')).out).toMatch(/^\d{4}-\d\d-\d\dT[\d:.]+Z {2}human {2}ticket\.add {2}\n/);
 });
 
+test('ticket take-over and hand-back print their lines', async () => {
+  const { repo } = await withStartedTicket();
+  expect(await run('ticket', 'take-over', 'SHOP-1')).toEqual({
+    code: 0, out: 'SHOP-1 taken over: its agent\'s pane is yours; run drover ticket hand-back SHOP-1 when you are done\n', err: '',
+  });
+  expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'paused', takenOver: true });
+  expect(await run('ticket', 'hand-back', 'SHOP-1')).toEqual({ code: 0, out: 'SHOP-1 handed back\n', err: '' });
+  expect(repo.getTicket('SHOP-1')).toMatchObject({ state: 'active', takenOver: false });
+  const again = await run('ticket', 'hand-back', 'SHOP-1');
+  expect(again.code).not.toBe(0);
+  expect(again.err).toContain('cannot resume ticket SHOP-1: it is active');
+});
+
 test('done without the run variables is a usage error and opens no socket', async () => {
   const dir = mkdtempSync('/tmp/drv-'); // no daemon here: a socket client would start one and write daemon.log
   const savedState = process.env.DROVER_STATE_DIR;
@@ -205,7 +221,7 @@ test('ask prints the wait instruction and shows in the inbox', async () => {
   const id = openAsk(repo, 'SHOP-1').id;
   expect(r).toEqual({ code: 0, out: `ask ${id} raised. Stop here and wait; the answer will arrive as a prompt.\n`, err: '' });
   expect(openAsk(repo, 'SHOP-1').options).toEqual(['pg', 'sqlite']);
-  expect((await run('inbox')).out).toBe(`#${id}  SHOP-1  choice  Which db?\n`);
+  expect((await run('inbox')).out).toBe(`^ #${id}  SHOP-1  choice  Which db?\n`);
 });
 
 test('answer answers an ask', async () => {
@@ -229,11 +245,14 @@ test('accept approves an approve ask', async () => {
   expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'approve' });
 });
 
-test('accept on a question ask exits 2', async () => {
+test('accept on a question ask needs a proposal id, and with one and no proposal open exits 1', async () => {
   const { repo } = await withStartedTicket();
   await agent(repo, 'ask', '--type', 'question', '--title', 'Q?');
   const id = openAsk(repo, 'SHOP-1').id;
-  expect(await run('accept', String(id))).toMatchObject({ code: 2, err: 'error: accept only applies to approve and task asks\n' });
+  expect(await run('accept', String(id))).toMatchObject({ code: 1, err: `error: ${PROPOSAL_NEEDED}\n` });
+  expect(await run('accept', String(id), '1')).toMatchObject({ code: 1, err: `error: the proposal for ask ${id} is not the one you were shown; look at it again\n` });
+  expect(await run('accept', String(id), 'x')).toMatchObject({ code: 2, err: 'error: proposal-id must be a number\n' });
+  expect(await run('accept', String(id), '1', '2')).toMatchObject({ code: 2, err: expect.stringContaining('usage: drover accept <ask-id> [<proposal-id>]') });
   expect(repo.getAsk(id)!.state).toBe('open');
 });
 
@@ -277,7 +296,7 @@ test('daemon status and stop', async () => {
 
 test('queued ticket with runs shows (slot)', async () => {
   const { repo } = await serve();
-  repo.insertTicket({ key: 'Q-1', project: 'shop', title: 't', state: 'queued', stageId: 'build', dry: false, config: null, queuedSeq: null, budgetGrants: 0 });
+  repo.insertTicket({ key: 'Q-1', project: 'shop', title: 't', state: 'queued', stageId: 'build', dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false });
   repo.insertRun({ ticket: 'Q-1', stageId: 'intake', n: 1, round: 1, persona: null, paneId: null, state: 'passed', proof: 'reported', summary: null, lastOutput: null, startedAt: 0, endedAt: 1, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null });
   expect((await run('ticket', 'list')).out).toBe('Q-1  queued (slot)  build\n');
 });
@@ -301,7 +320,7 @@ test('ticket show prints a block ask whole: the screen\'s last line and the answ
     id: 7, ticket: 'S-1', runId: 1, type: 'question', title: 'skeptic is blocked in review', body, options: [], state: 'open', answer: null, note: null,
     kind: 'block', subject: null, appliedAt: null, deliveredAt: null, deferredAt: null,
   } as const;
-  const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'waiting_human', stageId: 'review', dry: false, queuedSeq: null, budgetGrants: 0 } as const;
+  const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'waiting_human', stageId: 'review', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false } as const;
   const lines = showText({ ticket, runs: [], asks: [{ ...ask, options: [] }], worktrees: [], tokens: null, cacheTokens: null, budget: null }).split('\n');
   expect(lines.slice(-3)).toEqual(['    | s39', '    ', `    ${hint}`]);
   expect(lines).toContain('    | s0');
@@ -313,7 +332,7 @@ test('an ask title with a newline and an ESC yields exactly one inbox line', asy
   await agent(repo, 'ask', '--type', 'approve', '--title', NASTY);
   const id = openAsk(repo, 'SHOP-1').id;
   const { out } = await run('inbox');
-  expect(out.trimEnd().split('\n')).toEqual([`#${id}  SHOP-1  approve  ${plain(NASTY)}`]);
+  expect(out.trimEnd().split('\n')).toEqual([`^ #${id}  SHOP-1  approve  ${plain(NASTY)}`]);
   expect(out).not.toContain('\x1b');
   expect(JSON.parse((await run('inbox', '--json')).out).asks[0].title).toBe(NASTY); // json is untouched
   const show = (await run('ticket', 'show', 'SHOP-1')).out;
@@ -384,7 +403,7 @@ test('a log reason with control characters stays on one line', async () => {
 });
 
 test('ticket list cleans the key and stage of a ticket row', () => {
-  expect(ticketLine({ key: 'A\nB', project: 'p', title: 't', state: 'new', stageId: 'x\x1b[0m', dry: false, queuedSeq: null, budgetGrants: 0 })).toBe('A?B  new  x?[0m');
+  expect(ticketLine({ key: 'A\nB', project: 'p', title: 't', state: 'new', stageId: 'x\x1b[0m', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false })).toBe('A?B  new  x?[0m');
 });
 
 test('with --json an error is one JSON document on stdout, nothing on stderr', async () => {
@@ -445,7 +464,7 @@ test('daemon stop returns only once the lock file is gone', async () => {
   expect(existsSync(join(dir, 'daemon.lock'))).toBe(false);
 });
 
-test('inbox lists failed tickets after the asks, with the reason they failed', async () => {
+test('inbox shows a failed ticket once, as its failed ask marked !; one with no such ask after the asks, with the reason it failed', async () => {
   const { repo, herdr, engine } = await withStartedTicket();
   expect((await run('ticket', 'add', 'SHOP-2', '--project', 'shop', '--title', 'Other')).code).toBe(0);
   expect((await run('ticket', 'start', 'SHOP-2')).code).toBe(0);
@@ -454,11 +473,58 @@ test('inbox lists failed tickets after the asks, with the reason they failed', a
   await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' }); // spec cannot be launched
   expect(repo.getTicket('SHOP-1')!.state).toBe('failed');
   const failed = repo.openAsks().find(a => a.kind === 'failed')!;
-  expect((await run('inbox')).out).toBe(`#${ask.id}  SHOP-2  question  Which db?\n#${failed.id}  SHOP-1  choice  SHOP-1 failed\n!  SHOP-1  failed  herdr said?no ?[31m\n`);
+  // A failed ticket with no open failed ask (a store from before it was raised, say) still shows, on its own line.
+  expect((await run('ticket', 'add', 'SHOP-3', '--project', 'shop', '--title', 'Third')).code).toBe(0);
+  repo.setTicketState('SHOP-3', 'failed', { stageId: 'build' });
+  repo.log({ ticket: 'SHOP-3', actor: 'daemon', action: 'ticket.fail', reason: 'herdr said\nno \x1b[31m' });
+  expect((await run('inbox')).out).toBe(`^ #${ask.id}  SHOP-2  question  Which db?\n! #${failed.id}  SHOP-1  choice  SHOP-1 failed\n!  SHOP-3  failed  herdr said?no ?[31m\n`);
   const json = JSON.parse((await run('inbox', '--json')).out);
-  expect(json.asks.map((a: { id: number }) => a.id)).toEqual([ask.id, failed.id]);
-  expect(json.failed).toEqual([{ key: 'SHOP-1', stageId: 'spec', reason: 'herdr said\nno \x1b[31m' }]);
+  expect(json.asks.map((a: { id: number; mark: string }) => [a.id, a.mark])).toEqual([[ask.id, '^'], [failed.id, '!']]);
+  expect(json.failed).toEqual([{ key: 'SHOP-3', stageId: 'build', reason: 'herdr said\nno \x1b[31m' }]);
   expect((await run('ticket', 'list')).out).toContain('SHOP-1  failed  spec');
+});
+
+test('inbox prints marks and proposals', async () => {
+  const env = await serve({ ...withSupervisor(), stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: '' });
+  await env.engine.startTicket('S-1');
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  const turn = env.repo.liveTurns()[0]!;
+  await env.engine.op(core => propose(core, turn.id, { askId: ask.id, answer: 'the job queue', source: 'ticket.md' }));
+  const p = env.repo.proposalFor(ask.id)!;
+  expect((await run('inbox')).out).toContain(`^ #${ask.id}  S-1  question  Which queue?  proposed #${p.id}: the job queue`);
+  expect(JSON.parse((await run('inbox', '--json')).out).asks[0]).toMatchObject({ id: ask.id, mark: '^', proposal: { id: p.id, answer: 'the job queue', sourceOk: true } });
+});
+
+test('an inbox line cuts a proposal to 60 characters and says when its source was not found', () => {
+  const row = { id: 3, ticket: 'S-1', type: 'question', title: 'Which \x1b[31mqueue?', mark: '^' } as const;
+  const long = 'x'.repeat(70);
+  expect(inboxLine({ ...row, proposal: { id: 8, answer: long, sourceOk: false } }))
+    .toBe(`^ #3  S-1  question  Which ?[31mqueue?  proposed #8 (no source): ${'x'.repeat(59)}…`);
+  expect(inboxLine({ ...row, proposal: { id: 9, answer: 'x'.repeat(60), sourceOk: true } })).toBe(`^ #3  S-1  question  Which ?[31mqueue?  proposed #9: ${'x'.repeat(60)}`);
+  expect(inboxLine({ ...row, proposal: null })).toBe('^ #3  S-1  question  Which ?[31mqueue?');
+});
+
+test('stats prints a row per persona and stage, then each project\'s supervisor', async () => {
+  const { repo, engine } = await serve();
+  await engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: '' });
+  const insert = (stageId: string, persona: string, state: 'passed' | 'rejected', tokens: number | null, ms: number) => repo.insertRun({
+    ticket: 'S-1', stageId, n: repo.runsFor('S-1').length + 1, round: 1, persona, paneId: null, state, proof: state === 'passed' ? 'verified' : null, summary: null,
+    lastOutput: null, startedAt: 0, endedAt: ms, terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens, cacheTokens: null,
+  });
+  insert('build', 'minimalist', 'passed', 1_204_331, 3_720_000);
+  insert('review', 'skeptic', 'rejected', null, 90_000);
+  repo.insertTurn({ project: 'shop', ticket: 'S-1', askId: 1, persona: 'dispatcher', paneId: null, terminalId: null, state: 'ended', outcome: 'declined',
+    transcript: null, tokens: 1500, cacheTokens: 0, startedAt: 0, endedAt: 1 });
+  expect((await run('stats')).out).toBe([
+    'persona     stage   runs  passes  rejects  attempts  tokens     time',
+    'minimalist  build   1     1       0        1         1,204,331  1h 02m',
+    'skeptic     review  1     0       1        1         unknown    0h 01m',
+    'supervisor shop: 1 turns, 0 proposals, 0 applied, 1,500 tokens',
+    '',
+  ].join('\n'));
+  expect((await run('stats', '--project', 'other')).out).toBe('');
+  expect(JSON.parse((await run('stats', '--json')).out)).toMatchObject({ personas: [{ persona: 'minimalist' }, { persona: 'skeptic' }], supervisors: [{ project: 'shop', tokens: 1500 }] });
 });
 
 test('ticket close removes the clean worktrees of a finished ticket, keeps dirty ones and says so', async () => {
@@ -477,4 +543,65 @@ test('ticket close removes the clean worktrees of a finished ticket, keeps dirty
   expect(JSON.parse((await run('ticket', 'close', 'SHOP-1', '--json')).out)).toEqual({ worktrees: [{ repo: 'web', path: web!.path, outcome: 'removed' }] });
   expect((await run('ticket', 'close', 'SHOP-1')).out).toBe('SHOP-1 closed\n  no worktrees left\n');
   expect(repo.logFor('SHOP-1').filter(e => e.action === 'ticket.close')).toHaveLength(3);
+});
+
+test('propose, as a supervisor turn runs it: one answer with its source, or none', async () => {
+  const env = await serve(withSupervisor());
+  expect((await run('ticket', 'add', 'SHOP-1', '--project', 'shop', '--title', 'Fix')).code).toBe(0);
+  expect((await run('ticket', 'start', 'SHOP-1')).code).toBe(0);
+  channels.push(startAgentChannel(env.repo, agentHandlers(env.engine, env.repo), 5, undefined, turnHandlers(env.engine, env.repo)));
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  const turn = env.repo.liveTurns()[0]!;
+  Object.assign(process.env, { DROVER_RUN_DIR: turnDir('SHOP-1', turn.id), DROVER_CTL_DIR: turnCtl(turn.id) });
+  expect(await run('propose', String(ask.id), '--none', '--answer', 'x')).toMatchObject({ code: 2, err: 'error: give --answer and --source, or --none\n' });
+  expect(await run('propose', String(ask.id), '--answer', 'x')).toMatchObject({ code: 2, err: 'error: give --answer and --source, or --none\n' });
+  expect(await run('ticket', 'list')).toMatchObject({ code: 2, err: 'error: this command is not for agents\n' });
+  expect(await run('propose', String(ask.id), '--answer', 'the job queue', '--source', 'ticket.md')).toEqual({ code: 0, out: `proposal for ask ${ask.id} recorded\n`, err: '' });
+  expect(env.repo.proposalFor(ask.id)).toMatchObject({ answer: 'the job queue', source: 'ticket.md', sourceOk: true });
+});
+
+test('propose --none prints that there is no proposal', async () => {
+  const env = await serve(withSupervisor());
+  expect((await run('ticket', 'add', 'SHOP-1', '--project', 'shop', '--title', 'Fix')).code).toBe(0);
+  expect((await run('ticket', 'start', 'SHOP-1')).code).toBe(0);
+  channels.push(startAgentChannel(env.repo, agentHandlers(env.engine, env.repo), 5, undefined, turnHandlers(env.engine, env.repo)));
+  const ask = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  const turn = env.repo.liveTurns()[0]!;
+  Object.assign(process.env, { DROVER_RUN_DIR: turnDir('SHOP-1', turn.id), DROVER_CTL_DIR: turnCtl(turn.id) });
+  expect(await run('propose', String(ask.id), '--none')).toEqual({ code: 0, out: `no proposal for ask ${ask.id}\n`, err: '' });
+  expect(env.repo.getTurn(turn.id)!.outcome).toBe('declined');
+});
+
+test('plugin link prints the id and each warning; board --open opens the board pane where herdr says the human is', async () => {
+  const { herdr } = await serve();
+  const saved = [process.env.HERDR_PANE_ID, process.env.HERDR_WORKSPACE_ID];
+  delete process.env.HERDR_PANE_ID;
+  delete process.env.HERDR_WORKSPACE_ID;
+  try {
+    expect(await run('board', 'x')).toMatchObject({ code: 2, err: expect.stringContaining('usage: drover board [--project <p>] | board --open') });
+    expect(await run('board', '--open')).toMatchObject({ code: 1, err: 'error: the drover plugin is not linked to herdr; run drover plugin link\n' });
+    expect(await run('plugin', 'link')).toEqual({ code: 0, out: 'drover plugin linked to herdr as drover\n', err: '' });
+    expect(herdr.calls.find(c => c.method === 'linkPlugin')!.args).toEqual([resolve(import.meta.dir, '../..')]); // the drover checkout, where its manifest is
+    herdr.linkPlugin = async () => ({ pluginId: 'drover', warnings: ['unknown event \'x\'', 'another'] });
+    expect((await run('plugin', 'link')).out).toBe('drover plugin linked to herdr as drover\nunknown event \'x\'\nanother\n');
+
+    const w = await herdr.createWorktree('/r', 'b');
+    process.env.HERDR_PANE_ID = w.rootPaneId;
+    process.env.HERDR_WORKSPACE_ID = w.workspaceId;
+    expect(await run('board', '--open')).toEqual({ code: 0, out: 'board pane opened\n', err: '' });
+    delete process.env.HERDR_PANE_ID;
+    expect((await run('board', '--open')).code).toBe(0);
+    delete process.env.HERDR_WORKSPACE_ID;
+    expect((await run('board', '--open')).code).toBe(0);
+    expect(herdr.calls.filter(c => c.method === 'openPluginPane').map(c => c.args)).toEqual([
+      ['drover', 'board', { targetPaneId: w.rootPaneId, placement: 'split' }],
+      ['drover', 'board', { workspaceId: w.workspaceId, placement: 'tab' }],
+      ['drover', 'board', { placement: 'tab' }],
+    ]);
+  } finally {
+    for (const [k, v] of [['HERDR_PANE_ID', saved[0]], ['HERDR_WORKSPACE_ID', saved[1]]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });

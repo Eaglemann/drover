@@ -11,6 +11,8 @@ export class ConfigError extends Error {
 const AGENTS: AgentKind[] = ['claude', 'codex', 'opencode', 'cursor', 'fake'];
 const POWERS: Power[] = ['read_code', 'edit_code', 'edit_docs', 'write_vault', 'run_tests',
   'commit', 'comment', 'reject_stage', 'nudge_agent', 'restart_agent', 'pause_ticket'];
+/** What a supervisor persona may hold: it reads, and acts on the agents and the ticket it watches, never on files. */
+export const SUPERVISOR_POWERS: Power[] = ['read_code', 'nudge_agent', 'restart_agent', 'pause_ticket'];
 const READ_ONLY: Power[] = ['read_code', 'comment', 'reject_stage'];
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']; // `claude --effort`
 /**

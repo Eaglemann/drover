@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
+import { join, resolve } from 'node:path';
+import { samePath } from '../../src/engine/ownership';
 import { RealHerdr } from '../../src/herdr/real';
+import { ENV, HERDR, isolated, WT } from './isolate';
 import * as e2e from './helpers';
-import { clearSession, exited, herdr, herdrConfig, noneLeft, type Server, SERVER_PATTERN, SESSION, skip, timed, waitFor } from './helpers';
+import { clearSession, exited, herdr, noneLeft, type Server, SERVER_PATTERN, SESSION, skip, timed, waitFor } from './helpers';
 
 if (skip) console.log(`skipping the herdr driver e2e tests: ${skip}`);
 
@@ -24,7 +26,7 @@ async function waitForText(h: RealHerdr, pane: string, text: string): Promise<vo
 }
 
 async function startServer(): Promise<void> {
-  server = await e2e.startServer(join(root, 'config.toml'));
+  server = await e2e.startServer();
 }
 
 async function stopServer(): Promise<void> {
@@ -32,7 +34,7 @@ async function stopServer(): Promise<void> {
 }
 
 function driver(): RealHerdr {
-  const h = new RealHerdr({ session: SESSION });
+  const h = new RealHerdr({ session: SESSION, bin: HERDR });
   drivers.push(h);
   return h;
 }
@@ -43,12 +45,11 @@ describe.skipIf(Boolean(skip))('herdr driver', () => {
   // Hook budgets: each synchronous command is bounded at 10 s, the server start at 10 s, its stop at about 15 s.
   beforeAll(() => timed('herdr-driver beforeAll', async () => {
     root = mkdtempSync(join(tmpdir(), 'drover-herdr-'));
-    herdrConfig(root);
     clearSession(); // leftovers from an aborted run
     await startServer();
     repo = join(root, 'repo');
     for (const cmd of [['git', 'init', '-q', '-b', 'main', repo], [...git, '-C', repo, 'commit', '-q', '--allow-empty', '-m', 'init']]) {
-      expect(Bun.spawnSync(cmd, { timeout: 10_000 }).exitCode).toBe(0);
+      expect(Bun.spawnSync(cmd, { timeout: 10_000, env: isolated() }).exitCode).toBe(0);
     }
     h = driver();
   }), 60_000);
@@ -70,7 +71,7 @@ describe.skipIf(Boolean(skip))('herdr driver', () => {
   });
 
   test('ensureReady refuses an unsupported protocol', async () => {
-    const odd = new RealHerdr({ session: SESSION });
+    const odd = new RealHerdr({ session: SESSION, bin: HERDR });
     (odd as any).supported = [-1];
     await expect(odd.ensureReady()).rejects.toMatchObject({
       code: 'protocol_mismatch', message: expect.stringMatching(/^herdr protocol \d+ is not supported by this drover \(supports: -1\)$/),
@@ -78,7 +79,7 @@ describe.skipIf(Boolean(skip))('herdr driver', () => {
   });
 
   test('ensureReady says not_running when the socket is absent', async () => {
-    await expect(new RealHerdr({ session: 'no-such-session-xyz' }).ensureReady()).rejects.toMatchObject({
+    await expect(new RealHerdr({ session: 'no-such-session-xyz', bin: HERDR }).ensureReady()).rejects.toMatchObject({
       code: 'not_running', message: 'herdr is not running (start it with: herdr --session no-such-session-xyz)',
     });
   });
@@ -86,7 +87,7 @@ describe.skipIf(Boolean(skip))('herdr driver', () => {
   test('worktree, split, run, read, close', async () => {
     const wt = await h.createWorktree(repo, 'feat/t-1');
     expect(existsSync(wt.path)).toBe(true);
-    expect(wt.path.startsWith(join(root, 'wt'))).toBe(true);
+    expect(wt.path.startsWith(WT)).toBe(true);
     const pane = await h.splitPane(wt.rootPaneId);
     expect(pane).not.toBe(wt.rootPaneId);
     await h.runInPane(pane, 'echo drover-marker-$((6*7))'); // the sum appears only if Enter ran the line
@@ -329,5 +330,93 @@ describe.skipIf(Boolean(skip))('herdr driver', () => {
     await h.removeWorktree(wt.workspaceId);
     await Bun.sleep(500);
     expect(n).toBe(after);
+  }, 30000);
+});
+
+/*
+ * herdr keeps its plugin registry in its config folder, which follows XDG_CONFIG_HOME (H1 in the
+ * plan): like every block of the suite, this one's server has XDG_CONFIG_HOME, HERDR_CONFIG_PATH and
+ * HOME inside the suite's root (isolate.ts), so nothing is ever linked into the developer's herdr.
+ * The server is never restarted here: herdr runs a linked plugin's startup command when its server
+ * starts. The plugins are unlinked at the end: the registry is the suite's.
+ */
+describe.skipIf(Boolean(skip))('herdr driver: focus, workspaces and plugins', () => {
+  let iso = '';
+  let proc: Server | undefined;
+  let h: RealHerdr;
+  const userRegistry = () => {
+    const file = join(process.env.XDG_CONFIG_HOME || join(userInfo().homedir, '.config'), 'herdr', 'plugins.json');
+    return existsSync(file) ? { size: statSync(file).size, mtime: statSync(file).mtimeMs } : null;
+  };
+
+  beforeAll(() => timed('herdr-driver plugins beforeAll', async () => {
+    iso = realpathSync(mkdtempSync(join(tmpdir(), 'drover-hp-')));
+    proc = await e2e.startServer();
+    for (const cmd of [['git', 'init', '-q', '-b', 'main', join(iso, 'repo')], [...git, '-C', join(iso, 'repo'), 'commit', '-q', '--allow-empty', '-m', 'init']]) {
+      expect(Bun.spawnSync(cmd, { timeout: 10_000, env: isolated() }).exitCode).toBe(0);
+    }
+    h = new RealHerdr({ session: SESSION, bin: HERDR });
+  }), 60_000);
+
+  afterAll(() => timed('herdr-driver plugins afterAll', async () => {
+    try {
+      h?.close();
+      for (const id of ['drover', 'drover-e2e']) herdr('plugin', 'unlink', id);
+      await e2e.stopServer(proc);
+    } finally {
+      herdr('session', 'delete', SESSION);
+      if (iso) rmSync(iso, { recursive: true, force: true });
+    }
+    await noneLeft(SERVER_PATTERN);
+  }), 60_000);
+
+  test('focusPane, closeWorkspace and plugin link against the test server', async () => {
+    const registry = userRegistry();
+    const repoDir = join(iso, 'repo');
+    const wt = await h.createWorktree(repoDir, 'feat/p-1');
+    // herdr opened a workspace for the main checkout too: the one drover closes when it opened it (worktrees.ts)
+    const main = (await h.snapshot()).find(p => p.workspacePath && samePath(p.workspacePath, repoDir));
+    expect(main).toBeDefined();
+    const split = await h.splitPane(wt.rootPaneId);
+    await h.focusPane(split);
+    expect(JSON.parse(herdr('pane', 'get', split)).result.pane.focused).toBe(true);
+    await expect(h.focusPane('w999:p1')).rejects.toMatchObject({ code: 'failed', message: 'pane w999:p1 not found' });
+    // what runs in a pane: only its shell, then a program typed into it
+    await waitFor(() => h.paneIdle(split), 15000, 'the shell alone in the new pane');
+    await h.runInPane(split, 'sleep 60');
+    await waitFor(async () => !(await h.paneIdle(split)), 15000, 'sleep in the foreground');
+    await expect(h.paneIdle('w999:p1')).rejects.toMatchObject({ code: 'failed' });
+
+    // drover's own manifest, as herdr reads it; linking runs none of its commands
+    expect(await h.linkPlugin(resolve(import.meta.dir, '../..'))).toEqual({ pluginId: 'drover', warnings: [] });
+    const scratch = join(iso, 'plugin');
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, 'herdr-plugin.toml'), [
+      'id = "drover-e2e"', 'name = "drover-e2e"', 'version = "0.0.1"', 'min_herdr_version = "0.9.5"', 'platforms = ["macos", "linux"]',
+      '[[panes]]', 'id = "board"', 'title = "e2e"', 'placement = "split"', 'command = ["/bin/sh", "-c", "sleep 60"]',
+    ].join('\n'));
+    expect(await h.linkPlugin(scratch)).toEqual({ pluginId: 'drover-e2e', warnings: [] });
+    expect(existsSync(join(ENV.XDG_CONFIG_HOME, 'herdr', 'plugins.json'))).toBe(true); // the registry is the isolated one
+    expect(userRegistry()).toEqual(registry);
+    expect(await h.plugins()).toEqual([
+      { pluginId: 'drover', name: 'drover', panes: ['board'] }, { pluginId: 'drover-e2e', name: 'drover-e2e', panes: ['board'] },
+    ]);
+    const beside = await h.openPluginPane('drover-e2e', 'board', { targetPaneId: wt.rootPaneId, placement: 'split' });
+    const tab = await h.openPluginPane('drover-e2e', 'board', { workspaceId: wt.workspaceId, placement: 'tab' });
+    const snap = await h.snapshot();
+    expect([beside, tab].map(id => snap.find(p => p.paneId === id)?.workspaceId)).toEqual([wt.workspaceId, wt.workspaceId]);
+    await expect(h.openPluginPane('nope', 'board', { placement: 'tab' })).rejects.toMatchObject({ code: 'failed', message: 'plugin not found' });
+
+    // herdr keeps a main checkout's workspace while a worktree workspace is linked to it; drover never closes the group
+    expect(main!.terminalId).toBeTruthy(); // recorded with it by drover, checked again before a close
+    await waitFor(() => h.paneIdle(main!.paneId), 15000, 'the main checkout pane at its shell');
+    await expect(h.closeWorkspace(main!.workspaceId)).rejects.toMatchObject({ code: 'in_use', message: expect.stringContaining('linked worktree workspaces') });
+    await h.removeWorktree(wt.workspaceId);
+    await h.closeWorkspace(main!.workspaceId);
+    expect((await h.snapshot()).some(p => p.workspaceId === main!.workspaceId)).toBe(false);
+    expect(existsSync(join(repoDir, '.git'))).toBe(true); // the checkout stays
+    await h.closeWorkspace(main!.workspaceId); // already gone: resolves
+    for (const id of ['drover', 'drover-e2e']) herdr('plugin', 'unlink', id); // the registry is the suite's
+    expect(await h.plugins()).toEqual([]);
   }, 30000);
 });

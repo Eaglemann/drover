@@ -160,7 +160,7 @@ test('failNext rejects the next call of that method once, and still records it',
 test('openWorktree returns the open workspace of a checkout, or opens one; a path that is not there rejects', async () => {
   const w = await worktree();
   expect(await h.openWorktree(w.path)).toEqual(w);
-  h.closeWorkspace(w.workspaceId);
+  h.closeWorkspaceByUser(w.workspaceId);
   expect((await h.snapshot()).some(p => p.workspaceId === w.workspaceId)).toBe(false);
   const again = await h.openWorktree(w.path);
   expect(again).toMatchObject({ path: w.path, workspaceId: 'w2', rootPaneId: 'w2:p1' });
@@ -184,4 +184,43 @@ test('id reuse and restarts can be simulated', async () => {
   expect(after.some(p => before.includes(p.terminalId))).toBe(false);
   expect(reconnects).toBe(1);
   expect(await h.socketPath()).toBe('/mock/herdr.sock');
+});
+
+test('closeWorkspace, focusPane and the plugin methods are recorded; closeWorkspace closes the panes and leaves the checkout', async () => {
+  const w = await worktree();
+  await h.focusPane(w.rootPaneId);
+  await h.closeWorkspace(w.workspaceId);
+  await h.closeWorkspace(w.workspaceId); // already gone: no error
+  expect((await h.snapshot()).some(p => p.workspaceId === w.workspaceId)).toBe(false);
+  expect(statSync(w.path).isDirectory()).toBe(true);
+  expect(h.calls.filter(c => ['focusPane', 'closeWorkspace'].includes(c.method)).map(c => [c.method, ...c.args]))
+    .toEqual([['focusPane', w.rootPaneId], ['closeWorkspace', w.workspaceId], ['closeWorkspace', w.workspaceId]]);
+
+  expect(await h.plugins()).toEqual([]);
+  h.addPlugin('herdr-reviewr', ['review']);
+  expect(await h.linkPlugin(process.cwd())).toEqual({ pluginId: 'drover', warnings: [] }); // the manifest in that folder
+  expect(await h.plugins()).toEqual([{ pluginId: 'herdr-reviewr', name: 'herdr-reviewr', panes: ['review'] }, { pluginId: 'drover', name: 'drover', panes: ['board'] }]);
+  const other = await worktree();
+  const split = await h.openPluginPane('drover', 'board', { targetPaneId: other.rootPaneId, placement: 'split' });
+  const tab = await h.openPluginPane('drover', 'board', { workspaceId: other.workspaceId, placement: 'tab' });
+  expect([split, tab]).toEqual([`${other.workspaceId}:p2`, `${other.workspaceId}:p3`]);
+  expect(await code(h.openPluginPane('nope', 'board', { placement: 'tab', workspaceId: other.workspaceId }))).toBe('failed');
+});
+
+test('with opensMainCheckout, createWorktree also opens a workspace for the main checkout, as herdr does, unless one is open', async () => {
+  h.opensMainCheckout = true;
+  const a = await h.createWorktree('/repo', 'feat/a');
+  const b = await h.createWorktree('/repo', 'feat/b');
+  const mains = (await h.snapshot()).filter(p => p.workspacePath === '/repo');
+  expect(mains).toHaveLength(1);
+  expect([a.workspaceId, b.workspaceId]).not.toContain(mains[0]!.workspaceId);
+});
+
+test('paneIdle says whether the pane runs only its shell (setBusy) and is recorded', async () => {
+  const w = await worktree();
+  expect(await h.paneIdle(w.rootPaneId)).toBe(true);
+  h.setBusy(w.rootPaneId);
+  expect(await h.paneIdle(w.rootPaneId)).toBe(false);
+  expect(h.calls.filter(c => c.method === 'paneIdle')).toHaveLength(2);
+  expect(await code(h.paneIdle('w9:p9'))).toBe('failed');
 });
