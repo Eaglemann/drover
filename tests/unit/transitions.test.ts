@@ -148,9 +148,9 @@ test.each(Object.entries(SEAT_TRANSITIONS))('seat %s', (from, allowed) => {
   }
 });
 
-/** The `.ts` files under src/engine and src/daemon whose text holds `name`. */
-const filesContaining = (name: string): string[] => ['src/engine', 'src/daemon']
-  .flatMap(dir => (readdirSync(dir, { recursive: true }) as string[]).filter(f => f.endsWith('.ts')).map(f => `${dir}/${f}`))
+/** The `.ts` files under src whose text holds `name`, but for the store's own (src/store/repo.ts, which defines the writers). */
+const filesContaining = (name: string): string[] => (readdirSync('src', { recursive: true }) as string[])
+  .filter(f => f.endsWith('.ts')).map(f => `src/${f}`).filter(f => f !== 'src/store/repo.ts')
   .filter(f => readFileSync(f, 'utf8').includes(name)).sort();
 
 test('seat state is written nowhere else', () => {

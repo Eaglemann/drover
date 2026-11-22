@@ -305,7 +305,7 @@ export function unsupportedFields(config: ProjectConfig): string[] {
   const out: string[] = [];
   for (const s of config.stages) {
     if (s.id === 'watch') out.push('stage watch: watch');
-    for (const f of ['owners', 'script', 'goal', 'judge'] as const) {
+    for (const f of ['owners', 'goal', 'judge'] as const) {
       if (s[f] !== undefined) out.push(`stage ${s.id}: ${f}`);
     }
   }

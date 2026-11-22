@@ -2,7 +2,8 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
-import type { Worktree } from '../types';
+import type { StageRun, Ticket, Worktree } from '../types';
+import type { Core } from './core';
 
 /*
  * What in herdr is a ticket's own. herdr hands ids out again after a restart (see src/herdr/real.ts),
@@ -48,4 +49,19 @@ export function ours(repo: Repo, said: Set<string>, ticketKey: string, paneId: s
     repo.log({ ticket: ticketKey, actor: 'daemon', action: 'pane.foreign', reason: pane.paneId });
   }
   return undefined;
+}
+
+/**
+ * The run's pane as `panes` shows it, while it is the ticket's own and on the terminal first seen for
+ * the run, stored as its `terminalId`: herdr brings panes back under their ids after a restart, on new
+ * terminals, with whatever ran in them gone, also while the daemon is down. Undefined when the pane is
+ * gone in that sense.
+ */
+export function runPaneOf(core: Core, ticket: Ticket, run: StageRun, panes: PaneInfo[]): PaneInfo | undefined {
+  const { repo } = core.deps;
+  const pane = ours(repo, core.foreign, ticket.key, run.paneId, panes);
+  if (!pane || pane.terminalId === undefined) return pane;
+  const first = repo.getRun(run.id)!.terminalId; // the caller's copy of the run may predate the first sighting
+  if (first === null) repo.updateRun(run.id, { terminalId: pane.terminalId });
+  return first === null || first === pane.terminalId ? pane : undefined;
 }

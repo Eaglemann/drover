@@ -11,7 +11,7 @@ import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun, TicketState } from '../../src/types';
-import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, started, teardown, withScriptStage } from './helpers';
 
 afterEach(teardown);
 
@@ -1720,4 +1720,143 @@ test('a more-rounds answer whose note cannot be written while restarting is not 
   expect(fresh).toMatchObject({ stageId: 'build', n: run.n + 1 });
   expect(feedbackOf(fresh)).toContain(`You have 3 more rounds. The last output is in ${join(notes, `0${run.n}-01-check-output.txt`)}.`);
   expect(delivers(env.repo, stop.id)).toHaveLength(1);
+});
+
+// ---- script stages and runs without a persona (C8) ----
+
+const notifyRuns = (repo: Repo) => repo.runsFor('S-1').filter(r => r.stageId === 'notify');
+const scriptState = (n = 2, stageId = 'notify') => join(ticketDir('S-1'), 'scripts', `${String(n).padStart(2, '0')}-${stageId}.state`);
+
+/**
+ * S-1 in its script-only stage notify, its script running when the daemon stops (`killChecks`): the run
+ * is left `checking` with its state file holding `started`. The script ends only when it is killed.
+ */
+async function stoppedMidScript(overrides = withScriptStage()) {
+  const calls: string[] = [];
+  const held: CheckRunner = command => {
+    calls.push(command);
+    let end!: (r: { code: number; output: string; timedOut: boolean }) => void;
+    return { result: new Promise(r => (end = r)), kill: () => end({ code: -1, output: '', timedOut: false }) };
+  };
+  const env = await started('S-1', overrides, held);
+  const done = env.engine.agentDone({ runId: liveRun(env.repo).id }, pass); // waits for the script, which is held
+  for (let i = 0; i < 2000 && !calls.length; i++) await new Promise(r => setImmediate(r));
+  expect(calls).toHaveLength(1);
+  env.engine.killChecks(); // the daemon is stopping
+  await done;
+  expect(notifyRuns(env.repo).map(r => r.state)).toEqual(['checking']);
+  expect(readFileSync(scriptState(), 'utf8')).toBe('started');
+  return env;
+}
+
+test('a script found started after a restart is asked about, not run again', async () => {
+  const env = await stoppedMidScript();
+  const runCheck = checks();
+  const engine = await reconciled(env, runCheck);
+  expect(env.repo.openAsks()).toHaveLength(1);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({
+    kind: 'script', type: 'choice', options: ['run again', 'it finished', 'cancel'], title: 'notify: the daemon stopped while its script ran', runId: notifyRuns(env.repo)[0]!.id,
+  });
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
+  expect(runCheck.calls).toEqual([]);
+  await engine.reconcile(); // a second reconcile asks nothing more
+  expect(env.repo.openAsks()).toHaveLength(1);
+  await answer(engine, env.repo, 'S-1', 'it finished');
+  expect(runCheck.calls).toEqual([]);
+  expect(notifyRuns(env.repo)).toHaveLength(1);
+  expect(notifyRuns(env.repo)[0]).toMatchObject({ state: 'passed', proof: 'verified' });
+  expect(env.repo.getTicket('S-1')!.state).toBe('done');
+});
+
+test('a script found started is run again only on "run again"', async () => {
+  const env = await stoppedMidScript();
+  const runCheck = checks();
+  const engine = await reconciled(env, runCheck);
+  await answer(engine, env.repo, 'S-1', 'run again');
+  expect(runCheck.calls).toHaveLength(1);
+  expect(notifyRuns(env.repo).map(r => r.state)).toEqual(['passed']);
+});
+
+test('a script-only run that finished is not run again after a restart', async () => { // C8
+  const env = await stoppedMidScript();
+  writeFileSync(scriptState(), 'ok'); // the script had exited 0, and the daemon died before the pass
+  const runCheck = checks();
+  const before = runCheck.calls.length;
+  await reconciled(env, runCheck);
+  expect(notifyRuns(env.repo)).toHaveLength(1); // no new run number
+  expect(notifyRuns(env.repo)[0]!.state).toBe('passed');
+  expect(runCheck.calls).toHaveLength(before);
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(actions(env.repo, 'S-1')).not.toContain('recover.interrupt');
+});
+
+test('a script-only run whose script never started is run after a restart, on the same run', async () => { // C8
+  const env = await stoppedMidScript();
+  rmSync(scriptState()); // the daemon died before the script was started
+  const runCheck = checks();
+  await reconciled(env, runCheck);
+  expect(runCheck.calls).toHaveLength(1);
+  expect(notifyRuns(env.repo).map(r => r.state)).toEqual(['passed']);
+  expect(actions(env.repo, 'S-1')).not.toContain('recover.interrupt');
+});
+
+test('a paused script-only run is entered again at resume, never restarted for lack of a pane', async () => { // C8
+  const env = await stoppedMidScript();
+  writeFileSync(scriptState(), 'ok');
+  const runCheck = checks();
+  const engine = restarted(env, runCheck);
+  await engine.pauseTicket('S-1');
+  await engine.reconcile();
+  await engine.resumeTicket('S-1');
+  await engine.idle();
+  expect(notifyRuns(env.repo).map(r => r.state)).toEqual(['passed']);
+  expect(runCheck.calls).toEqual([]);
+  expect(actions(env.repo, 'S-1')).not.toContain('stage.restart');
+});
+
+test('a run without a persona at its gate is not taken for a human stage after a restart', async () => { // C8
+  const env = await atStage('S-1', 'notify', checks(), withScriptStage('scripts/ok.ts', { gate: 'human' }));
+  expect(notifyRuns(env.repo).map(r => r.state)).toEqual(['waiting_gate']);
+  expect(env.repo.openAsks().map(a => a.kind)).toEqual(['gate']);
+  const runCheck = checks();
+  const engine = await reconciled(env, runCheck);
+  expect(env.repo.openAsks().map(a => a.kind)).toEqual(['gate']); // no human_stage task was raised
+  await answer(engine, env.repo, 'S-1', 'approve');
+  expect(notifyRuns(env.repo)).toHaveLength(1);
+  expect(notifyRuns(env.repo)[0]).toMatchObject({ state: 'passed', proof: 'verified' });
+  expect(env.repo.getTicket('S-1')!.state).toBe('done');
+  expect(runCheck.calls).toEqual([]); // the script that passed before the gate is not run again
+});
+
+test('a gate approval recorded for a run without a persona and not carried out is carried out as a gate\'s', async () => { // C8
+  const env = await atStage('S-1', 'notify', checks(), withScriptStage('scripts/ok.ts', { gate: 'human' }));
+  const gate = openAsk(env.repo, 'S-1');
+  env.repo.answerAsk(gate.id, 'approve', null); // the daemon died before carrying it out
+  await reconciled(env);
+  expect(env.repo.openAsks()).toEqual([]); // not raised again as a human stage's task
+  expect(applies(env.repo, gate.id, 'S-1')).toHaveLength(1);
+  expect(notifyRuns(env.repo).map(r => r.state)).toEqual(['passed']);
+  expect(env.repo.getTicket('S-1')!.state).toBe('done');
+});
+
+test('a gate never stored for a run without a persona is raised again as a gate', async () => { // C8
+  const env = await atStage('S-1', 'notify', checks(), withScriptStage('scripts/ok.ts', { gate: 'human' }));
+  env.repo.answerAsk(openAsk(env.repo, 'S-1').id, 'superseded', null); // as if its ask had never been stored
+  await reconciled(env);
+  expect(env.repo.openAsks().map(a => `${a.kind} ${a.type}`)).toEqual(['gate approve']);
+});
+
+test('a script ask\'s answer recorded and not carried out is carried out once after a restart', async () => {
+  const env = await atStage('S-1', 'notify', checks(['fail:boom']), withScriptStage());
+  const ask = openAsk(env.repo, 'S-1');
+  env.repo.answerAsk(ask.id, 'run again', null); // the daemon died before carrying it out
+  const runCheck = checks();
+  const engine = await reconciled(env, runCheck);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'recover.apply').map(e => e.reason)).toEqual([`ask ${ask.id}: run again`]);
+  expect(runCheck.calls).toHaveLength(1);
+  expect(notifyRuns(env.repo).map(r => r.state)).toEqual(['passed']);
+  await engine.reconcile();
+  await engine.idle();
+  expect(applies(env.repo, ask.id, 'S-1')).toHaveLength(1);
+  expect(runCheck.calls).toHaveLength(1);
 });

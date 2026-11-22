@@ -33,13 +33,14 @@ const LIVE = `state IN (${LIVE_RUN_STATES.map(s => `'${s}'`).join(',')})`;
 /**
  * A ticket's config snapshot. One written before schema 4 has none of its fields, and reads as the ticket started: one flow
  * named `default`, resume on, every agent kind on a subscription, and no stage audited (a rule it did not start under).
+ * Its `review` block, kept then as the file had it (`brief_prompt`), is no `ReviewConfig` and is dropped: nothing reads a ticket's.
  */
 function snapshot(json: string): ProjectConfig {
   const c = JSON.parse(json);
   if (c.flows !== undefined) return c;
-  const stages = c.stages?.map((s: Stage) => ({ ...s, selfAudit: false }));
+  const stages = c.stages.map((s: Stage) => ({ ...s, selfAudit: false }));
   return {
-    ...c, stages, flows: { default: stages }, defaultFlow: 'default', resume: true,
+    ...c, review: undefined, stages, flows: { default: stages }, defaultFlow: 'default', resume: true,
     limits: { ...c.limits, billing: { claude: 'subscription', codex: 'subscription', fake: 'subscription' }, warnAt: 80, limitProbeMin: 30 },
   };
 }

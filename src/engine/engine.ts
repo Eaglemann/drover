@@ -3,11 +3,11 @@ import { loadProject, unsupportedFields } from '../config/project';
 import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Actor, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
-import { answer, FAILED_OPTIONS, insertAsk, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHumanStage, stopRejects } from './asks';
+import { answer, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHumanStage, stopRejects } from './asks';
 import { holdForBudget, raiseBudget } from './budget';
 import type { CheckRunner } from './check';
 import { applySetup, InFlight, rootGone, setupBefore } from './commands';
-import { cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, fakeRun, findRun, move, pause, recordResult, requireAtWork, resume, vetReport } from './control';
+import { cancel, close, closeLeftPanes, closePane, type CloseReport, endRun, failTicket, fakeRun, findRun, move, pause, recordResult, requireAtWork, resume, vetReport } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { createTicketFolder, feedbackFile, keepFile, ownDir, readRepos, runDir, runPath, validKey, writeRepos } from './folder';
@@ -15,14 +15,15 @@ import { approveSpec, holdSpec, readSpecScope } from './gates';
 import type { GitReader } from './git';
 import { raiseGrant } from './grants';
 import { type CheckOutcome, checkSteps, RoundTimers } from './loop';
-import { ours, present } from './ownership';
+import { needsAgent, startOwnerless } from './ownerless';
+import { present, runPaneOf } from './ownership';
 import { nudge, PendingPrompts, sendWaiting } from './pending';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { failedRound, stopStage } from './rounds';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
 import { supervise } from './supervisor';
 import { carried, checkedTrees, closeAwaited, closeWaitOver, diffCheck, forgetClose, forgetStale, recordBase, resumeCommit } from './stage-diff';
-import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
+import { runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
 import { keptRepos, orderedWorktrees, pruneWorktrees, rootPane, writeWorktreeList } from './worktrees';
@@ -334,7 +335,7 @@ export class Engine {
 
   /**
    * Opens run n of the ticket for `stage`; `feedback` is the rejecter's summary when sent back. A stage
-   * that needs an agent while the project has no slot, or while a reconcile is still due, parks the
+   * that needs an agent (`needsAgent`: a script-only stage does not, and is never parked) while the project has no slot, or while a reconcile is still due, parks the
    * ticket at it instead, its feedback kept: the scheduler starts it once there is a slot and herdr
    * was read. While a worktree of the ticket is missing it starts nothing and the ticket waits on the
    * human (worktree-recovery.ts), who goes on from the store once it is recreated; and no real agent
@@ -351,13 +352,13 @@ export class Engine {
     try {
       if (stage.owner !== 'human' && missingWorktreeOpen(repo, ticket.key)) return holdForWorktree(repo, ticket.key);
       if (holdForBudget(this.core, ticket, stage, feedback)) return; // a real agent's stage does not start at the cap
-      if (stage.owner !== 'human' && (reconcilePending(this.core) || !slotFree(repo, ticket))) return parkAtStage(repo, ticket, stage.id, feedback);
+      if (needsAgent(stage) && (reconcilePending(this.core) || !slotFree(repo, ticket))) return parkAtStage(repo, ticket, stage.id, feedback);
       const n = repo.runsFor(ticket.key).length + 1;
       const dir = runDir(ticket.key, n, stage.id);
       if (feedback !== undefined) keepFile(feedbackFile(ticket.key, n, stage.id), `${feedback}\n`);
       const human = stage.owner === 'human';
       run = repo.insertRun({
-        ticket: ticket.key, stageId: stage.id, n, ...carried(repo, ticket.key, stage.id), persona: human ? null : stage.owner!, paneId: null,
+        ticket: ticket.key, stageId: stage.id, n, ...carried(repo, ticket.key, stage.id), persona: human ? null : stage.owner ?? null, paneId: null,
         state: 'starting', proof: null, summary: null, startedAt: clock.now(), endedAt: null,
         terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null,
       });
@@ -365,6 +366,7 @@ export class Engine {
       repo.updateTicket(ticket.key, { stageId: stage.id });
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.start', reason: `${stage.id} run ${n}` });
       if (human) return startHumanStage(this.core, ticket, run, stage);
+      if (stage.owner === undefined) return await startOwnerless(this.core, ticket, run, stage); // no persona: a script, a panel, the watch
       prepareRun(run.id, dir);
       await this.launchAgent(ticket, run, stage, dir, feedback);
     } catch (e) {
@@ -585,19 +587,9 @@ export class Engine {
     }
   }
 
-  /**
-   * The run's pane as `panes` shows it, while it is the ticket's own (ownership.ts) and on the
-   * terminal first seen for the run, stored as its `terminalId`: herdr brings panes back under their
-   * ids after a restart, on new terminals, with whatever ran in them gone, also while the daemon is
-   * down. Undefined when the pane is gone in that sense.
-   */
+  /** The run's pane as `panes` shows it, while it is the ticket's own and on the terminal first seen for the run (`runPaneOf`, ownership.ts). */
   private runPane(ticket: Ticket, run: StageRun, panes: PaneInfo[]): PaneInfo | undefined {
-    const { repo } = this.deps;
-    const pane = ours(repo, this.foreign, ticket.key, run.paneId, panes);
-    if (!pane || pane.terminalId === undefined) return pane;
-    const first = repo.getRun(run.id)!.terminalId; // the caller's copy of the run may predate the first sighting
-    if (first === null) repo.updateRun(run.id, { terminalId: pane.terminalId });
-    return first === null || first === pane.terminalId ? pane : undefined;
+    return runPaneOf(this.core, ticket, run, panes);
   }
 
   /**
@@ -609,25 +601,9 @@ export class Engine {
     this.failTicket(ticket, message(e), run);
   }
 
-  /**
-   * Every move to `failed` comes here. The run, when given, fails while it is still open: one that
-   * already ended (its pass or reject was recorded, or `interrupt` ended it, before what followed
-   * threw) is kept as recorded. The ticket fails unless it has ended, and the human is asked what to
-   * do with it (`FAILED_OPTIONS`, see asks.ts), once while that ask is open. Logged as `action`:
-   * `stage.fail` with a run or for a stage that could not start, else `ticket.fail`.
-   */
-  private failTicket(ticket: Ticket, reason: string, run?: StageRun, action: 'stage.fail' | 'ticket.fail' = run ? 'stage.fail' : 'ticket.fail'): void {
-    const { repo, clock } = this.deps;
-    if (run && RUN_TRANSITIONS[repo.getRun(run.id)!.state].includes('failed')) runTo(repo, run.id, 'failed', { endedAt: clock.now() });
-    const now = repo.getTicket(ticket.key)!.state;
-    const ended = now === 'done' || now === 'cancelled';
-    if (!ended) ticketTo(repo, ticket.key, 'failed');
-    repo.log({ ticket: ticket.key, actor: 'daemon', action, reason });
-    if (ended || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'failed')) return;
-    insertAsk(this.core, {
-      ticket: ticket.key, runId: null, type: 'choice', title: `${ticket.key} failed`, body: reason, options: [...FAILED_OPTIONS],
-      kind: 'failed', subject: null,
-    }, 'daemon');
+  /** Every move to `failed` comes here (`failTicket`, control.ts). */
+  private failTicket(ticket: Ticket, reason: string, run?: StageRun, action?: 'stage.fail' | 'ticket.fail'): void {
+    failTicket(this.core, ticket, reason, run, action);
   }
 
   /** Records the pass first (an intake pass its repo list, a spec pass its scope, before that); closing the pane and pruning are best-effort. */

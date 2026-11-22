@@ -27,6 +27,7 @@ import { policyFor } from '../policy/run-policy';
 import { widen } from '../policy/scope';
 import type { Repo } from '../store/repo';
 import type { Actor, Ask, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
+import { afterCommit } from './after';
 import { dropCcWrites } from './agent-files';
 import { backToWork, holdAtGate, insertAsk, logApplied, unapplied } from './asks';
 import { CHECK_PGID, normalise } from './check';
@@ -782,14 +783,14 @@ export async function resumeCommit(core: Core, ticket: Ticket, run: StageRun): P
 }
 
 /**
- * passRun can refuse before it changes anything (a bad intake repos.json), or throw after the pass is
+ * The stage's script, when it has one, then the pass (`afterCommit`, after.ts). passRun can refuse before it changes anything (a bad intake repos.json), or throw after the pass is
  * recorded; the ticket then fails rather than stay active without a run, and a gate's answer is over
  * all the same, recorded once. (A next stage that cannot start fails the ticket itself: `startStage`.)
  */
 async function pass(core: Core, ticket: Ticket, run: StageRun, stage: Stage, proof: Proof, summary: string, actor: Actor, answered?: Ask): Promise<void> {
   const { repo } = core.deps;
   try {
-    await core.passRun(ticket, run, stage, proof, summary, actor, answered);
+    await afterCommit(core, ticket, run, stage, proof, summary, actor, answered);
   } catch (e) {
     core.failRun(ticket, run, e);
     if (answered && unapplied(repo.getAsk(answered.id)!)) logApplied(repo, answered);

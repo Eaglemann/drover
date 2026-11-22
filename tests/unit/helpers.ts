@@ -20,7 +20,7 @@ export const clockAt = (t = 0) => ({ t, now() { return this.t; } });
 
 export type ScriptedChecks = CheckRunner & { calls: { command: string; cwd: string }[] };
 
-/** Answers successive calls from `script` (`fail:<output>` exits 1 with that output, `pass` exits 0), then exits 0. */
+/** Answers successive calls from `script` (`fail:<output>` exits 1 with that output, `timeout` ends as a command killed at its time limit, anything else exits 0), then exits 0. */
 export function checks(script: string[] = []): ScriptedChecks {
   const calls: { command: string; cwd: string }[] = [];
   const runner: CheckRunner = (command, cwd) => {
@@ -28,6 +28,7 @@ export function checks(script: string[] = []): ScriptedChecks {
     const step = script[calls.length - 1] ?? 'pass';
     const result = step.startsWith('fail:')
       ? { code: 1, output: step.slice('fail:'.length), timedOut: false }
+      : step === 'timeout' ? { code: -1, output: '\n[check timed out]', timedOut: true } // as `runGroup` ends one (check.ts)
       : { code: 0, output: '', timedOut: false };
     return { result: Promise.resolve(result), kill() {} };
   };
@@ -214,6 +215,11 @@ export async function atStage(key: string, stageId: string, runCheck?: CheckRunn
   if (run?.stageId === 'spec' && run.persona !== null) writeDefaultScope(run);
   return env;
 }
+
+/** The drover.yaml override for a flow of two stages: build (the fake `minimalist`, no check), then the script-only `notify` (`script`, with `extra` keys). */
+export const withScriptStage = (script = 'scripts/ok.ts', extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+  stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }, { id: 'notify', script, ...extra }],
+});
 
 /** The drover.yaml override that names the fixture's `dispatcher` (a fake agent) as the supervisor: `atStage(key, stage, undefined, withSupervisor())`. */
 export const withSupervisor = (): Record<string, unknown> => ({ supervisor: 'dispatcher' });

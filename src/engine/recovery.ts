@@ -15,10 +15,12 @@ import { message } from './errors';
 import { feedbackFile, readKept, readTicketRepos } from './folder';
 import { scopeKept } from './gates';
 import { applyGrant, raiseUnraised } from './grants';
+import { startOwnerless } from './ownerless';
 import { present } from './ownership';
 import { sendPrompt } from './pending';
 import { answerDiff, closeAwaited, resumeCommit } from './stage-diff';
 import { discardPendingFeedback, park, pendingFeedback, slotFree } from './schedule';
+import { answerScript, scriptUnsure } from './scripts';
 import { reconcileTurns } from './supervisor';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, worktreeAsks } from './worktree-recovery';
@@ -149,7 +151,7 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
   const due: [Ask, 'cancel' | 'pause' | 'over' | null][] = worktreeAsks(repo, key).map(w =>
     [w.ask, w.ask.answer === 'reject' ? 'cancel' : missing.some(m => m.repo === w.repo) ? null : 'over']);
   if (last && isStopAsk(last)) due.push([last, last.answer === 'cancel' ? 'cancel' : last.answer === 'take over' ? 'pause' : null]);
-  else if (last && gateAsk(repo, run)?.id === last.id) due.push([last, openRun(repo, key)?.id === run.id ? null : 'over']);
+  else if (last && gateAsk(repo, run, core.stage(core.ticket(key), run.stageId))?.id === last.id) due.push([last, openRun(repo, key)?.id === run.id ? null : 'over']);
   let cancelled = false;
   for (const [ask, word] of due) {
     if (!word || !unapplied(ask)) continue;
@@ -175,16 +177,20 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
     else applyBudget(core, ask);
   }
   for (const ask of repo.asksForTicket(key)) {
-    if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed' && ask.kind !== 'diff') || !unapplied(ask)) continue;
+    if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed' && ask.kind !== 'diff' && ask.kind !== 'script') || !unapplied(ask)) continue;
     const ticket = core.ticket(key);
     const of = ask.runId === null ? null : repo.getRun(ask.runId);
-    // A diff ask's answer is for its run as the ask left it: on one that has ended, or on a ticket no longer waiting, it is over.
-    const over = ask.kind === 'diff' && (ticket.state !== 'waiting_human' || openRun(repo, key)?.id !== of?.id);
+    // A diff or script ask's answer is for its run as the ask left it: on one that has ended, or on a ticket no longer waiting, it is over.
+    const over = (ask.kind === 'diff' || ask.kind === 'script') && (ticket.state !== 'waiting_human' || openRun(repo, key)?.id !== of?.id);
     if (ticket.state === 'done' || ticket.state === 'cancelled' || over) {
       logApplied(repo, ask);
       continue;
     }
     log(core, key, 'recover.apply', `ask ${ask.id}: ${ask.answer}`);
+    if (ask.kind === 'script') {
+      await answerScript(core, ticket, of!, core.stage(ticket, of!.stageId), ask);
+      return true; // cancelled, or its stage entered again
+    }
     if (ask.kind === 'diff') {
       await answerDiff(core, ticket, of!, core.stage(ticket, of!.stageId), ask);
       if (ask.answer === 'cancel') return true;
@@ -216,6 +222,7 @@ export async function settle(core: Core, ticket: Ticket, seen: Seen | null, sent
       return core.failTicket(ticket, message(e));
     }
   }
+  if (scriptUnsure(core, ticket, run)) return; // its script was running when the daemon stopped: asked about, not run again (scripts.ts)
   if (run.state === 'waiting_gate') return settleGate(core, ticket, run);
   if (seen) await settleLive(core, ticket, run, seen);
 }
@@ -229,9 +236,18 @@ export async function settle(core: Core, ticket: Ticket, seen: Seen | null, sent
  * check when the ticket is not active); else the ticket goes back to work through the slot check,
  * an ask a stopped daemon had queued for a denied tool call is raised, and without one a working
  * agent is nudged once, since whether its last prompt arrived is not known.
+ *
+ * A run with no persona that is no human's stage (a script, a panel) has no pane: it is never interrupted
+ * or started again for lack of one. It is entered again on the same run (`startOwnerless`), which goes on
+ * from the store and the ticket folder, so nothing is repeated.
  */
 async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, first, cause }: Seen): Promise<void> {
   const { repo } = core.deps;
+  const stage = core.stage(ticket, run.stageId);
+  if (run.persona === null && stage.owner !== 'human') {
+    if (ticket.state !== 'active') ticketTo(repo, ticket.key, 'active');
+    return startOwnerless(core, ticket, run, stage);
+  }
   const answers = undeliveredAnswers(repo, run); // every one, in order: several can wait (pending.ts)
   const recoverDeliver = () => log(core, ticket.key, 'recover.deliver', `ask ${answers.map(a => a.id).join(', ')}`);
   if (ticket.state === 'queued') {
@@ -298,11 +314,11 @@ function raiseStop(core: Core, ticket: Ticket, run: StageRun, cause: string, bod
  * its stage raises, and never delivered, which only an agent's own ask is. An agent may raise an
  * `approve` of its own, so one counts as the gate's only on a run that reached its gate (`gateAt`).
  */
-function gateAsk(repo: Repo, run: StageRun): Ask | undefined {
+function gateAsk(repo: Repo, run: StageRun, stage: Stage): Ask | undefined {
   const ask = repo.asksFor(run.id).at(-1);
   // A diff or budget ask is of type approve too, and is carried out by `answerDiff` or `applyBudget`.
   if (!ask || ask.deliveredAt !== null || ask.kind === 'diff' || ask.kind === 'budget') return undefined;
-  if (run.persona === null) return ask.type === 'task' ? ask : undefined;
+  if (stage.owner === 'human') return ask.type === 'task' ? ask : undefined; // (a run without a persona may be a script's or a panel's: no human stage)
   return ask.type === 'approve' && run.gateAt !== null ? ask : undefined;
 }
 
@@ -314,13 +330,13 @@ function gateAsk(repo: Repo, run: StageRun): Ask | undefined {
 async function settleGate(core: Core, ticket: Ticket, run: StageRun): Promise<void> {
   const { repo } = core.deps;
   const stage = core.stage(ticket, run.stageId);
-  const ask = gateAsk(repo, run);
+  const ask = gateAsk(repo, run, stage);
   if (ask && unapplied(ask)) {
     log(core, ticket.key, 'recover.apply', `ask ${ask.id}: ${ask.answer}`);
     return applyGateAnswer(core, ticket, run, stage, ask);
   }
   log(core, ticket.key, 'recover.gate', stage.id);
-  if (run.persona === null) return startHumanStage(core, ticket, run, stage);
+  if (stage.owner === 'human') return startHumanStage(core, ticket, run, stage);
   if (stage.id === 'spec' && !scopeKept(ticket, run)) return restartLostScope(core, ticket, run); // nothing to show the human
   return holdAtGate(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
 }

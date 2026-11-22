@@ -4,16 +4,17 @@ import { ctlDir } from '../agents/channel';
 import { HerdrError, type PaneInfo } from '../herdr/driver';
 import type { Repo } from '../store/repo';
 import type { Actor, Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, TicketState } from '../types';
-import { answersAsFeedback, applyGateAnswer, logApplied, unapplied, undeliveredAnswers } from './asks';
+import { answersAsFeedback, applyGateAnswer, FAILED_OPTIONS, insertAsk, logApplied, unapplied, undeliveredAnswers } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { realInside, resultFile, runPath, writeResult } from './folder';
+import { startOwnerless } from './ownerless';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
 import { closeAwaited, forgetCarried } from './stage-diff';
 import { closeTurnPane, endTurn } from './supervisor'; // a cycle (supervisor.ts imports this file): both use the other's functions only when called, never at load
-import { runTo, ticketTo } from './transitions';
+import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
 import { closeMainWorkspaces, createWorktrees, type Removal, removeWorktree } from './worktrees';
 
 const OPEN_RUN: RunState[] = ['starting', 'working', 'checking', 'waiting_gate'];
@@ -192,6 +193,27 @@ export function endRun(core: Core, run: StageRun, why: string): void {
   supersede(core, run.ticket, ask => ask.runId === run.id, why);
 }
 
+/**
+ * Every move to `failed` comes here. The run, when given, fails while it is still open: one that
+ * already ended (its pass or reject was recorded, or `interrupt` ended it, before what followed
+ * threw) is kept as recorded. The ticket fails unless it has ended, and the human is asked what to
+ * do with it (`FAILED_OPTIONS`, see asks.ts), once while that ask is open. Logged as `action`:
+ * `stage.fail` with a run or for a stage that could not start, else `ticket.fail`.
+ */
+export function failTicket(core: Core, ticket: Ticket, reason: string, run?: StageRun, action: 'stage.fail' | 'ticket.fail' = run ? 'stage.fail' : 'ticket.fail'): void {
+  const { repo, clock } = core.deps;
+  if (run && RUN_TRANSITIONS[repo.getRun(run.id)!.state].includes('failed')) runTo(repo, run.id, 'failed', { endedAt: clock.now() });
+  const now = repo.getTicket(ticket.key)!.state;
+  const ended = now === 'done' || now === 'cancelled';
+  if (!ended) ticketTo(repo, ticket.key, 'failed');
+  repo.log({ ticket: ticket.key, actor: 'daemon', action, reason });
+  if (ended || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'failed')) return;
+  insertAsk(core, {
+    ticket: ticket.key, runId: null, type: 'choice', title: `${ticket.key} failed`, body: reason, options: [...FAILED_OPTIONS],
+    kind: 'failed', subject: null,
+  }, 'daemon');
+}
+
 /** The run's pane is gone: the run ends and its stage starts again on a fresh run. */
 export async function restartStage(core: Core, ticket: Ticket, run: StageRun, why: string, feedback?: string): Promise<void> {
   const { repo } = core.deps;
@@ -264,7 +286,8 @@ export async function takeOver(core: Core, ticket: Ticket, answered?: Ask): Prom
  * Otherwise the agent works on in its pane with a fresh round count (and any answer it was not given
  * yet) once there is a slot, or, when the pane is gone or the run never got its launch prompt
  * (paused during its setup, or while its prompt waited), the stage starts again, with the answers it was never given as feedback and its pane closed. A run whose pane
- * the daemon closed, or meant to close, for its commit goes on with the commit. A ticket paused without an open run was
+ * the daemon closed, or meant to close, for its commit goes on with the commit. A run with no persona that is no human's stage is
+ * never restarted for lack of a pane: it is entered again on the same run (`startOwnerless`). A ticket paused without an open run was
  * waiting for a slot and waits again.
  * An answer not delivered yet goes as it is: delivery copes with a gone pane by passing it on.
  * When the pane must be looked at and herdr cannot be read, the resume is refused and nothing changes.
@@ -275,9 +298,12 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   // No agent starts while a worktree is missing (worktree-recovery.ts).
   if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const run = openRun(repo, ticket.key);
+  // A run with no persona that is no human's stage (a script, a panel) has no pane to look at: it is entered again as it is (ownerless.ts).
+  const stage = run && core.stage(ticket, run.stageId);
+  const ownerless = run?.persona === null && stage!.owner !== 'human';
   const committing = run?.state === 'checking' && (run.paneId === null || closeAwaited(core, run.id));
   // Whether the agent works on in its pane (the last case below): that pane is looked at before anything changes.
-  const inPane = run !== undefined && run.state !== 'waiting_gate' && !repo.openAsks().some(a => a.runId === run.id)
+  const inPane = run !== undefined && !ownerless && run.state !== 'waiting_gate' && !repo.openAsks().some(a => a.runId === run.id)
     && !(run.state === 'starting' && !undelivered(repo, run)) && !undeliveredAnswers(repo, run).length && !committing;
   const panes = inPane ? await core.snapshot() : null;
   if (inPane && !panes) throw new HerdrError('failed', `cannot resume ${ticket.key}: herdr cannot be read; try again`);
@@ -290,10 +316,14 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   // A gate's answer that was recorded and never carried out (the daemon stopped in between, and the ticket was paused before a
   // reconcile could carry it out): it is carried out now.
   const gate = run.state === 'waiting_gate' ? repo.asksFor(run.id).at(-1) : undefined;
-  if (gate?.kind === 'gate' && unapplied(gate)) return applyGateAnswer(core, ticket, run, core.stage(ticket, run.stageId), gate);
+  if (gate?.kind === 'gate' && unapplied(gate)) return applyGateAnswer(core, ticket, run, stage!, gate);
   if (run.state === 'waiting_gate' || repo.openAsks().some(a => a.runId === run.id)) {
     ticketTo(repo, ticket.key, 'waiting_human');
     return;
+  }
+  if (ownerless) {
+    ticketTo(repo, ticket.key, 'active');
+    return startOwnerless(core, ticket, run, stage!);
   }
   if (!undelivered(repo, run) && run.state === 'starting') {
     // Its agent never had its instructions: its waiting answers go with the restart, and its pane is closed.
