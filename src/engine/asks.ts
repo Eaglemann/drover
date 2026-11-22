@@ -16,6 +16,7 @@ import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery'
 import { hasOpenAsk, interrupt, notReconciled } from './recovery';
 import { deferAnswer, keepFeedback, pendingFeedback, slotFree } from './schedule';
 import { answerScript } from './scripts';
+import { restamp } from './seats';
 import { runTo, ticketTo } from './transitions';
 
 export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
@@ -523,6 +524,7 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
   const text = ask.kind === 'block' ? '' : deliveryText(core, ticket, run, ask);
   // A budget answer starts no round of its own: a `more rounds` round keeps its stop's output (it has no other: `lastOutput` is cleared).
   const kept = ask.kind === 'budget' && run.lastOutput === null ? repo.asksFor(run.id).filter(a => isStopAsk(a) && a.answer === 'more rounds').at(-1)?.body : undefined;
+  if (stopped) restamp(repo, run); // round numbers are used again: its seats go with it (seats.ts)
   if (stopped) repo.updateRun(run.id, { round: 1, lastOutput: null });
   // An agent past its report that is given an answer goes on working: an approval of its gate was for what it had reported (stage-diff.ts).
   if (run.state === 'checking' && run.gateAt !== null) repo.updateRun(run.id, { gateAt: null });

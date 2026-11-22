@@ -99,6 +99,8 @@ export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'star
   const seen: Seen = { panes: snapshot, first: !reconciled.get(core), cause };
   reconciled.set(core, true);
   reconnects.delete(core);
+  // First: each seat at work ends, and its retry is queued (seats.ts), so no ticket is parked for a slot one of them held.
+  if (cause === 'start') await reconcileSeats(core, snapshot);
   for (const { key } of repo.ticketRows()) {
     try {
       await reconcileTicket(core, key, seen);
@@ -107,7 +109,6 @@ export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'star
     }
   }
   if (cause === 'start') await reconcileTurns(core, snapshot); // open proposals stay as stored (spec section 14)
-  if (cause === 'start') await reconcileSeats(core, snapshot); // each seat at work ends, and its retry is queued (seats.ts)
 }
 
 async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<void> {

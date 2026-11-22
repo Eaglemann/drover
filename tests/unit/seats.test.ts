@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { agentCall, seatCli } from '../../src/agents/channel';
@@ -10,7 +10,8 @@ import type { Core } from '../../src/engine/core';
 import { Engine } from '../../src/engine/engine';
 import { EngineError } from '../../src/engine/errors';
 import { reconcile } from '../../src/engine/recovery';
-import { agentsLive, current, JUDGE_TIMEOUT_MS, keptOf, MAX_TRIES, seatDone } from '../../src/engine/seats';
+import * as roles from '../../src/engine/seat-roles';
+import { agentsLive, current, JUDGE_TIMEOUT_MS, keptOf, MAX_TRIES, seatDone, settlers, vetters } from '../../src/engine/seats';
 import { runTo } from '../../src/engine/transitions';
 import { seatCtl, seatDir, seatIdOf, stateDir, ticketDir } from '../../src/paths';
 import { evaluate } from '../../src/policy/evaluate';
@@ -20,6 +21,14 @@ import type { Seat, StageRun } from '../../src/types';
 import { answer, asPanel, checks, fakeGit, liveRun, seated, started, teardown, withSettler, withVetter } from './helpers';
 
 const channels: { stop(): unknown }[] = [];
+
+// Every role has a vetter and a settler, as it will once panels and judges exist: a test puts its own in over these.
+beforeEach(() => {
+  for (const role of ['reviewer', 'judge'] as const) {
+    withVetter(role, () => 'kept');
+    withSettler(role, async () => {});
+  }
+});
 
 afterEach(() => {
   for (const c of channels.splice(0)) c.stop();
@@ -212,7 +221,7 @@ test('done ends the seat, closes its pane and is logged', async () => {
   expect(await paneIds(env)).not.toContain(seat!.paneId!);
   expect(logged(env, 'seat.done').map(e => e.reason)).toEqual(['reviewer skeptic: two findings']);
   expect(logged(env, 'seat.retry')).toEqual([]);
-  expect(keptOf(env.repo.getSeat(seat!.id)!)).toBeUndefined(); // no vetter: nothing was read, nothing is kept
+  expect(keptOf(env.repo.getSeat(seat!.id)!)).toBe('kept'); // what its role's vetter returned
 });
 
 test('a second done from the same seat is refused and changes nothing', async () => {
@@ -626,3 +635,140 @@ test('marking a turn directory trusted takes out the mark of a seat that is gone
   expect(trustTurnDir(own)).toBeNull();
   expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ projects: { ...kept, [own]: { hasTrustDialogAccepted: true } } });
 });
+
+// ---- fix round 1 ----
+
+test('a done for a role with no vetter is refused, and nothing is kept', async () => {
+  const env = await started('S-1');
+  delete vetters.reviewer;
+  const [seat] = await seated(env, 'S-1', 'reviewer', ['skeptic']);
+  await expect(done(env, seat!.id)).rejects.toMatchObject({ code: 'no_vetter', message: 'drover cannot check what a reviewer seat wrote, so its done is not taken' });
+  expect(env.repo.getSeat(seat!.id)).toMatchObject({ state: 'working', outcome: null });
+  expect(keptOf(env.repo.getSeat(seat!.id)!)).toBeUndefined();
+  expect(existsSync(join(seatCtl(seat!.id), 'kept.json'))).toBe(false);
+});
+
+test('seats that ended for a role with no settler fail the stage, with the reason', async () => {
+  const env = await started('S-1');
+  delete settlers.reviewer;
+  const [seat] = await seated(env, 'S-1', 'reviewer', ['skeptic']);
+  await done(env, seat!.id);
+  expect(env.repo.getRun(seat!.runId)!.state).toBe('failed');
+  expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+  expect(logged(env, 'stage.fail').map(e => e.reason)).toEqual(['no settler is registered for reviewer seats: their stage cannot go on']);
+  await env.engine.tick();
+  expect(logged(env, 'stage.fail')).toHaveLength(1);
+});
+
+test('a seat done before a pause still counts after a resume that starts the rounds again, and the run settles', async () => {
+  const env = await started('S-1');
+  const { repo, engine } = env;
+  const run = liveRun(repo);
+  const calls: [string, number, string | null][][] = [];
+  withSettler('reviewer', async (_c, r) => void calls.push(current(repo, r, 'reviewer').map(s => [s.persona, s.round, s.outcome])));
+  repo.updateRun(run.id, { round: 3 });
+  const [skeptic] = await seated(env, 'S-1', 'reviewer', ['skeptic', 'minimalist']);
+  await done(env, skeptic!.id);
+  await engine.pauseTicket('S-1');
+  await engine.resumeTicket('S-1');
+  const now = repo.getRun(run.id)!;
+  expect(now.round).toBe(1);
+  expect(current(repo, now, 'reviewer').map(s => [s.persona, s.round, s.state, s.outcome])).toEqual([['skeptic', 1, 'ended', 'done'], ['minimalist', 1, 'working', null]]);
+  expect(repo.seatsForRun(run.id).map(s => [s.persona, s.round, s.outcome])).toEqual([['skeptic', 1, 'done'], ['minimalist', 0, 'cancelled'], ['minimalist', 1, null]]);
+  expect(calls).toEqual([]);
+  await done(env, repo.liveSeats()[0]!.id);
+  expect(calls.at(-1)).toEqual([['skeptic', 1, 'done'], ['minimalist', 1, 'done']]);
+});
+
+test('a judged stage paused in a later round is not handed its first round\'s verdict after the resume', async () => {
+  const env = await started('S-1');
+  const { repo, engine } = env;
+  const run = liveRun(repo);
+  const [old] = await seated(env, 'S-1', 'judge', ['skeptic']);
+  await done(env, old!.id, 'not met');
+  repo.updateRun(run.id, { round: 3 }); // two rejected rounds later
+  const [third] = await seated(env, 'S-1', 'judge', ['skeptic']);
+  const handed: number[][] = [];
+  withSettler('judge', async (_c, r) => void handed.push(current(repo, r, 'judge').map(s => s.id)));
+  await engine.pauseTicket('S-1'); // its judge of round 3 is at work
+  expect(repo.getSeat(third!.id)!.outcome).toBe('cancelled');
+  await engine.resumeTicket('S-1');
+  await engine.tick();
+  const now = repo.getRun(run.id)!;
+  expect(now.round).toBe(1);
+  expect(repo.getSeat(old!.id)!.round).toBe(0); // no run is ever in round 0
+  expect(repo.getSeat(third!.id)!.round).toBe(0);
+  const fresh = current(repo, now, 'judge');
+  expect(fresh).toMatchObject([{ persona: 'skeptic', try: 1, round: 1, state: 'working' }]);
+  expect(handed).toEqual([]); // its judge is at work: nothing is settled
+  await done(env, fresh[0]!.id, 'met');
+  expect(handed.at(-1)).toEqual([fresh[0]!.id]);
+  expect(handed.flat()).not.toContain(old!.id);
+});
+
+test('more rounds on a stopped stage starts its rounds again with the present round\'s finished seats, and no older one', async () => {
+  const env = await started('S-1');
+  const { repo, engine, clock } = env;
+  const run = liveRun(repo);
+  const [first] = await seated(env, 'S-1', 'judge', ['skeptic']);
+  await done(env, first!.id);
+  repo.updateRun(run.id, { round: 2 });
+  const [second] = await seated(env, 'S-1', 'judge', ['skeptic']);
+  await done(env, second!.id);
+  for (let i = 0; i < 2; i++) { // past the stage's timeout, then past twice that: it stops for the human
+    clock.t += 61 * 60_000;
+    await engine.tick();
+  }
+  await answer(engine, repo, 'S-1', 'more rounds');
+  const now = repo.getRun(run.id)!;
+  expect(now.round).toBe(1);
+  expect(repo.seatsForRun(run.id).map(s => [s.id, s.round])).toEqual([[first!.id, 0], [second!.id, 1]]);
+  expect(current(repo, now, 'judge').map(s => s.id)).toEqual([second!.id]);
+});
+
+test('one seat the pass cannot look at stops no other seat\'s, and is logged once', async () => {
+  const env = await started('S-1');
+  const { repo, engine } = env;
+  const [broken] = await seated(env, 'S-1', 'judge', ['skeptic']);
+  const [later] = await seated(env, 'S-1', 'reviewer', ['minimalist']);
+  expect(later!.state).toBe('working');
+  repo.updateRun(broken!.runId, { stageId: 'gone' }); // the pass reads the stage of a seat at work for its time limit: this throws for both
+  const [queued] = await seated(env, 'S-1', 'reviewer', ['planner']);
+  expect(queued!.state).toBe('working'); // started although the two before it could not be looked at
+  for (let i = 0; i < 3; i++) await engine.op(() => {});
+  expect(repo.logFor(null).filter(e => e.action === 'schedule.error').map(e => e.reason)).toEqual(['seatsPass: ticket S-1 has no stage gone']);
+  expect(repo.getSeat(broken!.id)!.state).toBe('working');
+});
+
+test('a daemon restart ends the seats before it settles the tickets: a ticket is not parked for a slot its own seat held', async () => {
+  const env = await started('S-1');
+  const { repo, herdr, clock } = env;
+  await seated(env, 'S-1', 'reviewer', ['skeptic']);
+  maxAgents(env, 'S-1', 1);
+  repo.setTicketState('S-1', 'waiting_human'); // as a daemon left it that died between an answer and what it starts
+  const again = new Engine({ repo, herdr, clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: fakeGit(repo), pr: new FakePr() });
+  let core!: Core;
+  await again.op(c => void (core = c));
+  await reconcile(core, 'start');
+  expect(repo.getTicket('S-1')!.state).toBe('active');
+  expect(logged(env, 'ticket.queue')).toHaveLength(1); // its start, and no other
+  expect(logged(env, 'seat.end').map(e => e.reason)).toEqual(['reviewer skeptic: interrupted: the daemon restarted']);
+});
+
+test('the role tables load from either end of the import cycle, and seats.ts hands out the same tables', async () => {
+  expect(settlers).toBe(roles.settlers);
+  expect(vetters).toBe(roles.vetters);
+  // The leaf has no import that runs: it is evaluated before the body of any module that imports it.
+  const leaf = readFileSync(join(import.meta.dir, '../../src/engine/seat-roles.ts'), 'utf8');
+  expect(leaf.split('\n').filter(l => /^\s*import\b/.test(l) && !/^\s*import type\b/.test(l))).toEqual([]);
+  // A module that registers at load, entered before and after each module of the cycle.
+  const src = join(import.meta.dir, '../../src/engine');
+  for (const first of ['seats', 'control', 'ownerless', 'schedule', 'budget', 'recovery', 'engine']) {
+    for (const order of [[first, 'seat-roles'], ['seat-roles', first]]) {
+      const code = `${order.map(m => `const ${m.replace('-', '')} = await import(${JSON.stringify(join(src, `${m}.ts`))});`).join('\n')}
+        seatroles.settlers.reviewer = async () => {}; delete seatroles.settlers.reviewer; console.log('loaded');`;
+      const r = Bun.spawnSync([process.execPath, '-e', code], { env: { PATH: process.env.PATH ?? '' } });
+      expect([order.join(' then '), r.stdout.toString().trim(), r.stderr.toString().trim()]).toEqual([order.join(' then '), 'loaded', '']);
+    }
+  }
+}, 30_000);

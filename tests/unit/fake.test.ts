@@ -14,7 +14,7 @@ import { loadProject } from '../../src/config/project';
 import { Engine } from '../../src/engine/engine';
 import { runDir } from '../../src/engine/folder';
 import { seatCtl, seatDir, seatIdOf, stateDir, ticketDir } from '../../src/paths';
-import { answer, checks, clockAt, fakeGit, liveRun, seated, setup, teardown, withSupervisor } from './helpers';
+import { answer, checks, clockAt, fakeGit, liveRun, seated, setup, teardown, withSettler, withSupervisor, withVetter } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const FAKE = resolve(import.meta.dir, '../../src/agents/fake.ts');
@@ -438,6 +438,8 @@ test('the fake agent started in a seat\'s directory as the daemon starts it writ
   const f = { severity: 'nit', repo: 'api', file: 'README.md', line: 1, text: 'typo' };
   writeFileSync(join(ticketDir('SHOP-1'), 'fake.json'), JSON.stringify({ '@seat': { skeptic: [{ findings: [f] }] } }));
   await engine.startTicket('SHOP-1');
+  withVetter('reviewer', (_c, _t, s) => readFileSync(join(seatDir('SHOP-1', s.id), 'findings.skeptic.json'), 'utf8'));
+  withSettler('reviewer', async () => {});
   const [seat] = await seated(env, 'SHOP-1', 'reviewer', ['skeptic']);
   const channel = startAgentChannel(repo, agentHandlers(engine, repo), 5, undefined, {}, seatHandlers(engine, repo));
   const agent = Bun.spawn(['/bin/sh', '-c', fakeAgentCommand(seatDir('SHOP-1', seat!.id), seatCtl(seat!.id))], {

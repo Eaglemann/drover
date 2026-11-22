@@ -24,6 +24,7 @@ import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { keepFile, readKept } from './folder';
 import { ours, present } from './ownership';
+import { settlers, vetters } from './seat-roles';
 import { hasOpenAsk } from './recovery';
 import { seatTo } from './transitions';
 import { orderedWorktrees, rootPane, writeWorktreeList } from './worktrees';
@@ -31,20 +32,11 @@ import { orderedWorktrees, rootPane, writeWorktreeList } from './worktrees';
 export const JUDGE_TIMEOUT_MS = 10 * 60_000;
 export const MAX_TRIES = 2;
 
-/**
- * What a role does once every seat of a run's present round has ended (a panel's verdict, a judge's):
- * called on each pass while the run's ticket is active and the run has no proof. One that goes on to
- * `diffCheck` first moves a `working` run to `checking`: `applyDiff` discards the diff of a `working` run.
- */
-export type Settler = (core: Core, run: StageRun) => Promise<void>;
-/** Reads and checks what the seat wrote, at its `done`: returns the text to keep, or throws an `EngineError` to refuse the `done`. */
-export type Vetter = (core: Core, ticket: Ticket, seat: Seat) => string;
-
-/** Per role, registered by the role's module when it loads (panel.ts, judging.ts). */
-export const settlers: Partial<Record<SeatRole, Settler>> = {};
-export const vetters: Partial<Record<SeatRole, Vetter>> = {};
+// Per role, registered by the role's module when it loads; kept in a leaf module so that no load order finds them unset (seat-roles.ts).
+export { type Settler, settlers, type Vetter, vetters } from './seat-roles';
 
 const RETRIED: SeatOutcome[] = ['timed_out', 'interrupted', 'failed'];
+const ROLES: SeatRole[] = ['reviewer', 'judge'];
 const refusedClose = new WeakMap<Core, Set<number>>(); // per engine: seats whose pane close herdr refused, said once
 
 const keptFile = (seatId: number): string => join(seatCtl(seatId), 'kept.json');
@@ -148,14 +140,24 @@ export function cancelSeats(core: Core, key: string, why: string): void {
 
 /**
  * At a resume (control.ts): a fresh seat, first try, for each persona of the run's present round whose
- * current seat ended any other way than `done` or `waived` (the pause ended it). Returns them: a resume
- * that starts the run's rounds again moves them to the new round.
+ * current seat ended any other way than `done` or `waived` (the pause ended it).
  */
-export function reseat(core: Core, run: StageRun): Seat[] {
+export function reseat(core: Core, run: StageRun): void {
   const { repo } = core.deps;
-  return (['reviewer', 'judge'] as const).flatMap(role => current(repo, run, role))
-    .filter(s => s.state === 'ended' && s.outcome !== 'done' && s.outcome !== 'waived')
-    .map(s => queue(core, s, s.persona, 1));
+  for (const s of ROLES.flatMap(role => current(repo, run, role))) {
+    if (s.state === 'ended' && s.outcome !== 'done' && s.outcome !== 'waived') queue(core, s, s.persona, 1);
+  }
+}
+
+/**
+ * Before the run's rounds start again at 1 (a resume, `more rounds` on a stopped stage; `run` as it is
+ * before that): round numbers are used again, so every seat of the run is moved. The present round's
+ * current seats that finished (`done`, `waived`) or have not ended go to round 1: what they found still
+ * counts. Every other seat goes to round 0, which no run is ever in: it is never current again.
+ */
+export function restamp(repo: Repo, run: StageRun): void {
+  const kept = new Set(ROLES.flatMap(role => current(repo, run, role)).filter(s => s.state !== 'ended' || s.outcome === 'done' || s.outcome === 'waived').map(s => s.id));
+  for (const s of repo.seatsForRun(run.id)) repo.updateSeat(s.id, { round: kept.has(s.id) ? 1 : 0 });
 }
 
 /**
@@ -211,13 +213,15 @@ async function startSeat(core: Core, ticket: Ticket, seat: Seat, panes: PaneInfo
 /**
  * The seat's `done` (daemon/seats.ts). Only a `working` seat has one. Its role's vetter reads what it
  * wrote first and may refuse, which changes nothing; what the vetter returns is kept where no agent can
- * write (`keptOf`). Then the seat ends `done` and its pane is closed.
+ * write (`keptOf`). Then the seat ends `done` and its pane is closed. A role without a vetter has no
+ * `done`: nothing a seat wrote is taken unchecked.
  */
 export async function seatDone(core: Core, seatId: number, summary: string): Promise<void> {
   const seat = core.deps.repo.getSeat(seatId);
   if (seat?.state !== 'working') throw new EngineError('no_active_seat', 'no working seat matches this done');
-  const kept = vetters[seat.role]?.(core, core.ticket(seat.ticket), seat);
-  if (kept !== undefined) keepFile(keptFile(seat.id), kept);
+  const vet = vetters[seat.role];
+  if (!vet) throw new EngineError('no_vetter', `drover cannot check what a ${seat.role} seat wrote, so its done is not taken`);
+  keepFile(keptFile(seat.id), vet(core, core.ticket(seat.ticket), seat));
   await endSeat(core, seat, 'done', summary);
 }
 
@@ -233,47 +237,59 @@ export async function seatDone(core: Core, seatId: number, summary: string): Pro
  *   open ask raises the budget ask (`raiseBudget`): its approval lets the next pass start them. A
  *   successor queued by a failed start waits for the next pass;
  * - each live run without proof, of an active ticket, whose seats of its present round have all ended
- *   is handed to the settler of each role among them. A settler that throws fails the run.
+ *   is handed to the settler of each role among them. A settler that throws fails the run, and so
+ *   does a role without a settler: its seats are never passed over.
+ * A seat or run that cannot be looked at (a throw) stops none of the others; the first such error is
+ * thrown once the pass is through, which `schedule` logs once while it lasts.
  */
 export async function seatsPass(core: Core): Promise<void> {
   const { repo } = core.deps;
+  const errors: unknown[] = [];
+  const each = async <T>(items: T[], fn: (item: T) => Promise<void>): Promise<void> => {
+    for (const item of items) await fn(item).catch(e => void errors.push(e));
+  };
   const live = repo.liveSeats();
   const left = repo.seatsWithPane();
   if (live.length || left.length) {
     let panes = await core.snapshot();
-    for (const seat of left) if (await closeSeatPane(core, seat, panes)) panes = await core.snapshot();
-    for (const seat of live) {
+    await each(left, async seat => {
+      if (await closeSeatPane(core, seat, panes)) panes = await core.snapshot();
+    });
+    await each(live, async seat => {
       const why = endsWhy(core, seat, panes) ?? (await agentGone(core, seat, panes));
-      if (!why) continue;
+      if (!why) return;
       await endSeat(core, seat, ...why, panes);
       if (seat.paneId !== null) panes = await core.snapshot(); // what is left decides whether the next one is a workspace's last pane
-    }
-    for (const seat of repo.liveSeats().filter(s => s.state === 'queued')) {
+    });
+    await each(repo.liveSeats().filter(s => s.state === 'queued'), async seat => {
       const ticket = core.ticket(seat.ticket);
-      if (ticket.state !== 'active') continue;
+      if (ticket.state !== 'active') return;
       if (overBudget(repo, ticket)) {
         if (!hasOpenAsk(repo, ticket.key)) await raiseBudget(core, ticket.key);
-        continue;
+        return;
       }
-      if (!panes || agentsLive(repo, ticket.project, seat.role === 'judge' ? seat.runId : undefined) >= ticket.config!.limits.maxAgents) continue;
+      if (!panes || agentsLive(repo, ticket.project, seat.role === 'judge' ? seat.runId : undefined) >= ticket.config!.limits.maxAgents) return;
       await startSeat(core, ticket, seat, panes);
-    }
+    });
   }
-  for (const run of repo.liveRuns()) {
-    if (run.proof !== null) continue;
+  await each(repo.liveRuns(), async run => {
+    if (run.proof !== null) return;
     const seats = repo.seatsForRun(run.id).filter(s => s.round === run.round);
-    if (!seats.length || seats.some(s => s.state !== 'ended')) continue;
+    if (!seats.length || seats.some(s => s.state !== 'ended')) return;
     for (const role of new Set(seats.map(s => s.role))) {
       const ticket = core.ticket(run.ticket);
       const now = repo.getRun(run.id)!;
-      if (ticket.state !== 'active' || now.proof !== null || !settlers[role]) continue;
+      if (ticket.state !== 'active' || now.proof !== null) return;
       try {
-        await settlers[role](core, now);
+        const settler = settlers[role];
+        if (!settler) throw new Error(`no settler is registered for ${role} seats: their stage cannot go on`);
+        await settler(core, now);
       } catch (e) {
         core.failRun(ticket, now, e);
       }
     }
-  }
+  });
+  if (errors.length) throw errors[0];
 }
 
 /** At the daemon's start (recovery.ts): no seat at work survives a daemon restart; each ends `interrupted`, which queues its retry. Queued ones stay. */

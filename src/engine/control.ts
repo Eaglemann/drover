@@ -12,7 +12,7 @@ import { isOwnerless, startOwnerless } from './ownerless';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
-import { cancelSeats, closeSeatPane, reseat } from './seats'; // a cycle, as with supervisor.ts below
+import { cancelSeats, closeSeatPane, reseat, restamp } from './seats'; // a cycle, as with supervisor.ts below
 import { closeAwaited, forgetCarried } from './stage-diff';
 import { closeTurnPane, endTurn } from './supervisor'; // a cycle (supervisor.ts imports this file): both use the other's functions only when called, never at load
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
@@ -300,7 +300,7 @@ export async function takeOver(core: Core, ticket: Ticket, answered?: Ask): Prom
  * the daemon closed, or meant to close, for its commit goes on with the commit. A run with no persona that is no human's stage is
  * never restarted for lack of a pane: it is entered again on the same run (`startOwnerless`). A ticket paused without an open run was
  * waiting for a slot and waits again.
- * A run with seats gets a fresh one for each persona the pause left unfinished (`reseat`, seats.ts), in the round the run goes on in.
+ * A run with seats gets a fresh one for each persona the pause left unfinished (`reseat`, seats.ts); when its rounds start again, its seats are moved with it (`restamp`).
  * An answer not delivered yet goes as it is: delivery copes with a gone pane by passing it on.
  * When the pane must be looked at and herdr cannot be read, the resume is refused and nothing changes.
  */
@@ -325,7 +325,7 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
     return;
   }
   if (!run) return park(repo, ticket.key);
-  const seats = reseat(core, run);
+  reseat(core, run);
   // A gate's answer that was recorded and never carried out (the daemon stopped in between, and the ticket was paused before a
   // reconcile could carry it out): it is carried out now.
   // (Not always the run's last ask: a script ask can follow the approval, and an open one is answered first.)
@@ -354,8 +354,8 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   // The agent goes on with its run, also when an answer waits for it (a grant approved while taken over, say): a fresh round count.
   // (A pane gone by then restarts the stage on a fresh run as the answer is delivered.)
   if (!committing) {
+    restamp(repo, run); // round numbers are used again: its seats go with it (seats.ts)
     repo.updateRun(run.id, { round: 1, lastOutput: null });
-    for (const seat of seats) repo.updateSeat(seat.id, { round: 1 });
   }
   if (slotFree(repo, ticket)) await proceed(core, ticket);
   else park(repo, ticket.key);
