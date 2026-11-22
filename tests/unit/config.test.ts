@@ -189,6 +189,19 @@ test('a supervisor that can edit is refused; one that holds only supervisor powe
   expect(loadProject(root).supervisor).toBe('boss');
 });
 
+test('an opencode or cursor supervisor is refused: no sandbox or hook holds it; claude, codex and fake load', () => {
+  const root = writeTempProject({ supervisor: 'boss' });
+  mkdirSync(join(root, 'personas'), { recursive: true });
+  for (const agent of ['opencode', 'cursor']) {
+    writeFileSync(join(root, 'personas/boss.md'), `---\nagent: ${agent}\ncan: [read_code]\n---\nBoss.\n`);
+    expect(problemsOf(root)).toContain(`supervisor: persona boss runs ${agent}, which drover cannot hold to its own directory; use claude, codex or fake`);
+  }
+  for (const agent of ['claude', 'codex', 'fake']) {
+    writeFileSync(join(root, 'personas/boss.md'), `---\nagent: ${agent}\ncan: [read_code]\n---\nBoss.\n`);
+    expect(loadProject(root).supervisor).toBe('boss');
+  }
+});
+
 test('the planner may not supervise: it holds comment and reject_stage', () => {
   expect(problemsOf(writeTempProject({ supervisor: 'planner' }))).toContain('supervisor: persona planner may hold only read_code, nudge_agent, restart_agent, pause_ticket');
 });

@@ -138,7 +138,6 @@ test('checkSource: a regular file in the ticket folder, a worktree or the projec
   file(join(wt, 'notes.md'));
   expect(check('ticket.md')).toBe(join(dir, 'ticket.md'));
   expect(check(join(dir, 'ticket.md'))).toBe(join(dir, 'ticket.md'));
-  expect(check(file(join(dir, 'notes', '03-01-check-output.txt')))).toMatch(/check-output\.txt$/);
   expect(check(join(wt, 'notes.md'))).toMatch(/notes\.md$/);
   expect(check(join(ticket.config!.root, 'drover.yaml'))).toMatch(/drover\.yaml$/);
   expect(check('/etc/passwd')).toBeNull();
@@ -160,6 +159,7 @@ test('checkSource: a regular file in the ticket folder, a worktree or the projec
   expect(check(file(join(asker, 'answer.md')))).toBeNull();
   expect(check(file(join(dir, 'results', '03-build.json')))).toBeNull();
   expect(check(file(join(dir, 'feedback', '03-build.md')))).toBeNull();
+  expect(check(file(join(dir, 'notes', '03-01-check-output.txt')))).toBeNull(); // the notes, earlier applied answers among them
   writeFileSync(join(turnDir('S-1', turn.id), 'mine.md'), 'x');
   expect(check(`sup-${turn.id}/mine.md`)).toBeNull();
   expect(check(file(join(dir, 'sup-999', 'x.md')))).toBeNull(); // another turn's directory is not the supervisor's to read either

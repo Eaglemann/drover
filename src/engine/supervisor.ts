@@ -3,9 +3,9 @@
  * the ticket config's `supervisor` persona, bound to that ask's ticket, in a pane split from the
  * ticket's first worktree, which ends with a proposal or without one (proposals.ts). One turn per
  * project at a time, asks in id order. A turn counts against no slot (spec section 8). It never
- * changes its ask: the human answers it, with or without the proposal. A real agent (Claude Code,
- * Codex, OpenCode, Cursor) is launched read-only whatever its persona (launch.ts), under its own hook
- * decision (daemon/turns.ts), and is typed only paths and fixed sentences (`turnPrompt`).
+ * changes its ask: the human answers it, with or without the proposal. A real agent (Claude Code or
+ * Codex; config/project.ts refuses the others) is launched read-only whatever its persona (launch.ts),
+ * under its own hook decision (daemon/turns.ts), and is typed only paths and fixed sentences (`turnPrompt`).
  *
  * Every live turn is looked at after each queued operation (`supervise`), from the store and one
  * snapshot: it ends when its ask is no longer open, its ticket is taken over, cancelled or done, its
@@ -30,7 +30,7 @@ import type { Core } from './core';
 import { agentFileDrift, driftError } from './agent-files';
 import { message } from './errors';
 import { askFile, writeAskFile } from './folder';
-import { cleaned, TRUST_REFUSED, trustDialogShown } from './launching';
+import { cleaned, notReady, READY_WAIT_MS } from './launching';
 import { ours, present } from './ownership';
 import { turnTo } from './transitions';
 import { orderedWorktrees, rootPane } from './worktrees';
@@ -267,11 +267,14 @@ async function startReal(core: Core, ticket: Ticket, ask: Ask, turn: SupervisorR
     others: otherWorktrees(repo, ticket.key), git, features, inRunDir: true,
   });
   cleaned(core, ticket, plan.removed);
-  if (kind === 'claude') trustTurnDir(turnDir(ticket.key, turn.id)); // the turn directory is drover's own: no dialog for it
+  const unmarked = kind === 'claude' ? trustTurnDir(turnDir(ticket.key, turn.id)) : null; // the turn directory is drover's own: no dialog for it
+  if (unmarked) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'supervisor.trust', reason: `supervisor run ${turn.id}: no trust mark: ${unmarked}` });
   const paneId = await splitTurn(core, turn, root, { cwd: plan.cwd, env: plan.env });
   await herdr.startAgent(paneId, kind, plan.args);
-  // A dialog on screen all the same (the mark was lost to a live session's rewrite, say): nothing is typed, the prompt's Enter would answer it.
-  if (kind === 'claude' && await trustDialogShown(core, paneId)) throw new Error(`${TRUST_REFUSED}; the ask is left to you`);
+  // Typed only at the agent's own input box: a dialog on screen all the same (the mark was lost to a live session's rewrite, say)
+  // would take the prompt's Enter as its answer.
+  const why = await notReady(core, paneId, kind, READY_WAIT_MS);
+  if (why) throw new Error(`${why}${unmarked ? ` (no trust mark: ${unmarked})` : ''}; the ask is left to you`);
   turnTo(repo, turn.id, 'working'); // before its prompt: the agent's first tool call may come before herdr says the prompt went in
   await herdr.prompt(paneId, turnPrompt(persona, {
     ask, run: ask.runId === null ? null : repo.getRun(ask.runId), askFile: askFile(ticket.key, ask.id), ticketDir: dir, worktreesFile: `${dir}/worktrees.txt`, projectRoot: config.root, cli: turnCli(turn.id),

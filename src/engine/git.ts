@@ -21,7 +21,8 @@ export interface Snapshot { tree: string; ignored: string[]; submodules: string[
  * `presentSkipAtBase`: the `presentSkip` list of the snapshot taken at the stage's base. In a sparse checkout a skip-worktree entry with
  * nothing on disk keeps its mark (outside the cone, no deletion) unless that list holds it: it was on disk then, and was removed since.
  */
-export interface SnapOpts { presentSkipAtBase?: string[] }
+/** `keepLock`: a stale `index.lock` of drover's is left (`stage`): for a look from outside the run's own jobs, which may meet a commit's live lock. */
+export interface SnapOpts { presentSkipAtBase?: string[]; keepLock?: boolean }
 /** `tree`: what was handed to `git commit`. `committed`: the commit's tree, when a hook made it another. */
 export type Committed = { ok: true; sha: string | null; tree: string; committed?: string } | { ok: false; changed: boolean; output: string };
 
@@ -220,14 +221,17 @@ export async function gitTooOld(version = (): Promise<string | null> => text({ p
 interface Staged extends Snapshot { presentSkip: string[]; keys: string[]; was: string | null; stamp: string }
 
 /** `snapshot`, with what `commit` goes on from: the config's driver keys, and the checkout's index as it was. */
-async function stage(co: Checkout, index: string, presentSkipAtBase?: string[]): Promise<Staged | null> {
+async function stage(co: Checkout, index: string, presentSkipAtBase?: string[], keepLock = false): Promise<Staged | null> {
   // An `index.lock` a killed daemon left behind is drover's own when its mark names it: removed, at the first look after. Any other
-  // lock is someone's git at work, or theirs to remove: it is left, and a commit that meets it is refused.
-  const lock = join(co.gitDir, 'index.lock');
-  const mark = join(co.gitDir, LOCK_MARK);
-  const stale = lstatSync(lock, { throwIfNoEntry: false });
-  if (stale && readText(mark) === lockId(stale)) rmSync(lock, { force: true });
-  rmSync(mark, { force: true }); // with its lock, or without one: a mark never outlives the lock it names
+  // lock is someone's git at work, or theirs to remove: it is left, and a commit that meets it is refused. With `keepLock` nothing is
+  // removed: a commit of the run may hold such a lock right now (between its copy of the index and its rename).
+  if (!keepLock) {
+    const lock = join(co.gitDir, 'index.lock');
+    const mark = join(co.gitDir, LOCK_MARK);
+    const stale = lstatSync(lock, { throwIfNoEntry: false });
+    if (stale && readText(mark) === lockId(stale)) rmSync(lock, { force: true });
+    rmSync(mark, { force: true }); // with its lock, or without one: a mark never outlives the lock it names
+  }
   const keys = await driverKeys(co);
   if (!keys) return null;
   try {
@@ -402,7 +406,7 @@ export const realGit: GitReader = {
   },
 
   async snapshot(co, indexFile, opts) {
-    const staged = await stage(co, indexFile, opts?.presentSkipAtBase);
+    const staged = await stage(co, indexFile, opts?.presentSkipAtBase, opts?.keepLock);
     return staged && { tree: staged.tree, ignored: staged.ignored, submodules: staged.submodules, presentSkip: staged.presentSkip };
   },
 

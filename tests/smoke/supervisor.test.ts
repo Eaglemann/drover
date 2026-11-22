@@ -1,6 +1,8 @@
 /**
  * Smoke lines for a real supervisor (plan 3 Task 12): the only place a real supervisor agent runs. The owner allows 4
- * prompts in all; runs 1 and 2 spent 3, so a run may send MAX_PROMPTS = 1.
+ * prompts in all; runs 1 and 2 spent 3, so a run may send MAX_PROMPTS = 1. That cap is per run: every run may spend it
+ * again, so the lines that prompt (S1, S2, S3) run only with `DROVER_SMOKE_PROMPTS=1` set, and are skipped otherwise;
+ * S4 sends no prompt and always runs.
  *
  * Run them alone: `bun run test:smoke -t 'S '` (every test here is named `S lines: …`, and no line of agents.test.ts
  * matches), or one line: `-t 'S1 '`. In order: S4 (no prompt: what herdr shows for a pane whose agent exited), S1, S3
@@ -31,7 +33,9 @@ import { RealHerdr } from '../../src/herdr/real';
 import { SESSION, skip as herdrSkip } from '../e2e/helpers';
 import { baseEnv, CACHE, CLI, CODEX_REPO, daemonEnv, gitOk, GITCONFIG, PROJECTS, redact, REPO, sh, STATE, TMP, until } from './helpers';
 
-const MAX_PROMPTS = 1; // of the owner's 4: runs 1 and 2 counted 3 (task-12-report.md)
+const MAX_PROMPTS = 1; // of the owner's 4: runs 1 and 2 counted 3 (task-12-report.md); per run
+/** Whether the lines that prompt a real supervisor run: only when asked for by name. */
+const PROMPTS_ON = process.env.DROVER_SMOKE_PROMPTS === '1';
 const MINUTE = 60_000;
 const LINE_MS = 5 * MINUTE;
 const TEMPLATE = join(import.meta.dir, 'project-supervisor');
@@ -569,8 +573,9 @@ async function noDialog(l: L, kind: 'claude' | 'codex', tag: string): Promise<vo
   if (p.dialog) l.skip(`no prompt sent: ${kind} started by hand showed a dialog (${p.dialog}); a turn's launch would meet it too`);
 }
 
-/** A line that could pass the run's prompt cap is skipped, never started (the guard holds a second turn's prompt back). */
+/** A line that would prompt without DROVER_SMOKE_PROMPTS=1, or could pass the run's prompt cap, is skipped, never started (the guard holds a second turn's prompt back). */
 function budget(l: L): void {
+  if (!PROMPTS_ON) l.skip('no prompt is sent unless DROVER_SMOKE_PROMPTS=1 is set');
   if (flow.prompts + 1 > MAX_PROMPTS) l.skip(`prompt cap: ${flow.prompts} sent this run, at most ${MAX_PROMPTS}`);
 }
 

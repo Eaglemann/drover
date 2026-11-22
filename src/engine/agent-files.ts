@@ -85,7 +85,7 @@ export async function agentFileDrift(core: Core, ticket: Ticket, run: StageRun |
     }
     const index = join(ticketDir(ticket.key), 'diffs', `${stage ? basename(runPath(ticket.key, run.n, run.stageId)) : basename(turnDir(ticket.key, run.id))}.${wt.repo}.launch.index`);
     mkdirSync(dirname(index), { recursive: true });
-    const shot = await git.snapshot(co, index);
+    const shot = await git.snapshot(co, index, { keepLock: true }); // a look: a lock is the run's own snapshots' to clear (git.ts `stage`)
     rmSync(index, { force: true });
     const changes = shot && await git.changes(co, head, shot.tree);
     // What git ignores is in no tree: of the agent and config files found on disk, those it ignores.

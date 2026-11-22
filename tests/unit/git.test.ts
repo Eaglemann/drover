@@ -525,6 +525,19 @@ test('an index.lock a killed daemon left is drover\'s own and removed; anyone el
   rmSync(lock);
 });
 
+test('a snapshot with keepLock (the diff pane\'s look, the launch\'s file look) leaves drover\'s own marked lock and its mark', async () => {
+  const { co } = await edited();
+  const lock = join(co.gitDir, 'index.lock');
+  writeFileSync(lock, 'a commit of the run holds it'); // as `commit` holds it between its copy of the index and the rename
+  const st = statSync(lock);
+  writeFileSync(join(co.gitDir, 'drover-index-lock'), `${st.ino}:${st.size}:${st.mtimeMs}`);
+  expect(await realGit.snapshot(co, index(), { keepLock: true })).not.toBeNull();
+  expect(existsSync(lock)).toBe(true);
+  expect(existsSync(join(co.gitDir, 'drover-index-lock'))).toBe(true);
+  await realGit.snapshot(co, index()); // a snapshot of the run's own takes it as a killed daemon's
+  expect(existsSync(lock)).toBe(false);
+});
+
 test('what a person staged in the worktree is not dropped: the commit is refused', async () => {
   const main = repository({ 'a.txt': 'a\n', 'b.txt': 'b\n' });
   const wt = worktree(main);

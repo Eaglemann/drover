@@ -4,6 +4,7 @@ import { createServer, type Socket } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { kindsOf, otherWorktrees, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
 import { ConfigError, loadProject, unsupportedFields } from '../config/project';
+import { agentFileDrift, driftError } from '../engine/agent-files';
 import { budgetView } from '../engine/budget';
 import { takeOver } from '../engine/control';
 import type { Core } from '../engine/core';
@@ -114,7 +115,7 @@ async function focusAgent(core: Core, key: string): Promise<void> {
  * one (`DIFF_PLUGINS`), else a shell started in the worktree (its path is herdr's, so it is passed as
  * the pane's `cwd`, never typed) that runs `diffCommand` from the run's recorded base tree to its
  * judged end tree, or with none recorded to the worktree's tree now; both checked before anything is
- * split. Returns the new pane's id.
+ * split, and so are the files that shell reads (`agentFileDrift`). Returns the new pane's id.
  */
 async function diffPane(core: Core, key: string): Promise<string> {
   const { repo, herdr } = core.deps;
@@ -123,11 +124,15 @@ async function diffPane(core: Core, key: string): Promise<string> {
   if (!wt) throw new EngineError('bad_state', `ticket ${key} has no worktree`);
   const panes = await core.snapshot() ?? herdrDown();
   if (!present(wt, panes)) throw new EngineError('bad_state', `the worktree for ${wt.repo} of ticket ${key} is not open in herdr`);
+  // A plugin's pane runs the plugin's own command, not a shell of yours: no start file of the worktree is read for it.
   const plugin = (await herdr.plugins()).find(p => (DIFF_PLUGINS.includes(p.pluginId) || DIFF_PLUGINS.includes(p.name)) && p.panes.length > 0);
   if (plugin) return herdr.openPluginPane(plugin.pluginId, plugin.panes[0]!, { targetPaneId: rootPane(core, ticket, panes), cwd: wt.path, placement: 'split' });
   const run = repo.runsFor(key).at(-1);
   const trees = run === undefined ? null : runTrees(ticket, run, wt.repo);
   if (!run || trees?.base == null || !TREE_ID.test(trees.base)) throw new EngineError('bad_state', `ticket ${key} has no recorded base to diff against`);
+  // The shell is yours, unsandboxed, in a worktree an agent may just have written: the files a new pane's shell reads must be as committed, as for an agent's launch.
+  const drift = await agentFileDrift(core, ticket, run);
+  if (drift.length) throw new EngineError('bad_state', driftError(drift, false).message);
   const end = trees.end ?? await treeNow(core, ticket, run, wt);
   const command = end === null ? null : diffCommand(trees.base, end);
   if (command === null) throw new EngineError('bad_state', `ticket ${key}: the worktree's tree to diff against could not be read`);

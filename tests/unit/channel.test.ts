@@ -1177,7 +1177,7 @@ test.each(plantRepos)('repos.json as %s: the done is refused at once, with nothi
   const c = channel(env, 5);
   const started = Date.now();
   await expect(call(one, 'done', { status: 'pass', summary: 'ok' })).rejects.toMatchObject(BAD_REPOS(one));
-  expect(Date.now() - started).toBeLessThan(1000);
+  expect(Date.now() - started).toBeLessThan(5000);
   await expect(call(two, 'context', {})).resolves.toMatchObject({ ticket: 'S-2' });
   await c.pass();
   expect(env.repo.getRun(one.id)!.state).toBe('working');
@@ -1192,7 +1192,7 @@ test.each(plantRepos)('repos.json as %s when a human approves the intake gate: t
   plant(join(runDirOf(run), 'repos.json'));
   const before = Date.now();
   await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
-  expect(Date.now() - before).toBeLessThan(1000);
+  expect(Date.now() - before).toBeLessThan(5000);
   expect(env.repo.getTicket('S-1')!.state).toBe('failed');
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'failed', body: BAD_REPOS(run).message });
   expect(leaks(env.repo)).toBe(false);

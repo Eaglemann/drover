@@ -26,7 +26,10 @@ export interface Ui {
   mode: 'list' | 'detail' | { input: 'answer' | 'edit' | 'note' | 'move'; text: string } | { confirm: Confirm }; status: string | null;
   /** In the detail, the first line shown. */
   scroll?: number;
-  /** In the detail of an ask, the id of the proposal it showed when it opened (null: none); `enter` accepts only that one. */
+  /**
+   * In the detail of an ask, the id of the proposal it showed when it opened (null: none); `enter` accepts only that one. In the
+   * confirm of a proposed cancel, the proposal it is for.
+   */
   shown?: number | null;
   /**
    * Why the open input or detail can no longer be acted on (its ask or ticket went, its proposal was
@@ -36,10 +39,19 @@ export interface Ui {
   stale?: string;
   /** A dropped paste's rest is being thrown away (app.ts): the status line says so, whatever the mode, until esc. */
   held?: true;
+  /**
+   * The selected item went away and the selection now rests on the one that took its row (`follow`),
+   * said as `the selection moved to …`: the next key that would act on it is not acted on, so a key
+   * meant for the item that went is never taken for its neighbour. A move clears it.
+   */
+  moved?: string;
 }
 export type Request = { method: string; params: Record<string, unknown> };
-/** What waits for `y`: cancelling the ticket, or turning autonomous mode on for the project or the ticket (off is one key). */
-export type Confirm = 'cancel' | 'auto-project' | 'auto-ticket';
+/**
+ * What waits for `y`: cancelling the ticket, accepting the supervisor's proposed `cancel` of one of the daemon's own choices,
+ * or turning autonomous mode on for the project or the ticket (off is one key).
+ */
+export type Confirm = 'cancel' | 'accept-cancel' | 'auto-project' | 'auto-ticket';
 
 /** The board's columns, each with its tickets in view order; a ticket at a stage that is no column is shown in the first. */
 export function columnsOf(p: BoardProject): { id: string; tickets: BoardTicket[] }[] {
@@ -110,7 +122,21 @@ function submit(kind: 'answer' | 'edit' | 'note' | 'move', text: string, s: Retu
   return req('ask.answer', text ? { id: ask.id, answer, note: text } : { id: ask.id, answer });
 }
 
+/**
+ * The next UI state for `key`, and the request it makes. While the selection rests where `follow` moved it
+ * (Ui.moved), a key that would send or open something is not acted on: the status line says to press it
+ * again. A move, a quit, or a key that does nothing here goes on as usual.
+ */
 export function press(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; quit?: true } {
+  if (ui.moved === undefined) return act(ui, key, view);
+  const { moved, ...rest } = ui;
+  const r = act(rest, key, view);
+  if (MOVES.has(key) || r.quit) return r;
+  if (!r.send && r.ui.mode === 'list') return { ...r, ui: { ...r.ui, moved } };
+  return { ui: { ...rest, status: `${moved}; press the key again` } };
+}
+
+function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; quit?: true } {
   const s = selection(view, ui);
   const { project, ticket, ask } = s;
   const list: Ui = { ...closed(ui), mode: 'list' };
@@ -119,6 +145,7 @@ export function press(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Re
   if (typeof mode === 'object' && 'confirm' in mode) {
     if (key !== 'y') return { ui: list };
     if (mode.confirm === 'auto-project') return project ? { ui: list, send: req('auto.set', { project: project.name, on: true }) } : { ui: list };
+    if (mode.confirm === 'accept-cancel') return ask?.proposal ? { ui: list, send: acceptOf(ask) } : { ui: list };
     if (!ticket) return { ui: list };
     return { ui: list, send: mode.confirm === 'cancel' ? req('ticket.cancel', { key: ticket.key }) : req('auto.set', { ticket: ticket.key, on: true }) };
   }
@@ -153,6 +180,8 @@ export function press(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Re
   // Autonomous mode applies proposals with no human: turning it on waits for `y`, turning it off does not.
   if (project && key === 'A') return project.auto ? send('auto.set', { project: project.name, on: false }) : { ui: { ...ui, mode: { confirm: 'auto-project' } } };
   if (ask) {
+    // A proposed cancel of a stopped stage, a stage stopped for its rejects or a failed ticket waits for `y`, as `x` does.
+    if (key === 'enter' && ask.proposal?.answer === 'cancel' && ask.kind !== 'agent') return { ui: { ...ui, mode: { confirm: 'accept-cancel' }, shown: ask.proposal.id } };
     if (key === 'enter' && (ask.type === 'approve' || ask.type === 'task' || ask.proposal)) return { ui, send: acceptOf(ask) };
     if (key === 'a') return input('answer');
     if (key === 'e' && ask.proposal) return input('edit', ask.proposal.answer);
@@ -168,7 +197,7 @@ export function press(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Re
     case 'p': return send(ticket.mark === '=' ? 'ticket.resume' : 'ticket.pause', k);
     case 'x': return { ui: { ...ui, mode: { confirm: 'cancel' } } };
     case 'm': return input('move');
-    case 'd': return send('ticket.diff', k);
+    case 'd': return { ui: { ...ui, status: `the diff of ${ticket.key} opens in a new pane of its workspace in herdr` }, send: req('ticket.diff', k) };
     case 'T': return (ticket.auto ?? project!.auto) ? send('auto.set', { ticket: ticket.key, on: false }) : { ui: { ...ui, mode: { confirm: 'auto-ticket' } } };
   }
   return { ui };
@@ -195,10 +224,18 @@ export function follow(ui: Ui, before: BoardView, after: BoardView): Ui {
     return p ? at : staled(at, `project ${was.project.name} is no longer on the board`);
   }
   const what = ui.focus === 'inbox' ? (was.ask ? `ask ${was.ask.id} is no longer open` : null) : (was.ticket ? `${was.ticket.key} is no longer on the board` : null);
-  if (row < 0) return what === null ? (ui.mode === 'list' || ui.stale !== undefined ? at : { ...closed(at), mode: 'list' }) : staled(at, what);
+  if (row < 0 && what === null) return ui.mode === 'list' || ui.stale !== undefined ? at : { ...closed(at), mode: 'list' };
+  if (row < 0 && ui.mode !== 'list') return staled(at, what!);
+  if (row < 0) {
+    // The selection now rests on the item that took the row: the next key that would act on it is held back (`press`).
+    const next = selection(after, at);
+    const to = ui.focus === 'inbox' ? next.ask && `ask ${next.ask.id}` : next.ticket?.key;
+    return to ? { ...staled(at, what!), moved: `the selection moved to ${to}` } : staled(at, what!);
+  }
   if (ui.focus !== 'inbox' || ui.stale !== undefined) return at;
   const now = p!.inbox[row]!.proposal?.id ?? null;
   const edit = typeof ui.mode === 'object' && 'input' in ui.mode && ui.mode.input === 'edit';
-  if ((edit && now !== (was.ask!.proposal?.id ?? null)) || (ui.mode === 'detail' && now !== ui.shown)) return staled(at, `the proposal for ask ${was.ask!.id} changed`);
+  const confirmed = typeof ui.mode === 'object' && 'confirm' in ui.mode && ui.mode.confirm === 'accept-cancel';
+  if ((edit && now !== (was.ask!.proposal?.id ?? null)) || ((ui.mode === 'detail' || confirmed) && now !== ui.shown)) return staled(at, `the proposal for ask ${was.ask!.id} changed`);
   return at;
 }

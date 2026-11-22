@@ -218,6 +218,9 @@ test('a version 2 store migrates to main_workspaces with terminal_id', () => {
   const r = new Repo(db);
   r.recordMainWorkspace('/r/api', 'w3', 'term_7');
   expect(r.mainWorkspaces()).toEqual([{ repoPath: '/r/api', workspaceId: 'w3', terminalId: 'term_7' }]);
+  // The supervisor's tables come with the indexes `supervise` and the board read them by, as in a new store.
+  const indexes = (db.query(`SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_proposals_ask', 'idx_turns_project', 'idx_turns_ask') ORDER BY name`).all() as { name: string }[]).map(i => i.name);
+  expect(indexes).toEqual(['idx_proposals_ask', 'idx_turns_ask', 'idx_turns_project']);
 });
 
 test('a failed version 2 migration leaves version 2 untouched', () => {

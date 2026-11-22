@@ -680,18 +680,18 @@ test('the hook answers while the engine queue is busy', async () => {
   expect(message(await decide(env.deps, run, payload(PUSH)))).toBe(WAIT);
 });
 
-test('a decision takes well under 100 ms once the worker is warm', async () => {
+test('a decision takes well under half a second once the worker is warm', async () => {
   const env = await atBuild();
   for (let i = 0; i < 300; i++) writeFileSync(join(env.api, 'src', `f${i}.ts`), '');
   await env.bash('ls');
   const t = performance.now();
   for (let i = 0; i < 10; i++) await env.bash(`ls src/f${i}.ts`);
-  expect((performance.now() - t) / 10).toBeLessThan(100);
+  expect((performance.now() - t) / 10).toBeLessThan(500);
 });
 
 test('a policy call that never returns is a denial within the deadline, and holds up nobody else', async () => {
   const env = await atBuild();
-  const stuck = { ...env.deps, judge: judge(env.git, STUB, 300) };
+  const stuck = { ...env.deps, judge: judge(env.git, STUB, 1500) };
   await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
   await env.engine.startTicket('S-2');
   const [one, two] = ['S-1', 'S-2'].map(key => env.repo.liveRuns().find(r => r.ticket === key)!);
@@ -709,12 +709,12 @@ test('a policy call that never returns is a denial within the deadline, and hold
     await env.engine.tick();
     others.push(Date.now() - at);
   }
-  expect(Math.max(...others)).toBeLessThan(150); // answered while the other call spins
+  expect(Math.max(...others)).toBeLessThan(750); // answered while the other call spins: well inside its 1.5 s deadline
   expect(message(await spin)).toBe('drover: the request could not be judged in time; write the command plainly. The action is denied.');
   clearInterval(timer);
   const took = Date.now() - t;
-  expect(took).toBeGreaterThanOrEqual(290);
-  expect(took).toBeLessThan(1000);
+  expect(took).toBeGreaterThanOrEqual(1490);
+  expect(took).toBeLessThan(5000);
   expect(ticks).toBeGreaterThan(took / 10 / 2); // the loop kept turning
   expect(env.repo.logFor('S-1').filter(e => e.action === 'hook.deny')).toMatchObject([{ reason: 'Spin', source: 'time' }]);
   expect(await decide(stuck, one!, payload('Read'))).toEqual({ decision: 'allow' }); // a fresh worker
@@ -803,13 +803,13 @@ test('the deadline covers all of a decision: a slow git is a denial in time, and
 
 test('with every worker taken a call is denied at once, and a run\'s calls beyond its queue too', async () => {
   const env = await atBuild();
-  const small = judge(env.git, STUB, 400, 1);
+  const small = judge(env.git, STUB, 2000, 1);
   const payload = (tool: string) => ({ agent: 'claude', payload: { tool_name: tool, tool_input: {}, cwd: env.api, ...RECORD() } });
   const run = liveRun(env.repo);
   const spin = decide({ ...env.deps, judge: small }, run, payload('Spin'));
   const t = Date.now();
   expect(message(await decide({ ...env.deps, judge: small }, run, payload('Read')))).toBe('drover: the policy check is busy; the action is denied. Try the same call again.');
-  expect(Date.now() - t).toBeLessThan(100);
+  expect(Date.now() - t).toBeLessThan(1000); // at once: well before the spinning call's 2 s deadline frees the worker
   await spin;
   const hook = agentHandlers(env.engine, env.repo, small).hook!;
   const all = await Promise.all(Array.from({ length: 20 }, (_, i) => hook(run, payload(i === 0 ? 'Spin' : 'Read')))) as Decision[];

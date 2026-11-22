@@ -222,7 +222,10 @@ describe.skipIf(Boolean(skip))('board, supervisor and plugin', () => {
     expect(Bun.spawnSync(['stty', process.platform === 'darwin' ? '-f' : '-F', tty, 'cols', '90', 'rows', '30']).exitCode).toBe(0);
     await waitFor(() => readPane(paneId).split('\n').some(l => l.startsWith('+ BOARD - shop') && l.trimEnd().length === 90), 10_000, 'the board redrawn 90 wide');
 
-    herdr('pane', 'send-keys', paneId, 'tab', 'enter'); // the inbox, then its first row's proposal
+    // One key per read: keys that reach the board in one read are taken as a paste (app.ts), so each is sent once the last one shows.
+    herdr('pane', 'send-keys', paneId, 'tab'); // the inbox
+    await waitForPane(paneId, ['tab board']);
+    herdr('pane', 'send-keys', paneId, 'enter'); // its first row's proposal
     await until('the question to be answered', async () => ((await asksOf('BO-1')).some(a => a.id === question.id) ? undefined : true), 15_000);
     const answer = (await logOf('BO-1')).filter(l => l.action === 'ask.answer' && l.reason === 'the job queue');
     expect(answer).toEqual([expect.objectContaining({ actor: 'human', source: `proposal ${question.proposal!.id}: ${question.proposal!.source}` })]);
@@ -232,7 +235,7 @@ describe.skipIf(Boolean(skip))('board, supervisor and plugin', () => {
     await waitForPane(paneId, ['^ BO-1 task']);
     herdr('pane', 'send-text', paneId, 'r');
     await waitForPane(paneId, [`fail ask ${test.id}, note:`]);
-    herdr('pane', 'send-text', paneId, '\x1b[200~looks\nfine\x1b[201~'); // as keys, its line break would send the note "looks"
+    herdr('pane', 'send-text', paneId, '\x1b[200~looks\nfine\x1b[201~'); // a bracketed paste: its line break is a space in the note
     await waitForPane(paneId, [`fail ask ${test.id}, note: looks fine`]);
     expect((await asksOf('BO-1')).map(a => a.id)).toEqual([test.id]);
     herdr('pane', 'send-keys', paneId, 'esc');

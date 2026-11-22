@@ -1,9 +1,9 @@
 import { afterEach, expect, setSystemTime, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import { type BoardIO, boardOnTerminal, keyReader, PASTE_HELD, PASTE_RESUMED, RESTORE, runBoard, type Terminal } from '../../src/board/app';
-import type { BoardView } from '../../src/board/keys';
+import { type BoardView, press, type Ui } from '../../src/board/keys';
 import { RpcError } from '../../src/daemon/protocol';
-import { project, sketch } from './helpers-board';
+import { project, sketch, ui } from './helpers-board';
 
 afterEach(() => { setSystemTime(); });
 
@@ -51,15 +51,45 @@ const read = (...chunks: string[]) => {
 };
 
 test('the terminal\'s bytes become key names', () => {
-  expect(read('\x1b[A\x1b[Bjk\t\x7f\x1b[D\x1bOC')).toEqual(['up', 'down', 'j', 'k', 'tab', 'backspace', 'left', 'right']);
-  expect(read('\x1bOA\x1bOB\x08\n')).toEqual(['up', 'down', 'backspace', 'enter']);
-  expect(read('\x1b[1;5C\x1b[<0;10;5M\x1b[>1u\x1b[=5h\x00é漢')).toEqual(['é', '漢']); // other sequences, private ones too, and controls dropped
+  expect(read('\x1b[A', '\x1b[B', 'j', 'k', '\t', '\x7f', '\x1b[D', '\x1bOC')).toEqual(['up', 'down', 'j', 'k', 'tab', 'backspace', 'left', 'right']);
+  expect(read('\x1bOA', '\x1bOB', '\x08', '\r')).toEqual(['up', 'down', 'backspace', 'enter']);
+  expect(read('\x1b[1;5C\x1b[<0;10;5M\x1b[>1u\x1b[=5h\x00é', '漢')).toEqual(['é', '漢']); // other sequences, private ones too, and controls dropped
   expect(read('\x03')).toEqual(['ctrl-c']);
 });
 
-test('nothing after an enter in one read is a key', () => {
-  expect(read('looks fine\rxy\r')).toEqual([...'looks fine', 'enter']);
-  expect(read('a\r', 'x')).toEqual(['a', 'enter', 'x']); // the next read is
+test('one read gives at most one key: a read of more, or a line feed, is pasted text', () => {
+  expect(read('looks fine\rxy\r')).toEqual(['paste:looks fine\nxy\n']);
+  expect(read('a\r', 'x')).toEqual(['paste:a\n', 'x']); // the next read is a key
+  expect(read('\x1b[Bp\x1b[A')).toEqual(['paste:p']); // named keys dropped
+  expect(read('\r', '\n', '\n\n')).toEqual(['enter', 'paste:\n', 'paste:\n\n']); // Return sends a carriage return; a line feed is a paste's
+  expect(read('a\x03')).toEqual(['a', 'ctrl-c']); // ctrl-c in a read quits
+});
+
+/** What the board sends for these reads, one `feed` each, from `at`. */
+function sends(at: Ui, ...reads: string[]): unknown[] {
+  const v = sketch();
+  const r = keyReader();
+  let u = at;
+  const sent: unknown[] = [];
+  for (const k of reads.flatMap(c => r.feed(c))) {
+    const out = press(u, k, v);
+    u = out.ui;
+    if (out.send) sent.push(out.send);
+  }
+  return sent;
+}
+
+test('a paste the terminal did not bracket runs no board command and sends no answer; typed one key per read, the same text does', () => {
+  const onTicket = ui({ focus: 'board', row: 1 }); // SHOP-142: t takes over, p pauses, x then y cancels
+  expect(sends(onTicket, 'use the proxy')).toEqual([]);
+  expect(sends(onTicket, 'xy')).toEqual([]);
+  expect(sends(onTicket, 'Ay')).toEqual([]); // autonomous mode stays off
+  expect(sends(ui({ focus: 'inbox', row: 2 }), 'a use redis\n')).toEqual([]);
+  expect(sends(ui({ focus: 'inbox', row: 1 }), '\n')).toEqual([]); // a lone line feed on the gate approves nothing
+  expect(sends(ui({ focus: 'inbox', row: 1 }), '\n\n')).toEqual([]);
+  expect(sends(ui({ focus: 'inbox', row: 2 }), 'a', 'use redis', '\r')).toEqual([{ method: 'ask.answer', params: { id: 3, answer: 'use redis' } }]);
+  expect(sends(onTicket, 'x', 'y')).toEqual([{ method: 'ticket.cancel', params: { key: 'SHOP-142' } }]);
+  expect(sends(ui({ focus: 'inbox', row: 1 }), '\r')).toEqual([{ method: 'ask.accept', params: { id: 2 } }]);
 });
 
 test('a bracketed paste is one key, whatever reads it spans; a sequence cut by a read waits for the rest', () => {
@@ -73,7 +103,7 @@ test('a bracketed paste is one key, whatever reads it spans; a sequence cut by a
   expect(r.flush()).toEqual(['esc']); // nothing came after it: the esc key
   expect(r.feed('\x1b[1;')).toEqual([]);
   expect(r.flush()).toEqual([]); // an unfinished sequence is dropped, never read as `[` and the rest
-  expect(r.feed('\x1bx')).toEqual(['esc', 'x']);
+  expect(r.feed('\x1bx')).toEqual(['paste:x']); // two keys in one read
 });
 
 test('polls, draws, sends a key\'s request and shows its error for 5 s', async () => {
@@ -265,10 +295,10 @@ test('the selection follows its ask across an outage', async () => {
   expect(r.sent).toEqual([['ask.accept', { id: 3, proposal: 9 }]]); // ask 3, not ask 2 now in row 2... nor the approve in its old row
 });
 
-test('a multi-line paste into an answer is text; with no bracketed paste only its first line is sent', async () => {
+test('a multi-line paste into an answer is text, bracketed or not: nothing is sent', async () => {
   for (const [chunk, want] of [
     ['\x1b[200~looks fine\rxy\r\x1b[201~', []],
-    ['looks fine\rxy\r', [['ask.answer', { id: 1, answer: 'looks fine' }]]],
+    ['looks fine\rxy\r', []],
   ] as const) {
     const io = scripted(m => (m === 'board' ? sketch() : { ok: true }));
     const done = runBoard(io, { intervalMs: 1000 });
@@ -278,6 +308,32 @@ test('a multi-line paste into an answer is text; with no bracketed paste only it
     await tick(40);
     expect(io.calls.filter(c => c[0] !== 'board')).toEqual(want as unknown as [string, object][]);
     if (want.length === 0) expect(io.screen()).toContain('answer ask 1: looks fine xy');
+    io.press('ctrl-c');
+    await done;
+  }
+});
+
+test('e puts the proposal in the line only when the line shows all of it, and enter sends an edit only while it still does', async () => {
+  for (const cols of [80, 400]) {
+    const v = sketch();
+    v.projects[0]!.inbox[2]!.proposal!.answer = `in-process, ${'because '.repeat(36)}`; // about 300 characters
+    const io = scripted(m => (m === 'board' ? v : { ok: true }));
+    io.size = () => ({ cols, rows: 24 });
+    const done = runBoard(io, { intervalMs: 1000 });
+    await until(() => io.screen().includes('+ BOARD'), 'a frame');
+    io.press('tab', 'down', 'down', 'e');
+    if (cols === 80) {
+      await until(() => io.screen().includes('this proposal is longer than the line: o, then enter, accepts it'), 'the status');
+      expect(io.screen()).not.toContain('edit the proposal for ask 3');
+    } else {
+      await until(() => io.screen().includes('edit the proposal for ask 3: in-process, because'), 'the edit line');
+      io.press('x');
+      io.size = () => ({ cols: 120, rows: 24 }); // the pane shrank: the line no longer shows all of it
+      io.press('enter');
+      await until(() => io.screen().includes('the line is longer than the pane'), 'the refusal');
+    }
+    await tick(20);
+    expect(io.calls.filter(c => c[0] !== 'board')).toEqual([]);
     io.press('ctrl-c');
     await done;
   }
@@ -606,7 +662,7 @@ test('an escape sequence split anywhere by a 105 ms gap is no keys: neither esc 
   }
   r.feed('\x1b');
   expect(r.flush()).toEqual(['esc']);
-  expect(r.feed('jk')).toEqual(['j', 'k']); // no sequence's tail: keys as typed
+  expect(r.feed('j')).toEqual(['j']); // no sequence's tail: the key as typed
 });
 
 test('A asks before turning autonomous mode on; y sends it', async () => {

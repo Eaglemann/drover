@@ -1,14 +1,15 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { turnCli, turnCtl, turnDir } from '../../src/agents/channel';
-import { kindsOf, preflight, prepareHomes, type Probe } from '../../src/agents/launch';
+import { kindsOf, preflight, prepareHomes, type Probe, trustTurnDir } from '../../src/agents/launch';
 import { loadProject } from '../../src/config/project';
 import { call } from '../../src/daemon/client';
 import { askFile } from '../../src/engine/folder';
 import { propose } from '../../src/engine/proposals';
 import { stopStage } from '../../src/engine/rounds';
+import { NOT_READY } from '../../src/engine/launching';
 import { turnCommands } from '../../src/engine/supervisor';
 import { HerdrError } from '../../src/herdr/driver';
 import { stateDir, ticketDir, turnIdOf } from '../../src/paths';
@@ -134,15 +135,6 @@ test('a codex supervisor works in its own directory, its only writable root', as
   expect(config).toContain(`["projects".${JSON.stringify(own)}]\n"trust_level" = "untrusted"`); // Codex reads no project layer where it starts
   for (const w of env.repo.worktreesFor('S-1')) expect(args.join(' ')).not.toContain(realpathSync(w.path));
   expect(readFileSync(join(turnCtl(turn.id), 'codex-hook'), 'utf8')).toContain(realpathSync(turnCtl(turn.id)));
-});
-
-test('an opencode supervisor is started without arguments, read-only as any opencode persona', async () => {
-  const env = await realSupervisor('opencode');
-  const ask = await env.raise();
-  const turn = env.repo.turnsForAsk(ask.id)[0]!;
-  expect(turn.state).toBe('working');
-  expect(env.herdr.calls.slice(env.before).find(c => c.method === 'startAgent')!.args).toEqual([turn.paneId, 'opencode', []]);
-  expect(env.herdr.calls.slice(env.before).find(c => c.method === 'splitPane')!.args[1]).toMatchObject({ cwd: realpathSync(turnDir('S-1', turn.id)) });
 });
 
 test('ticket start preflights the supervisor\'s agent kind', async () => {
@@ -302,20 +294,63 @@ test('a claude turn whose pane shows the trust dialog ends failed, and nothing i
   const ask = await env.raise();
   const turn = env.repo.turnsForAsk(ask.id)[0]!;
   expect(turn).toMatchObject({ state: 'ended', outcome: 'failed' });
+  const file = join(stateDir(), 'claude-home', '.claude.json'); // not made yet: no mark was written, and the refusal says why
   expect(env.repo.logFor('S-1').find(e => e.action === 'supervisor.end')!.reason)
-    .toBe('failed: Claude Code asks whether to trust the folder it started in, and drover types nothing into a dialog; the ask is left to you');
+    .toBe(`failed: Claude Code asks whether to trust the folder it started in, and drover types nothing into a dialog (no trust mark: ${file} is missing `
+      + `(log in for drover first: CLAUDE_CONFIG_DIR='${join(stateDir(), 'claude-home')}' claude auth login)); the ask is left to you`);
   expect(env.herdr.calls.slice(env.before).filter(c => c.method === 'prompt')).toEqual([]);
   expect(env.repo.logFor('S-1').some(e => e.action === 'supervisor.start')).toBe(false);
   expect(env.repo.logFor('S-1').some(e => /safety|Accessing/.test(e.reason ?? ''))).toBe(false); // the screen is matched, never logged
   expect(env.repo.getAsk(ask.id)!.state).toBe('open');
 });
 
+test('a codex turn whose pane shows Codex\'s trust dialog ends failed, and nothing is typed', async () => {
+  const env = await realSupervisor('codex');
+  const start = env.herdr.startAgent.bind(env.herdr);
+  env.herdr.startAgent = async (pane, kind, args) => {
+    await start(pane, kind, args);
+    if (kind === 'codex') env.herdr.show(pane, '  Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit\n  Press enter to continue');
+  };
+  const ask = await env.raise();
+  expect(env.repo.turnsForAsk(ask.id)[0]).toMatchObject({ state: 'ended', outcome: 'failed' });
+  expect(env.repo.logFor('S-1').find(e => e.action === 'supervisor.end')!.reason).toBe(`failed: ${NOT_READY('codex')}; the ask is left to you`);
+  expect(env.herdr.calls.slice(env.before).filter(c => c.method === 'prompt')).toEqual([]);
+  expect(env.repo.getAsk(ask.id)!.state).toBe('open');
+});
+
+test('a turn whose agent shows a blank screen at first is typed once its input box shows', async () => {
+  const env = await realSupervisor();
+  const box = env.herdr.startScreen.claude!;
+  env.herdr.startScreen = {};
+  const start = env.herdr.startAgent.bind(env.herdr);
+  env.herdr.startAgent = async (pane, kind, args) => {
+    await start(pane, kind, args);
+    setTimeout(() => env.herdr.show(pane, box), 600); // drawn a moment after herdr called it ready
+  };
+  const ask = await env.raise();
+  expect(env.repo.turnsForAsk(ask.id)[0]!.state).toBe('working');
+  expect(env.herdr.calls.slice(env.before).filter(c => c.method === 'prompt')).toHaveLength(1);
+});
+
+test('a turn whose agent never shows its input box ends failed, and nothing is typed', async () => {
+  const env = await realSupervisor();
+  env.herdr.startScreen = {};
+  const ask = await env.raise();
+  expect(env.repo.turnsForAsk(ask.id)[0]).toMatchObject({ state: 'ended', outcome: 'failed' });
+  expect(env.repo.logFor('S-1').find(e => e.action === 'supervisor.end')!.reason).toMatch(/^failed: claude did not show its input box, so drover typed nothing: a dialog may be on screen; answer it in the pane \(no trust mark: .+\); the ask is left to you$/);
+  expect(env.herdr.calls.slice(env.before).filter(c => c.method === 'prompt')).toEqual([]);
+  expect(env.repo.getAsk(ask.id)!.state).toBe('open');
+}, 15_000);
+
 test('a claude turn\'s directory is marked trusted in drover\'s own Claude Code record, the rest kept', async () => {
   const env = await realSupervisor();
   const file = join(stateDir(), 'claude-home', '.claude.json');
   const gone = join(realpathSync(stateDir()), 'tickets', 'S-9', 'sup-99'); // a turn whose control directory is gone
+  const live = join(realpathSync(stateDir()), 'tickets', 'S-9', 'sup-5'); // a live turn's: its control directory is there
+  mkdirSync(turnCtl(5), { recursive: true });
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, JSON.stringify({ numStartups: 3, oauthAccount: { id: 'x' }, projects: { '/x/repo': { hasTrustDialogAccepted: true, lastCost: 1 }, [gone]: { hasTrustDialogAccepted: true } } }));
+  const kept = { '/x/repo': { hasTrustDialogAccepted: true, lastCost: 1 }, '/x/sup-3': { hasTrustDialogAccepted: true }, [live]: { hasTrustDialogAccepted: true } }; // `/x/sup-3`: not under <state>/tickets
+  writeFileSync(file, JSON.stringify({ numStartups: 3, oauthAccount: { id: 'x' }, projects: { ...kept, [gone]: { hasTrustDialogAccepted: true } } }));
   let atStart: unknown;
   const start = env.herdr.startAgent.bind(env.herdr);
   env.herdr.startAgent = async (pane, kind, args) => {
@@ -326,21 +361,54 @@ test('a claude turn\'s directory is marked trusted in drover\'s own Claude Code 
   const turn = env.repo.turnsForAsk(ask.id)[0]!;
   expect(turn.state).toBe('working');
   const own = realpathSync(turnDir('S-1', turn.id));
-  expect(atStart).toEqual({ numStartups: 3, oauthAccount: { id: 'x' }, projects: { '/x/repo': { hasTrustDialogAccepted: true, lastCost: 1 }, [own]: { hasTrustDialogAccepted: true } } });
+  expect(atStart).toEqual({ numStartups: 3, oauthAccount: { id: 'x' }, projects: { ...kept, [own]: { hasTrustDialogAccepted: true } } });
   expect(statSync(file).mode & 0o777).toBe(0o600);
-  });
+  expect(env.repo.logFor('S-1').some(e => e.action === 'supervisor.trust')).toBe(false);
+});
 
-test('no record of drover\'s Claude Code folder yet: none is made, and the turn starts', async () => {
+test('no record of drover\'s Claude Code folder yet: none is made, the log says why, and the turn starts', async () => {
   const env = await realSupervisor();
   const ask = await env.raise();
-  expect(env.repo.turnsForAsk(ask.id)[0]!.state).toBe('working');
-  expect(existsSync(join(stateDir(), 'claude-home', '.claude.json'))).toBe(false);
+  const turn = env.repo.turnsForAsk(ask.id)[0]!;
+  expect(turn.state).toBe('working');
+  const file = join(stateDir(), 'claude-home', '.claude.json');
+  expect(existsSync(file)).toBe(false);
+  expect(env.repo.logFor('S-1').find(e => e.action === 'supervisor.trust')!.reason)
+    .toBe(`supervisor run ${turn.id}: no trust mark: ${file} is missing (log in for drover first: CLAUDE_CONFIG_DIR='${join(stateDir(), 'claude-home')}' claude auth login)`);
+});
+
+test('a record of drover\'s Claude Code folder that cannot be read as an object gets no mark, and says why without its content', () => {
+  const state = realpathSync(mkdtempSync(join(tmpdir(), 'drover-state-')));
+  temps.push(state);
+  const file = join(state, 'claude-home', '.claude.json');
+  const dir = join(state, 'tickets', 'S-1', 'sup-1');
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(dirname(file), { recursive: true });
+  const cases: [() => void, string][] = [
+    [() => mkdirSync(file), 'is not a regular file or is over 16 MiB'],
+    [() => symlinkSync('/dev/null', file), 'is not a regular file or is over 16 MiB'],
+    [() => writeFileSync(file, '{"secret": '), 'is not JSON'],
+    [() => writeFileSync(file, '["secret"]'), 'is not a JSON object'],
+  ];
+  for (const [make, why] of cases) {
+    rmSync(file, { recursive: true, force: true });
+    make();
+    expect(trustTurnDir(dir, state)).toBe(`${file} ${why}`);
+  }
+  rmSync(file, { recursive: true, force: true });
+  writeFileSync(file, '{}');
+  expect(trustTurnDir(dir, state)).toBeNull();
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ projects: { [dir]: { hasTrustDialogAccepted: true } } });
 });
 
 test('a real turn whose pane no longer runs its agent ends interrupted, and its ask gets its second turn', async () => {
   const env = await realSupervisor();
   const ask = await env.raise();
   const [turn] = env.repo.turnsForAsk(ask.id);
+  env.herdr.setStatus(turn!.paneId!, 'idle'); // the agent waits at its prompt, nothing else runs: not gone
+  env.herdr.setBusy(turn!.paneId!, false);
+  await env.engine.tick();
+  expect(env.repo.getTurn(turn!.id)!.state).toBe('working');
   env.herdr.setStatus(turn!.paneId!, 'none'); // herdr sees no agent: the shell came back
   env.herdr.setBusy(turn!.paneId!); // but something runs in the foreground: nothing is concluded
   await env.engine.tick();

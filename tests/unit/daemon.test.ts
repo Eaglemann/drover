@@ -371,7 +371,7 @@ test('ticket.diff types no path: from the run\'s base tree to the worktree\'s tr
   const [api] = env.repo.worktreesFor('SHOP-1');
   const before = env.herdr.calls.length, shots = env.git.calls.length;
   const { paneId } = await call<{ paneId: string }>('ticket.diff', { key: 'SHOP-1' }, noAuto);
-  expect(env.git.calls.slice(shots)).toEqual([`snapshot ${api!.path}`]);
+  expect(env.git.calls.slice(shots).filter(c => c.startsWith('snapshot'))).toEqual([...env.repo.worktreesFor('SHOP-1').map(w => `snapshot ${w.path}`), `snapshot ${api!.path}`]); // the look at the files a shell reads, then the tree now
   expect(env.since(before, 'splitPane')).toEqual([[api!.rootPaneId, { cwd: api!.path }]]);
   const typed = env.since(before, 'runInPane');
   expect(typed).toEqual([[paneId, `git --no-pager diff --no-color --no-ext-diff --no-textconv ${BASE} ${END} | cat -v`]]);
@@ -393,6 +393,22 @@ test('ticket.diff types no path: from the run\'s base tree to the worktree\'s tr
   expect(env.since(before, 'runInPane')).toHaveLength(1);
 });
 
+test('ticket.diff opens no shell in a worktree whose files a new shell reads are not as committed', async () => {
+  let tree = BASE;
+  const env = await diffable(() => tree);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  tree = END;
+  const [api] = env.repo.worktreesFor('SHOP-1');
+  writeFileSync(join(api!.path, '.envrc'), 'export X=1\n'); // an agent wrote it, and git ignores it: your shell's direnv-style hook would load it
+  env.git.ignored = async (_path, files) => files.filter(f => f === '.envrc');
+  const before = env.herdr.calls.length;
+  await expect(call('ticket.diff', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({
+    code: 'bad_state',
+    message: 'agent or config files differ from the last commit of the ticket\'s branch, and an agent started now would load them: api:.envrc. Revert them, or commit them on that branch yourself',
+  });
+  expect(env.herdr.calls.slice(before).filter(c => c.method === 'splitPane' || c.method === 'runInPane')).toEqual([]);
+});
+
 test('ticket.diff takes the judged end the record holds, from the latest run whatever its state', async () => {
   const env = await diffable(() => BASE);
   await call('ticket.start', { key: 'SHOP-1' }, noAuto);
@@ -404,7 +420,7 @@ test('ticket.diff takes the judged end the record holds, from the latest run wha
   const before = env.herdr.calls.length, shots = env.git.calls.length;
   await call('ticket.diff', { key: 'SHOP-1' }, noAuto);
   expect(env.since(before, 'runInPane').map(a => a[1])).toEqual([`git --no-pager diff --no-color --no-ext-diff --no-textconv ${BASE} ${END} | cat -v`]);
-  expect(env.git.calls.slice(shots).filter(c => c.startsWith('snapshot'))).toEqual([]); // the worktree's tree now was not needed
+  expect(env.git.calls.slice(shots).filter(c => c.startsWith('snapshot'))).toHaveLength(env.repo.worktreesFor('SHOP-1').length); // only the look at the files a shell reads: the tree now was not needed
 });
 
 test.each([

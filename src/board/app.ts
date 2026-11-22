@@ -11,7 +11,7 @@ import { call } from '../daemon/client';
 import { RpcError } from '../daemon/protocol';
 import type { LogEntry } from '../types';
 import { type BoardView, follow, PASTE, press, selection, staled, type Ui } from './keys';
-import { detailMax, proposalFits, proposalOnScreen, render, type TicketDetail } from './render';
+import { detailMax, EDIT_TOO_LONG, editFits, proposalFits, proposalOnScreen, render, type TicketDetail } from './render';
 
 export interface BoardIO { call<T>(method: string, params: object): Promise<T>; out(s: string): void; keys: AsyncIterable<string>; size(): { cols: number; rows: number } }
 
@@ -37,8 +37,10 @@ const CLEAR_LINE = '\x1b[K';
 /** What gives the terminal back: the screen cleared, the cursor shown, bracketed paste off. */
 export const RESTORE = CLEAR + HOME + SHOW_CURSOR + PASTE_OFF;
 
+/** A line feed: no key (the Return key sends a carriage return in raw mode), only a line break of pasted text. */
+const LF = 'lf';
 const NAMED: Record<string, string> = { '[A': 'up', '[B': 'down', '[C': 'right', '[D': 'left', OA: 'up', OB: 'down', OC: 'right', OD: 'left' };
-const CONTROLS: Record<string, string> = { '\x1b': 'esc', '\r': 'enter', '\n': 'enter', '\t': 'tab', '\x7f': 'backspace', '\x08': 'backspace', '\x03': 'ctrl-c' };
+const CONTROLS: Record<string, string> = { '\x1b': 'esc', '\r': 'enter', '\n': LF, '\t': 'tab', '\x7f': 'backspace', '\x08': 'backspace', '\x03': 'ctrl-c' };
 const SEQUENCE = /^\x1b(\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|O[\x40-\x7e])/;
 const UNFINISHED = /^\x1b(\[[\x30-\x3f]*[\x20-\x2f]*|O)?$/;
 const CSI_TAIL = /^[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/;
@@ -49,9 +51,11 @@ const ESC_TAIL = /^(\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|O[\x40-\x7e])/;
  * Reads the keys out of what the terminal sends, read by read: arrows, enter, tab, backspace, esc and
  * ctrl-c by name, printable characters as themselves; any other sequence or control is dropped. A
  * bracketed paste is one key, `PASTE` and its text, whatever reads it spans. A sequence cut by the end
- * of a read waits for the next (`waiting`); `flush` ends the wait, a lone ESC then being esc. Nothing
- * after an `enter` in one read is a key: a multi-line paste into a terminal without bracketed paste
- * sends its first line and runs none of the rest as commands. A paste that stalls is dropped by
+ * of a read waits for the next (`waiting`); `flush` ends the wait, a lone ESC then being esc. One read
+ * gives at most one key: a read that holds more, or a line feed, is a paste the terminal did not
+ * bracket, one `PASTE` key of its text (an enter in it a line break, named keys dropped), so none of it
+ * runs as a command; a human typing reaches the board one key per read. A read with a bracketed paste,
+ * a dropped paste's end or ctrl-c in it gives its keys, none after an `enter`. A paste that stalls is dropped by
  * `dropPaste`: every read after it is thrown away (`discarding`), however late it comes, up to the
  * paste's end marker, or a read that is a lone ESC with nothing after it for the escape wait (the
  * human's esc; an ESC inside pasted text, an ANSI colour say, is followed by more at once), and then
@@ -124,8 +128,16 @@ export function keyReader(): {
       if (CONTROLS[c]) keys.push(CONTROLS[c]!);
       else if (!/[\x00-\x1f\x7f-\x9f]/.test(c)) keys.push(c);
     }
-    const enter = keys.indexOf('enter');
-    return enter < 0 ? keys : keys.slice(0, enter + 1);
+    // A real bracketed paste, the end of a dropped one, and ctrl-c are kept, with nothing after an enter.
+    if (keys.some(k => k === 'ctrl-c' || k === PASTE_RESUMED || k.startsWith(PASTE))) {
+      const said = keys.map(k => (k === LF ? 'enter' : k));
+      const enter = said.indexOf('enter');
+      return enter < 0 ? said : said.slice(0, enter + 1);
+    }
+    // One read, at most one key: more (a paste the terminal did not bracket, or keys a slow link ran together) is pasted text, which only
+    // a line input takes; so every send, `y` and `enter` is a key read on its own, whatever the terminal does with a paste.
+    if (keys.length === 1 && keys[0] !== LF) return keys;
+    return keys.length ? [PASTE + keys.map(k => (k === 'enter' || k === LF ? '\n' : [...k].length === 1 ? k : '')).join('')] : [];
   };
   const flush = (): string[] => {
     if (escWait) {
@@ -199,7 +211,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
       view = null;
       // Nothing typed or confirmed before the daemon went away is sent once it is back: it was for what the human saw then.
       if (typeof ui.mode === 'object' && 'confirm' in ui.mode && seen) {
-        const what = ui.mode.confirm === 'cancel' ? `the cancel of ${selection(seen, ui).ticket?.key}` : 'turning autonomous mode on';
+        const what = ui.mode.confirm === 'cancel' || ui.mode.confirm === 'accept-cancel' ? `the cancel of ${selection(seen, ui).ticket?.key ?? selection(seen, ui).ask?.ticket}` : 'turning autonomous mode on';
         note = `the daemon was away: ${what} was dropped, nothing was sent`;
       }
       if (ui.mode !== 'list' && ui.stale === undefined) ui = staled(ui, 'the daemon was away');
@@ -257,6 +269,16 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
       // In an ask's detail, likewise, only a proposal whose line is all on screen is accepted.
       if (key === 'enter' && view && ui.mode === 'detail' && ui.focus === 'inbox' && ui.stale === undefined && ask?.proposal && !proposalOnScreen(view, ui, cols, rows)) {
         set(staled(ui, `the proposal for ask ${ask.id} was not all on screen; nothing was sent`));
+        draw();
+        continue;
+      }
+      // `e` puts the supervisor's proposal in the line only when the line shows all of it, and its `enter` sends it only while it still does
+      // (the pane may have shrunk): what goes as the human's answer is only what the human could read.
+      const mode = ui.mode;
+      const editing = typeof mode === 'object' && 'input' in mode && mode.input === 'edit' ? mode.text : null;
+      if (ask?.proposal && ui.stale === undefined && ui.focus === 'inbox' && !ui.moved
+        && ((key === 'e' && (mode === 'list' || mode === 'detail') && !editFits(ask.id, ask.proposal.answer, cols)) || (key === 'enter' && editing !== null && !editFits(ask.id, editing, cols)))) {
+        set(key === 'e' ? { ...ui, status: EDIT_TOO_LONG } : staled(ui, 'the line is longer than the pane'));
         draw();
         continue;
       }

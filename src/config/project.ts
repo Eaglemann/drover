@@ -188,6 +188,9 @@ export function loadProject(rootArg: string): ProjectConfig {
     problems.push(`supervisor: unknown persona ${raw.supervisor}`);
   } else if (raw.supervisor !== undefined && personas[raw.supervisor]!.can.some(p => !SUPERVISOR_POWERS.includes(p))) {
     problems.push(`supervisor: persona ${raw.supervisor} may hold only ${SUPERVISOR_POWERS.join(', ')}`);
+  } else if (raw.supervisor !== undefined && !['claude', 'codex', 'fake'].includes(personas[raw.supervisor]!.agent)) {
+    // No sandbox and no hook hold an OpenCode or Cursor agent (launch.ts), and a turn has no diff check after it.
+    problems.push(`supervisor: persona ${raw.supervisor} runs ${personas[raw.supervisor]!.agent}, which drover cannot hold to its own directory; use claude, codex or fake`);
   }
 
   if (problems.length) throw new ConfigError(`invalid project config:\n- ${problems.join('\n- ')}`, problems);

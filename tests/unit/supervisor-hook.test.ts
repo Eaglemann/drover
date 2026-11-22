@@ -152,13 +152,6 @@ test.each([['claude'], ['codex']] as const)('a %s propose before any judged hook
   expect(await propose()).toMatchObject({ askId: env.ask.id, answer: 'jobs' });
 });
 
-test.each([['opencode'], ['cursor']] as const)('an %s supervisor has no hook, and its propose needs none', async agent => {
-  const env = await turnAt(agent);
-  const h = turnHandlers(env.engine, env.repo, env.judge);
-  expect(await h.propose!(env.turn, { askId: env.ask.id, none: true })).toBeNull();
-  expect(env.repo.getTurn(env.turn.id)!.outcome).toBe('declined');
-});
-
 test('the transcript path is stored on the turn', async () => {
   const env = await turnAt();
   const projects = join(realpathSync(stateDir()), 'claude-home/projects/x');

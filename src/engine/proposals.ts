@@ -26,10 +26,11 @@ import { ticketTo } from './transitions';
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 /**
  * Folders of the ticket that hold what agents and the asker said, as the daemon wrote it down (the asks,
- * the stage results, the rejecters' feedback): no evidence for an answer. The folders kept from agents
+ * the stage results, the rejecters' feedback, and the notes, which hold earlier answers, the supervisor's
+ * applied proposals among them): no evidence for an answer. The folders kept from agents
  * altogether (`scopes/`, `diffs/`) the turn's policy refuses (`supervisorPolicy`).
  */
-const SAID = ['asks', 'results', 'feedback'];
+const SAID = ['asks', 'results', 'feedback', 'notes'];
 const MAX_ANSWER = 2000;
 const MAX_SOURCE = 1024;
 const MAX_REASON = 200;

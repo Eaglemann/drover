@@ -10,7 +10,7 @@ import { agentHandlers, ASTRAY, decide, REWRAPPED } from '../../src/daemon/agent
 import { startJudge } from '../../src/daemon/judge';
 import { agentFileDrift, CC_WRITES } from '../../src/engine/agent-files';
 import { Engine } from '../../src/engine/engine';
-import { PANE_TO_CLOSE, TRUST_REFUSED } from '../../src/engine/launching';
+import { NOT_READY, PANE_TO_CLOSE, TRUST_REFUSED } from '../../src/engine/launching';
 import { type GitReader, realGit } from '../../src/engine/git';
 import { stateDir, ticketDir } from '../../src/paths';
 import { secretsOf } from '../../src/daemon/secrets';
@@ -553,11 +553,12 @@ test('the state directory is judged by its real path', async () => {
 // ---- the agents' homes ----
 
 /** How Codex runs tool commands, in drover's `config.toml` as on its command line: no login shell, the short list of variables, no start file. */
-/** What drover's Codex `config.toml` pins whatever else it holds: no network, no temp or extra writable root, no web search, no notify program, no update check, the tool commands' shell and variables, features off. */
+/** What drover's Codex `config.toml` pins whatever else it holds: no network, no temp or extra writable root, no web search, no notify program, no update check, the tool commands' shell and variables, features off, skills off. */
 const CODEX_PINS = (state: string, features: Record<string, boolean> = {}) => ({
   allow_login_shell: false, check_for_update_on_startup: false, notify: [], web_search: 'disabled', features,
   sandbox_workspace_write: { network_access: false, exclude_tmpdir_env_var: true, exclude_slash_tmp: true, writable_roots: [] },
   shell_environment_policy: { include_only: TOOL_ENV, set: { CI: '1', ZDOTDIR: `${state}/no-start-files`, BASH_ENV: '', ENV: '' } },
+  skills: { include_instructions: false, bundled: { enabled: false } },
 });
 
 test('the homes are made in the state directory, private, with nothing of the user\'s but a link to the Codex login, and only for the kinds asked for', () => {
@@ -582,6 +583,8 @@ test('the homes are made in the state directory, private, with nothing of the us
   expect(lstatSync(join(homes.codex, 'auth.json')).isSymbolicLink()).toBe(true); // the login is not copied
   expect(readlinkSync(join(homes.codex, 'auth.json'))).toBe(login);
   expect(Bun.TOML.parse(readFileSync(join(homes.codex, 'config.toml'), 'utf8'))).toEqual({ cli_auth_credentials_store: 'file', ...CODEX_PINS(state) });
+  // Neither the user's skills (`~/.agents/skills`) nor Codex's bundled ones reach the agent: no skill instructions, no bundled set.
+  expect((Bun.TOML.parse(readFileSync(join(homes.codex, 'config.toml'), 'utf8')) as Record<string, unknown>).skills).toEqual({ include_instructions: false, bundled: { enabled: false } });
   // Made again: Claude Code's settings file is drover's alone and written anew. In Codex's config drover sets its own keys and keeps the rest,
   // which only Codex itself, outside its sandbox, or the user can have written there. A login file Codex wrote in place of the link is kept, private.
   writeFileSync(join(homes.claude, 'settings.json'), '{"hooks":{"PreToolUse":[]},"permissions":{"allow":["Bash"]}}');
@@ -696,7 +699,7 @@ test('the Codex config is rebuilt from an allow-list: drover\'s keys, notices, m
   expect(parsed()).toEqual({ ...kept, cli_auth_credentials_store: 'file', ...CODEX_PINS(state), projects: { [a!]: MARK, [theirs!]: { trust_level: 'trusted' } } });
   const text = readFileSync(file, 'utf8');
   // Every key is written quoted, in a table or not; drover writes some of them itself, with its own values only (above).
-  const own = ['allow_login_shell', 'shell_environment_policy', 'notify', 'web_search', 'sandbox_workspace_write', 'features'];
+  const own = ['allow_login_shell', 'shell_environment_policy', 'notify', 'web_search', 'sandbox_workspace_write', 'features', 'skills'];
   for (const key of [...HOSTILE_KEYS, 'profile', 'experimental_thread_store_endpoint'].filter(k => !own.includes(k))) expect(text).not.toContain(JSON.stringify(key));
   // A key drover keeps, but of another type than Codex writes, is dropped too.
   writeFileSync(file, 'model = 5\nmodel_reasoning_effort = ["high"]\npersonality = { x = 1 }\nnotice = "seen"\ntui = 1\ntool_suggest = true\nservice_tier = false\n');
@@ -1035,6 +1038,29 @@ test('a claude stage whose pane shows the trust dialog fails, and nothing is typ
   expect(env.repo.logFor('S-1').some(e => /safety|trust\?/.test(e.reason ?? ''))).toBe(false); // the screen itself is in no log line
 });
 
+test('a claude stage whose screen is blank at first is prompted once its input box shows', async () => {
+  let reads = 0;
+  const env = await claudeBuild(e => {
+    const box = e.herdr.startScreen.claude!;
+    e.herdr.startScreen = {}; // herdr calls Claude Code ready before it has drawn anything
+    const read = e.herdr.read.bind(e.herdr);
+    e.herdr.read = async (pane, lines) => {
+      if (++reads === 2) e.herdr.show(pane, box);
+      return read(pane, lines);
+    };
+  });
+  expect(reads).toBeGreaterThanOrEqual(2);
+  expect(env.herdr.calls.filter(c => c.method === 'prompt')).toHaveLength(1);
+  expect(liveRun(env.repo).state).toBe('working');
+});
+
+test('a claude stage whose input box never shows fails, and nothing is typed', async () => {
+  const env = await claudeBuild(e => { e.herdr.startScreen = {}; });
+  expect(env.herdr.calls.filter(c => c.method === 'prompt')).toEqual([]);
+  expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+  expect(openAsk(env.repo, 'S-1').body).toBe(NOT_READY('claude'));
+}, 15_000);
+
 test('a claude agent that does not come up fails the ticket and says where to look', async () => {
   const env = await claudeBuild(e => e.herdr.failNext('startAgent', new Error('agent start timed out')));
   expect(env.repo.getTicket('S-1')!.state).toBe('failed');
@@ -1218,6 +1244,23 @@ test('a codex agent is started with its own home, its features off and its hook'
   expect(args.filter(a => a.startsWith('hooks.'))).toHaveLength(2);
   expect(lstatSync(join(stateDir(), 'codex-home', 'auth.json')).isSymbolicLink()).toBe(true);
   expect(run.state).toBe('working');
+});
+
+const CODEX_TRUST = '> You are in /w/api\n  Do you trust the contents of this directory? Working\n  with untrusted contents comes with higher risk of\n  prompt injection.\n› 1. Yes, continue\n  2. No, quit\n\n  Press enter to continue';
+
+test('a codex stage whose pane shows Codex\'s trust dialog fails, and nothing is typed into it', async () => {
+  const env = await codexReview(e => {
+    e.herdr.startScreen = {};
+    const start = e.herdr.startAgent.bind(e.herdr);
+    e.herdr.startAgent = async (pane, kind, args) => {
+      await start(pane, kind, args); // herdr calls Codex ready and idle at its trust dialog (F7)
+      e.herdr.show(pane, CODEX_TRUST);
+    };
+  });
+  expect(env.herdr.calls.filter(c => c.method === 'prompt')).toEqual([]);
+  expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+  expect(openAsk(env.repo, 'S-1').body).toBe(NOT_READY('codex'));
+  expect(env.repo.logFor('S-1').some(e => /trust the contents/.test(e.reason ?? ''))).toBe(false);
 });
 
 test.each(['.codex', '.agents'])('a worktree that holds a %s folder, committed or not, starts no codex agent; a claude agent is not held by it', async folder => {

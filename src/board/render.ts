@@ -96,6 +96,12 @@ function header(p: BoardProject, cols: number): string {
 /** Whether the ask's inbox line shows its proposal whole at this width; `enter` on a row that does not opens its detail instead. */
 export const proposalFits = (a: BoardAsk, cols: number): boolean => Bun.stringWidth(plain(` ${inboxText(a)}`)) <= cols - 2;
 
+const editLabel = (id: number | undefined): string => `edit the proposal for ask ${id}: `;
+/** Whether the edit line, as `statusLine` draws it, shows all of `text` with room for the cursor: `e` puts a proposal there only then. */
+export const editFits = (id: number, text: string, cols: number): boolean => Bun.stringWidth(plain(editLabel(id) + text)) < cols;
+/** What the status line says when `e` would put a proposal there that it cannot show whole. */
+export const EDIT_TOO_LONG = 'this proposal is longer than the line: o, then enter, accepts it from its detail; a answers in your own words';
+
 function inboxText(a: BoardAsk): string {
   const p = a.proposal;
   return `${a.mark} ${a.ticket} ${a.type.padEnd(8)} ${a.title}${p ? `  proposed${p.sourceOk ? '' : ' (no source)'}: ${p.answer}` : ''}`;
@@ -136,6 +142,7 @@ function statusLine(view: BoardView, ui: Ui, cols: number): string {
   if (typeof mode === 'object' && 'confirm' in mode) {
     return fit({
       cancel: `cancel ${ticket?.key}? y to cancel it, any other key to keep it`,
+      'accept-cancel': `accept the proposal to cancel ${ticket?.key ?? ask?.ticket}? y to cancel it, any other key to keep it`,
       'auto-project': `turn autonomous mode on for project ${project?.name}? y to turn it on, any other key to leave it off`,
       'auto-ticket': `turn autonomous mode on for ${ticket?.key}? y to turn it on, any other key to leave it off`,
     }[mode.confirm], cols);
@@ -144,7 +151,7 @@ function statusLine(view: BoardView, ui: Ui, cols: number): string {
   if (ui.stale !== undefined) return fit(`${ui.stale}: nothing was sent; esc drops what you typed`, cols);
   const label = {
     answer: `answer ask ${ask?.id}: `,
-    edit: `edit the proposal for ask ${ask?.id}: `,
+    edit: editLabel(ask?.id),
     note: `${ask?.type === 'approve' ? 'reject' : 'fail'} ask ${ask?.id}, note: `,
     move: `move ${ticket?.key} to stage: `,
   }[mode.input];

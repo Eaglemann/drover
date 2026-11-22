@@ -88,7 +88,8 @@ function pingerFor(dir: string, env: Record<string, string | undefined>, fetchFn
     try {
       const res = await fetchFn(url, {
         method: 'POST', headers: { 'content-type': 'application/json' }, redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT_MS),
-        body: JSON.stringify({ chat_id: chatId, text }),
+        // No link preview, under both of the Bot API's names: Telegram's servers would fetch a link in an agent's title, carrying what it holds.
+        body: JSON.stringify({ chat_id: chatId, text, link_preview_options: { is_disabled: true }, disable_web_page_preview: true }),
       });
       await res.body?.cancel();
       if (res.status < 200 || res.status >= 300) log(`drover: a Telegram ping failed (${res.status})`);

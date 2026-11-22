@@ -37,7 +37,9 @@
  * Codex (0.145.0; config-reference, agent-approvals-security, rules and hooks pages): `workspace-write`
  * with the two temp exclusions, no network, no web search, approvals never, no update check, every feature off but the
  * shell and hooks (`KEPT_FEATURES`), no MCP server (none in drover's config, which drover rebuilds
- * from an allow-list at every launch and which no project layer overrides), no extra writable root or notify program, tool commands given a short list of variables and run by a shell that is no login shell and reads no start file. Its
+ * from an allow-list at every launch and which no project layer overrides), no extra writable root or notify program, tool commands given a short list of variables and run by a shell that is no login shell and reads no start file.
+ * Codex reads skills from the user's own `~/.agents/skills` and a bundled set it installs in its home at every start, whatever the
+ * home holds, and tells the model to follow a matching one: both are off (`skills`: no skill instructions, no bundled skills). Its
  * sandbox denies no read, and cannot write-protect its working directory. Its hook command is a
  * string Codex hands to the user's shell (the account's shell from the user database, with `-c`;
  * `$SHELL -lc` when it has no local environment: core/src/session/mod.rs `build_hooks_for_config`,
@@ -351,6 +353,8 @@ const codexPins = (state: string, features: string[]): Table => ({
   features: Object.fromEntries([...new Set(features)].filter(f => !KEPT_FEATURES.includes(f)).sort().map(f => [f, false])),
   sandbox_workspace_write: { network_access: false, exclude_tmpdir_env_var: true, exclude_slash_tmp: true, writable_roots: [] },
   shell_environment_policy: { include_only: TOOL_ENV, set: toolSet(state) },
+  // Codex reads skills from the user's `~/.agents/skills` and installs a bundled set at every start: neither reaches a drover agent.
+  skills: { include_instructions: false, bundled: { enabled: false } },
 });
 
 /**
@@ -455,20 +459,27 @@ const CLAUDE_STATE_MAX = 16 * 1024 * 1024;
  * files, so trusting it is drover's call, unlike a repository's. The marks of turns that are gone (their
  * control directory removed) are taken out at the same write. Read, changed and written whole (a new
  * file renamed into place) in one synchronous step, so no other write of the daemon comes between.
- * Nothing is written when the file is not there yet or is no regular JSON file of an object: Claude
- * Code then shows its dialog, which the launch finds on screen and refuses (`trustDialogShown`). A
- * Claude Code session that rewrites the file meanwhile may drop the mark the same way.
+ * Nothing is written when the file is not there yet or is no regular JSON file of an object, and why is
+ * returned (else null): Claude Code then shows its dialog, which the launch finds on screen and refuses
+ * (`notReady`, engine/launching.ts). A Claude Code session that rewrites the file meanwhile may drop the
+ * mark the same way. The file's content is never in what is returned.
  */
-export function trustTurnDir(dir: string, state: string = stateDir()): void {
+export function trustTurnDir(dir: string, state: string = stateDir()): string | null {
   const file = join(agentHomes(state).claude, '.claude.json');
+  try {
+    lstatSync(file);
+  } catch {
+    return `${file} is missing (log in for drover first: CLAUDE_CONFIG_DIR=${quote(agentHomes(state).claude)} claude auth login)`;
+  }
   const found = readRegular(file, CLAUDE_STATE_MAX);
+  if (found === null) return `${file} is not a regular file or is over 16 MiB`;
   let had: unknown;
   try {
-    had = found === null ? null : JSON.parse(found);
+    had = JSON.parse(found);
   } catch {
-    return;
+    return `${file} is not JSON`;
   }
-  if (!isTable(had)) return;
+  if (!isTable(had)) return `${file} is not a JSON object`;
   const tickets = join(realpathSync(state), 'tickets');
   const projects = Object.fromEntries(Object.entries(isTable(had.projects) ? had.projects : {}).filter(([p]) => {
     const n = turnIdOf(p);
@@ -477,6 +488,7 @@ export function trustTurnDir(dir: string, state: string = stateDir()): void {
   const real = realpathSync(dir);
   projects[real] = { ...(isTable(projects[real]) ? projects[real] : {}), hasTrustDialogAccepted: true };
   writeAtomic(file, `${JSON.stringify({ ...had, projects }, null, 2)}\n`, 0o600);
+  return null;
 }
 
 const NO_CODEX_LOGIN = (home: string): string => `codex is not logged in for drover, which reads your Codex login from the file ~/.codex/auth.json through a link in ${home}: run codex login. `

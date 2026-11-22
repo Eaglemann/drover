@@ -105,7 +105,8 @@ export async function treeNow(core: Core, ticket: Ticket, run: StageRun, wt: Wor
   mkdirSync(dirname(index), { recursive: true });
   try {
     const ctl = { signal: new AbortController().signal, until: Date.now() + BASE_MS };
-    return (await git.snapshot({ path: wt.path, gitDir, ...ctl }, index, { presentSkipAtBase: readRec(ticket, run)?.base[wt.repo]?.presentSkip }))?.tree ?? null;
+    // A commit of the run may be under way: its lock is not this look's to remove (`keepLock`).
+    return (await git.snapshot({ path: wt.path, gitDir, ...ctl }, index, { presentSkipAtBase: readRec(ticket, run)?.base[wt.repo]?.presentSkip, keepLock: true }))?.tree ?? null;
   } finally {
     rmSync(index, { force: true });
   }
@@ -632,6 +633,9 @@ function commitJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job
       const head = facts?.head ?? null;
       const was = rec?.committing?.[wt.repo];
       const info = was !== undefined && head !== null && head !== was && facts!.branch === wt.branch ? await git.commitInfo(co, head) : null;
+      // A `prepare-commit-msg` or `commit-msg` hook that rewrites the subject (a ticket prefix, say) keeps a commit a killed job made from
+      // being found. That is safe: the commit below then meets a worktree already committed (`sha: null`) or one that differs from what
+      // was judged (refused as changed, judged again), so nothing is committed twice or unjudged; only that commit's `stage.commit` line is lost.
       const found = info && info.parents.length === 1 && info.parents[0] === was && info.subject === message ? info : null;
       if (!found && head !== null) {
         const now = readRec(ticket, run) ?? rec!;

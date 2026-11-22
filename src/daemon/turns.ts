@@ -81,7 +81,7 @@ export async function decideTurn(deps: HookDeps, called: SupervisorRun, params: 
  * (agents.ts takes their requests as it takes a stage run's). Nothing in `params` names a turn, a
  * ticket or a pane; `askId` is checked against the turn's own ask (proposals.ts). As for a stage run's
  * `done` (agents.ts), a Claude Code or Codex turn's own commands are taken only once a hook call of it
- * was judged: each passes the hook first. An OpenCode or Cursor turn has no hook and needs none.
+ * was judged: each passes the hook first (config/project.ts allows no other real kind as supervisor).
  * Without a judge no hook call is decided and nothing waits for one.
  */
 export function turnHandlers(engine: Engine, repo: Repo, judge?: Judge): Partial<Record<'propose' | 'pause' | 'restart' | 'context' | 'hook', TurnHandler>> {
@@ -89,8 +89,7 @@ export function turnHandlers(engine: Engine, repo: Repo, judge?: Judge): Partial
   const wired = (turn: SupervisorRun): void => {
     const now = repo.getTurn(turn.id) ?? turn;
     const ticket = repo.getTicket(turn.ticket);
-    const kind = ticket?.config?.personas[turn.persona]?.agent;
-    if (!judge || !ticket || (kind !== 'claude' && kind !== 'codex') || fakeRun(ticket, turn.persona) || judged.has(turn.id) || now.transcript !== null) return;
+    if (!judge || !ticket || fakeRun(ticket, turn.persona) || judged.has(turn.id) || now.transcript !== null) return;
     throw new EngineError('hook_missing', UNWIRED);
   };
   return {

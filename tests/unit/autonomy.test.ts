@@ -64,6 +64,11 @@ test.each<[string, (env: Env) => string]>([
     expect(Bun.spawnSync(['mkfifo', join(ticketDir('S-1'), 'pipe')]).exitCode).toBe(0);
     return 'pipe';
   }],
+  ['an earlier applied proposal\'s note', () => {
+    mkdirSync(join(ticketDir('S-1'), 'notes'), { recursive: true });
+    writeFileSync(join(ticketDir('S-1'), 'notes', '01-01-answer.txt'), 'the job queue'); // what the daemon wrote of an earlier answer
+    return 'notes/01-01-answer.txt';
+  }],
   ['nope.md', () => 'nope.md'],
 ])('source %s is held for the human', async (_, source) => {
   const env = await asked({ project: true });

@@ -188,7 +188,7 @@ test('when the selected ask or ticket goes, the status line says so; an input or
   expect(press(reading, 'esc', gone).ui).toEqual(ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open' }));
   expect(follow(typing, gone, sketch())).toEqual({ ...typing, row: 1 }); // stale stays stale; the selection follows what it is on (ask 2)
   // A list just says so: the next row slid under the selection.
-  expect(follow(ui({ focus: 'inbox', row: 2 }), before, gone)).toEqual(ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open' }));
+  expect(follow(ui({ focus: 'inbox', row: 2 }), before, gone)).toEqual(ui({ focus: 'inbox', row: 2, status: 'ask 3 is no longer open', moved: 'the selection moved to ask 2' }));
   const changed = sketch();
   changed.projects[0]!.inbox[2]!.proposal = { id: 10, answer: 'in-process', source: 'x', sourceOk: true }; // the same text, another proposal
   expect(follow(ui({ focus: 'inbox', row: 2, mode: { input: 'edit', text: 'in-process' } }), before, changed))
@@ -197,6 +197,51 @@ test('when the selected ask or ticket goes, the status line says so; an input or
   const off = sketch();
   off.projects[0]!.tickets.splice(1, 1); // SHOP-142 done
   expect(follow(ui({ row: 1, mode: { confirm: 'cancel' } }), before, off)).toEqual(ui({ row: 1, status: 'SHOP-142 is no longer on the board' }));
+});
+
+test('after the selected item goes, the next key that would act is held back once: the item that slid into its row is not acted on unseen', () => {
+  const before = sketch();
+  const answered = sketch();
+  answered.projects[0]!.inbox.shift(); // ask 1 answered elsewhere: the gate, ask 2, takes its row
+  const inbox = follow(ui({ focus: 'inbox', row: 0 }), before, answered);
+  const held = press(inbox, 'enter', answered);
+  expect(held.send).toBeUndefined();
+  expect(held.ui.status).toBe('the selection moved to ask 2; press the key again');
+  expect(press(held.ui, 'enter', answered).send).toEqual({ method: 'ask.accept', params: { id: 2 } });
+  const done = sketch();
+  done.projects[0]!.tickets.splice(1, 1); // SHOP-142 done: SHOP-147 takes its row
+  const board = follow(ui({ row: 1 }), before, done);
+  for (const [key, method] of [['p', 'ticket.pause'], ['t', 'ticket.takeover'], ['d', 'ticket.diff']] as const) {
+    const r = press(board, key, done);
+    expect(r.send).toBeUndefined();
+    expect(r.ui.status).toBe('the selection moved to SHOP-147; press the key again');
+    expect(press(r.ui, key, done).send).toEqual({ method, params: { key: 'SHOP-147' } });
+  }
+  expect(press(press(board, 'k', done).ui, 'p', done).send).toEqual({ method: 'ticket.pause', params: { key: 'SHOP-150' } }); // a move clears it
+  expect(press(board, 'paste:x', done).ui.moved).toBe('the selection moved to SHOP-147'); // a key that does nothing keeps it
+  expect(press(board, 'q', done).quit).toBe(true);
+});
+
+test('accepting a proposed cancel of one of the daemon\'s own choices waits for y', () => {
+  const v = sketch();
+  v.projects[0]!.inbox[2] = { ...v.projects[0]!.inbox[2]!, kind: 'stopped_stage', options: ['retry', 'cancel'], proposal: { id: 9, answer: 'cancel', source: 'ticket.md', sourceOk: true } };
+  const at = ui({ focus: 'inbox', row: 2 });
+  const asked = press(at, 'enter', v);
+  expect(asked.send).toBeUndefined();
+  expect(asked.ui.mode).toEqual({ confirm: 'accept-cancel' });
+  expect(press(asked.ui, 'y', v).send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 9 } });
+  expect(press(asked.ui, 'n', v)).toEqual({ ui: { ...at, mode: 'list' } });
+  const replaced = structuredClone(v);
+  replaced.projects[0]!.inbox[2]!.proposal!.id = 10;
+  expect(follow(asked.ui, v, replaced)).toMatchObject({ mode: 'list', status: 'the proposal for ask 3 changed' }); // no y accepts a proposal not shown
+  const agents = sketch(); // an agent's own option named cancel is its choice, not drover's cancel: one key
+  agents.projects[0]!.inbox[2]!.proposal!.answer = 'cancel';
+  expect(press(at, 'enter', agents).send).toEqual({ method: 'ask.accept', params: { id: 3, proposal: 9 } });
+});
+
+test('d says where the diff opens', () => {
+  const [u, v] = boardOn('SHOP-142');
+  expect(press(u, 'd', v).ui.status).toBe('the diff of SHOP-142 opens in a new pane of its workspace in herdr');
 });
 
 test('a paste is text in an input and nothing anywhere else', () => {

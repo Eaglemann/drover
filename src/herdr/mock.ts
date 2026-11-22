@@ -98,9 +98,16 @@ export class MockHerdr implements HerdrDriver {
     this.panes.delete(paneId);
   }
 
+  /** What a started agent draws, as Claude Code and Codex draw their input boxes (engine/launching.ts `INPUT_BOX`); a test may clear it. */
+  startScreen: Partial<Record<AgentKind, string>> = {
+    claude: '╭───╮\n│ > │\n╰───╯\n  ⏵⏵ don\'t ask on (shift+tab to cycle)', codex: '│ >_ OpenAI Codex (v0.145.0) │\n│ model: gpt /model to change │\n› Explain this codebase',
+  };
+
   async startAgent(paneId: string, kind: Exclude<AgentKind, 'fake'>, args: string[]): Promise<void> {
     this.record('startAgent', [paneId, kind, args]);
     this.pane(paneId).status = 'idle';
+    const drawn = this.startScreen[kind];
+    if (drawn !== undefined) this.history(paneId).lines.push(drawn);
   }
 
   async runInPane(paneId: string, command: string): Promise<void> {
@@ -205,6 +212,10 @@ export class MockHerdr implements HerdrDriver {
   /** What the program in the pane printed: `read` returns it after what was typed into the pane before. */
   show(paneId: string, text: string) {
     this.history(paneId).lines.push(text);
+  }
+  /** The program in the pane redrew its whole screen as `text`: what it showed before is gone from `read`. */
+  redraw(paneId: string, text: string) {
+    this.history(paneId).lines = [text];
   }
   killPane(paneId: string) {
     this.panes.delete(paneId);

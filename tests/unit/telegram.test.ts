@@ -13,6 +13,8 @@ const servers: { stop(force?: boolean): void }[] = [];
 let seen: { path: string; body: unknown }[] = [];
 let lines: string[] = [];
 const log = (l: string) => lines.push(l);
+/** What a ping posts beside its text: no link preview, under both of the Bot API's names for it. */
+const NO_PREVIEW = { link_preview_options: { is_disabled: true }, disable_web_page_preview: true };
 
 afterEach(() => {
   teardown();
@@ -22,13 +24,13 @@ afterEach(() => {
   lines = [];
 });
 
-/** A fake Telegram: records each request, answers `status` after `delayMs`. */
-function fake(status = 200, delayMs = 0) {
+/** A fake Telegram: records each request, answers `status`, after `held` resolves when one is given. */
+function fake(status = 200, held?: Promise<unknown>) {
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
       seen.push({ path: new URL(req.url).pathname, body: await req.json() });
-      if (delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
+      await held;
       return new Response('{}', { status });
     },
   });
@@ -49,7 +51,7 @@ test('an ask pings key and title, never the body', async () => {
   const p = telegramPinger(dir, { DROVER_TELEGRAM_TOKEN: TOKEN })!;
   p.ping('SHOP-1', 'Which queue?');
   await p.idle();
-  expect(seen).toEqual([{ path: `/bot${TOKEN}/sendMessage`, body: { chat_id: '42', text: 'SHOP-1: Which queue?' } }]);
+  expect(seen).toEqual([{ path: `/bot${TOKEN}/sendMessage`, body: { chat_id: '42', text: 'SHOP-1: Which queue?', ...NO_PREVIEW } }]);
 });
 
 test('the token comes from the file when the variable is unset; its first line, trimmed', async () => {
@@ -61,15 +63,19 @@ test('the token comes from the file when the variable is unset; its first line, 
 });
 
 test('engine: raising an ask pings once and does not wait for the network', async () => {
-  const dir = configure(fake(200, 30_000));
-  const p = telegramPinger(dir, { DROVER_TELEGRAM_TOKEN: TOKEN })!; // no sink: its ping fails after the test, when the server stops
+  let release!: () => void;
+  const dir = configure(fake(200, new Promise<void>(r => (release = r)))); // every request is held until the test lets it go
+  const p = telegramPinger(dir, { DROVER_TELEGRAM_TOKEN: TOKEN }, fetch, log)!;
   const env = await atStage('S-1', 'build');
   (env.engine as unknown as { deps: { onAsk?: (a: { ticket: string; title: string }) => void } }).deps.onAsk = a => p.ping(a.ticket, a.title);
-  const t = Date.now();
-  await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?', body: 'secret body' });
-  expect(Date.now() - t).toBeLessThan(200);
-  await Bun.sleep(100);
-  expect(seen).toEqual([{ path: `/bot${TOKEN}/sendMessage`, body: { chat_id: '42', text: 'S-1: Which queue?' } }]);
+  const raised = env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?', body: 'secret body' }).then(() => 'raised');
+  // The ask is raised while its ping is still held at the server.
+  expect(await Promise.race([raised, Bun.sleep(5000).then(() => 'still waiting')])).toBe('raised');
+  for (const end = Date.now() + 5000; !seen.length && Date.now() < end;) await Bun.sleep(10);
+  expect(seen).toEqual([{ path: `/bot${TOKEN}/sendMessage`, body: { chat_id: '42', text: 'S-1: Which queue?', ...NO_PREVIEW } }]);
+  release();
+  await p.idle();
+  expect(lines).toEqual([]);
 });
 
 test.each(['500', 'connection refused', 'timeout'])('%s is logged without the token or the URL', async kind => {

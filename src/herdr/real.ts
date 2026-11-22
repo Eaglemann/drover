@@ -147,6 +147,13 @@
  *   where it was. The workspace counter does not: it starts above the restored workspaces, so a
  *   workspace closed before the restart gives its id to the next one created, for another checkout
  *   (`w3` closed, restart, create → `w3` again with a different `checkout_path`).
+ * - Terminal ids do not repeat across server restarts: they are `term_`, a hex number that reads as the
+ *   microseconds since 1970 at the terminal's creation, then a sequence digit (`term_660d3a3e381b31`, `…38a012`).
+ *   Seen by hand on the isolated `drover-test` server (herdr 0.9.5, 2026-11-22): two workspaces and a
+ *   split, three starts in a row, every pane on a new id each start, none of the 12 ids twice, and a
+ *   workspace created after the third start on another new one. So a recorded terminal id names only
+ *   the terminal it was recorded for, and the main-workspace close (engine/worktrees.ts) needs no
+ *   marker beyond it, the workspace id and the checkout path.
  * - Seen by hand, not in a test (it depends on when herdr last saved the session): after the server
  *   was killed with SIGKILL it restored an older state, without a workspace opened shortly before,
  *   and a split then returned a pane id (`w4:p3`) that had been used and closed before the kill.
