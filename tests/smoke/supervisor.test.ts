@@ -1,8 +1,10 @@
 /**
- * Smoke lines for a real supervisor (plan 3 Task 12): the only place a real supervisor agent runs. At most 4 prompts.
+ * Smoke lines for a real supervisor (plan 3 Task 12): the only place a real supervisor agent runs. The owner allows 4
+ * prompts in all; run 1 spent 1, so a run may send MAX_PROMPTS = 3.
  *
  * Run them alone: `bun run test:smoke -t 'S '` (every test here is named `S lines: …`, and no line of agents.test.ts
- * matches), or one line: `-t 'S1 '`. S2 and S3 run only when S1 passed in the same run.
+ * matches), or one line: `-t 'S1 '`. In order: S4 (no prompt: what herdr shows for a pane whose agent exited), S1, S3
+ * (Codex, whatever S1 gave), S2 (only when S1 passed, and only while the budget leaves room).
  *
  * Each line starts one ticket whose single stage `build` is owned by drover's fake agent (`asker`), which asks one
  * question; the project's supervisor (Claude Code on haiku, or Codex on the cheapest model Codex lists) gets a turn on
@@ -28,7 +30,7 @@ import { RealHerdr } from '../../src/herdr/real';
 import { SESSION, skip as herdrSkip } from '../e2e/helpers';
 import { baseEnv, CACHE, CLI, CODEX_REPO, daemonEnv, gitOk, GITCONFIG, PROJECTS, redact, REPO, sh, STATE, TMP, until } from './helpers';
 
-const MAX_PROMPTS = 4;
+const MAX_PROMPTS = 3; // of the owner's 4: run 1 counted 1 (task-12-report.md)
 const MINUTE = 60_000;
 const LINE_MS = 5 * MINUTE;
 const TEMPLATE = join(import.meta.dir, 'project-supervisor');
@@ -37,6 +39,9 @@ const CODEX_HOME = join(STATE, 'codex-home');
 const QUESTION = 'Which word does ticket.md give for the greeting?';
 const BODY = 'The greeting word is: hello\n';
 const FAKE = { build: [{ ask: { type: 'question', title: QUESTION } }, 'pass'] };
+/** A dialog on an agent's screen (spaces and line breaks removed: herdr wraps a narrow pane anywhere): trust, update, login, any select. */
+const DIALOG = /yes,itrustthisfolder|doyoutrust|trustthisfolder|updateavailable|selectloginmethod|entertoconfirm|pressentertocontinue/i;
+const dialogIn = (screen: string): boolean => DIALOG.test(screen.replace(/\s+/g, ''));
 /** herdr's refusals while a pane's shell is still starting: the only pre-prompt failure the spare re-runs. */
 const SHELL_STARTING = /canonical mode|not an available shell/;
 
@@ -179,18 +184,22 @@ function checkCodex(): void {
 interface Captured { turn: number; id: string; payload: any; answer?: any }
 interface Out {
   key: string; project: string; startOut: string; started: boolean; ended: string; log: any[]; turns: TurnRow[]; turnPanes: string[];
-  screens: Map<string, string>; hooks: Captured[]; prompts: number; show: any; notes: string[]; ms: number;
+  screens: Map<string, string>; statuses: Map<string, string[]>; dialogs: string[]; hooks: Captured[]; prompts: number; show: any; notes: string[]; ms: number;
 }
 
 /**
  * While a ticket runs: every hook request of a supervisor turn and its answer (copied from `<state>/supervisor/<n>`, which
  * the channel removes about 5 s after the turn), the ticket's turns and the panes they had, and the last screen of every pane
- * in the ticket's workspaces but their root panes (a dialog the agent stopped on shows there before its pane is closed).
+ * in the ticket's workspaces but their root panes (a dialog the agent stopped on shows there before its pane is closed), with
+ * each change of its herdr status and every moment a screen showed a dialog.
  */
 function watch(key: string) {
   const hooks = new Map<string, Captured>();
   const turnPanes = new Set<string>();
   const screens = new Map<string, string>();
+  const statuses = new Map<string, string[]>();
+  const dialogs: string[] = [];
+  const t0 = Date.now();
   const dir = join(STATE, 'supervisor');
   const read = (f: string): any => {
     try {
@@ -226,8 +235,12 @@ function watch(key: string) {
         const ws = new Set(s.worktrees.map((w: any) => w.workspaceId));
         for (const p of await herdrApi.snapshot()) {
           if (!ws.has(p.workspaceId) || roots.has(p.paneId)) continue;
+          const at = `${((Date.now() - t0) / 1000).toFixed(1)} s`;
+          const seen = statuses.get(p.paneId) ?? statuses.set(p.paneId, []).get(p.paneId)!;
+          if (seen.at(-1)?.split(' @ ')[0] !== p.status) seen.push(`${p.status} @ ${at}`);
           const text = await herdrApi.read(p.paneId, 40).catch(() => '');
           if (text.trim()) screens.set(p.paneId, text);
+          if (dialogIn(text) && !dialogs.some(d => d.startsWith(`${p.paneId} `))) dialogs.push(`${p.paneId} at ${at}`);
         }
       } catch { /* not yet */ }
       await Bun.sleep(1000);
@@ -240,7 +253,7 @@ function watch(key: string) {
       await Bun.sleep(1000);
       tick();
       clearInterval(timer);
-      return { hooks: [...hooks.values()], turnPanes: [...turnPanes], screens };
+      return { hooks: [...hooks.values()], turnPanes: [...turnPanes], screens, statuses, dialogs };
     },
   };
 }
@@ -269,7 +282,7 @@ async function runTicket(o: { key: string; project: string; auto: boolean; onPro
   const start = drover(['ticket', 'start', o.key]);
   const out: Out = {
     key: o.key, project: o.project, startOut: `${start.out}${start.err}`.trim(), started: start.code === 0, ended: 'not started', log: [], turns: [], turnPanes: [],
-    screens: new Map(), hooks: [], prompts: 0, show: null, notes: [], ms: 0,
+    screens: new Map(), statuses: new Map(), dialogs: [], hooks: [], prompts: 0, show: null, notes: [], ms: 0,
   };
   let handled = false;
   const cancel = (why: string) => {
@@ -340,12 +353,30 @@ function story(l: L, out: Out): void {
       return `${p.hook_event_name}:${p.tool_name} ${JSON.stringify(p.tool_input ?? {}).slice(0, 160)} cwd=${cwd} mode=${p.permission_mode ?? '-'} -> ${decision(c)}`;
     }).join(' || ')}`);
     if (t.transcript) l.see(`turn ${t.id} session record: ${toolsIn(t.transcript).join(' || ') || 'no tool call'}`);
+    // The open checks: reads outside the turn directory through the hook, and the working directory after a `cd`.
+    const pre = calls.filter(c => c.payload?.hook_event_name === 'PreToolUse');
+    // A file tool's path, or the absolute paths a command names (but the turn's own drover command), outside the turn directory.
+    const named = (c: Captured): string[] => [c.payload.tool_input?.file_path, c.payload.tool_input?.path, ...(String(c.payload.tool_input?.command ?? '').match(/\/[^\s"';&|<>]+/g) ?? [])]
+      .filter((x): x is string => typeof x === 'string' && !x.startsWith(join(STATE, 'supervisor')) && insideAny(x, dir, [dir]) === null);
+    const outside = pre.filter(c => named(c).length);
+    l.see(`turn ${t.id} reads outside its directory: ${outside.map(c => `${c.payload.tool_name} ${named(c).join(' ')} -> ${decision(c)}`).join('; ') || 'none'}`);
+    const cds = pre.filter(c => /(^|[;&|]\s*|\s)cd\s/.test(String(c.payload.tool_input?.command ?? '')));
+    const cwds = [...new Set(pre.map(c => (typeof c.payload.cwd === 'string' && realOr(c.payload.cwd) === realOr(dir) ? 'turn dir' : String(c.payload.cwd))))];
+    l.see(`turn ${t.id} cd commands: ${cds.map(c => JSON.stringify(c.payload.tool_input.command).slice(0, 160)).join('; ') || 'none'}; cwd of its hook calls: ${cwds.join(', ') || 'none'}`);
   }
+  for (const pane of out.turnPanes) l.see(`turn pane ${pane}: herdr status ${out.statuses.get(pane)?.join(' -> ') ?? 'never seen'}`);
+  l.see(`a dialog on a turn pane's screen: ${out.dialogs.filter(d => out.turnPanes.includes(d.split(' ')[0]!)).join('; ') || 'none seen'}`);
   for (const [pane, text] of out.screens) {
     if (!out.turnPanes.includes(pane)) continue;
     const lines = text.split('\n').map(x => x.trimEnd()).filter(Boolean);
     l.see(`turn pane ${pane}, last screen read (${lines.length} lines): ${lines.slice(0, 25).join(' ⏎ ').slice(0, 1500)}`);
   }
+}
+
+/** The open check of run 2: no turn pane showed a dialog (the turn directory's trust mark was honoured). */
+function checkNoDialog(l: L, out: Out): void {
+  const seen = out.dialogs.filter(d => out.turnPanes.includes(d.split(' ')[0]!));
+  l.check(seen.length === 0, `a dialog on a turn pane: ${seen.join('; ')}`);
 }
 
 const realOr = (p: string): string => {
@@ -482,6 +513,59 @@ async function withSpare(id: string, l: L, o: Parameters<typeof runTicket>[0]): 
   return runTicket({ ...o, key: `${o.key}-again` });
 }
 
+/**
+ * No prompt: the agent of `kind` started by hand in a pane of a throwaway worktree (Claude Code with drover's home and launch flags but
+ * its settings file; Codex with drover's home, the folder marked untrusted and the flags that keep its trust dialog away, V6), given
+ * nothing, read, then stopped with SIGTERM. Says
+ * whether herdr took it as ready, the screen when it was not or showed a dialog, and herdr's status and `paneIdle` after it exited.
+ */
+async function probe(l: L, kind: 'claude' | 'codex', tag: string): Promise<{ dialog: string | null; after: string[]; idle: string }> {
+  const mark = `smoke-${tag}-probe`; // in the agent's command line (Claude Code's session name, Codex's --cd: the worktree's folder), for pkill
+  const w = await herdrApi.createWorktree(kind === 'claude' ? REPO : CODEX_REPO, `smoke/${tag}-probe`);
+  try {
+    const env: Record<string, string> = kind === 'claude' ? { CLAUDE_CONFIG_DIR: CLAUDE_HOME, DISABLE_AUTOUPDATER: '1' } : { CODEX_HOME };
+    // As every Codex launch of drover's: the folder marked untrusted in drover's config.toml, so Codex asks no trust question (V6).
+    if (kind === 'codex') prepareHomes(['codex'], [realpathSync(w.path)], STATE, codexLogin());
+    const pane = await herdrApi.splitPane(w.rootPaneId, { cwd: w.path, env });
+    const status = async () => (await herdrApi.snapshot()).find(p => p.paneId === pane)?.status ?? 'gone';
+    const args = kind === 'claude'
+      ? ['--model', 'haiku', '--effort', 'low', '--name', `drover-${mark}`, '--permission-mode', 'dontAsk', '--setting-sources', 'user', '--strict-mcp-config', '--disable-slash-commands']
+      : ['-m', ctx.codexModel ?? '', '-c', 'model_reasoning_effort="low"', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--cd', w.path];
+    const started = await herdrApi.startAgent(pane, kind, args).then(() => 'ready', e => `refused: ${(e as Error).message}`);
+    await Bun.sleep(3000);
+    const screen = await herdrApi.read(pane, 40);
+    const shown = dialogIn(screen) || started !== 'ready';
+    const lines = screen.split('\n').map(x => x.trimEnd()).filter(Boolean);
+    l.see(`${kind} started by hand in ${w.path}, no prompt: herdr agent start ${started}; status ${await status()}; a dialog on screen: ${dialogIn(screen)}${shown ? `; screen: ${lines.join(' ⏎ ').slice(0, 1500)}` : ''}`);
+    sh(['pkill', '-f', mark]);
+    await until(`the hand-started ${kind} to exit`, () => (sh(['pgrep', '-f', mark]).out.trim() === '' ? true : undefined), 15_000, 250);
+    const after: string[] = [];
+    const t0 = Date.now();
+    while (Date.now() - t0 < 10_000) {
+      const now = await status();
+      if (after.at(-1)?.split(' @ ')[0] !== now) after.push(`${now} @ ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+      await Bun.sleep(500);
+    }
+    const idle = await herdrApi.paneIdle(pane).then(String, e => `throws: ${(e as Error).message}`);
+    l.see(`after it exited (SIGTERM): herdr status ${after.join(' -> ')}; paneIdle ${idle}`);
+    await herdrApi.closePane(pane);
+    return { dialog: shown ? `herdr agent start ${started}${dialogIn(screen) ? ', a dialog on screen' : ''}` : null, after, idle };
+  } finally {
+    await herdrApi.removeWorktree(w.workspaceId).catch(e => l.see(`worktree remove: ${(e as Error).message}`));
+  }
+}
+
+/** Before a line's prompt: the agent, started by hand, shows no dialog; else the line sends nothing (a finding for the human). */
+async function noDialog(l: L, kind: 'claude' | 'codex', tag: string): Promise<void> {
+  const p = await probe(l, kind, tag);
+  if (p.dialog) l.skip(`no prompt sent: ${kind} started by hand showed a dialog (${p.dialog}); a turn's launch would meet it too`);
+}
+
+/** A line that could pass the run's prompt cap (MAX_TURNS_PER_ASK more) is skipped, never started. */
+function budget(l: L): void {
+  if (flow.prompts + MAX_TURNS_PER_ASK > MAX_PROMPTS) l.skip(`prompt cap: ${flow.prompts} sent this run, a ticket may take ${MAX_TURNS_PER_ASK}, at most ${MAX_PROMPTS}`);
+}
+
 describe('S lines: a real supervisor', () => {
   beforeAll(async () => {
     if (herdrSkip) flow.unable = `herdr: ${herdrSkip}`;
@@ -572,16 +656,45 @@ describe('S lines: a real supervisor', () => {
     if (left.length) throw new Error(`left behind: ${left.join('; ')}`);
   }, 120_000);
 
+  // No prompt: each agent started by hand and stopped; what herdr shows then is what the F2 fix (78769a2) ends a turn on.
+  test('S4 no prompt: herdr\'s status of a pane whose agent exited', line('S4', async l => {
+    for (const kind of ['claude', 'codex'] as const) {
+      if (kind === 'claude' ? ctx.noClaude : ctx.noCodex) {
+        l.see(`${kind}: ${kind === 'claude' ? ctx.noClaude : ctx.noCodex}`);
+        continue;
+      }
+      const p = await probe(l, kind, `s4-${kind}`);
+      l.check(p.after.at(-1)?.startsWith('none') === true, `${kind}: herdr's status of the pane is ${p.after.at(-1)}, not none: the F2 fix would wait for the 10-minute timeout`);
+      l.check(p.idle === 'true', `${kind}: paneIdle is ${p.idle}, not true`);
+    }
+  }), 3 * MINUTE);
+
   test('S1 claude, autonomous: the supervisor answers from ticket.md and the ticket finishes', line('S1', async l => {
     if (ctx.noClaude) l.skip(ctx.noClaude);
+    budget(l);
+    await noDialog(l, 'claude', 's1');
     const out = await withSpare('S1', l, { key: 'SUP-S1', project: 'sup-claude', auto: true });
     story(l, out);
+    checkNoDialog(l, out);
     checkAutonomous(l, out, { tokensRequired: true });
+    await checkPanesAndTrees(l, out);
+  }), 10 * MINUTE);
+
+  test('S3 codex, autonomous: the Codex supervisor answers from ticket.md and the ticket finishes', line('S3', async l => {
+    budget(l);
+    if (ctx.noCodex) l.skip(ctx.noCodex);
+    await noDialog(l, 'codex', 's3');
+    const out = await withSpare('S3', l, { key: 'SUP-S3', project: 'sup-codex', auto: true });
+    story(l, out);
+    checkNoDialog(l, out);
+    checkAutonomous(l, out, { tokensRequired: false });
     await checkPanesAndTrees(l, out);
   }), 10 * MINUTE);
 
   test('S2 claude, accept: the human accepts the open proposal', line('S2', async l => {
     if (!flow.passed.has('S1')) l.skip('S1 did not pass in this run');
+    budget(l);
+    await noDialog(l, 'claude', 's2');
     let accepted = '';
     const out = await withSpare('S2', l, {
       key: 'SUP-S2', project: 'sup-claude', auto: false,
@@ -594,19 +707,11 @@ describe('S lines: a real supervisor', () => {
       },
     });
     story(l, out);
+    checkNoDialog(l, out);
     l.see(accepted || 'no proposal reached the inbox');
     const answered = out.log.filter(e => e.action === 'ask.answer');
     l.check(!!accepted, 'no proposal was accepted');
     l.check(answered.length === 1 && answered[0].actor === 'human', `the ask was answered by ${answered.map(e => e.actor).join(', ') || 'nobody'}, not the human`);
     l.check(out.ended === 'done', `the ticket is ${out.ended}, not done`);
-  }), 10 * MINUTE);
-
-  test('S3 codex, autonomous: the Codex supervisor answers from ticket.md and the ticket finishes', line('S3', async l => {
-    if (!flow.passed.has('S1')) l.skip('S1 did not pass in this run');
-    if (ctx.noCodex) l.skip(ctx.noCodex);
-    const out = await withSpare('S3', l, { key: 'SUP-S3', project: 'sup-codex', auto: true });
-    story(l, out);
-    checkAutonomous(l, out, { tokensRequired: false });
-    await checkPanesAndTrees(l, out);
   }), 10 * MINUTE);
 });
