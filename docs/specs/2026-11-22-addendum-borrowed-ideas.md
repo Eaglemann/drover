@@ -1,5 +1,7 @@
 # drover: addendum on six borrowed ideas
 
+Amended 2026-11-22 after the plan's second pre-flight scan (D2, D4, D12, D16).
+
 Date: 2026-11-22. Amends `2026-11-18-engine-and-inbox-design.md` ("the spec"; "spec 10" is its
 section 10) and `../plans/2026-11-22-review-and-loops.md` ("plan 4"; "Task 7" is its task 7).
 Sources: `.superpowers/swarm-forge-review.md`, `.superpowers/hark-orca-review.md`.
@@ -78,9 +80,12 @@ persona holding `edit_code`, else `false`. Refused on `owners`, `human` and scri
   approved spec; map every acceptance criterion to evidence in `trace.json`; look at boundaries and
   failure paths; fix what is missing; run `drover done` again. The text is a constant; it quotes
   nothing from the ticket or the agent.
-- A later `done --status pass` is accepted only when trees and trace are exactly as at the last
-  refused one, and the trace is valid. Anything changed: it is a first `done` again. So one rule
-  covers every round: after a failed `check` the tree changes and the audit repeats. **(call)**
+- A later `done --status pass` is accepted only when the trees are exactly as at the last refused
+  one, and the trace is valid. The comparison is on the trees alone (the trace's hash is kept on
+  the run but not compared); the trace is checked when the trees match, so an agent that writes
+  it after the first refusal is refused once, not twice. A tree changed: it is a first `done`
+  again. So one rule covers every round: after a failed `check` the tree changes and the audit
+  repeats. **(call)**
 - `--status reject` is never audited. Refusals are not rounds; the stage timeout and the token
   budget bound them (no extra counter). **(call)**
 - **Trace file.** `trace.json` in the stage-run directory, JSON like findings and verdicts
@@ -128,7 +133,10 @@ prompts, Task 7, Task 12 (README). **Left to the builder:** checklist wording.
 - **No progress.** Added to spec 10's rule: two consecutive kept rounds of the same stage with the
   same tree in every repo stop the stage (`stopStage`, cause `no progress`), whatever the output.
   It also holds across runs: a build sent back by review whose next judged tree equals the last
-  rejected one stops before the panel runs again.
+  rejected one stops before the panel runs again. Both rules apply only to a run whose persona
+  holds `edit_code`: a stage that cannot change a tree (a `spec` or `pr` stage, a judged stage
+  whose work is in its run directory) has the same tree by construction, and is judged by the
+  output rule alone.
 - **Human reject notes.** `drover answer <ask-id> reject --notes-file <f>`. Lines of
   `<repo>:<path>:<line> <text>` are anchored; other lines are general notes. **(call)** The daemon
   cleans the text (`plain`), writes `reject.human.json` in the `Finding` shape (severity
@@ -193,11 +201,14 @@ shown uncleaned.
 2. The agent process ended (exit status or the pane back at a shell): a hint that selects which
    runs to look at, never proof.
 3. The pane's text matched against a fixed list of known banner phrases per kind and version
-   (`LIMIT_BANNERS`), as a match only. A reset time is taken only by a strict pattern and only
-   when it lies within the next 8 days; else `unknown`.
+   (`LIMIT_BANNERS`), as a match only. A reset time read from a screen alone is taken only by a
+   strict pattern and only when it lies within the next 5 hours; later, or unparseable: `unknown`
+   (the probe and the 5-hour ask apply). A reset time from the session record (1) is used up to
+   8 days.
 
 A banner alone is enough to park a run **(call)**: an agent that fakes one gains waiting, no round,
-power or grant, and the bounds above end it. Never built: polling the provider's usage endpoint,
+power or grant, and the bounds above end it. Its reset time counts only within 5 hours, so a line
+an agent printed cannot hold a kind for days. Never built: polling the provider's usage endpoint,
 reading `auth.json` or any credential to learn the plan.
 **Touches.** Task 1 (ticket state `limited` in `transitions.ts`, a holds table, config keys),
 `src/agents/usage.ts` (`Usage` gains limit and window fields), `src/engine/budget.ts`
@@ -229,9 +240,11 @@ carry over.
 - **Counting. (call)** An interruption counts against `max_attempts` exactly as today, resumed or
   not. Only limit stops are free.
 - **Fallback.** One try. Not ready within the launch wait, the CLI refuses the id, or the first
-  hook call names a record outside drover's home: the pane is closed and a fresh agent starts as
-  today, logged `resume.fallback` with the reason. A changed session id on resume is accepted when
-  its record is under the home, and stored.
+  hook call names a path under drover's home that is not the session's own regular record: the
+  pane is closed and a fresh agent starts as today, logged `resume.fallback` with the reason. A
+  record outside drover's home is not a fallback: it fails the run, as for any agent (an agent
+  outside drover's home is not under drover's settings, and a fresh one would not be either). A
+  changed session id on resume is accepted when its record is under the home, and stored.
 - **Not for parking. (call)** "Agents stay in visible panes" (spec 5) holds: a waiting agent's
   pane stays open, and drover never closes a pane in order to resume it later. Resume is for
   interruptions only. The owner can change this; it would need its own rule for what is visible.
