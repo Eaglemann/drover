@@ -12,7 +12,7 @@ import { keepFile, ownDir, readKept, readRegular, runPath } from './folder';
 import type { Ahead, Checkout } from './git';
 import { marked } from './grants';
 import { SUMMARY_HEADING } from './heading';
-import { approval, finishStage, judged } from './stage-diff';
+import { approval, finishStage, judged, madeFor } from './stage-diff';
 import { ticketTo } from './transitions';
 import { orderedWorktrees } from './worktrees';
 
@@ -42,8 +42,8 @@ const BAD_TEXT = `the pr stage must write pr.md, a regular file of at most ${MAX
 const NOT_KEPT = 'No pull request text was kept for this gate: approving it pushes nothing. Move the ticket back to pr to be shown what would be pushed.';
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
-/** `commit`: the branch's commit at the report, and `ahead`: what it has that the main checkout's HEAD has not; both null for a repo that is not pushed. */
-interface Target { repo: string; branch: string; remoteUrl: string | null; commit: string | null; ahead: Ahead | null }
+/** `commit`: the branch's commit at the report, `tree` its tree, and `ahead`: what it has that the main checkout's HEAD has not; all null for a repo that is not pushed. */
+interface Target { repo: string; branch: string; remoteUrl: string | null; commit: string | null; tree: string | null; ahead: Ahead | null }
 interface Kept { title: string; body: string; repos: Target[] }
 /** One pass through `pushAndOpen`: the run, what its gate showed, and what follows the last repo. */
 interface Pass { core: Core; key: string; runId: number; stage: Stage; kept: Kept; then: () => Promise<void> }
@@ -73,7 +73,8 @@ export async function holdPr(core: Core, ticket: Ticket, run: StageRun): Promise
       const at = remoteUrl === null ? null : await localHead(core, ticket.key, w.repo, w.branch, main);
       const mainDir = at && await git.gitDir(main, main);
       const base = mainDir ? (await git.facts({ path: main, gitDir: mainDir }))?.head : null;
-      repos.push({ repo: w.repo, branch: w.branch, remoteUrl, commit: at?.head ?? null, ahead: at && base ? await git.ahead(at.co, base, at.head) : null });
+      const tree = at && (await git.commitInfo(at.co, at.head))?.tree;
+      repos.push({ repo: w.repo, branch: w.branch, remoteUrl, commit: at?.head ?? null, tree: tree ?? null, ahead: at && base ? await git.ahead(at.co, base, at.head) : null });
     } catch (e) {
       if (!(e instanceof PrError)) throw e;
       throw new EngineError('pr_remote', `${w.repo}: ${e.message}; report again once it can be read`);
@@ -82,6 +83,8 @@ export async function holdPr(core: Core, ticket: Ticket, run: StageRun): Promise
   const title = [...`${ticket.key}: ${ticket.title}`.replace(UNPRINTABLE, '')].slice(0, MAX_TITLE).join('');
   keepFile(prFile(ticket, run, 'json'), `${JSON.stringify({ title, body, repos } satisfies Kept)}\n`);
 }
+
+const commits = (ticket: Ticket, run: StageRun): boolean => run.persona !== null && ticket.config!.personas[run.persona]?.can.includes('commit') === true;
 
 /** What `holdPr` kept for the run; null when there is none. */
 export function keptPr(ticket: Ticket, run: StageRun): Kept | null {
@@ -97,11 +100,13 @@ export function prText(ticket: Ticket, run: StageRun): string {
   const kept = keptPr(ticket, run);
   if (!kept) return NOT_KEPT;
   const n = (count: number, what: string): string => `${count} ${what}${count === 1 ? '' : 's'}`;
-  const commits = run.persona !== null && ticket.config!.personas[run.persona]?.can.includes('commit');
+  // A repo whose judged tree is not the shown commit's is one this stage changed: a persona that holds `commit` has that committed first.
+  const judgedTrees = new Map(JSON.parse(judged(ticket, run) ?? '[]') as [string, string][]);
+  const onTop = (r: Target): boolean => commits(ticket, run) && judgedTrees.get(r.repo) !== r.tree;
   const lines = kept.repos.flatMap(r => (r.remoteUrl === null ? [`${r.repo}: no remote named ${REMOTE}; nothing is pushed`] : [
     `${r.repo}: push ${r.branch} to ${r.remoteUrl} and open a draft pull request`,
     `${r.repo}: commit ${String(r.commit).slice(0, 12)}, ${r.ahead ? `${n(r.ahead.commits, 'commit')} ahead of the main checkout, ${n(r.ahead.files, 'file')} changed (+${r.ahead.added} -${r.ahead.deleted})`
-      : 'what it changes could not be read'}${commits ? '; what this stage changed is committed on top of it before the push' : ''}`,
+      : 'what it changes could not be read'}${onTop(r) ? '; what this stage changed is committed on top of it before the push' : ''}`,
   ]));
   return [...(ticket.dry ? ['Dry run: nothing is pushed and no pull request is opened.'] : []), ...lines, `Title: ${kept.title}`, marked(kept.body)].join('\n');
 }
@@ -140,16 +145,22 @@ const pgidOf = (p: Pass): string => join(ctlDir(p.runId), CHECK_PGID); // where 
 /**
  * Inside the queue, before a row becomes `pushing`: what would be sent must be what the gate showed and
  * approved, each read now. The trees the run's diff check judged are still the ones the approved ask
- * carries (as `applyDiff` requires before the commit); the branch is at the commit the gate named, or
- * at one commit on top of it (the daemon's commit of this stage); and that commit's tree is the judged
- * tree of the repo. Else a `PrError` whose fixed text says what differs, and nothing is pushed.
+ * carries (as `applyDiff` requires before the commit); the branch is at the commit the gate named, or,
+ * for a persona that holds `commit`, at the very commit the daemon made for this run on top of it
+ * (`madeFor`), and at no other; and that commit's tree is the judged tree of the repo. Else a `PrError`
+ * whose fixed text says what differs, and nothing is pushed. A commit hook that changed the stage's
+ * commit changes what was judged: `try again` cannot undo that, so the text names the way on.
  */
 function mayPush(p: Pass, t: Target, head: string, info: { parents: string[]; tree: string } | null): void {
   const { repo } = p.core.deps;
   const run = repo.getRun(p.runId)!;
-  const trees = judged(p.core.ticket(p.key), run);
-  if (trees === null || standing(p.core, run)?.subject !== trees) throw new PrError('failed', 'the worktrees are not what the gate approved');
-  if (head !== t.commit && !(info?.parents.length === 1 && info.parents[0] === t.commit)) throw new PrError('failed', 'the branch is not at the commit the gate showed');
+  const ticket = p.core.ticket(p.key);
+  const trees = judged(ticket, run);
+  if (trees === null || standing(p.core, run)?.subject !== trees) {
+    throw new PrError('failed', `the worktrees are not what the gate approved (a commit hook may have changed the commit): run drover ticket move ${p.key} pr to be shown the gate again`);
+  }
+  const own = commits(ticket, run) && head === madeFor(ticket, run, t.repo) && info?.parents.length === 1 && info.parents[0] === t.commit;
+  if (head !== t.commit && !own) throw new PrError('failed', 'the branch is not at the commit the gate showed');
   const tree = (JSON.parse(trees) as [string, string][]).find(([name]) => name === t.repo)?.[1];
   if (!info || info.tree !== tree) throw new PrError('failed', 'the branch does not hold what the gate approved: this stage\'s approved changes are not committed');
 }
@@ -184,14 +195,14 @@ async function nextRepo(p: Pass, i: number): Promise<void> {
     return { head, info: await git.commitInfo(co, head), url: await pr.remoteUrl(main, REMOTE) };
   };
   prJob(p, i, row, read, ({ head, info, url }) => {
+    mayPush(p, t, head, info); // first: a row that says the commit is there already does not vouch for what the gate approved
     if (row.state === 'open' && row.head === head) return nextRepo(p, i + 1);
     if (url !== t.remoteUrl) throw new PrError('failed', `${REMOTE} is not the remote the gate showed`);
     if (row.state === 'pushed' && row.head === head) return openPull(p, i, row, main);
-    mayPush(p, t, head, info);
     const pushing: PrRow = { ...row, branch: t.branch, remoteUrl: t.remoteUrl, state: 'pushing', head };
     repo.upsertPr(pushing);
-    // The URL goes to the driver exactly as the gate showed it: it pushes nowhere else.
-    prJob(p, i, row, () => pr.push(main, REMOTE, t.branch, t.remoteUrl!, pgidOf(p)), () => {
+    // The URL goes to the driver exactly as the gate showed it, and the commit is the one just checked, by its id: nothing else arrives.
+    prJob(p, i, row, () => pr.push(main, REMOTE, t.branch, t.remoteUrl!, head, pgidOf(p)), () => {
       const pushed: PrRow = { ...pushing, state: 'pushed' };
       repo.upsertPr(pushed);
       repo.log({ ticket: p.key, actor: 'daemon', action: 'pr.push', reason: `${t.repo} ${t.branch} -> ${t.remoteUrl} ${head.slice(0, 12)}` });

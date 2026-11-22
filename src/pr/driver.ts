@@ -53,12 +53,13 @@ export interface PrDriver {
   /** The commit of the branch on the remote, null when it has no such branch. */
   remoteHead(repoPath: string, remote: string, branch: string): Promise<string | null>;
   /**
-   * Sends the branch to the branch of the same name, and nothing else, when the remote's one URL is `expectUrl` (the one a human was shown).
+   * Sends the commit `sha` (a full commit id: the one the caller checked, whatever the local branch is at by now) to the branch `branch` of
+   * the remote, and nothing else, when the remote's one URL is `expectUrl` (the one a human was shown).
    * `pgidFile` (here and below): where the command's process group is recorded while it runs, so that a daemon started after this one was
    * killed can end it (check.ts `recordCheck`).
    */
-  push(repoPath: string, remote: string, branch: string, expectUrl: string, pgidFile?: string): Promise<void>;
-  /** The open pull request of origin's repository for the branch, else null: a closed or merged one is never returned. */
+  push(repoPath: string, remote: string, branch: string, expectUrl: string, sha: string, pgidFile?: string): Promise<void>;
+  /** The open pull request of origin's repository for its own branch of that name, else null: a closed or merged one, or one from a fork, is never returned. */
   find(repoPath: string, branch: string, pgidFile?: string): Promise<PrRef | null>;
   createDraft(repoPath: string, o: { branch: string; title: string; bodyFile: string; pgidFile?: string }): Promise<PrRef>;
   view(repoPath: string, url: string): Promise<PrState>;

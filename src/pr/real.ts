@@ -194,11 +194,13 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
       return out.split('\n').map(l => l.split('\t')).find(([sha, name]) => name === ref && SHA.test(sha!))?.[0] ?? null;
     },
 
-    async push(repoPath, remote, branch, expectUrl, pgidFile) {
+    async push(repoPath, remote, branch, expectUrl, sha, pgidFile) {
+      mainCheckout(repoPath);
+      if (!HEAD.test(sha)) throw new PrError('failed', 'not a commit id'); // never a name git would resolve again, or a refspec
       const { fetch, push } = await reach(repoPath, remote, branch);
       if (fetch.length !== 1 || push.length !== 1 || fetch[0] !== push[0]) throw new PrError('remote_changed', 'the remote pushes somewhere else than it fetches from');
       if (fetch[0] !== expectUrl) throw new PrError('remote_changed', 'the remote is not the one that was approved');
-      const r = await git(repoPath, ['push', '--no-recurse-submodules', '--no-follow-tags', remote, `refs/heads/${branch}:refs/heads/${branch}`], limit, pgidFile);
+      const r = await git(repoPath, ['push', '--no-recurse-submodules', '--no-follow-tags', remote, `${sha}:refs/heads/${branch}`], limit, pgidFile);
       if (r.timedOut) throw new PrError('unsure', `git push to ${remote} did not end in time`, r.output); // it may have arrived
       if (r.code !== 0) throw new PrError('rejected', `git push to ${remote} failed`, r.output);
     },
@@ -207,7 +209,7 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
       ghAllowed();
       named(branch);
       const repo = await slug(repoPath);
-      const r = await gh(repoPath, ['pr', 'list', '--repo', repo, '--head', branch, '--state', 'open', '--json', 'url,number,state,isDraft'], pgidFile);
+      const r = await gh(repoPath, ['pr', 'list', '--repo', repo, '--head', branch, '--state', 'open', '--json', 'url,number,state,isDraft,isCrossRepository,headRepositoryOwner'], pgidFile);
       if (r.code !== 0) throw new PrError('failed', 'gh pr list failed', r.output);
       let found: unknown;
       try {
@@ -215,7 +217,9 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
       } catch {
         throw new PrError('failed', 'gh pr list gave no JSON', r.output);
       }
-      const first = list(found)[0];
+      // `--head` matches a branch name in any repository: only a pull request from origin's own repository is the ticket's, never a fork's.
+      const owner = repo.split('/')[0]!.toLowerCase();
+      const first = list(found).find(p => p.isCrossRepository === false && str((p.headRepositoryOwner as Json | null)?.login).toLowerCase() === owner);
       if (!first) return null;
       const parsed = parsePrUrl(str(first.url));
       if (!parsed) throw new PrError('failed', 'gh pr list gave no pull request link', r.output);

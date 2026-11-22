@@ -43,7 +43,7 @@ async function atPr(o: { title?: string; dry?: boolean; text?: string | null; co
     const real = (env.pr[m] as (...a: unknown[]) => unknown).bind(env.pr);
     (env.pr as unknown as Record<string, unknown>)[m] = (...a: unknown[]) => {
       events.push(`pr.${m} ${nameOf(a[0])}`);
-      if (m === 'push') pgids.push(a[4]);
+      if (m === 'push') pgids.push(a[5]);
       if (m === 'find') pgids.push(a[2]);
       if (m === 'createDraft') pgids.push((a[1] as { pgidFile?: string }).pgidFile);
       return real(...a);
@@ -128,7 +128,7 @@ test('after approval: commit, push, draft pull request, pass, in that order', as
   await answer(engine, repo, 'S-1', 'approve');
   await engine.idle();
   expect(env.events).toEqual(['git.commit api', 'pr.remoteUrl api', 'pr.push api', 'pr.find api', 'pr.createDraft api', 'stage.pass']);
-  expect(env.calls('push')[0]!.args).toEqual([env.api, 'origin', 'feat/S-1-fix-31mcart', ORIGIN]); // the main checkout, and the URL exactly as the gate showed it
+  expect(env.calls('push')[0]!.args).toEqual([env.api, 'origin', 'feat/S-1-fix-31mcart', ORIGIN, 'h0']); // the main checkout, the URL exactly as the gate showed it, and the commit that was checked
   expect(pr.calls.find(c => c.method === 'createDraft')!.args[1]).toMatchObject({ branch: 'feat/S-1-fix-31mcart', title: 'S-1: Fix [31mcart' });
   expect(repo.prsFor('S-1')).toEqual([expect.objectContaining({ repo: 'api', state: 'open', url: 'https://github.com/acme/api/pull/1', number: 1, head: 'h0', remoteUrl: ORIGIN })]);
   expect(repo.logFor('S-1').filter(e => e.action === 'pr.push' || e.action === 'pr.open').map(e => e.actor)).toEqual(['daemon', 'daemon']);
@@ -276,7 +276,7 @@ test('a rejected push raises one ask with the output, retries nothing, and never
   expect(env.calls('push')).toHaveLength(1); // nothing is retried by itself
   await answer(engine, repo, 'S-1', 'try again');
   expect(env.calls('push')).toHaveLength(2);
-  expect(env.calls('push').every(c => c.args.length === 4 && !c.args.some(a => String(a).includes('force')))).toBe(true);
+  expect(env.calls('push').every(c => c.args.length === 5 && !c.args.some(a => String(a).includes('force')))).toBe(true);
   expect(prRun(repo).state).toBe('passed');
 });
 
@@ -428,10 +428,18 @@ test('the gate names the commit to be pushed and what it changes, as the daemon 
   expect(keptPr(env.repo.getTicket('S-1')!, env.run)!.repos[0]).toMatchObject({ commit: 'h0', remoteUrl: ORIGIN });
 });
 
-test('the gate of a persona that commits says its approved changes go on top of the commit shown', async () => {
-  const env = await atPr();
+test('the gate of a persona that commits says, for a repo this stage changed and for no other, that its changes go on top of the commit shown', async () => {
+  const env = await atPr({ overrides: { repos: { api: 'repos/api', web: 'repos/web' } } });
+  env.pr.remotes = { [env.mains.api!]: ORIGIN, [env.mains.web!]: '/r/acme/web.git' };
+  env.git.edit(env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path, [{ path: 'docs/notes.md', status: 'A' }]);
   await env.report();
-  expect(openAsk(env.repo, 'S-1').body).toContain(`${PLAIN_LINE}; what this stage changed is committed on top of it before the push`);
+  for (let i = 0; i < 5 && openAsk(env.repo, 'S-1').kind !== 'gate'; i++) await answer(env.engine, env.repo, 'S-1', 'approve');
+  const lines = openAsk(env.repo, 'S-1').body.split('\n');
+  expect(lines).toContain(`${PLAIN_LINE}; what this stage changed is committed on top of it before the push`);
+  expect(lines).toContain(PLAIN_LINE.replace('api:', 'web:'));
+  await answer(env.engine, env.repo, 'S-1', 'approve'); // and the text shown is still the kept one once the commit is made
+  expect(env.repo.prsFor('S-1').map(r => `${r.repo} ${r.state}`)).toEqual(['api open', 'web open']);
+  expect(env.repo.prsFor('S-1')[1]!.head).toBe('h0');
 });
 
 test('a branch head that moved after the gate was raised is not pushed', async () => { // review Critical 1, probe P1
@@ -452,7 +460,7 @@ test('a branch head that moved after the gate was raised is not pushed', async (
   expect(prRun(env.repo).state).toBe('passed');
 });
 
-test('a commit on top of the one shown that does not hold the approved tree is not pushed either', async () => {
+test('a commit on top of the one shown that the daemon did not make is not pushed either', async () => {
   const env = await atPr();
   await env.report();
   const facts = env.git.facts;
@@ -461,7 +469,7 @@ test('a commit on top of the one shown that does not hold the approved tree is n
   env.git.commitInfo = async (co, sha) => (sha === 'c99' ? { parents: ['h0'], subject: 'S-1: pr', tree: 'other' } : commitInfo(co, sha));
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(env.calls('push')).toEqual([]);
-  expect(openAsk(env.repo, 'S-1').title).toBe('pr: api: the branch does not hold what the gate approved: this stage\'s approved changes are not committed');
+  expect(openAsk(env.repo, 'S-1').title).toBe('pr: api: the branch is not at the commit the gate showed');
 });
 
 test('changes the gate approved that are not committed are not passed off as pushed', async () => { // review Critical 1, probe P2
@@ -498,7 +506,7 @@ test('worktrees judged again since the gate are not what it approved: nothing is
   writeFileSync(rec, JSON.stringify(held));
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(env.calls('push')).toEqual([]);
-  expect(openAsk(env.repo, 'S-1').title).toBe('pr: api: the worktrees are not what the gate approved');
+  expect(openAsk(env.repo, 'S-1').title).toBe('pr: api: the worktrees are not what the gate approved (a commit hook may have changed the commit): run drover ticket move S-1 pr to be shown the gate again');
 });
 
 test('a row from another origin is not taken as done: the branch goes to the origin the gate showed', async () => { // review Minor 1, probe P3
@@ -579,4 +587,59 @@ test('every push, look for a pull request and creation records its process group
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(env.events.filter(e => /pr\.(push|find|createDraft)/.test(e))).toHaveLength(3);
   expect(env.pgids).toEqual(Array(3).fill(join(ctlDir(env.run.id), CHECK_PGID)));
+});
+
+// ---- fix round 2 ----
+
+test('a persona that does not commit has no commit of the daemon\'s: a child of the shown commit is not pushed, whatever its tree', async () => { // re-review N1
+  const env = await atPr({ commits: false });
+  await env.report();
+  const facts = env.git.facts;
+  const info = env.git.commitInfo;
+  env.git.facts = async co => ({ ...(await facts(co))!, head: 'x1' });
+  env.git.commitInfo = async (co, sha) => (sha === 'x1' ? { parents: ['h0'], subject: 'anything [skip ci]', tree: 't0' } : info(co, sha));
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.calls('push', 'createDraft')).toEqual([]);
+  expect(openAsk(env.repo, 'S-1').title).toBe('pr: api: the branch is not at the commit the gate showed');
+});
+
+test('only the commit the daemon made for the stage goes on top of the shown one: another child with the same tree is not pushed', async () => { // re-review N2
+  const env = await atPr();
+  env.git.edit(env.repo.worktreesFor('S-1')[0]!.path, [{ path: 'docs/notes.md', status: 'A' }]);
+  await env.report();
+  for (let i = 0; i < 5 && openAsk(env.repo, 'S-1').kind !== 'gate'; i++) await answer(env.engine, env.repo, 'S-1', 'approve');
+  env.pr.failNext('push', new PrError('rejected', 'git push to origin failed', 'x'));
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const made = env.calls('push')[0]!.args[4];
+  expect(made).not.toBe('h0');
+  const facts = env.git.facts;
+  const info = env.git.commitInfo;
+  env.git.facts = async co => ({ ...(await facts(co))!, head: 'amended' }); // the daemon's commit replaced: same parent, same tree, another message
+  env.git.commitInfo = async (co, sha) => (sha === 'amended' ? { parents: ['h0'], subject: 'other message', tree: 't1' } : info(co, sha));
+  await answer(env.engine, env.repo, 'S-1', 'try again');
+  expect(env.calls('push')).toHaveLength(1);
+  expect(openAsk(env.repo, 'S-1').title).toBe('pr: api: the branch is not at the commit the gate showed');
+  env.git.facts = facts;
+  await answer(env.engine, env.repo, 'S-1', 'try again');
+  expect(env.calls('push').map(c => c.args[4])).toEqual([made, made]);
+  expect(prRun(env.repo).state).toBe('passed');
+});
+
+test('a row already pushed at the shown commit does not let approved, uncommitted changes through', async () => { // re-review N3b
+  const env = await atPr({ commits: false, overrides: { stages: [PR, { id: 'test', owner: 'human', instructions: 'prompts/manual-test.md' }] } });
+  await env.report();
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  env.repo.upsertPr({ ...env.repo.prsFor('S-1')[0]!, state: 'pushed' }); // as after a first pass whose gh failed
+  await env.engine.moveTicket('S-1', 'pr');
+  const again = liveRun(env.repo);
+  writeFileSync(join(runDirOf(again), 'pr.md'), 'Other');
+  env.git.edit(env.repo.worktreesFor('S-1')[0]!.path, [{ path: 'docs/notes.md', status: 'A' }]);
+  await env.engine.agentDone({ runId: again.id }, pass);
+  await env.engine.idle();
+  for (let i = 0; i < 5 && openAsk(env.repo, 'S-1').kind !== 'gate'; i++) await answer(env.engine, env.repo, 'S-1', 'approve');
+  const drafts = env.calls('createDraft').length;
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(openAsk(env.repo, 'S-1').title).toBe('pr: api: the branch does not hold what the gate approved: this stage\'s approved changes are not committed');
+  expect(env.calls('createDraft')).toHaveLength(drafts);
+  expect(prRun(env.repo, 2).state).toBe('waiting_gate');
 });

@@ -3,8 +3,8 @@ import { type PrDriver, PrError, type PrRef, type PrState, slugOf } from './driv
 /**
  * A driver that reaches nothing: it answers from what a test put in it and records every call.
  * `remotes`: origin's URL by repository path (the main checkout); `heads`: the remote's commit by
- * repository path, then branch name; `prs`: pull requests by URL. `createDraft` adds an open draft to `prs`; `push` is
- * recorded only.
+ * repository path, then branch name; `prs`: pull requests by URL. `createDraft` adds an open draft to `prs`; `push` puts
+ * its commit in `heads`.
  */
 export class FakePr implements PrDriver {
   calls: { method: keyof PrDriver; args: unknown[] }[] = [];
@@ -52,9 +52,10 @@ export class FakePr implements PrDriver {
     return this.heads[repoPath]?.[branch] ?? null;
   }
 
-  async push(repoPath: string, remote: string, branch: string, expectUrl: string): Promise<void> {
-    await this.record('push', [repoPath, remote, branch, expectUrl]);
+  async push(repoPath: string, remote: string, branch: string, expectUrl: string, sha: string): Promise<void> {
+    await this.record('push', [repoPath, remote, branch, expectUrl, sha]);
     if (this.remotes[repoPath] !== expectUrl) throw new PrError('remote_changed', 'the remote is not the one that was approved');
+    this.heads[repoPath] = { ...this.heads[repoPath], [branch]: sha };
   }
 
   async find(repoPath: string, branch: string): Promise<PrRef | null> {

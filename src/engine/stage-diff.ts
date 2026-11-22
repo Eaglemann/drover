@@ -58,10 +58,11 @@ interface Base extends State { head: string | null; setupDone: boolean }
  * (`trees`) the stage's check last passed on, taken in its job right before its commands (`checkedTrees`): the ones that check vouches
  * for. `stale`: the round in which a judged tree last differed from `checked` and the check was run again (`applyDiff`).
  * `committing`: per repo, the head `commitJob` saw right before it ran `git commit` there, until that commit is applied.
+ * `made`: per repo, the commit the daemon made for the run (its last), kept once applied.
  */
 interface Rec {
   base: Record<string, Base>; end?: Record<string, State>; asked?: Violation[]; hooked?: Record<string, string>; checked?: string; stale?: number;
-  committing?: Record<string, string>;
+  committing?: Record<string, string>; made?: Record<string, string>;
 }
 /** `gone`: the worktree is no longer a folder of its own. `listed`: its watched files, to stand in for a base that has none. */
 type Found = Record<string, { diff: StageDiff; end: State; gone?: true; listed?: Record<string, string> }>;
@@ -418,6 +419,9 @@ export function judged(ticket: Ticket, run: StageRun): string | null {
   const end = readRec(ticket, run)?.end;
   return end ? trees(end) : null;
 }
+
+/** The commit the daemon made for the run in `repo` (stage-diff.ts `applyCommit`), when it made one: the only commit of its own a run puts on a branch. */
+export const madeFor = (ticket: Ticket, run: StageRun, repo: string): string | undefined => readRec(ticket, run)?.made?.[repo];
 
 const trees = (end: Record<string, State>): string => JSON.stringify(Object.keys(end).sort().map(name => [name, end[name]!.tree]));
 
@@ -870,6 +874,7 @@ async function applyCommit(core: Core, runId: number, done: Made | null, c: { pr
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.commit', reason: `${m.repo} ${m.sha}${m.before ? ' (made before the daemon stopped or the stage paused)' : ''}` });
     if (rec?.end?.[m.repo]) rec.end[m.repo]!.tree = m.tree;
     delete rec?.committing?.[m.repo];
+    if (rec) rec.made = { ...rec.made, [m.repo]: m.sha };
     const wt = worktrees.find(w => w.repo === m.repo);
     if (m.committed === undefined || !m.delta || !wt) continue;
     const base = policyFor(core.deps, ticket, run, false);
