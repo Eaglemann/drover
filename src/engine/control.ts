@@ -7,7 +7,7 @@ import type { Actor, Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, Tick
 import { answersAsFeedback, applyGateAnswer, FAILED_OPTIONS, insertAsk, logApplied, unappliedGate, undeliveredAnswers } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
-import { branchName, realInside, resultFile, runPath, writeResult } from './folder';
+import { realInside, resultFile, runPath, writeResult } from './folder';
 import { isOwnerless, startOwnerless } from './ownerless';
 import { ours } from './ownership';
 import { missingWorktreeOpen } from './worktree-recovery';
@@ -403,9 +403,15 @@ export async function finishTicket(core: Core, key: string): Promise<void> {
   const ticket = core.ticket(key);
   // A one-off loop leaves a note for the inbox, raised in the step that ended it, before anything is waited for: it never ends silently.
   if (ticket.kind === 'loop') {
+    const { owner } = ticket.config!.stages[0]!;
+    const wt = repo.worktreesFor(key)[0];
+    const committed = ticket.config!.personas[owner!]!.can.includes('commit'); // the daemon commits a passing stage for a persona that holds it
     insertAsk(core, {
-      ticket: key, runId: null, type: 'task', title: `${key} finished on branch ${branchName(ticket.config!.branch, key, ticket.title)}`,
-      body: `${ticket.title}\nNothing was pushed.`, options: [], kind: 'note', subject: null,
+      ticket: key, runId: null, type: 'task', options: [], kind: 'note', subject: null,
+      title: committed ? `${key} finished on branch ${wt?.branch}` : `${key} finished: its changes are not committed`,
+      body: [ticket.title, committed ? 'What it changed is committed on that branch.'
+        : `${owner} holds no commit: what it changed is uncommitted in ${wt?.path} (branch ${wt?.branch}), which is kept while it has uncommitted changes.`,
+      'Nothing was pushed.'].join('\n'),
     }, 'daemon');
   }
   await closeLeftPanes(core, key);

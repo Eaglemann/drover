@@ -77,15 +77,16 @@ async function vetRealAgents(probe: Probe, repo: Repo, key: string): Promise<str
 
 /**
  * `vetRealAgents` for a one-off loop, which has no ticket yet: asked on the loop's own config (its one repo, its persona and judge), as
- * `loopPlan` reads it here; `startLoop`, in the queue, must find that reading unchanged.
+ * `loopPlan` reads it here; `startLoop`, in the queue, must find that reading unchanged. `project`: the one the search found, so the
+ * start reads that project alone.
  */
-async function vetLoop(probe: Probe, repo: Repo, input: LoopInput): Promise<string> {
-  const { config } = loopPlan(repo, input);
+async function vetLoop(probe: Probe, repo: Repo, input: LoopInput): Promise<{ project: string; vetted: string }> {
+  const { project, config } = loopPlan(repo, input);
   const homes = prepareHomes(kindsOf(config));
   if (homes.removed.length) repo.log({ ticket: null, actor: 'daemon', action: 'home.clean', reason: homes.removed.join(', ') });
   const problems = await preflight(config, probe, stateDir(), homes, otherWorktrees(repo, ''));
   if (problems.length) throw new EngineError('preflight_failed', problems.join('; '));
-  return JSON.stringify(config);
+  return { project, vetted: JSON.stringify(config) };
 }
 
 /** What `loop.start` was sent, each field of its type; what the values may be is `loopPlan`'s to say. */
@@ -210,10 +211,10 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     // A one-off loop (oneoff.ts): a ticket of one stage, made and started here. Preflighted as `ticket.start` is, on the loop's own config.
     'loop.start': async p => {
       const input = loopInput(p);
-      const vetted = input.dry ? undefined : await vetLoop(deps.probe ?? realProbe, repo, input);
-      const t = await engine.op(core => startLoop(core, input, input.dry ? undefined : async config => {
-        if (JSON.stringify(config) !== vetted) throw new EngineError('preflight_failed', 'the project changed while it was being checked; start the loop again');
-      }));
+      const checked = input.dry ? undefined : await vetLoop(deps.probe ?? realProbe, repo, input);
+      const t = await engine.op(core => (checked === undefined ? startLoop(core, input) : startLoop(core, { ...input, project: checked.project }, async config => {
+        if (JSON.stringify(config) !== checked.vetted) throw new EngineError('preflight_failed', 'the project changed while it was being checked; start the loop again');
+      })));
       return { key: t.key, repo: input.repo, rounds: input.rounds ?? LOOP_ROUNDS };
     },
     'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length, ...budgetView(repo, t) })),

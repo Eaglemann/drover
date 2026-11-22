@@ -11,7 +11,7 @@ import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { turnHandlers } from '../../src/daemon/turns';
 import { acquireLock } from '../../src/daemon/lock';
 import type { Repo } from '../../src/store/repo';
-import { liveRun, openAsk, runDirOf, teardown, withSupervisor, writeDefaultScope } from './helpers';
+import { liveRun, openAsk, runDirOf, teardown, tempProject, withSupervisor, writeDefaultScope } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const AGENT_ENV = ['DROVER_RUN_DIR', 'DROVER_CTL_DIR', 'DROVER_TEST', 'DROVER_AGENT_TIMEOUT_MS'] as const;
@@ -653,4 +653,18 @@ test('a loop with a real agent starts only when the preflight finds nothing, on 
   expect(repo.listTickets().map(t => t.key)).toEqual(['LOOP-1']);
   expect(existsSync(ticketDir('LOOP-2'))).toBe(false);
   expect((await run('loop', 'x', '--until', 'true', '--persona', 'builder', '--repo', 'api', '--dry')).out).toBe('LOOP-2 started: looping on api for at most 10 rounds\n');
+});
+
+test('a loop reads each registered project once to find its repo, and its own project once more when it starts', async () => {
+  const { engine, repo } = await serve();
+  const other = tempProject({ name: 'other', repos: { docs: 'repos/docs' }, stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  await engine.addProject(other);
+  const paths: string[] = [];
+  const getProject = repo.getProject.bind(repo), listProjects = repo.listProjects.bind(repo);
+  repo.listProjects = () => (paths.push('all'), listProjects());
+  repo.getProject = name => (paths.push(name), getProject(name));
+  expect((await run('loop', 'x', '--until', 'true', '--persona', 'minimalist', '--repo', 'docs')).out).toBe('LOOP-1 started: looping on docs for at most 10 rounds\n');
+  expect(paths.filter(p => p === 'all')).toHaveLength(1); // the search, for the preflight
+  expect(paths.filter(p => p === 'other')).toHaveLength(1); // the start, in the queue: the project found
+  expect(repo.getTicket('LOOP-1')!.project).toBe('other');
 });
