@@ -3,6 +3,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { boardView } from '../../src/engine/views';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
 
@@ -200,7 +201,7 @@ test('a version 2 store is migrated and keeps its rows', () => {
   const db = openDb(file);
   expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
   const r = new Repo(db);
-  expect(r.getProject('shop')).toEqual({ name: 'shop', path: '/p', auto: false, supervisorTokens: null });
+  expect(r.getProject('shop')).toEqual({ name: 'shop', path: '/p', auto: false, supervisorTokens: null, defaultFlow: null });
   expect(r.getTicket('S-1')).toMatchObject({ state: 'active', auto: null, takenOver: false, queuedSeq: 3, budgetGrants: 1 });
   expect(r.openAsks().length).toBe(1);
   expect(r.getRun(1)).toMatchObject({ persona: 'maker', state: 'working' });
@@ -278,7 +279,9 @@ test('a version 3 store is migrated and keeps its rows', () => {
   expect(r.liveSeats()).toEqual([]); expect(r.prsFor('S-1')).toEqual([]); expect(r.holds()).toEqual([]);
   expect(r.openAsks().length).toBe(1); expect(r.proposalFor(1)).not.toBeNull();
   expect(r.getRun(1)).toMatchObject({ persona: 'minimalist', state: 'working', tokens: 40, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null });
-  expect(r.getProject('shop')).toEqual({ name: 'shop', path: '/p', auto: true, supervisorTokens: 500 });
+  // No default flow is known for a project of before: the board takes each ticket's own flow for it, so none is in a flow row.
+  expect(r.getProject('shop')).toEqual({ name: 'shop', path: '/p', auto: true, supervisorTokens: 500, defaultFlow: null });
+  expect(boardView(r).projects[0]).toMatchObject({ tickets: [{ key: 'S-1' }], flows: [] });
   expect(r.getTurn(1)).toMatchObject({ state: 'ended', outcome: 'proposed' });
   expect(r.mainWorkspaces()).toEqual([{ repoPath: '/p/api', workspaceId: 'w3', terminalId: 'term_7' }]);
 });

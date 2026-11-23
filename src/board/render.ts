@@ -145,6 +145,25 @@ function rowLine(name: string, items: { key: string; mark: string; stageId: stri
   return `|${before}${REVERSE}${cells[at]!}${RESET}${fit(rest && `  ${rest}`, cols - 2 - used)}|`;
 }
 
+const FLOW_ROWS = 4;
+
+/**
+ * The rows of the flows that are not the default one: at most FLOW_ROWS of them and at most `room` lines in all, the rest named in one
+ * line, `+N more flows: <names>`. The rows shown are the first ones, or those that end at the flow of the selected ticket. A name is
+ * cut to a quarter of the pane, so that a row shows its tickets.
+ */
+function flowLines(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols: number, room: number): string[] {
+  const all = p.flows.length <= Math.min(FLOW_ROWS, room);
+  const shown = all ? p.flows.length : Math.max(0, Math.min(FLOW_ROWS, room - 1));
+  const at = ui.focus === 'board' ? p.flows.findIndex(f => f.tickets.some(t => t.key === ticketKey)) : -1;
+  const from = Math.max(0, at - shown + 1);
+  const rest = [...p.flows.slice(0, from), ...p.flows.slice(from + shown)];
+  return [
+    ...p.flows.slice(from, from + shown).map(f => rowLine(fit(f.name, Math.max(1, Math.floor((cols - 2) / 4))).trimEnd(), f.tickets, ui, ticketKey, cols)),
+    ...(all || room < 1 ? [] : [boxed(`+${rest.length} more flows: ${rest.map(f => f.name).join(', ')}`, cols)]),
+  ];
+}
+
 function keyHint(ui: Ui): string {
   if (ui.held) return '  esc go on';
   if (ui.stale !== undefined) return '  esc close   nothing here can be sent';
@@ -249,13 +268,13 @@ export function render(view: BoardView | null, ui: Ui, cols: number, rows: numbe
     const from = Math.min(ui.scroll ?? 0, Math.max(0, lines.length - room));
     return [rule(d.title, '+', cols), ...lines.slice(from, from + room).map(l => boxed(l, cols)), ...footer].slice(0, rows);
   }
-  // Seven lines are fixed: the header, the column ids, the inbox's title and the footer; and a row per other flow, and the row of reviews when there are any. The rest goes to the board, then the inbox, each at least half when both want more.
-  const reviews = [
-    ...project.flows.map(f => rowLine(f.name, f.tickets, ui, ticket?.key, cols)),
-    ...(project.reviews.length ? [rowLine('Reviews', project.reviews, ui, ticket?.key, cols)] : []),
-  ];
-  const room = Math.max(0, rows - 7 - reviews.length);
+  // Seven lines are fixed: the header, the column ids, the inbox's title and the footer; and the row of reviews when there are any. The
+  // rows of the other flows take what is left after a line of the columns' tickets and a line of the inbox, when there are such. The rest
+  // goes to the board, then the inbox, each at least half when both want more.
   const deepest = Math.max(0, ...columnsOf(project).map(c => c.tickets.length));
+  const review = project.reviews.length ? [rowLine('Reviews', project.reviews, ui, ticket?.key, cols)] : [];
+  const reviews = [...flowLines(project, ui, ticket?.key, cols, rows - 7 - review.length - Math.min(1, deepest) - Math.min(1, project.inbox.length)), ...review];
+  const room = Math.max(0, rows - 7 - reviews.length);
   const depth = Math.min(deepest, Math.max(Math.floor(room / 2), room - project.inbox.length));
   const shown = Math.min(project.inbox.length, room - depth);
   const from = ui.focus === 'inbox' ? scroll(row, shown) : 0;

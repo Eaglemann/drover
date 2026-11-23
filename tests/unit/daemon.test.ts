@@ -233,7 +233,7 @@ test('two requests on one connection are answered in order', async () => {
     { id: 'a', method: 'project.list', params: {}, key }, { id: 'b', method: 'ping', params: {} }, { id: 'c', method: 'inbox', params: {}, key },
   ].map(r => `${JSON.stringify(r)}\n`).join(''), 3);
   expect(lines.map(l => JSON.parse(l))).toEqual([
-    { id: 'a', result: [{ name: 'shop', path: projectRoot, auto: false, supervisorTokens: 2000000 }] }, { id: 'b', result: { type: 'pong', protocol: PROTOCOL } }, { id: 'c', result: [] },
+    { id: 'a', result: [{ name: 'shop', path: projectRoot, auto: false, supervisorTokens: 2000000, defaultFlow: 'default' }] }, { id: 'b', result: { type: 'pong', protocol: PROTOCOL } }, { id: 'c', result: [] },
   ]);
 });
 

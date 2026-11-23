@@ -204,22 +204,33 @@ test('a ticket of another flow is in its flow row, not in the columns', async ()
   ticket('B-2', 'new', { flow: 'bug' }); // not started: off the board
   ticket('B-3', 'done', { flow: 'bug', config: bug }); // ended: off the board
   ticket('LOOP-1', 'active', { kind: 'loop', stageId: 'loop', config: { ...config, stages: [{ ...config.stages[0]!, id: 'loop' }] } }); // a loop has no flow
+  ticket('Z-1', 'active', { flow: 'zeta', stageId: 'build', config: bug }); // flows the project had when these started
+  ticket('A-1', 'active', { flow: 'alpha', stageId: 'build', config: bug });
+  ticket('Z-2', 'queued', { flow: 'zeta', stageId: 'build', config: bug });
   const view = boardView(repo).projects[0]!;
   expect(view.tickets.map(t => t.key)).toEqual(['F-1', 'F-2', 'LOOP-1']);
-  expect(view.flows).toEqual([{ name: 'bug', tickets: [{ key: 'B-1', title: 'Title B-1', stageId: 'review', mark: '*', takenOver: false, auto: null, prs: [], seats: 0 }] }]);
+  expect(view.flows.map(f => [f.name, f.tickets.map(t => t.key)])).toEqual([['alpha', ['A-1']], ['bug', ['B-1']], ['zeta', ['Z-1', 'Z-2']]]); // by flow name, whatever the queue's order
+  expect(view.flows[1]).toEqual({ name: 'bug', tickets: [{ key: 'B-1', title: 'Title B-1', stageId: 'review', mark: '*', takenOver: false, auto: null, prs: [], seats: 0 }] });
   expect(view.columns).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr', 'loop']); // `ship`, a stage of the bug flow alone, is no column
-  expect(view.active).toBe(4); // a ticket in a flow row takes a slot as any other
-  // The default flow is the project's as its file has it now: with `bug` the default, the feature tickets are the ones in a row.
+  expect(view.active).toBe(6); // a ticket in a flow row takes a slot as any other
+  // The default flow is the one stored for the project (at `project add`, and at each ticket start): the project's file is not read here.
   const file = `${projectRoot}/drover.yaml`;
-  writeFileSync(file, readFileSync(file, 'utf8').replace('default_flow: feature', 'default_flow: bug'));
+  writeFileSync(file, 'name: [');
+  expect(boardView(repo).projects[0]).toEqual(view);
+  repo.setDefaultFlow('shop', 'bug');
   const turned = boardView(repo).projects[0]!;
   expect(turned.tickets.map(t => t.key)).toEqual(['B-1', 'F-2', 'LOOP-1']);
-  expect(turned.flows.map(f => [f.name, f.tickets.map(t => t.key)])).toEqual([['feature', ['F-1']]]);
-  // A project file that cannot be loaded names no default flow: every ticket is in the columns, and the board is still served.
-  writeFileSync(file, 'name: [');
-  const unread = boardView(repo).projects[0]!;
-  expect(unread.flows).toEqual([]);
-  expect(unread.tickets.map(t => t.key)).toEqual(['F-1', 'B-1', 'F-2', 'LOOP-1']);
+  expect(turned.flows.map(f => [f.name, f.tickets.map(t => t.key)])).toEqual([['alpha', ['A-1']], ['feature', ['F-1']], ['zeta', ['Z-1', 'Z-2']]]);
+});
+
+test('a project with no default flow stored takes each ticket\'s own flow for it: no flow row', async () => {
+  const { repo, config, ticket } = await store(withFlows());
+  repo.addProject('old', '/nowhere'); // as a store of before has it: no default flow
+  ticket('O-1', 'active', { project: 'old', flow: 'default' });
+  ticket('O-2', 'active', { project: 'old', flow: 'bug', config: flowConfig(config, 'bug') });
+  const view = boardView(repo, 'old').projects[0]!;
+  expect(view.tickets.map(t => t.key)).toEqual(['O-1', 'O-2']);
+  expect(view.flows).toEqual([]);
 });
 
 test('a project of top-level stages has no flow row', async () => {

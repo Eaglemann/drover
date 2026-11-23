@@ -137,6 +137,7 @@ export class Engine {
       }
       this.deps.repo.addProject(config.name, config.root);
       this.deps.repo.setSupervisorTokens(config.name, config.limits.supervisorTokens);
+      this.deps.repo.setDefaultFlow(config.name, config.defaultFlow);
       return config;
     });
   }
@@ -172,6 +173,7 @@ export class Engine {
       const config = flowConfig(loaded, chosenFlow(loaded, opts.flow ?? ticket.flow))!;
       await opts.vet?.(config);
       repo.updateTicket(key, { config, dry: opts.dry ?? false, flow: config.defaultFlow });
+      repo.setDefaultFlow(project.name, loaded.defaultFlow); // what the board and `ticket list` take for the project's default
       repo.log({ ticket: key, actor: 'human', action: 'ticket.start' });
       park(repo, key);
     });

@@ -902,20 +902,32 @@ test('ticket add --flow and ticket start --flow reach the daemon; an unknown flo
   expect(repo.getTicket('B-1')!.flow).toBe('feature');
 });
 
-test('ticket list and ticket show name a flow other than default', async () => {
+test('ticket list and ticket show name a flow other than the project\'s default, as the board does', async () => {
   const env = await serve(withFlows());
   await env.engine.addProject(tempProject({ name: 'blog' })); // a project of top-level stages: its one flow is `default`
   await run('ticket', 'add', 'B-1', '--project', 'shop', '--title', 'x', '--flow', 'bug');
-  await run('ticket', 'add', 'N-1', '--project', 'shop', '--title', 'x');
+  await run('ticket', 'add', 'B-2', '--project', 'shop', '--title', 'x', '--flow', 'bug');
+  await run('ticket', 'add', 'F-1', '--project', 'shop', '--title', 'x');
   await run('ticket', 'add', 'P-1', '--project', 'blog', '--title', 'x');
-  for (const key of ['B-1', 'P-1']) expect((await run('ticket', 'start', key, '--dry')).code).toBe(0);
-  const { out } = await run('ticket', 'list');
-  expect(out).toMatch(/^B-1 .* flow bug$/m);
-  expect(out).toBe('B-1  active  build  flow bug\nN-1  new  -\nP-1  active  intake\n');
-  expect(out).not.toContain('flow default');
+  for (const key of ['B-1', 'F-1', 'P-1']) expect((await run('ticket', 'start', key, '--dry')).code).toBe(0);
+  const rows = async () => (await run('ticket', 'list')).out;
+  const inRows = async () => (await call<{ projects: { name: string; flows: { tickets: { key: string }[] }[] }[] }>('board', {}, { autoStart: false }))
+    .projects.flatMap(p => p.flows.flatMap(f => f.tickets.map(t => t.key)));
+  expect(await rows()).toMatch(/^B-1 .* flow bug$/m);
+  expect(await rows()).toBe('B-1  active  build  flow bug\nB-2  new  -  flow bug\nF-1  active  intake\nP-1  active  intake\n');
+  expect(await inRows()).toEqual(['B-1']); // B-2 is not started: off the board
   expect((await run('ticket', 'show', 'B-1')).out).toStartWith('B-1  active  build  flow bug\n');
-  expect((await run('ticket', 'show', 'P-1')).out).toStartWith('P-1  active  intake\n');
-  expect(JSON.parse((await run('ticket', 'show', 'P-1', '--json')).out).ticket.flow).toBe('default');
-  expect(ticketLine({ key: 'L-1', project: 'p', title: 't', state: 'active', stageId: 'loop', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'loop', flow: null })).toBe('L-1  active  loop  loop');
-  expect(ticketLine({ key: 'B\n2', project: 'p', title: 't', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: 'bug' })).toBe('B?2  active  build  flow bug');
+  expect((await run('ticket', 'show', 'F-1')).out).toStartWith('F-1  active  intake\n');
+  expect(JSON.parse((await run('ticket', 'show', 'P-1', '--json')).out).ticket).toMatchObject({ flow: 'default', otherFlow: false });
+  expect(JSON.parse((await run('ticket', 'show', 'B-1', '--json')).out).ticket).toMatchObject({ flow: 'bug', otherFlow: true });
+  // The project's default becomes `bug` (stored at the next start): both say so at once.
+  const file = join(env.projectRoot, 'drover.yaml');
+  writeFileSync(file, readFileSync(file, 'utf8').replace('default_flow: feature', 'default_flow: bug'));
+  expect((await run('ticket', 'start', 'B-2', '--dry')).code).toBe(0);
+  expect(await rows()).toBe('B-1  active  build\nB-2  active  build\nF-1  active  intake  flow feature\nP-1  active  intake\n');
+  expect(await inRows()).toEqual(['F-1']);
+  const row = { key: 'B\n2', project: 'p', title: 't', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: 'b\x1bug' } as const;
+  expect(ticketLine({ ...row, otherFlow: true })).toBe('B?2  active  build  flow b?ug');
+  expect(ticketLine({ ...row, otherFlow: false })).toBe('B?2  active  build');
+  expect(ticketLine(row)).toBe('B?2  active  build'); // an answer that does not say
 });

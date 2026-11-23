@@ -317,3 +317,65 @@ test('the selected ticket of a flow row alone is in reverse video; the row is cu
   }
   expect(row(ui({ row: 36 }))).toContain('\x1b[7mB-38   (build)\x1b[0m'); // a row of more tickets than fit starts at the selected one
 });
+
+/** The sketch with `n` other flows in use, `f1`..`fn`, one ticket each (`T-<i>`), and one review. */
+const manyFlows = (n: number, name = (i: number) => `f${i}`): BoardView => {
+  const v = reviewing();
+  v.projects[0]!.flows = Array.from({ length: n }, (_, i) => ({ name: name(i + 1), tickets: [ticket(`T-${i + 1}`, 'build', '*')] }));
+  return v;
+};
+
+test.each([[60, 14], [60, 10], [60, 9], [80, 24]])('eight flows in use at %ix%i: at most four rows and a line for the rest, the inbox and the footer whole', (cols, rows) => {
+  for (const u of [ui(), ui({ focus: 'inbox', row: 2 }), ui({ row: 9 }), ui({ row: 13 })]) { // row 9: T-4, row 13: T-8 (after the six of the columns)
+    const lines = render(manyFlows(8), u, cols, rows);
+    expect(lines.length).toBeLessThanOrEqual(rows);
+    for (const l of lines) expect(width(l)).toBe(cols);
+    expect(lines.at(-4)).toBe(`+${'-'.repeat(cols - 2)}+`); // the footer: the border, the legend, the key hint, the status line
+    expect(lines.at(-3)).toBe(fit(LEGEND, cols));
+    expect(lines.at(-2)).toStartWith('  j/k move');
+    const inbox = lines.findIndex(l => l.startsWith('+ INBOX (3) '));
+    expect(inbox).toBeGreaterThan(2); // the header, the column ids and a line of tickets are above it
+    expect(lines[inbox + 1]).toMatch(/^\|(\x1b\[7m)? \^ SHOP-/); // and an ask under it
+    expect(lines.filter(l => l.startsWith('| Reviews  api-pr-17'))).toHaveLength(1);
+    const flowRows = lines.filter(l => /^\| f\d  /.test(l));
+    expect(flowRows.length).toBeLessThanOrEqual(4);
+    const more = lines.filter(l => l.startsWith('| +'));
+    // Ten lines hold the header, the column ids, a line of tickets, the reviews, the inbox's title, an ask and the footer: the flows get a line from the eleventh on.
+    expect(more).toHaveLength(rows >= 11 ? 1 : 0);
+    if (more.length) expect(more[0]).toStartWith(`| +${8 - flowRows.length} more flows: `);
+    else expect(flowRows).toEqual([]);
+    // Without a review there is a line more for them.
+    const v = manyFlows(8);
+    v.projects[0]!.reviews = [];
+    const fewer = render(v, u, cols, rows);
+    expect(fewer.filter(l => l.startsWith('| +'))).toHaveLength(rows >= 10 ? 1 : 0);
+    expect(fewer.slice(-4, -1)).toEqual(lines.slice(-4, -1));
+    expect(fewer.some(l => /^\|(\x1b\[7m)? \^ SHOP-/.test(l))).toBe(true);
+  }
+});
+
+test('the flow rows shown are the first four, or the four that end at the selected ticket\'s; the line for the rest names them', () => {
+  const rowsOf = (u: Parameters<typeof render>[1]) => render(manyFlows(8), u, 80, 24).filter(l => /^\| (f\d  |\+)/.test(l)).map(l => l.replace(/\x1b\[[0-9;]*m/g, '').slice(2, -1).trimEnd());
+  expect(rowsOf(ui())).toEqual(['f1  T-1 * (build)', 'f2  T-2 * (build)', 'f3  T-3 * (build)', 'f4  T-4 * (build)', '+4 more flows: f5, f6, f7, f8']);
+  expect(rowsOf(ui({ row: 11 }))).toEqual(['f3  T-3 * (build)', 'f4  T-4 * (build)', 'f5  T-5 * (build)', 'f6  T-6 * (build)', '+4 more flows: f1, f2, f7, f8']);
+  expect(render(manyFlows(8), ui({ row: 11 }), 80, 24).find(l => l.startsWith('| f6'))).toStartWith('| f6  \x1b[7mT-6 * (build)\x1b[0m');
+  expect(rowsOf(ui({ row: 13 })).at(-2)).toBe('f8  T-8 * (build)');
+  expect(render(manyFlows(4), ui(), 80, 24).some(l => l.startsWith('| +'))).toBe(false); // four fit: no line for the rest
+  expect(render(manyFlows(4), ui(), 80, 24).filter(l => /^\| f\d  /.test(l))).toHaveLength(4);
+  const cut = render(manyFlows(30, i => `flow-number-${i}`), ui(), 60, 24).find(l => l.startsWith('| +'))!;
+  expect(cut).toStartWith('| +26 more flows: flow-number-5, flow-number-6, ');
+  expect(cut).toEndWith('…|');
+  expect(width(cut)).toBe(60);
+});
+
+test('a long flow name is cut so that the row\'s tickets, the selected one included, are shown', () => {
+  const long = 'x'.repeat(64);
+  for (const cols of [40, 60, 80]) {
+    const lines = render(manyFlows(1, () => long), ui({ row: 6 }), cols, 24);
+    const row = lines.find(l => l.startsWith('| xxx'))!;
+    expect(row).toContain('…  \x1b[7mT-1 * (build)\x1b[0m');
+    expect(row).not.toContain(long);
+    for (const l of lines) expect(width(l)).toBe(cols);
+  }
+  expect(render(manyFlows(1, () => 'bug'), ui(), 40, 24).some(l => l.startsWith('| bug  T-1 * (build)'))).toBe(true); // a short name is whole
+});

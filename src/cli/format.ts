@@ -1,7 +1,8 @@
 import { SUMMARY_HEADING } from '../engine/heading';
 import type { Ask, LogEntry, PrRow, Seat, StageRun, Ticket, Worktree } from '../types';
 
-export type TicketRow = Omit<Ticket, 'config'> & { runCount?: number };
+/** `otherFlow`: the daemon's word that the ticket's flow is another than its project's default one. */
+export type TicketRow = Omit<Ticket, 'config'> & { runCount?: number; otherFlow?: boolean };
 
 /**
  * Text from tickets, agents and logs is data: no control character may reach a plain-output line or
@@ -12,9 +13,9 @@ export const plain = (text: string): string => String(text).replace(/[\x00-\x1f\
 
 const stateLabel = (t: TicketRow): string => (t.state === 'queued' && t.runCount ? 'queued (slot)' : t.state);
 
-/** A ticket's key, state and stage; its kind too when it is a one-off loop or a review, and its flow when it has one other than `default`. */
+/** A ticket's key, state and stage; its kind too when it is a one-off loop or a review, and its flow when that is another than its project's default one. */
 export const ticketLine = (t: TicketRow): string =>
-  plain(`${t.key}  ${stateLabel(t)}  ${t.stageId ?? '-'}${t.kind === 'ticket' ? '' : `  ${t.kind}`}${t.flow === null || t.flow === 'default' ? '' : `  flow ${t.flow}`}`);
+  plain(`${t.key}  ${stateLabel(t)}  ${t.stageId ?? '-'}${t.kind === 'ticket' ? '' : `  ${t.kind}`}${t.otherFlow ? `  flow ${t.flow}` : ''}`);
 
 export const askLine = (a: Ask): string => plain(`#${a.id}  ${a.ticket}  ${a.type}  ${a.title}`);
 

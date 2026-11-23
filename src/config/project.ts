@@ -30,6 +30,8 @@ type Raw = Record<string, any>;
 // Stage ids and repo names become part of file paths and log entries; the project name may also hold dots.
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** What the board calls its own parts: no flow has one of these names in any case, so a flow's row is never taken for the reviews' row. */
+const BOARD_NAMES = ['board', 'inbox', 'reviews'];
 const ID_RULE = 'letters, digits, _ and - only, starting with a letter or digit, at most 64 characters';
 
 const isPosInt = (v: unknown): boolean => Number.isInteger(v) && (v as number) > 0;
@@ -264,12 +266,15 @@ export function loadProject(rootArg: string): ProjectConfig {
     } else {
       for (const [name, list] of Object.entries(raw.flows)) {
         if (!ID.test(name)) problems.push(`flow name ${name} must be ${ID_RULE}`);
+        else if (BOARD_NAMES.includes(name.toLowerCase())) problems.push(`flow name ${name} is a name of the board's own (${BOARD_NAMES.join(', ')})`);
         flows[name] = readStages(list, `flow ${name}: `);
       }
       if (Object.keys(flows).length > 1 && raw.default_flow === undefined) problems.push('default_flow is required when flows has more than one entry');
     }
   }
   if (raw.default_flow !== undefined && !has(flows, raw.default_flow)) problems.push(`default_flow names unknown flow ${raw.default_flow}`);
+  // `default` is the name of the one flow of a file with top-level `stages`: among several it is never a flow beside the default one.
+  else if (raw.default_flow !== undefined && raw.default_flow !== 'default' && has(flows, 'default')) problems.push('a flow named default must be the default_flow');
 
   if (raw.supervisor !== undefined && !has(personas, raw.supervisor)) {
     problems.push(`supervisor: unknown persona ${raw.supervisor}`);

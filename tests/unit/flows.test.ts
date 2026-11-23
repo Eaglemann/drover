@@ -164,3 +164,29 @@ test('an intake result cannot pick a flow', async () => {
   expect(repo.getTicket('F-1')).toMatchObject({ flow: 'feature', stageId: 'spec' });
   expect(repo.getTicket('F-1')!.config!.stages.map(s => s.id)).toEqual(FEATURE);
 });
+
+test('the project\'s default flow is stored at project add and again at each ticket start', async () => {
+  const { engine, repo, projectRoot } = await withBug();
+  expect(repo.getProject('shop')!.defaultFlow).toBe('feature');
+  const file = join(projectRoot, 'drover.yaml');
+  writeFileSync(file, readFileSync(file, 'utf8').replace('default_flow: feature', 'default_flow: bug'));
+  expect(repo.getProject('shop')!.defaultFlow).toBe('feature'); // not read from the file between the two
+  await expect(engine.startTicket('B-1', { dry: true, flow: 'nope' })).rejects.toMatchObject({ code: 'unknown_flow' });
+  expect(repo.getProject('shop')!.defaultFlow).toBe('feature'); // a refused start stores nothing
+  await engine.startTicket('B-1', { dry: true, flow: 'feature' });
+  expect(repo.getProject('shop')!.defaultFlow).toBe('bug'); // the project's default, not the flow this ticket took
+  expect(repo.getTicket('B-1')!.flow).toBe('feature');
+  const other = await setup();
+  expect(other.repo.getProject('shop')!.defaultFlow).toBe('default'); // top-level stages
+});
+
+test('a move to a stage that only another flow has is refused, and nothing changes', async () => {
+  const { engine, repo } = await withBug();
+  await engine.startTicket('B-1', { dry: true });
+  const before = { ticket: repo.getTicket('B-1'), runs: repo.runsFor('B-1') };
+  for (const stage of ['spec', 'intake', 'test']) {
+    await expect(engine.moveTicket('B-1', stage)).rejects.toMatchObject({ code: 'unknown_stage', message: `ticket B-1 has no stage ${stage}` });
+  }
+  expect({ ticket: repo.getTicket('B-1'), runs: repo.runsFor('B-1') }).toEqual(before);
+  expect(before.ticket).toMatchObject({ flow: 'bug', stageId: 'build', state: 'active' });
+});

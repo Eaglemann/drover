@@ -34,7 +34,7 @@ CREATE TABLE limit_holds (kind TEXT PRIMARY KEY, since INTEGER NOT NULL, resets_
 `;
 
 const SCHEMA = `
-CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY, path TEXT NOT NULL, auto INTEGER NOT NULL DEFAULT 0, supervisor_tokens INTEGER);
+CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY, path TEXT NOT NULL, auto INTEGER NOT NULL DEFAULT 0, supervisor_tokens INTEGER, default_flow TEXT);
 CREATE TABLE IF NOT EXISTS tickets (
   key TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
   stage_id TEXT, dry INTEGER NOT NULL, config_json TEXT, created_at INTEGER NOT NULL,
@@ -170,13 +170,15 @@ ${SUPERVISOR_TABLES}`);
 
 /**
  * Version 4 adds a ticket's kind and flow, seats, pull request rows, limit holds, and a run's audit, last trees, session and limit
- * columns. A ticket that has started (it has a config snapshot) started in the one flow there was: `default`.
+ * columns. A ticket that has started (it has a config snapshot) started in the one flow there was: `default`. A project's default flow
+ * is not known until it is added again or a ticket of it starts.
  */
 function toV4(db: Database): void {
   db.exec(`
 ALTER TABLE tickets ADD COLUMN kind TEXT NOT NULL DEFAULT 'ticket';
 ALTER TABLE tickets ADD COLUMN flow TEXT;
 UPDATE tickets SET flow = 'default' WHERE config_json IS NOT NULL;
+ALTER TABLE projects ADD COLUMN default_flow TEXT;
 ALTER TABLE stage_runs ADD COLUMN audit_json TEXT;
 ALTER TABLE stage_runs ADD COLUMN last_trees TEXT;
 ALTER TABLE stage_runs ADD COLUMN session TEXT;

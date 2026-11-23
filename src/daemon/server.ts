@@ -18,7 +18,7 @@ import { openReview, prepareReview } from '../engine/prreview';
 import { accept, setAuto } from '../engine/proposals';
 import type { Engine } from '../engine/engine';
 import { runTrees, treeNow } from '../engine/stage-diff';
-import { boardView, inboxRows, stats } from '../engine/views';
+import { boardView, inboxRows, otherFlow, stats } from '../engine/views';
 import { orderedWorktrees, rootPane } from '../engine/worktrees';
 import { type HerdrDriver, HerdrError } from '../herdr/driver';
 import { stateDir } from '../paths';
@@ -119,11 +119,10 @@ function usageWarnings(config: ProjectConfig): string[] {
     ? [`persona ${p.name} (${p.agent}): token usage is unknown, so the token budget does not apply to its stages; its model and effort settings are not passed on`] : []));
 }
 
-/** The ticket without its config snapshot (large) unless the caller asked for it. */
-const view = (t: Ticket, p: Params): Partial<Ticket> => {
-  if (p.config === true) return t;
-  const { config: _config, ...rest } = t;
-  return rest;
+/** The ticket without its config snapshot (large) unless the caller asked for it; `otherFlow`: whether its flow is another than its project's default (views.ts), as the board has it. */
+const view = (repo: Repo, t: Ticket, p: Params): Partial<Ticket> & { otherFlow: boolean } => {
+  const { config, ...rest } = t;
+  return { ...rest, ...(p.config === true ? { config } : {}), otherFlow: otherFlow(t, repo.getProject(t.project)?.defaultFlow ?? null) };
 };
 
 /** The artifact the run's last `done` named, from its result in the ticket folder; null when it named none or has no result. */
@@ -227,7 +226,7 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       return { name: c.name, path: c.root, warnings: usageWarnings(c) };
     },
     'project.list': () => repo.listProjects(),
-    'ticket.add': async p => view(await engine.addTicket({
+    'ticket.add': async p => view(repo, await engine.addTicket({
       project: str(p, 'project'), key: str(p, 'key'), title: str(p, 'title'), body: optStr(p, 'body') ?? '', flow: optStr(p, 'flow'),
     }), p),
     'ticket.start': async p => {
@@ -261,12 +260,12 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       const t = await engine.op(core => openReview(core, prepared));
       return { key: t.key, pr: url.slice('https://github.com/'.length).replace('/pull/', '#'), head: prepared.pr.head };
     },
-    'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(t, p), runCount: repo.runsFor(t.key).length, ...budgetView(repo, t) })),
+    'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(repo, t, p), runCount: repo.runsFor(t.key).length, ...budgetView(repo, t) })),
     'ticket.show': p => {
       const ticket = ticketOrThrow(str(p, 'key'));
       return {
         ...budgetView(repo, ticket),
-        ticket: view(ticket, p),
+        ticket: view(repo, ticket, p),
         kind: ticket.kind,
         prs: repo.prsFor(ticket.key),
         seats: repo.seatsForTicket(ticket.key),

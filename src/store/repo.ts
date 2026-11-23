@@ -2,7 +2,8 @@ import type { Database } from 'bun:sqlite';
 import type { Actor, Ask, Grant, LimitHold, LimitKind, LogEntry, ProjectConfig, Proposal, PrRow, RunState, Seat, SeatState, Stage, StageRun, SupervisorRun, Ticket, TicketKind, TicketState, TurnState, Worktree } from '../types';
 
 type Row = Record<string, any>;
-type Project = { name: string; path: string; auto: boolean; supervisorTokens: number | null };
+/** `defaultFlow`: the project's default flow as its file named it when it was added or a ticket of it last started; null when neither has happened since the column came. */
+type Project = { name: string; path: string; auto: boolean; supervisorTokens: number | null; defaultFlow: string | null };
 
 // `state` is not among the columns a patch writes: only setTicketState and setRunState write it.
 const TICKET_COLS = {
@@ -72,7 +73,7 @@ const toTurn = (r: Row): SupervisorRun => ({
 const toProposal = (r: Row): Proposal => ({
   id: r.id, askId: r.ask_id, turnId: r.turn_id, answer: r.answer, source: r.source, sourceOk: !!r.source_ok, state: r.state,
 });
-const toProject = (r: Row): Project => ({ name: r.name, path: r.path, auto: !!r.auto, supervisorTokens: r.supervisor_tokens });
+const toProject = (r: Row): Project => ({ name: r.name, path: r.path, auto: !!r.auto, supervisorTokens: r.supervisor_tokens, defaultFlow: r.default_flow });
 const toAsk = (r: Row): Ask => ({
   id: r.id, ticket: r.ticket, runId: r.run_id, type: r.type, title: r.title, body: r.body,
   options: JSON.parse(r.options_json), state: r.state, answer: r.answer, note: r.note, kind: r.kind, subject: r.subject,
@@ -123,6 +124,9 @@ export class Repo {
   }
   listProjects(): Project[] {
     return this.all('SELECT * FROM projects ORDER BY name').map(toProject);
+  }
+  setDefaultFlow(name: string, flow: string): void {
+    this.db.query('UPDATE projects SET default_flow = ? WHERE name = ?').run(flow, name);
   }
   setProjectAuto(name: string, on: boolean): void {
     this.db.query('UPDATE projects SET auto = ? WHERE name = ?').run(+on, name);

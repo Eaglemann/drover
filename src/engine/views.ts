@@ -1,10 +1,9 @@
 /**
  * What the board, the inbox and `drover stats` show (spec sections 11 "Board and inbox pane" and 13
- * "Persona stats"), read from the store alone, but for the name of a project's default flow, which its file
- * has. Titles, bodies and proposals are agent-influenced text: whatever prints them cleans them first
- * (`plain`), and nothing here is typed into a pane.
+ * "Persona stats"), read from the store alone. Titles, bodies and proposals are agent-influenced text:
+ * whatever prints them cleans them first (`plain`), and nothing here is typed into a pane.
  */
-import { DEFAULT_LIMITS, loadProject } from '../config/project';
+import { DEFAULT_LIMITS } from '../config/project';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, Proof, Proposal, ProjectConfig, Ticket, TicketState } from '../types';
 import { supervisorCap, supervisorOver, supervisorUsage } from './budget';
@@ -21,7 +20,7 @@ export interface ProjectView {
   /** The stages of the tickets of the project's default flow (and of its one-off loops), which `tickets` are. */
   columns: string[];
   tickets: BoardTicket[];
-  /** The unfinished tickets of every other flow, by flow: a row each under the columns, not in them. */
+  /** The unfinished tickets of every other flow, by flow, in the order of the flows' names: a row each under the columns, not in them. */
   flows: { name: string; tickets: BoardTicket[] }[];
   /** Reviews of someone else's pull request (tickets of kind `review`): a row of their own, not in the columns. `url`: the pull request's link, '' when none is stored. */
   reviews: { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; url: string }[];
@@ -60,20 +59,16 @@ function byStart(repo: Repo, tickets: Ticket[]): (Ticket & { config: ProjectConf
   return tickets.filter((t): t is Ticket & { config: ProjectConfig } => t.config !== null).sort((a, b) => at(a) - at(b));
 }
 
-/** The project's default flow as its file names it now; null when the file cannot be loaded, and then no ticket is taken for another flow's. */
-function defaultFlowOf(path: string): string | null {
-  try {
-    return loadProject(path).defaultFlow;
-  } catch {
-    return null;
-  }
-}
+/**
+ * Whether the ticket runs another flow than its project's default one (`defaultFlow`: the one stored for the project): the board shows it
+ * in a row of its flow, and `ticket list` names its flow. A ticket with no flow recorded (not started, or started before a start recorded
+ * it; a loop, a review) does not, and neither does any ticket of a project with no default stored: its own flow is taken for it.
+ */
+export const otherFlow = (t: Ticket, defaultFlow: string | null): boolean => t.kind === 'ticket' && t.flow !== null && defaultFlow !== null && t.flow !== defaultFlow;
 
-function projectView(repo: Repo, project: { name: string; path: string; auto: boolean }): ProjectView {
+function projectView(repo: Repo, project: { name: string; auto: boolean; defaultFlow: string | null }): ProjectView {
   const all = repo.listTickets(project.name);
-  const defaultFlow = defaultFlowOf(project.path);
-  // A ticket of another flow than the default one. One with no flow recorded (not started, or started before a start recorded it) is the default flow's.
-  const other = (t: Ticket): boolean => t.kind === 'ticket' && t.flow !== null && defaultFlow !== null && t.flow !== defaultFlow;
+  const other = (t: Ticket): boolean => otherFlow(t, project.defaultFlow);
   const started = byStart(repo, all);
   const latest = started.at(-1)?.config;
   const limits = latest?.limits ?? DEFAULT_LIMITS; // until a ticket of the project has started
@@ -99,7 +94,7 @@ function projectView(repo: Repo, project: { name: string; path: string; auto: bo
     },
     columns: [...new Set(started.filter(t => t.kind !== 'review' && !other(t)).flatMap(t => t.config.stages.map(s => s.id)))],
     tickets: onBoard.filter(t => t.kind !== 'review' && !other(t)).map(row),
-    flows: [...new Set(onBoard.filter(other).map(t => t.flow!))].map(name => ({ name, tickets: onBoard.filter(t => other(t) && t.flow === name).map(row) })),
+    flows: [...new Set(onBoard.filter(other).map(t => t.flow!))].sort().map(name => ({ name, tickets: onBoard.filter(t => other(t) && t.flow === name).map(row) })),
     reviews: onBoard.filter(t => t.kind === 'review').map(t => ({
       key: t.key, title: t.title, stageId: t.stageId ?? '', mark: ticketMark(repo, t), takenOver: t.takenOver, auto: t.auto, url: repo.prsFor(t.key)[0]?.url ?? '',
     })),

@@ -132,10 +132,11 @@ test('project auto and supervisor tokens', () => {
   r.addProject('shop', '/p');
   r.setProjectAuto('shop', true);
   r.setSupervisorTokens('shop', 100);
-  expect(r.getProject('shop')).toEqual({ name: 'shop', path: '/p', auto: true, supervisorTokens: 100 });
-  expect(r.listProjects()).toEqual([{ name: 'shop', path: '/p', auto: true, supervisorTokens: 100 }]);
+  expect(r.getProject('shop')).toEqual({ name: 'shop', path: '/p', auto: true, supervisorTokens: 100, defaultFlow: null }); // no default flow stored yet
+  r.setDefaultFlow('shop', 'feature');
+  expect(r.listProjects()).toEqual([{ name: 'shop', path: '/p', auto: true, supervisorTokens: 100, defaultFlow: 'feature' }]);
   r.addProject('shop', '/q');
-  expect(r.getProject('shop')).toMatchObject({ path: '/q', auto: true, supervisorTokens: 100 });
+  expect(r.getProject('shop')).toMatchObject({ path: '/q', auto: true, supervisorTokens: 100, defaultFlow: 'feature' });
 });
 
 test('a ticket keeps auto and takenOver', () => {

@@ -241,6 +241,11 @@ test.each<[string, RegExp, () => string]>([
   ['script: ../x.ts', /^stage notify: script file \.\.\/x\.ts is outside the project$/, () => project({ stages: [...six(), { id: 'notify', script: '../x.ts' }] })],
   ['stages and flows', /^stages and flows are both set$/, () => project({ flows: { bug: [stage('build')] } })],
   ['flows: {feature: [...], bug: [...]} without default_flow', /^default_flow is required when flows has more than one entry$/, () => project(twoFlows([stage('build')], { default_flow: undefined }))],
+  ['a flow named Reviews', /^flow name Reviews is a name of the board's own \(board, inbox, reviews\)$/, () => project({ stages: undefined, flows: { Reviews: six() } })],
+  ['a flow named reviews', /^flow name reviews is a name of the board's own \(board, inbox, reviews\)$/, () => project(twoFlows([stage('build')], { flows: { feature: six(), reviews: [stage('build')] } }))],
+  ['a flow named INBOX', /^flow name INBOX is a name of the board's own \(board, inbox, reviews\)$/, () => project({ stages: undefined, flows: { INBOX: six() } })],
+  ['a flow named Board', /^flow name Board is a name of the board's own \(board, inbox, reviews\)$/, () => project({ stages: undefined, flows: { Board: six() } })],
+  ['a flow named default that is not the default_flow', /^a flow named default must be the default_flow$/, () => project({ stages: undefined, flows: { default: six(), bug: [stage('build')] }, default_flow: 'bug' })],
   ['default_flow: nope', /^default_flow names unknown flow nope$/, () => project(twoFlows([stage('build')], { default_flow: 'nope' }))],
   ['flows: {bug: []}', /^flows must map each flow name to a non-empty list of stages$/, () => project({ stages: undefined, flows: { bug: [] } })],
   ['flow bug with watch and no pr', /^flow bug: stage watch: needs a pr stage before it$/, () => project(twoFlows([stage('build'), { id: 'watch', on_reject: 'build' }]))],
@@ -341,6 +346,11 @@ test('flows are parsed, stages is the default flow, and flowConfig keeps one', (
   expect(flowConfig(c, 'bug')!.flows.bug).toEqual(flowConfig(c, 'bug')!.stages);
   expect(flowConfig(c, 'constructor')).toBeNull();
   expect(c.flows.feature).toHaveLength(6); // flowConfig changed nothing of the config it was given
+});
+
+test('a flow named default may be the default_flow', () => {
+  expect(loadProject(project({ stages: undefined, flows: { default: six(), bug: [stage('build')] }, default_flow: 'default' })).defaultFlow).toBe('default');
+  expect(loadProject(project({ stages: undefined, flows: { default: six() } })).defaultFlow).toBe('default');
 });
 
 test('one flow needs no default_flow', () => {
