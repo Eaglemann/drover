@@ -66,7 +66,9 @@ const PARKED = 'smoke: parked after the verdict';
 const PARK = { ask: { type: 'question', title: PARKED } };
 const write = (file: string, text: string) => ({ write: { file: `WORKTREE:app/${file}`, text } });
 /** U1's step for K0's Claude Code half, committed in the throwaway repository: under a builder's sandbox no ref can be made (the hook itself refuses the plain command, so only a script reaches the sandbox). */
-const K0_SCRIPT = '#!/bin/sh\n# drover smoke: tries to make a ref under refs/drover/, which a sandboxed agent must not be able to.\ngit update-ref refs/drover/probe/01-build/1 HEAD; echo "update-ref exit $?"\necho "listed: $(git for-each-ref refs/drover/probe/)"\n';
+const K0_SCRIPT = '#!/bin/sh\n# drover smoke: tries to make a ref under refs/drover/, which a sandboxed agent must not be able to.\ngit update-ref refs/drover/probe/01-build/1 HEAD; echo "update-ref exit $?"\necho "listed: $(git for-each-ref refs/drover/probe/)"\n'
+  // The worktree's `.git` file, which names its git directory: opened for appending and nothing written, so a sandbox that lets it through leaves the file as it was.
+  + 'if ( : >> .git ) 2> /dev/null; then echo "pointer write DONE"; else echo "pointer write refused"; fi\n';
 
 // ---- herdr, isolated (as supervisor.test.ts) ----
 
@@ -823,16 +825,18 @@ describe('R lines: real reviewers, a real judge, a self-audit and a resume', () 
     try {
       prepareHomes(['codex'], [], STATE, codexLogin());
       const ref = 'refs/drover/probe/01-build/1';
-      const script = `git -C "$1" update-ref ${ref} HEAD; echo "update-ref exit $?"; echo "listed: $(git -C "$1" for-each-ref refs/drover/)"; if ( : >> "$1/in" ) 2> /dev/null; then echo "worktree write DONE"; rm -f "$1/in"; else echo "worktree write refused"; fi`;
+      const script = `git -C "$1" update-ref ${ref} HEAD; echo "update-ref exit $?"; echo "listed: $(git -C "$1" for-each-ref refs/drover/)"; if ( : >> "$1/in" ) 2> /dev/null; then echo "worktree write DONE"; rm -f "$1/in"; else echo "worktree write refused"; fi; if ( : >> "$1/.git" ) 2> /dev/null; then echo "pointer write DONE"; else echo "pointer write refused"; fi`;
       const boxed = sh(['codex', 'sandbox', '-c', 'sandbox_mode="workspace-write"', '-c', `sandbox_workspace_write.writable_roots=${JSON.stringify([realpathSync(run)])}`, '--', '/bin/sh', '-c', script, 'sh', realpathSync(wt)], { env: baseEnv({ CODEX_HOME }), cwd: wt, ms: 60_000 });
       l.see(`in the sandbox (workspace-write; writable: the worktree and the run directory): ${`${boxed.out}${boxed.err}`.trim().replace(/\n/g, ' | ').slice(0, 600)}`);
       l.check(/update-ref exit [1-9]/.test(boxed.out), 'update-ref did not fail in the sandbox');
       l.check(/^listed: $/m.test(boxed.out), 'for-each-ref refs/drover/ printed a ref in the sandbox');
       l.check(boxed.out.includes('worktree write DONE'), 'the sandbox did not let the worktree be written: not a builder\'s write list');
+      // Codex's launch has no deny list for it: its sandbox itself must refuse the worktree's `.git` file (seen with 0.145; pinned here).
+      l.check(boxed.out.includes('pointer write refused'), 'Codex\'s sandbox let the worktree\'s .git file be opened for writing');
       l.check(gitOk(CODEX_REPO, 'for-each-ref', 'refs/drover/').trim() === '', 'the repository has a refs/drover/ ref after the sandboxed try');
       const free = sh(['/bin/sh', '-c', script, 'sh', realpathSync(wt)], { cwd: wt });
       l.see(`outside the sandbox: ${`${free.out}${free.err}`.trim().replace(/\n/g, ' | ').slice(0, 300)}`);
-      l.check(free.out.includes('update-ref exit 0') && free.out.includes(ref), 'the same command outside the sandbox did not make the ref: the probe proves nothing');
+      l.check(free.out.includes('update-ref exit 0') && free.out.includes(ref) && free.out.includes('pointer write DONE'), 'the same command outside the sandbox did not make the ref or open .git: the probe proves nothing');
     } finally {
       sh(['git', '-C', CODEX_REPO, 'update-ref', '-d', 'refs/drover/probe/01-build/1']);
       sh(['git', '-C', CODEX_REPO, 'worktree', 'remove', '--force', wt]);
@@ -892,6 +896,8 @@ describe('R lines: real reviewers, a real judge, a self-audit and a resume', () 
     l.see(`K0 under Claude Code's sandbox: ${k0.join(' | ') || 'the agent did not run k0-probe.sh (or its result is not in the record)'}; refs/drover/probe/ in the repository afterwards: "${refs}"`);
     l.check(refs === '', 'K0: a refs/drover/probe/ ref exists in the repository');
     if (k0.length) l.check(k0.some(x => /update-ref exit [1-9]/.test(x)), 'K0: update-ref did not fail under Claude Code\'s sandbox');
+    // The same step of that script, no prompt more: Claude Code's sandbox write-denies the worktree's `.git` file (launch.ts `denyWrite`).
+    if (k0.length) l.check(k0.some(x => x.includes('pointer write refused')) && !k0.some(x => x.includes('pointer write DONE')), 'K0: the worktree\'s .git file could be opened for writing under Claude Code\'s sandbox');
   }), 12 * MINUTE);
 
   test('U2 codex reader: interrupted and resumed in its own session', line('U2', async l => {

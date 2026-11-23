@@ -212,18 +212,20 @@ function withConfig(env: Record<string, string>, pairs: [string, string][]): Rec
  * The hooks git reads from its config at `co` (`hook.<name>.command`: git 2.5x on), by name. They live in no hooks folder, so
  * `core.hooksPath` does not switch them off: each wrapped command passes `hook.<name>.enabled=false` for every one. Read as git reads
  * the config there (a conditional include holds per checkout), and again once `HOOKS_FOR_MS` has passed: a config the human changes
- * is seen by the daemon's next operation. A config that cannot be read gives none, as for a git that knows no such key.
+ * is seen by the daemon's next operation. Null when the read fails, runs out of time or ends with any code but 0 and 1 (none): the
+ * wrapped command is then not run at all (`run`), and its caller has a failed git, as for any other.
  */
 const HOOKS_FOR_MS = 1000;
-const hooksAt = new Map<string, { at: number; names: Promise<string[]> }>();
-function configHooks(co: Checkout): Promise<string[]> {
+const hooksAt = new Map<string, { at: number; names: Promise<string[] | null> }>();
+function configHooks(co: Checkout): Promise<string[] | null> {
   const key = `${co.gitDir}\0${co.path}`;
   const kept = hooksAt.get(key);
   if (kept && Date.now() - kept.at < HOOKS_FOR_MS) return kept.names;
   const names = run(co, ['config', '-z', '--name-only', '--get-regexp', '^hook\\..*\\.(command|event)$'], { plain: true })
-    .then(r => (r.code === 0 ? [...new Set(list(r.out.toString('utf8')).map(k => k.slice('hook.'.length, k.lastIndexOf('.'))))] : []));
+    .then(r => (r.code === 0 ? [...new Set(list(r.out.toString('utf8')).map(k => k.slice('hook.'.length, k.lastIndexOf('.'))))] : r.code === 1 ? [] : null)); // 1: none
   if (hooksAt.size > 500) hooksAt.clear();
   hooksAt.set(key, { at: Date.now(), names });
+  void names.then(read => { if (read === null && hooksAt.get(key)?.names === names) hooksAt.delete(key); }); // a failed read is not kept
   return names;
 }
 
@@ -247,7 +249,9 @@ async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: 
   if (o.index) env.GIT_INDEX_FILE = o.index;
   if (!o.plain) {
     const off = (o.filters ?? []).flatMap(name => [...OFF.map((v): [string, string] => [`filter.${name}.${v}`, '']), [`filter.${name}.required`, 'false'] as [string, string]]);
-    withConfig(env, [...SAFE, ...off, ...(await configHooks(co)).map((name): [string, string] => [`hook.${name}.enabled`, 'false'])]);
+    const hooks = await configHooks(co);
+    if (hooks === null) return failed; // which hooks the config has could not be read: nothing is run with them on
+    withConfig(env, [...SAFE, ...off, ...hooks.map((name): [string, string] => [`hook.${name}.enabled`, 'false'])]);
   }
   try {
     const stdin = o.stdin === undefined ? 'ignore' : Buffer.from(o.stdin);

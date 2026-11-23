@@ -8,7 +8,7 @@ import type { Core } from './core';
 import type { GitReader } from './git';
 import { branchName, ownDir, writeAtomic } from './folder';
 import { message } from './errors';
-import { unsafeConfig } from './repo-config';
+import { knownTrees, unsafeConfig } from './repo-config';
 import { ours, panesOf, present, samePath } from './ownership';
 
 interface Deps { repo: Repo; herdr: HerdrDriver; git: GitReader }
@@ -52,7 +52,7 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
     const wt = repo.worktreesFor(ticket.key).find(w => w.repo === name)!;
     const gitDir = await git.gitDir(main, wt.path);
     const why = gitDir === null ? `${name}: drover cannot find the git directory of its new worktree, so it cannot tell whether git would start a file from that worktree.`
-      : await unsafeConfig(git, name, { path: wt.path, gitDir }, { trusted: config.trustedGitPrograms ?? [], trees: [...Object.values(config.repos), ...repo.worktreesFor(ticket.key).map(w => w.path)] }); // as the worktree sees it: a conditional include
+      : await unsafeConfig(git, name, { path: wt.path, gitDir }, { trusted: config.trustedGitPrograms ?? [], trees: knownTrees(repo, config) }); // as the worktree sees it: a conditional include
     if (why !== null) throw new Error(why);
   };
   for (const [name, path] of Object.entries(config.repos)) {

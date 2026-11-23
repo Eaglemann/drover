@@ -1,5 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect, test } from 'bun:test';
+import { mkdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { stateDir } from '../../src/paths';
 import { realGit } from '../../src/engine/git';
 import { unsafeConfig } from '../../src/engine/repo-config';
 import { createWorktrees } from '../../src/engine/worktrees';
@@ -146,6 +148,12 @@ test.each<[string, string, string | null]>([
   ['alias.x', '!"$HOME"/bin/x', WORD],
   ['alias.x', '!${HOME}/bin/x', null],
   ['alias.x', '!"/opt/tools/x" --all', null],
+  // M2: a quote between the substitution and the slash; any `${...}` that is not exactly `${HOME}`
+  ['alias.x', '!$(pwd)"/tools/run"', WORD],
+  ['alias.x', '!${PWD:-x}/tools/run', WORD],
+  ['alias.x', '!${PWD%x}/tools/run', WORD],
+  ['alias.x', '!${HOME:-/tmp}/bin/x', WORD],
+  ['alias.x', '!$PWD"/tools/run"', WORD],
   ['alias.x', '!source env.sh', VIA('source')],
   ['alias.x', '!source /opt/env.sh', null],
   // H4: more keys of this class
@@ -237,4 +245,36 @@ test('a program listed in drover.yaml starts tickets; the list must be strings; 
   await env.engine.startTicket('S-2');
   await env.engine.idle();
   expect(env.repo.getTicket('S-2')).toMatchObject({ state: 'active', config: { trustedGitPrograms: ['nbstripout'] } });
+});
+
+// M1: "outside the project's trees" is asked of real paths, and a tree is every main checkout, every worktree and what does not exist yet under one.
+test('a hooks folder or a gpg program that leads into a checkout by another spelling is inside it', async () => {
+  const root = tmp('drover-rc-trees-');
+  const main = join(root, 'main');
+  const other = join(root, 'other');
+  const wt = join(root, 'wt', 'S-9');
+  for (const dir of [main, other, wt, join(main, '.githooks')]) mkdirSync(dir, { recursive: true });
+  symlinkSync(join(main, '.githooks'), join(other, 'link'));
+  const programs = (value: string, gpg = false) => async () => ({
+    hooksPath: gpg ? null : value, fsmonitor: null, filters: [], hooks: [], signs: gpg, others: gpg ? [{ key: 'gpg.program', command: value }] : [],
+  });
+  const ask = (value: string, gpg = false) => unsafeConfig({ programs: programs(value, gpg) }, 'api', { path: main, gitDir: '' }, { trusted: [], trees: [main, wt] });
+  const inside = [`${root}/other/../main/.githooks`, `${root}//main/.githooks`, join(other, 'link'), join(other, 'link', 'x'), join(main, 'not', 'there', 'yet'), join(wt, 'tools'), main.toUpperCase()];
+  for (const gpg of [false, true]) {
+    for (const value of inside) expect(await ask(value, gpg)).not.toBeNull();
+    for (const value of [join(other, 'hooks'), '/opt/hooks', `${root}/mainly`]) expect(await ask(value, gpg)).toBeNull();
+  }
+});
+
+test('every ticket\'s worktree and drover\'s own review folder count as trees at a ticket\'s start', async () => {
+  const env = await setup();
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  await env.engine.idle();
+  const theirs = env.repo.worktreesFor('S-1')[0]!.path; // another ticket's worktree
+  for (const inside of [join(theirs, 'hooks'), join(`${stateDir()}-worktrees`, 'x-pr-1', 'api', 'hooks')]) {
+    env.git.programs = async () => ({ hooksPath: inside, fsmonitor: null, filters: [], others: [], hooks: [], signs: false });
+    await env.engine.addTicket({ project: 'shop', key: `S-${inside.length}`, title: 'T', body: 'B' });
+    await expect(env.engine.startTicket(`S-${inside.length}`)).rejects.toMatchObject({ code: 'unsafe_repo_config' });
+  }
 });

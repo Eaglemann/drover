@@ -1187,3 +1187,25 @@ test('the daemon\'s start checks, with real git, that its own git runs no config
   expect(await gitHooksProblem()).toBeNull();
   expect(await gitHooksProblem(async () => true)).toBe('drover cannot switch off the hooks this git reads from its config (hook.<name>.command): its own git commands would run them. Use another git version.');
 });
+
+// M3: the read of the config's hook names is part of every wrapped call; when it cannot be made, the call is not made either.
+test('a wrapped git call is not made when the config\'s hook names cannot be read', async () => {
+  const main = repository();
+  const bin = tmp('drover-git-bin-');
+  const calls = join(bin, 'calls');
+  const realGitBin = Bun.which('git')!;
+  // A git that fails exactly that read (exit 3), and is the real one for everything else.
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$*" >> '${calls}'\ncase "$*" in *'--get-regexp ^hook'*) exit 3 ;; esac\nexec '${realGitBin}' "$@"\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    expect(await realGit.facts({ path: main, gitDir: join(main, '.git') })).toBeNull();
+    expect(await realGit.snapshot({ path: main, gitDir: join(main, '.git') }, index())).toBeNull();
+    const made = readFileSync(calls, 'utf8').split('\n').filter(Boolean);
+    expect(made.some(c => c.includes('--get-regexp ^hook'))).toBe(true);
+    expect(made.filter(c => /rev-parse -q --verify|symbolic-ref|write-tree|add -A/.test(c))).toEqual([]); // nothing wrapped ran
+  } finally {
+    process.env.PATH = path;
+  }
+  expect((await realGit.facts({ path: main, gitDir: join(main, '.git') }))!.branch).toBe('main'); // not remembered: read again, and made
+});
