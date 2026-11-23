@@ -144,6 +144,7 @@ export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget' | 'o
           }
         }
         last = [...new Set([...live, ...behind])];
+        for (const key of noted) if (!last.includes(key)) noted.delete(key); // its run ended
         const checks: Promise<void>[] = notes;
         notes = [];
         for (const key of tickets) {

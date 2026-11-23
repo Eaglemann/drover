@@ -10,7 +10,7 @@ import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
 import { applyGrant, marked, requestLine, unasked } from './grants';
 import { DIFF_SENTENCE, keepRound, roundDiff } from './kept';
-import { answerLimit } from './limits';
+import { agentReported, answerLimit } from './limits';
 import { MAX_NOTES_BYTES, NOTES_SENTENCE, notesKept, takeNotes } from './reject-notes';
 import { answerReviewer } from './panel';
 import { sendPrompt, sendWaiting } from './pending';
@@ -119,7 +119,7 @@ export function raise(
   // Its pane was closed for the stage's commit: its agent is gone, and nothing can wait on the answer.
   if (run.state === 'checking' && run.paneId === null) throw new EngineError('no_active_run', 'this stage run\'s agent was closed for its commit');
   const ticket = core.ticket(run.ticket);
-  requireAtWork(ticket);
+  requireAtWork(ticket, repo);
   // The stop options are the daemon's: an agent's ask may not look like a stopped stage's.
   if (a.options?.some(o => (STOP_OPTIONS as readonly string[]).includes(o.trim().toLowerCase()))) {
     throw new EngineError('bad_ask', `options ${STOP_OPTIONS.join(', ')} are reserved for stopped stages`);
@@ -131,6 +131,7 @@ export function raise(
   core.dropTimers(run.id);
   let ask!: Ask;
   repo.atomically(() => {
+    agentReported(core, run.id); // the ask holds: a limited ticket's agent is not limited (limits.ts)
     ticketTo(repo, ticket.key, 'waiting_human');
     ask = insertAsk(core, {
       ticket: ticket.key, runId: run.id, type: a.type, title: a.title, body, options,

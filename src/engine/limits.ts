@@ -17,7 +17,7 @@
  * for at most 5 hours and one probe interval before the human is asked; each hold is said (`onNotice`, the header).
  *
  * `limitsPass` decides from the store on every pass, never from the log: a run's `limitUntil` is the time it may be tried, and once it
- * was tried the time of that try. Only the record marks and the probe being started are kept in memory.
+ * was tried the time of that try (`fresh`). Only the record marks are kept in memory.
  */
 import type { PaneInfo } from '../herdr/driver';
 import { type LimitSignal, RESET_HORIZON_MS, type Usage } from '../agents/usage';
@@ -30,6 +30,7 @@ import { notReady } from './launching';
 import { ours } from './ownership';
 import { sendPrompt } from './pending';
 import { feedbackAfter } from './recovery';
+import { LIMIT_OVER } from './stage-diff';
 import { slotFree } from './schedule';
 import { endSeat } from './seats';
 import { endTurn } from './supervisor';
@@ -74,9 +75,8 @@ export function bannerOf(kind: LimitKind, screen: string, now: number): { resets
   return null;
 }
 
-/** Per engine: the latest limit line of each session record (`r<run>`, `s<seat>`, `t<turn>`), and the ticket whose probe is being started. */
+/** Per engine: the latest limit line of each session record (`r<run>`, `s<seat>`, `t<turn>`); dropped once its run, seat or turn has ended (`limitsPass`). */
 const marks = new WeakMap<Core, Map<string, LimitSignal>>();
-const probing = new WeakMap<Core, string>();
 const marksOf = (core: Core): Map<string, LimitSignal> => marks.get(core) ?? marks.set(core, new Map()).get(core)!;
 
 const two = (n: number): string => String(n).padStart(2, '0');
@@ -119,7 +119,13 @@ export function noteUsage(core: Core, who: { runId: number } | { seatId: number 
   if (said === null || (JSON.parse(said) as { resetsAt: number | null }).resetsAt !== w.resetsAt) notice(core, warnText(kind, w));
 }
 
-/** Whether a record's limit line may park: it says when it was written, and that is after `since` (the run's last try, a seat's or a turn's start). */
+/**
+ * Whether a record's limit line may park: it says when it was written, and that is after `since`: a seat's or a turn's start, or a run's
+ * `limitUntil`. A run's `limitUntil` is two things, kept apart by its ticket's state: while the ticket is `limited` (or waits on its limit
+ * ask) the time the run may be tried; in any other state the time of its last try, null when it was not tried since it was parked (a
+ * pause or a take over of a limited ticket clears it: control.ts `unparked`). `limited` only looks at an active ticket, so what it reads
+ * here is always the second.
+ */
 const fresh = (mark: LimitSignal | undefined, since: number | null): mark is LimitSignal => mark !== undefined && mark.at !== null && mark.at > (since ?? -Infinity);
 
 /** Whether the run's session record holds a limit line newer than its last try: `review` then asks `limited` whatever its timers say. */
@@ -135,7 +141,8 @@ async function sighted(core: Core, kind: LimitKind, key: string, since: number |
   const now = core.deps.clock.now();
   if (pane?.status === 'working') return null;
   const mark = marksOf(core).get(key);
-  if (fresh(mark, since)) return { resetsAt: mark.resetsAt !== null && mark.resetsAt > now && mark.resetsAt <= now + RESET_HORIZON_MS ? mark.resetsAt : null, from: 'its record' };
+  // A line whose own reset time has passed tells of a limit that is over: no signal.
+  if (fresh(mark, since) && (mark.resetsAt === null || mark.resetsAt > now)) return { resetsAt: mark.resetsAt !== null && mark.resetsAt <= now + RESET_HORIZON_MS ? mark.resetsAt : null, from: 'its record' };
   if (!pane) return null;
   try {
     const shown = bannerOf(kind, await core.deps.herdr.read(pane.paneId, BANNER_LINES), now);
@@ -252,10 +259,16 @@ export function heldReason(repo: Repo, config: ProjectConfig, kind: AgentKind, n
   return hold && billed(config, kind) && (hold.resetsAt === null || hold.resetsAt > now) ? holdText(hold) : null;
 }
 
-/** The hold's text when `persona`'s agent may not start on this ticket now; null for no persona, and for the ticket whose probe is being started. */
+/**
+ * The hold's text when `persona`'s agent may not start on this ticket now; null for no persona, and for a ticket whose latest run was
+ * tried during the hold (`retry`: the probe; or its agent reported): that try is what the hold waits for, so its stage or its seat starts.
+ */
 export function heldFor(core: Core, ticket: Ticket, persona: string | undefined): string | null {
+  const { repo, clock } = core.deps;
   const kind = persona === undefined || persona === 'human' ? null : limitKind(ticket, persona);
-  return kind === null || probing.get(core) === ticket.key ? null : heldReason(core.deps.repo, ticket.config!, kind, core.deps.clock.now());
+  const text = kind === null ? null : heldReason(repo, ticket.config!, kind, clock.now());
+  const tried = text === null ? null : repo.runsFor(ticket.key).at(-1)?.limitUntil ?? null;
+  return tried !== null && tried > repo.getHold(kind!)!.since && tried <= clock.now() ? null : text;
 }
 
 /** Whether `stage`'s agent may not start now (`startStage`'s park condition, and `schedule`'s). */
@@ -264,7 +277,7 @@ export const held = (core: Core, ticket: Ticket, stage: Stage): boolean => heldF
 /** What a limited ticket waits on: its open run, the kind that is limited (its queued seat's, else its run's own), and whether the run has an agent of its own to try. */
 function waitsOn(repo: Repo, ticket: Ticket): { run: StageRun; kind: LimitKind; own: boolean } | null {
   const run = openRun(repo, ticket.key);
-  const seat = run && repo.liveSeats().find(s => s.runId === run.id);
+  const seat = run && repo.liveSeats().find(s => s.runId === run.id && s.state === 'queued');
   const persona = seat?.persona ?? run?.persona;
   const kind = persona ? limitKind(ticket, persona) : null;
   return run && kind ? { run, kind, own: !seat && run.persona !== null } : null;
@@ -300,50 +313,52 @@ function dropHold(core: Core, kind: LimitKind, why: string): void {
  * `active` and its run's `limitUntil` is the time of this try. A ticket that waits for its seat only goes active. A run whose pane is
  * its own and at its input box is typed `AFTER_LIMIT`, and its round timer starts again. Otherwise a pane that is there is closed and
  * the stage starts again, in the same round: the run it starts takes the round, the last output and the limit count of this one.
+ * Returns whether a try was made.
  */
-async function retry(core: Core, w: ReturnType<typeof waiting>[number], probe = false): Promise<void> {
+async function retry(core: Core, w: ReturnType<typeof waiting>[number], probe = false): Promise<boolean> {
   const { repo, clock } = core.deps;
   const { ticket, run } = w;
   const panes = slotFree(repo, ticket, run.persona !== null) ? await core.snapshot() : null;
-  if (!panes) return;
+  if (!panes) return false;
   repo.updateRun(run.id, { limitUntil: clock.now() });
   ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'limit.retry', reason: `run ${run.id}${probe ? ', as the probe' : ''}` });
-  if (!w.own) return;
+  if (!w.own) return true;
   const pane = core.runPane(ticket, run, panes);
   const ready = pane !== undefined && run.state === 'working' && await notReady(core, pane.paneId, ticket.config!.personas[run.persona!]!.agent).then(why => why === null, () => false);
   if (ready) {
     core.startTimer(run.id);
     try {
       await sendPrompt(core, ticket, repo.getRun(run.id)!, { kind: 'nudge', text: AFTER_LIMIT }, panes);
-      return;
+      return true;
     } catch (e) {
-      if (!(e instanceof PaneGone)) return core.failRun(ticket, run, e);
+      if (!(e instanceof PaneGone)) return core.failRun(ticket, run, e), true;
     }
   } else if (pane) await closePane(core, ticket.key, pane.paneId, panes);
-  if (probe) probing.set(core, ticket.key); // the probe starts though its kind is held (`heldFor`)
-  try {
-    const feedback = feedbackAfter(core, ticket, run, LIMIT_SENTENCE).filter(Boolean).join('\n\n');
-    await restartStage(core, ticket, run, 'the limit is over and the pane could not be continued', feedback);
-  } finally {
-    probing.delete(core);
-  }
+  // What the stage's next run takes from this one is marked on it, and read where that run is recorded (stage-diff.ts `carried`):
+  // also when the stage parks first (the token budget, a reconcile still due) and starts later.
+  repo.updateRun(run.id, { lastOutput: `${LIMIT_OVER}${run.lastOutput ?? ''}` });
+  const feedback = feedbackAfter(core, ticket, run, LIMIT_SENTENCE).filter(Boolean).join('\n\n');
+  await restartStage(core, ticket, run, 'the limit is over and the pane could not be continued', feedback);
   const next = openRun(repo, ticket.key);
-  if (next && next.id !== run.id && next.stageId === run.stageId) repo.updateRun(next.id, { round: run.round, lastOutput: run.lastOutput, limited: run.limited, limitUntil: clock.now() });
+  if (next && next.id !== run.id) repo.updateRun(next.id, { limitUntil: clock.now() }); // it is the try
+  return true;
 }
 
 /**
  * At the end of every `schedule`, from the store:
  * - a hold whose reset time has passed is dropped;
  * - a hold with no reset time: dropped once a run tried during it has not been parked again for `PROBE_SETTLE_MS`; after `HOLD_ASK_MS`
- *   it asks once, on the ticket limited longest; at its probe time, while no probe is settling, the one run limited longest is tried as
- *   the probe and the probe time moves on by `limit_probe_min`, or, when no run waits on it, the hold is dropped;
+ *   it asks once, on the ticket limited longest; at its probe time, while no probe is settling, the run limited longest that can be tried is tried
+ *   as the probe and the probe time moves on by `limit_probe_min` (it stays due while none can be), or, when no run waits on it, the hold is dropped;
  * - every limited ticket whose kind is not held for its project, and whose run's `limitUntil`, if any, has passed, is tried, the one
  *   limited longest first.
  */
 export async function limitsPass(core: Core): Promise<void> {
   const { repo, clock } = core.deps;
   const now = clock.now();
+  const live = new Set([...repo.liveRuns().map(r => `r${r.id}`), ...repo.liveSeats().map(s => `s${s.id}`), ...repo.liveTurns().map(t => `t${t.id}`)]);
+  for (const key of marksOf(core).keys()) if (!live.has(key)) marksOf(core).delete(key);
   for (const hold of repo.holds()) {
     if (hold.resetsAt !== null) {
       if (hold.resetsAt <= now) dropHold(core, hold.kind, 'its reset time passed');
@@ -363,13 +378,17 @@ export async function limitsPass(core: Core): Promise<void> {
       });
     }
     if (hold.probeAt === null || hold.probeAt > now || tries.length) continue;
-    const next = mine()[0];
-    if (!next) {
+    const waits = mine();
+    if (!waits.length) {
       dropHold(core, hold.kind, 'no run waits on it');
       continue;
     }
-    repo.setHold({ ...repo.getHold(hold.kind)!, probeAt: now + next.ticket.config!.limits.limitProbeMin * 60_000 });
-    await retry(core, next, true);
+    // The first that can be tried is the probe; when none can (no slot, herdr unread) the probe stays due for the next pass.
+    for (const next of waits) {
+      if (!(await retry(core, next, true))) continue;
+      repo.setHold({ ...repo.getHold(hold.kind)!, probeAt: now + next.ticket.config!.limits.limitProbeMin * 60_000 });
+      break;
+    }
   }
   for (const w of waiting(core)) {
     if (heldReason(repo, w.ticket.config!, w.kind, now) === null && (w.run.limitUntil === null || w.run.limitUntil <= now)) await retry(core, w);
@@ -384,12 +403,16 @@ export function clearHold(core: Core, kind: LimitKind): void {
   for (const w of waiting(core)) if (w.kind === kind) repo.updateRun(w.run.id, { limitUntil: clock.now() });
 }
 
-/** A limited ticket's agent reported (`done` or `ask`, daemon/agents.ts): it is not limited, so its ticket is active again first, while its project has a slot. */
+/**
+ * A limited ticket's agent reported, and its `done` or `ask` was found to hold (engine.ts `agentDone`, asks.ts `raise`, which let it in
+ * while its project has a slot: control.ts `requireAtWork`): it is not limited, so its ticket is active before the report is carried out.
+ * A report that is refused never gets here, and changes nothing.
+ */
 export function agentReported(core: Core, runId: number): void {
   const { repo, clock } = core.deps;
   const run = repo.getRun(runId);
   const ticket = run && repo.getTicket(run.ticket);
-  if (!run || ticket?.state !== 'limited' || !slotFree(repo, ticket)) return;
+  if (!run || ticket?.state !== 'limited') return;
   repo.updateRun(run.id, { limitUntil: clock.now() });
   ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'limit.retry', reason: 'its agent reported' });

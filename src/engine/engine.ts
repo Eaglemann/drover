@@ -31,7 +31,7 @@ import { carried, checkedTrees, closeAwaited, closeWaitOver, forgetClose, forget
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
-import { held, limited, limitMarked } from './limits';
+import { agentReported, held, limited, limitMarked } from './limits';
 import { keptRepos, orderedWorktrees, pruneWorktrees, rootPane, writeWorktreeList } from './worktrees';
 
 export interface Clock { now(): number }
@@ -187,7 +187,7 @@ export class Engine {
       const run = findRun(this.deps.repo, ref);
       if (run?.state !== 'working') throw new EngineError('no_active_run', 'no working stage run matches this done');
       const ticket = this.ticket(run.ticket);
-      requireAtWork(ticket);
+      requireAtWork(ticket, this.deps.repo);
       const stage = this.stage(ticket, run.stageId);
       const scope = r.status === 'pass' && stage.id === 'spec' ? readSpecScope(this.deps.repo, ticket, run) : null; // refused before anything changes
       if (r.status === 'pass' && stage.id === 'intake' && !stage.check) readRepos(runPath(ticket.key, run.n, stage.id)); // so is a bad repo list
@@ -195,6 +195,7 @@ export class Engine {
       if (r.status === 'pass') await audit(this.core, ticket, run, stage); // and an audited stage's pass before its agent audited itself
       if (r.status === 'pass' && stage.id === 'pr') await holdPr(this.core, ticket, run); // and a pr stage without its text; what is kept is what its gate shows
       if (scope) holdSpec(ticket, run, scope);
+      agentReported(this.core, run.id); // the report holds: a limited ticket's agent is not limited (limits.ts)
       const actor: Actor = `persona:${run.persona}`;
       if (r.status === 'reject') await this.rejectRun(ticket, run, stage, r.summary, actor);
       else await this.afterReportedPass(ticket, run, stage, r.summary);
@@ -369,7 +370,7 @@ export class Engine {
       run = repo.insertRun({
         ticket: ticket.key, stageId: stage.id, n, ...carried(repo, ticket.key, stage.id), persona: human ? null : stage.owner ?? null, paneId: null,
         state: 'starting', proof: null, summary: null, startedAt: clock.now(), endedAt: null,
-        terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limited: 0, limitUntil: null,
+        terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limitUntil: null,
       });
       discardPendingFeedback(ticket.key);
       repo.updateTicket(ticket.key, { stageId: stage.id });

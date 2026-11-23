@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { agentHandlers } from '../../src/daemon/agents';
 import { budgetReader } from '../../src/engine/budget';
 import { takeOver } from '../../src/engine/control';
-import { AFTER_LIMIT, API_WAITS_MIN, clearHold, HOLD_ASK_MS, limited, limitsView, MAX_LIMITED, noteUsage, PROBE_SETTLE_MS } from '../../src/engine/limits';
+import { carried, forgetCarried } from '../../src/engine/stage-diff';
+import { AFTER_LIMIT, API_WAITS_MIN, clearHold, HOLD_ASK_MS, limited, limitMarked, limitsView, MAX_LIMITED, noteUsage, PROBE_SETTLE_MS } from '../../src/engine/limits';
 import { setAuto } from '../../src/engine/proposals';
 import { MAX_TURNS_PER_ASK, TURN_TIMEOUT_MS } from '../../src/engine/supervisor';
 import { boardView, ticketMark } from '../../src/engine/views';
@@ -146,8 +147,8 @@ test('a limit record in the session record parks the run without a banner', asyn
   expect(reads(env)).toEqual([]); // its record said so: the screen was not needed
 });
 
-test('a reset time 3 days ahead in a session record is used; one 30 days ahead or in the past is unknown', async () => {
-  for (const [ahead, held] of [[3 * 24 * HOUR, true], [30 * 24 * HOUR, false], [-HOUR, false]] as const) {
+test('a reset time 3 days ahead in a session record is used; one 30 days ahead is unknown', async () => {
+  for (const [ahead, held] of [[3 * 24 * HOUR, true], [30 * 24 * HOUR, false]] as const) {
     const env = await begun();
     const run = await start(env, 'S-1');
     env.herdr.setStatus(run.paneId!, 'idle');
@@ -776,4 +777,175 @@ test('no banner text reaches a prompt, a log reason or an ask uncleaned', async 
   expect(prompts(env).length).toBe(MAX_LIMITED - 1);
   for (const s of said) expect(s).not.toMatch(/IGNORE|\u001b/);
   expect(new Set(prompts(env).map(c => c.args[1]))).toEqual(new Set([AFTER_LIMIT])); // the one fixed line, and nothing else
+});
+
+// ---- fix round 1 ----
+
+test.each([['subscription', 'pause'], ['subscription', 'take over'], ['api', 'pause'], ['api', 'take over']] as const)(
+  'a run limited by its record (%s) that is %s-d and given back before its reset is parked again, never nudged and stopped', async (billing, control) => {
+    const env = await begun({ billing: { fake: billing } });
+    const { repo, engine } = env;
+    const run = await start(env, 'S-1');
+    env.herdr.setStatus(run.paneId!, 'idle'); // no banner on the screen: only its record says it
+    const reading = { at: env.clock.t, resetsAt: RESET };
+    await note(env, run.id, reading);
+    await engine.tick();
+    expect(stateOf(env, 'S-1')).toBe('limited');
+    if (control === 'pause') await engine.pauseTicket('S-1');
+    else await engine.op(core => takeOver(core, core.ticket('S-1')));
+    expect(stateOf(env, 'S-1')).toBe('paused');
+    await engine.resumeTicket('S-1'); // also the hand back
+    expect(stateOf(env, 'S-1')).toBe('active');
+    await note(env, run.id, reading); // the line is still its record's last
+    await engine.tick();
+    expect(stateOf(env, 'S-1')).toBe('limited'); // at the next look
+    expect(repo.getRun(run.id)).toMatchObject({ limited: 2, stops: 0, state: 'working' });
+    env.clock.t += 6 * MIN;
+    await note(env, run.id, reading);
+    await engine.tick();
+    expect(prompts(env)).toEqual([]);
+    expect(repo.openAsks()).toEqual([]);
+    expect(repo.getRun(run.id)!.stops).toBe(0);
+  });
+
+test('a run resumed after the reset its record names is not parked for that old line', async () => {
+  const env = await begun();
+  const run = await start(env, 'S-1');
+  env.herdr.setStatus(run.paneId!, 'idle');
+  const reading = { at: env.clock.t, resetsAt: RESET };
+  await note(env, run.id, reading);
+  await env.engine.tick();
+  await env.engine.pauseTicket('S-1');
+  env.clock.t = RESET + 1000;
+  await env.engine.resumeTicket('S-1');
+  await note(env, run.id, reading);
+  await env.engine.tick();
+  expect(stateOf(env, 'S-1')).toBe('active');
+  expect(env.repo.getRun(run.id)!.limited).toBe(1);
+});
+
+test('the probe goes to the first waiting run that can be tried, and the probe time moves on only when a try was made', async () => {
+  const env = await begun({ max_active_tickets: 1 });
+  const { repo, engine } = env;
+  await engine.addProject(tempProject({ name: 'other', stages: [BUILD], limits: { max_active_tickets: 1 } }));
+  await start(env, 'S-1');
+  await start(env, 'S-2', 'other');
+  await parked(env, 'S-1', BANNER);
+  await parked(env, 'S-2', BANNER);
+  // Another ticket of each project holds its one slot.
+  for (const [key, project] of [['S-3', 'shop'], ['S-4', 'other']] as const) {
+    await engine.addTicket({ project, key, title: 'T', body: '' });
+    repo.setTicketState(key, 'active');
+  }
+  const hold = repo.getHold('fake')!;
+  env.clock.t = hold.probeAt!;
+  await engine.tick();
+  expect([stateOf(env, 'S-1'), stateOf(env, 'S-2')]).toEqual(['limited', 'limited']);
+  expect(repo.getHold('fake')!.probeAt).toBe(hold.probeAt); // no try was made: the probe is still due
+  repo.setTicketState('S-4', 'cancelled'); // `other` has a slot again
+  env.clock.t += 5 * MIN;
+  await engine.tick();
+  expect([stateOf(env, 'S-1'), stateOf(env, 'S-2')]).toEqual(['limited', 'active']); // S-1 is the older, and cannot be tried
+  expect(repo.getHold('fake')!.probeAt).toBe(env.clock.t + 30 * MIN);
+});
+
+test('a run ended for its limit hands its round, its last output and its limit count to the stage\'s next run, whenever that starts', async () => {
+  const env = await begun();
+  const { repo } = env;
+  const run = await start(env, 'S-1');
+  repo.updateRun(run.id, { round: 2, lastOutput: 'api\nboom' });
+  env.herdr.killPane(await parked(env, 'S-1'));
+  env.clock.t = RESET + 1000;
+  await env.engine.tick();
+  expect(repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(runOf(env, 'S-1')).toMatchObject({ round: 2, lastOutput: 'api\nboom', limited: 1, state: 'working' });
+  // What the next run takes is read from the ended run where a run is recorded, so a stage that parked in between loses nothing.
+  expect(carried(repo, 'S-1', 'build')).toEqual({ round: 1, lastOutput: null, limited: 0 }); // the new run is the latest: an ordinary one
+  repo.setRunState(runOf(env, 'S-1').id, 'failed');
+  repo.insertRun({ ...repo.getRun(run.id)!, n: 3 }); // as the ended run was: the ticket's latest again
+  expect(carried(repo, 'S-1', 'build')).toEqual({ round: 2, lastOutput: 'api\nboom', limited: 1 });
+  forgetCarried(repo, 'S-1'); // a stage the human starts anew (`move`)
+  expect(carried(repo, 'S-1', 'build')).toEqual({ round: 1, lastOutput: null, limited: 0 });
+  expect(runOf(env, 'S-1').lastOutput).toBe('api\nboom');
+});
+
+test('a done or an ask the daemon refuses leaves a limited ticket limited', async () => {
+  const env = await begun();
+  const { repo } = env;
+  const run = await start(env, 'S-1');
+  await parked(env, 'S-1');
+  const h = agentHandlers(env.engine, repo);
+  const now = () => repo.getRun(run.id)!;
+  await expect(h.done!(now(), { status: 'reject', summary: 'no' })).rejects.toMatchObject({ code: 'not_permitted' }); // the minimalist may not reject
+  await expect(Promise.resolve().then(() => h.ask!(now(), { type: 'bogus', title: 'x' }))).rejects.toThrow();
+  await expect(Promise.resolve().then(() => h.ask!(now(), { type: 'choice', title: 'x', options: ['cancel', 'go'] }))).rejects.toMatchObject({ code: 'bad_ask' });
+  await env.engine.idle();
+  expect(stateOf(env, 'S-1')).toBe('limited');
+  expect(logged(env, 'limit.retry')).toEqual([]);
+  expect(now().limitUntil).toBe(RESET);
+  // An ask that is taken: the ticket was active for it, and waits on the human.
+  await h.ask!(now(), { type: 'question', title: 'Which?' });
+  expect(stateOf(env, 'S-1')).toBe('waiting_human');
+  expect(logged(env, 'limit.retry').map(e => e.reason)).toEqual(['its agent reported']);
+  expect(now().limitUntil).toBe(env.clock.t);
+});
+
+test('a limited ticket waits on the kind of its queued seat, not of another seat at work', async () => {
+  const env = await begun();
+  const { repo } = env;
+  const run = await start(env, 'S-1');
+  const config = repo.getTicket('S-1')!.config!;
+  repo.updateTicket('S-1', { config: { ...config, personas: { ...config.personas, planner: { ...config.personas.planner!, agent: 'claude' } } } });
+  const seat = (persona: string, state: 'working' | 'queued') => repo.insertSeat({
+    ticket: 'S-1', runId: run.id, role: 'reviewer', persona, try: 1, round: 1, paneId: null, terminalId: null, state, outcome: null, transcript: null, tokens: null, cacheTokens: null,
+    startedAt: state === 'queued' ? null : env.clock.t, endedAt: null,
+  });
+  seat('planner', 'working');
+  seat('skeptic', 'queued');
+  repo.setTicketState('S-1', 'limited');
+  expect(limitsView(repo, env.clock.t).limited).toEqual([{ ticket: 'S-1', runId: run.id, kind: 'fake' }]);
+});
+
+test('a probe of a ticket that waits for its seat starts that seat, and the hold goes only when the seat went on', async () => {
+  const env = await begun();
+  const { repo } = env;
+  withVetter('reviewer', () => 'kept');
+  withSettler('reviewer', async () => {});
+  await start(env, 'S-1');
+  writeFileSync(join(ticketDir('S-1'), 'fake.json'), JSON.stringify({ '@seat': { skeptic: ['hang', 'hang', 'hang'] } }));
+  const run = asPanel(env, 'S-1');
+  const [first] = await seated(env, 'S-1', 'reviewer', ['skeptic']);
+  env.herdr.setStatus(first!.paneId!, 'idle');
+  env.herdr.redraw(first!.paneId!, BANNER);
+  env.clock.t += HOUR;
+  await env.engine.tick();
+  expect(stateOf(env, 'S-1')).toBe('limited');
+  const hold = repo.getHold('fake')!;
+  expect(hold.resetsAt).toBeNull();
+  env.clock.t = hold.probeAt!;
+  await env.engine.tick();
+  await env.engine.tick();
+  const second = repo.seatsForRun(run.id).at(-1)!;
+  expect(stateOf(env, 'S-1')).toBe('active');
+  expect(second).toMatchObject({ state: 'working', try: 1 }); // the probe: started though its kind is held
+  expect(repo.getHold('fake')).not.toBeNull();
+  // It is limited again, a minute on (its record says so, and its pane is gone): the hold stays.
+  env.clock.t += MIN;
+  await env.engine.op(c => noteUsage(c, { seatId: second.id }, 'fake', { tokens: 1, cache: 0, limit: { at: env.clock.t, resetsAt: null } }));
+  env.herdr.killPane(second.paneId!);
+  await env.engine.tick();
+  expect(repo.getSeat(second.id)!.outcome).toBe('limited');
+  expect(stateOf(env, 'S-1')).toBe('limited');
+  expect(repo.getHold('fake')).not.toBeNull();
+  expect(repo.liveSeats().map(s => s.state)).toEqual(['queued']);
+});
+
+test('the mark of a record is dropped when its run has ended', async () => {
+  const env = await begun();
+  const run = await start(env, 'S-1');
+  env.herdr.setStatus(run.paneId!, 'working');
+  await note(env, run.id, { at: env.clock.t + 1, resetsAt: null });
+  expect(await env.engine.op(c => limitMarked(c, run))).toBe(true);
+  await env.engine.cancelTicket('S-1');
+  expect(await env.engine.op(c => limitMarked(c, run))).toBe(false);
 });

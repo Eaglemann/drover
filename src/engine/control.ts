@@ -87,9 +87,10 @@ function requireState(ticket: Ticket, allowed: TicketState[], what: string): voi
 }
 
 /** An agent's `done` and `ask` need its ticket active; while a human has taken it over (`takeOver`) they are refused as such. */
-export function requireAtWork(ticket: Ticket): void {
+export function requireAtWork(ticket: Ticket, repo: Repo): void {
   if (ticket.takenOver) throw new EngineError('bad_state', `a human has taken over ticket ${ticket.key}; wait until it is handed back`);
-  if (ticket.state !== 'active') throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
+  // A limited ticket's agent that reports is not limited: its report is taken while the project has a slot for it (limits.ts `agentReported`).
+  if (ticket.state !== 'active' && !(ticket.state === 'limited' && slotFree(repo, ticket))) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not active`);
 }
 
 /** Whether the persona is drover's fake agent by its own `agent: fake`. */
@@ -247,10 +248,20 @@ export function pause(core: Core, ticket: Ticket, answered?: Ask, actor: Actor =
   requireState(ticket, ['queued', 'active', 'waiting_human', 'limited'], 'pause');
   const run = openRun(repo, ticket.key);
   if (run) core.dropTimers(run.id);
+  unparked(repo, ticket, run);
   ticketTo(repo, ticket.key, 'paused');
   cancelSeats(core, ticket.key, `ticket ${ticket.key} paused`);
   repo.log({ ticket: ticket.key, actor, action: 'ticket.pause', reason });
   if (answered) logApplied(repo, answered);
+}
+
+/**
+ * A limited ticket leaves `limited` with no try made (a pause, a take over): its run's `limitUntil`, which was the time it may be tried
+ * while it was limited, is cleared, since outside `limited` that column is the time of the run's last try (limits.ts). So its record's
+ * limit line parks it again at the next look after a resume, when the limit still shows.
+ */
+function unparked(repo: Repo, ticket: Ticket, run: StageRun | undefined): void {
+  if (ticket.state === 'limited' && run) repo.updateRun(run.id, { limitUntil: null });
 }
 
 const noPane = (ticket: Ticket) => new EngineError('bad_state', `ticket ${ticket.key} has no agent pane to take over`);
@@ -289,6 +300,7 @@ export async function takeOver(core: Core, ticket: Ticket, answered?: Ask): Prom
   const { repo } = core.deps;
   const run = answered ? runToTake(repo, ticket) : await paneToTake(core, ticket);
   core.dropTimers(run.id);
+  unparked(repo, ticket, run);
   ticketTo(repo, ticket.key, 'paused', { takenOver: true });
   cancelSeats(core, ticket.key, `ticket ${ticket.key} taken over`);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.takeover' });

@@ -12,7 +12,6 @@ import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
 import { ownDir, runPath } from '../engine/folder';
 import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
-import { agentReported } from '../engine/limits';
 import { orderedWorktrees } from '../engine/worktrees';
 import { ticketDir } from '../paths';
 import { realNearest } from '../policy/actions';
@@ -162,7 +161,7 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     const run = repo.getRun(called.id);
     const ticket = run && repo.getTicket(run.ticket);
     const persona = ticket?.config?.personas[run!.persona ?? ''];
-    // A limited ticket's run is judged as an active one's: an agent parked by mistake (limits.ts) works on, and its `done` or `ask` makes its ticket active again.
+    // A limited ticket's run is judged as an active one's: an agent parked by mistake (limits.ts) works on, and its `done` or `ask`, once it is taken, makes its ticket active again.
     const atWork = ticket?.state === 'active' || ticket?.state === 'limited' || ticket?.state === 'waiting_human' || (ticket?.state === 'paused' && ticket.takenOver);
     return run && ticket && persona && LIVE_RUN_STATES.includes(run.state) && atWork ? { run, ticket, persona } : null;
   };
@@ -293,15 +292,13 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
     ...(judge ? { hook } : {}), // without a judge no hook call is decided: each gets an error, which the hook prints as a denial
     done: async (run, p) => {
       wired(run);
-      await engine.op(core => agentReported(core, run.id)); // a limited ticket's agent that reports is not limited (engine/limits.ts)
       await engine.agentDone({ runId: run.id }, {
         status: oneOf(p, 'status', ['pass', 'reject']), summary: str(p, 'summary'), artifact: optStr(p, 'artifact'),
       });
       return { ok: true };
     },
-    ask: async (run, p) => {
+    ask: (run, p) => {
       wired(run);
-      await engine.op(core => agentReported(core, run.id));
       return engine.raiseAsk({ runId: run.id }, {
         type: oneOf(p, 'type', ['approve', 'question', 'task', 'choice']), title: str(p, 'title'),
         body: optStr(p, 'body'), options: optStrings(p, 'options'),
