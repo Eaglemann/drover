@@ -14,8 +14,8 @@ import type { Repo } from '../store/repo';
 import type { Criterion } from '../types';
 import { matches } from './glob';
 
-/** One important change: one file, as approvals are (an approval covers exactly that file). */
-export interface Important { category: string; repo: string; file: string; why: string; approved?: 'spec' | 'later' }
+/** One important change: one file, as approvals are (an approval covers exactly that file). `reason`: the human's, given with the approval (engine/why.ts). */
+export interface Important { category: string; repo: string; file: string; why: string; approved?: 'spec' | 'later'; reason?: string }
 /** `criteria`: the acceptance criteria the spec stage listed, when it listed any; a self-audit's trace maps each to evidence (engine/audit.ts). */
 export interface Scope { fence: Record<string, string[]>; important: Important[]; criteria?: Criterion[] }
 /**
@@ -191,9 +191,9 @@ export function widenProblem(add: { path: string; why?: string }): string | null
  * Adds `path` to the fence of `repo` for the rest of the ticket; with a category it is also an
  * important change approved later. A ticket without a scope starts from the whole of each of its
  * worktrees (not `declared`), so widening never narrows. The path is also recorded as `widened`, so
- * a later spec can tell it from that default (`keptOf`).
+ * a later spec can tell it from that default (`keptOf`). `reason`: the human's, kept on the important change this approves.
  */
-export function widen(deps: { repo: Repo }, ticketKey: string, add: { repo: string; path: string; category?: string; why?: string }): void {
+export function widen(deps: { repo: Repo }, ticketKey: string, add: { repo: string; path: string; category?: string; why?: string; reason?: string }): void {
   const problem = widenProblem(add);
   if (problem) throw new EngineError('bad_widen', `cannot widen the scope: ${problem}`);
   const scope: Approved = readApproved(ticketKey) ?? {
@@ -202,7 +202,7 @@ export function widen(deps: { repo: Repo }, ticketKey: string, add: { repo: stri
   addPaths(scope.fence, add.repo, [add.path]);
   addPaths(scope.widened, add.repo, [add.path]);
   if (add.category !== undefined) {
-    const change: Important = { category: add.category, repo: add.repo, file: add.path, why: add.why ?? 'approved during the ticket', approved: 'later' };
+    const change: Important = { category: add.category, repo: add.repo, file: add.path, why: add.why ?? 'approved during the ticket', approved: 'later', ...(add.reason === undefined ? {} : { reason: add.reason }) };
     if (!scope.important.some(i => i.approved && sameChange(i, change))) scope.important.push(change);
   }
   writeApproved(ticketKey, scope);
@@ -215,9 +215,9 @@ export function widen(deps: { repo: Repo }, ticketKey: string, add: { repo: stri
  */
 const pathLines = (paths: string[]): string[] => paths.map(p => `    ${p}`);
 
-/** `Important changes:` and, per change, `- <category> in <repo>: <why>` with its file on the next line; or `- none`. */
+/** `Important changes:` and, per change, `- <category> in <repo>: <why>` (then ` (your reason: <reason>)` when it was approved with one) with its file on the next line; or `- none`. */
 export function importantText(list: Important[]): string {
-  const lines = list.flatMap(i => [`- ${i.category} in ${i.repo}: ${i.why}`, ...pathLines([i.file])]);
+  const lines = list.flatMap(i => [`- ${i.category} in ${i.repo}: ${i.why}${i.reason === undefined ? '' : ` (your reason: ${i.reason})`}`, ...pathLines([i.file])]);
   return ['Important changes:', ...(lines.length ? lines : ['- none'])].join('\n');
 }
 
@@ -258,11 +258,11 @@ export function union(a: Approved | null, b: Approved | null): Approved | null {
 export const newChanges = (scope: Scope, kept: Approved | null): Scope =>
   ({ ...scope, important: scope.important.filter(i => !(kept?.important ?? []).some(k => sameChange(k, i))) });
 
-/** The new spec's scope and what it keeps, as the ticket's scope; at a gate its own important changes are approved with it. The criteria are the new spec's own: the latest spec run's list. */
-export function merge(scope: Scope, kept: Approved | null, gated: boolean): Approved {
+/** The new spec's scope and what it keeps, as the ticket's scope; at a gate its own important changes are approved with it, with the human's `reason` when one came. The criteria are the new spec's own: the latest spec run's list. */
+export function merge(scope: Scope, kept: Approved | null, gated: boolean, reason?: string): Approved {
   const fence: Record<string, string[]> = {};
   for (const [repo, paths] of [...Object.entries(scope.fence), ...Object.entries(kept?.fence ?? {})]) addPaths(fence, repo, paths);
-  const own = newChanges(scope, kept).important.map(i => (gated ? { ...i, approved: 'spec' as const } : i));
+  const own = newChanges(scope, kept).important.map(i => (gated ? { ...i, approved: 'spec' as const, ...(reason === undefined ? {} : { reason }) } : i));
   return { fence, important: [...own, ...(kept?.important ?? [])], widened: kept?.widened ?? {}, declared: true, ...(scope.criteria ? { criteria: scope.criteria } : {}) };
 }
 

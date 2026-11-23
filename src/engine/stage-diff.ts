@@ -594,7 +594,7 @@ export async function answerDiff(core: Core, ticket: Ticket, run: StageRun, stag
   for (const v of asked) {
     if (v.path === '.') continue;
     if (v.reason === 'fence') widen(core.deps, ticket.key, { repo: v.repo, path: v.path });
-    if (v.reason === 'ask_first') widen(core.deps, ticket.key, { repo: v.repo, path: v.path, category: v.detail.split('; ')[0]!, why: `approved at the ${stage.id} diff check` });
+    if (v.reason === 'ask_first') widen(core.deps, ticket.key, { repo: v.repo, path: v.path, category: v.detail.split('; ')[0]!, why: `approved at the ${stage.id} diff check`, reason: ask.why ?? undefined });
   }
   // A gated stage's commit was approved at its gate by the human, who now approves what the hook made of it too: the pass is theirs.
   const actor: Actor = approval(core, run) ? 'human' : passer(run);

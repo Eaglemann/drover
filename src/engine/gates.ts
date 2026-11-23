@@ -87,11 +87,11 @@ function freezeKept(ticket: Ticket, run: StageRun): Held {
  * The spec run passes: its kept scope, merged with what it keeps, becomes the ticket's. Approved at a
  * gate, its own important changes are approved with it; without a gate none is, and every ask-first
  * edit still asks. It only adds: whatever the ticket's scope holds by now (an approval given since
- * the gate was raised included) is kept too, so no human's approval is lost.
+ * the gate was raised included) is kept too, so no human's approval is lost. `reason`: the human's, given with the gate's approval.
  */
-export function approveSpec(ticket: Ticket, run: StageRun, gated: boolean): void {
+export function approveSpec(ticket: Ticket, run: StageRun, gated: boolean, reason?: string): void {
   const h = held(ticket, run);
-  writeApproved(ticket.key, merge(h.scope, union(h.kept, keptOf(readApproved(ticket.key))), gated));
+  writeApproved(ticket.key, merge(h.scope, union(h.kept, keptOf(readApproved(ticket.key))), gated, reason));
 }
 
 /**

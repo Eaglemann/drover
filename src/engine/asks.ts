@@ -23,6 +23,7 @@ import { deferAnswer, keepFeedback, pendingFeedback, slotFree } from './schedule
 import { answerScript } from './scripts';
 import { restamp } from './seats';
 import { runTo, ticketTo } from './transitions';
+import { BAD_WHY, cleanWhy, needsWhy, WHY_REQUIRED } from './why';
 
 export const STOP_OPTIONS = ['more rounds', 'take over', 'cancel'] as const;
 export const FAILED_OPTIONS = ['retry', 'cancel'] as const;
@@ -280,8 +281,11 @@ const RUN_BOUND: AskKind[] = ['agent', 'block', 'grant', 'diff', 'gate', 'human_
  * `notes`: a human's reject notes, with a reject of a gate or of a human stage only; kept as a file before the answer is recorded and
  * never typed (reject-notes.ts). Such a reject without them takes the notes the board's editor left for the ask, when there are any;
  * `warn` is told when that file is there and cannot be taken (the reject goes through without notes).
+ *
+ * `why`: the human's reason, with `approve` on an approve ask only (why.ts): kept cleaned on the ask with the answer, and never typed.
+ * Approving a grant, a diff finding or a budget without one is refused (`why_required`), whoever answers.
  */
-export async function answer(core: Core, askId: number, a: { answer: string; note?: string; notes?: string; warn?(text: string): void }, proposal?: Proposal, actor: Actor = 'human'): Promise<void> {
+export async function answer(core: Core, askId: number, a: { answer: string; note?: string; notes?: string; why?: string; warn?(text: string): void }, proposal?: Proposal, actor: Actor = 'human'): Promise<void> {
   const { repo } = core.deps;
   const ask = repo.getAsk(askId);
   if (!ask) throw new EngineError('unknown_ask', `unknown ask: ${askId}`);
@@ -289,6 +293,9 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   if (!validAnswer(ask, a.answer)) {
     throw new EngineError('bad_answer', ask.kind === 'block' ? KEYS_REFUSED : `not an answer to this ${ask.type} ask: ${a.answer}`);
   }
+  const why = a.why === undefined ? null : cleanWhy(a.why);
+  if (a.why !== undefined && (ask.type !== 'approve' || a.answer !== 'approve' || why === null)) throw new EngineError('bad_answer', BAD_WHY);
+  if (why === null && needsWhy(ask, a.answer)) throw new EngineError('why_required', WHY_REQUIRED);
   const ticket = core.ticket(ask.ticket);
   const run = ask.runId === null ? null : repo.getRun(ask.runId)!;
   const { kind } = ask;
@@ -319,10 +326,10 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const unread = rejects && takeNotes(core, ticket, ask.id, a.notes); // before the answer is recorded: a daemon that stops in between has lost no note
   if (unread) a.warn?.(unread);
   repo.atomically(() => {
-    repo.answerAsk(ask.id, a.answer, note);
+    repo.answerAsk(ask.id, a.answer, note, why);
     if (open?.state === 'open') repo.updateProposal(open.id, { state: open.id === proposal?.id ? 'applied' : 'superseded' });
   });
-  repo.log({ ticket: ticket.key, actor, action: 'ask.answer', reason: a.answer, source: proposal ? `proposal ${proposal.id}: ${proposal.source}` : note ?? undefined });
+  repo.log({ ticket: ticket.key, actor, action: 'ask.answer', reason: a.answer, source: proposal ? `proposal ${proposal.id}: ${proposal.source}` : why ?? note ?? undefined });
   const answered = repo.getAsk(ask.id)!;
   if (kind === 'missing_worktree') return answerMissingWorktree(core, ticket, answered);
   if (kind === 'failed') return applyFailed(core, ticket, answered);

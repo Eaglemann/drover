@@ -7,7 +7,7 @@
  */
 import { logLine, plain, prLine, runLine, seatLine, type TicketRow, tokensLine } from '../cli/format';
 import type { LogEntry, PrRow, Seat, StageRun } from '../types';
-import { type BoardAsk, type BoardProject, type BoardView, columnsOf, selection, type Ui } from './keys';
+import { BOARD_WHY_KINDS, type BoardAsk, type BoardProject, type BoardView, columnsOf, selection, type Ui, WHY_HINT } from './keys';
 
 /** What `ticket.show` and the end of `log` give for the detail of a ticket. */
 export interface TicketDetail {
@@ -167,6 +167,7 @@ function flowLines(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols:
 function keyHint(ui: Ui): string {
   if (ui.held) return '  esc go on';
   if (ui.stale !== undefined) return '  esc close   nothing here can be sent';
+  if (typeof ui.mode === 'object' && 'input' in ui.mode && ui.mode.input === 'why') return `  ${WHY_HINT}`;
   if (typeof ui.mode === 'object') return 'input' in ui.mode ? '  enter send   esc drop' : '  y yes   any other key no';
   if (ui.mode === 'detail') return ui.focus === 'inbox' ? '  j/k scroll  esc back  enter accept  a answer  e edit proposal  r reject/fail  q quit' : '  j/k scroll  esc back  g go to its pane  q quit';
   return ui.focus === 'board'
@@ -192,6 +193,7 @@ function statusLine(view: BoardView, ui: Ui, cols: number): string {
     answer: `answer ask ${ask?.id}: `,
     edit: editLabel(ask?.id),
     note: `${ask?.type === 'approve' ? 'reject' : 'fail'} ask ${ask?.id}, note: `,
+    why: 'reason: ',
     move: `move ${ticket?.key} to stage: `,
   }[mode.input];
   const w = Bun.stringWidth(plain(label));
@@ -209,6 +211,7 @@ function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { 
         `${ask.mark} ${ask.ticket} ${ask.type}  ${ask.title}`,
         ...(ask.options.length ? [`options: ${ask.options.join(' | ')}`] : []),
         ...(p ? [`proposed: ${p.answer} (source${p.sourceOk ? '' : ' not found'}: ${p.source})`] : []),
+        ...(ask.type === 'approve' && BOARD_WHY_KINDS.includes(ask.kind) ? ['enter: approve with a reason'] : []),
         '',
         ...ask.body.split(/\r\n|\r|\n/),
       ],

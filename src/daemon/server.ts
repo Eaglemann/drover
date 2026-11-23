@@ -360,9 +360,10 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     })),
     // `notes`: a human's reject notes, kept as a file for the next agent and never typed (reject-notes.ts).
     // `warning` in the answer: the reject went through, but the notes file the board's editor left for the ask could not be taken.
+    // `why`: the human's reason for an approval, kept on the ask; approving a grant, a diff finding or a budget without one is refused (engine/why.ts).
     'ask.answer': async p => {
       let warning: string | undefined;
-      await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note'), notes: optStr(p, 'notes'), warn: text => void (warning = text) });
+      await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note'), notes: optStr(p, 'notes'), why: optStr(p, 'why'), warn: text => void (warning = text) });
       return warning === undefined ? ok : { ...ok, warning };
     },
     // `pane`: the board's own pane, as its `n` key sends it.

@@ -277,10 +277,10 @@ const commands: Record<string, Cmd> = {
     },
   },
   answer: {
-    usage: 'answer <ask-id> <answer> [--note <text>] [--notes-file <f>]', args: 2, options: { note: { type: 'string' }, 'notes-file': { type: 'string' } },
+    usage: 'answer <ask-id> <answer> [--note <text>] [--notes-file <f>] [--why <text>]', args: 2, options: { note: { type: 'string' }, 'notes-file': { type: 'string' }, why: { type: 'string' } },
     run: async ([id, answer], v) => {
       const notes = v['notes-file'] === undefined ? undefined : readNotes(v['notes-file']);
-      const r = await call<{ warning?: string }>('ask.answer', { id: num(id!, 'ask-id'), answer, note: v.note, notes });
+      const r = await call<{ warning?: string }>('ask.answer', { id: num(id!, 'ask-id'), answer, note: v.note, notes, why: v.why });
       return { data: r, text: [`ask ${id} answered`, ...(r.warning ? [plain(`warning: ${r.warning}`)] : [])].join('\n') };
     },
   },
@@ -409,6 +409,7 @@ export async function main(argv: string[], io: IO = defaultIO): Promise<number> 
   } catch (e) {
     if (e instanceof Usage) return fail(2, 'usage', e.message);
     if (e instanceof RpcError && e.code === 'unknown_flow') return fail(2, e.code, e.message); // a flow the project does not have: a usage error, with the names it has
+    if (e instanceof RpcError && e.code === 'why_required') return fail(2, e.code, e.message); // an approval that needs its reason: a usage error, which says how to give it
     return fail(1, e instanceof RpcError ? e.code : 'error', e instanceof Error ? e.message : String(e));
   }
 }

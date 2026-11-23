@@ -403,3 +403,15 @@ test('the header shows a hold and a warning; a limited ticket is marked z', () =
   const order = render(v, ui({ row, mode: 'detail' }), 100, 24, { show: { ticket: { key: 'S-2', title: 'T', state: 'queued', stageId: 'build', kind: 'ticket' }, runs: [], tokens: null, cacheTokens: null, budget: null, prs: [], seats: [] }, log: [] });
   expect(order.some(l => l.includes('waits: claude limit, resets 14:10'))).toBe(true);
 });
+
+test('the reason line shows as reason: <text> with its hint, and the detail of an ask that needs a reason says so', () => {
+  const view = (kind: string): BoardView => ({ projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'needs you', { kind, body: 'the body' })] })] });
+  const line = render(view('diff'), ui({ focus: 'inbox', mode: { input: 'why', text: 'it is additive' } }), 80, 24);
+  expect(line.at(-1)).toBe('reason: it is additive'.padEnd(80));
+  expect(line.at(-2)).toBe('  type your reason, then enter; esc leaves the ask open'.padEnd(80));
+  expect(render(view('diff'), ui({ focus: 'inbox', mode: { input: 'why', text: `${'x'.repeat(100)}END` } }), 80, 24).at(-1)).toEndWith('xxEND');
+  const says = (kind: string) => render(view(kind), ui({ focus: 'inbox', mode: 'detail' }), 80, 24).some(l => l.includes('enter: approve with a reason'));
+  expect(['grant', 'diff', 'budget', 'gate', 'agent', 'reviewer'].map(says)).toEqual([true, true, true, false, false, false]);
+  const detail = render(view('grant'), ui({ focus: 'inbox', mode: 'detail' }), 80, 24);
+  expect(detail.slice(1, 5).map(l => l.slice(2, -1).trimEnd())).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', '', 'the body']);
+});

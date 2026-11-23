@@ -271,8 +271,8 @@ test('an ask-first edit tells the agent to ask, and its ask carries the request'
   expect(await env.write('Dockerfile')).toEqual({ decision: 'allow' });
   expect(message(await env.write('.github/x.yml'))).toContain('is an important change (infra)'); // what the agent's text claimed was not granted
   expect(readApproved('S-1')!.important).toEqual([
-    { category: 'dependencies', repo: 'api', file: 'package.json', why: 'dependencies: package.json', approved: 'later' },
-    { category: 'infra', repo: 'api', file: 'Dockerfile', why: 'dependencies: package.json', approved: 'later' },
+    { category: 'dependencies', repo: 'api', file: 'package.json', why: 'dependencies: package.json', approved: 'later', reason: 'test' },
+    { category: 'infra', repo: 'api', file: 'Dockerfile', why: 'dependencies: package.json', approved: 'later', reason: 'test' },
   ]);
 });
 
@@ -487,7 +487,7 @@ test('an ask-first write while taken over raises one grant ask', async () => {
   expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'paused', takenOver: true });
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(await env.write('package.json')).toEqual({ decision: 'allow' });
-  expect(readApproved('S-1')!.important).toEqual([{ category: 'dependencies', repo: 'api', file: 'package.json', why: 'dependencies: package.json', approved: 'later' }]);
+  expect(readApproved('S-1')!.important).toEqual([{ category: 'dependencies', repo: 'api', file: 'package.json', why: 'dependencies: package.json', approved: 'later', reason: 'test' }]);
 });
 
 test('a paused ticket that is not taken over still denies every call and raises nothing', async () => {
@@ -511,7 +511,7 @@ test('an ask raised for a ticket paused meanwhile leaves it paused; its answer i
   const ask = openAsk(env.repo, 'S-1');
   expect(ask).toMatchObject({ kind: 'grant', subject: String(grant.id) });
   expect(env.repo.getTicket('S-1')!.state).toBe('paused');
-  await env.engine.answerAsk(ask.id, { answer: 'approve' });
+  await env.engine.answerAsk(ask.id, { answer: 'approve', why: 'test' });
   await env.engine.idle();
   expect(env.repo.getTicket('S-1')!.state).toBe('paused');
   expect(grants(env.repo)).toEqual(['once granted']);
@@ -543,7 +543,7 @@ test('cancelling while a grant ask is open supersedes it and grants nothing', as
   await env.engine.cancelTicket('S-1');
   await env.engine.idle();
   expect(env.repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
-  await expect(env.engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'already_answered' });
+  await expect(env.engine.answerAsk(ask.id, { answer: 'approve', why: 'test' })).rejects.toMatchObject({ code: 'already_answered' });
   expect(grants(env.repo)).toEqual(['once pending']);
   expect(message(await decide(env.deps, run, { agent: 'claude', payload: { tool_name: 'Bash', tool_input: { command: 'ls' }, cwd: env.api, ...RECORD() } }))).toContain('is not at work');
 });
@@ -563,7 +563,7 @@ test('a grant for a run that has ended raises no ask and serves nobody', async (
   await env.bash(PUSH);
   const ask = openAsk(env.repo, 'S-1');
   env.herdr.killPane(liveRun(env.repo).paneId!);
-  await env.engine.answerAsk(ask.id, { answer: 'approve' }); // the pane is found gone when the answer is delivered
+  await env.engine.answerAsk(ask.id, { answer: 'approve', why: 'test' }); // the pane is found gone when the answer is delivered
   await env.engine.idle();
   expect(liveRun(env.repo).id).not.toBe(ask.runId);
   expect(message(await env.bash(PUSH))).toContain('an ask was raised'); // the new run asks for itself

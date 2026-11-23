@@ -1019,3 +1019,29 @@ test('drover limits lists holds; limits clear names a kind; daemon status shows 
   expect(repo.logFor(null).some(e => e.action === 'limit.clear' && e.actor === 'human' && e.reason === 'claude')).toBe(true);
   lock.release();
 });
+
+test('answer --why sends the reason, and a missing one is a usage error', async () => {
+  const { repo, engine } = await withStartedTicket();
+  const live = liveRun(repo);
+  const WHY_REQUIRED = 'This approval needs your reason: drover answer <ask-id> approve --why "<one line>". It is kept with the approval.';
+  const BAD_WHY = 'a reason is one line of 1 to 300 characters, and goes with approve on an approve ask';
+  // An action the hook denied, as the daemon records and raises it: approving it needs a reason.
+  const grant = repo.insertGrant({ ticket: 'SHOP-1', runId: live.id, kind: 'once', key: 'shell:git push', detail: '{}', state: 'pending', askId: null });
+  await engine.raiseGrantAsk(live.id, grant.id, 'push: x', 'body');
+  const ask = openAsk(repo, 'SHOP-1');
+  expect(ask.kind).toBe('grant');
+  const id = String(ask.id);
+  expect(await run('answer', id, 'approve')).toEqual({ code: 2, out: '', err: `error: ${WHY_REQUIRED}\n` });
+  expect(await run('accept', id)).toEqual({ code: 2, out: '', err: `error: ${WHY_REQUIRED}\n` });
+  const json = await run('answer', id, 'approve', '--json');
+  expect(json.code).toBe(2);
+  expect(JSON.parse(json.out)).toEqual({ ok: false, error: { code: 'why_required', message: WHY_REQUIRED } });
+  for (const why of ['', '  ', 'x'.repeat(301)]) expect(await run('answer', id, 'approve', '--why', why)).toEqual({ code: 1, out: '', err: `error: ${BAD_WHY}\n` });
+  expect(await run('answer', id, 'reject', '--why', 'no')).toEqual({ code: 1, out: '', err: `error: ${BAD_WHY}\n` });
+  expect(repo.getAsk(ask.id)).toMatchObject({ state: 'open', why: null });
+  expect(await run('answer', id, 'approve', '--why', 'it is\tadditive')).toEqual({ code: 0, out: `ask ${id} answered\n`, err: '' });
+  await engine.idle();
+  expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'approve', why: 'it is additive' });
+  expect(repo.logFor('SHOP-1').findLast(e => e.action === 'ask.answer')).toMatchObject({ reason: 'approve', source: 'it is additive' });
+  expect((await run('answer')).err).toContain('usage: drover answer <ask-id> <answer> [--note <text>] [--notes-file <f>] [--why <text>]');
+});

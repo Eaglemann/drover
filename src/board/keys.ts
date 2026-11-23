@@ -29,7 +29,7 @@ export interface BoardView { projects: BoardProject[] }
 
 export interface Ui {
   project: number; focus: 'board' | 'inbox'; row: number;
-  mode: 'list' | 'detail' | { input: 'answer' | 'edit' | 'note' | 'move'; text: string } | { confirm: Confirm }; status: string | null;
+  mode: 'list' | 'detail' | { input: Line; text: string } | { confirm: Confirm }; status: string | null;
   /** In the detail, the first line shown. */
   scroll?: number;
   /**
@@ -55,6 +55,11 @@ export interface Ui {
   moved?: string;
 }
 export type Request = { method: string; params: Record<string, unknown> };
+/** The line inputs. `why`: the human's reason for an approval, sent with `approve`. */
+export type Line = 'answer' | 'edit' | 'note' | 'move' | 'why';
+/** The kinds of approve ask whose approval needs a reason: the engine's `WHY_KINDS` (engine/why.ts), kept here since this module loads no engine code (a test holds the two equal). */
+export const BOARD_WHY_KINDS = ['grant', 'diff', 'budget'];
+export const WHY_HINT = 'type your reason, then enter; esc leaves the ask open';
 /**
  * What waits for `y`: cancelling the ticket, accepting the supervisor's proposed `cancel` of one of the daemon's own choices,
  * or turning autonomous mode on for the project or the ticket (off is one key).
@@ -122,11 +127,12 @@ export function staled(ui: Ui, why: string): Ui {
 }
 
 /** The request `enter` makes of a line input, or none when it does not apply. */
-function submit(kind: 'answer' | 'edit' | 'note' | 'move', text: string, s: ReturnType<typeof selection>): Request | undefined {
+function submit(kind: Line, text: string, s: ReturnType<typeof selection>): Request | undefined {
   const { ask, ticket } = s;
   if (kind === 'move') return ticket && text ? req('ticket.move', { key: ticket.key, stage: text }) : undefined;
   if (!ask) return undefined;
   if (kind === 'answer') return text ? req('ask.answer', { id: ask.id, answer: text }) : undefined;
+  if (kind === 'why') return ask.type === 'approve' && text.trim() ? req('ask.answer', { id: ask.id, answer: 'approve', why: text }) : undefined;
   // The supervisor's text unchanged goes as the proposal accepted (delivered as a note, never typed); only the human's own text is an answer.
   if (kind === 'edit') return !ask.proposal || !text ? undefined : text === ask.proposal.answer ? acceptOf(ask) : req('ask.answer', { id: ask.id, answer: text });
   const answer = ask.type === 'approve' ? 'reject' : 'fail';
@@ -170,7 +176,7 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
         return { ui: { ...list, mode: { confirm: 'accept-cancel' }, shown: p.id } };
       }
       const send = submit(mode.input, mode.text, s);
-      return send ? { ui: list, send } : { ui };
+      return send ? { ui: list, send } : { ui: mode.input === 'why' ? { ...ui, status: WHY_HINT } : ui };
     }
     const text = key.startsWith(PASTE) ? pasted(key.slice(PASTE.length)) : typed(key) ? key : '';
     return text ? { ui: { ...ui, mode: { ...mode, text: mode.text + text } } } : { ui };
@@ -185,7 +191,7 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
     if (MOVES.has(key) || key === 'o') return { ui };
   }
   const len = !project ? 0 : ui.focus === 'inbox' ? project.inbox.length : boardOrder(project).length;
-  const input = (kind: 'answer' | 'edit' | 'note' | 'move', text = '') => ({ ui: { ...ui, mode: { input: kind, text } } });
+  const input = (kind: Line, text = '') => ({ ui: { ...ui, mode: { input: kind, text } } });
   const send = (method: string, params: Record<string, unknown>) => ({ ui, send: req(method, params) });
   switch (key) {
     case 'up': case 'k': return { ui: { ...ui, row: clamp(s.row - 1, len) } };
@@ -198,6 +204,8 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
   if (ask) {
     // A proposed cancel of a stopped stage, a stage stopped for its rejects or a failed ticket waits for `y`, as `x` does.
     if (key === 'enter' && ask.proposal?.answer === 'cancel' && ask.kind !== 'agent') return { ui: { ...ui, mode: { confirm: 'accept-cancel' }, shown: ask.proposal.id } };
+    // Approving a grant, a diff finding or a budget needs the human's reason: `enter` opens its line and sends nothing; the `enter` that sends is another key, typed in the line.
+    if (ask.type === 'approve' && ((key === 'enter' && BOARD_WHY_KINDS.includes(ask.kind)) || key === 'w')) return input('why');
     if (key === 'enter' && (ask.type === 'approve' || ask.type === 'task' || ask.proposal)) return { ui, send: acceptOf(ask) };
     if (key === 'a') return input('answer');
     if (key === 'e' && ask.proposal) return input('edit', ask.proposal.answer);

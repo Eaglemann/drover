@@ -1023,7 +1023,7 @@ test('the close went through unconfirmed and a diff ask came in between: after t
     await held;
     return snapshot(...a);
   };
-  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve', why: 'test' });
   await env.engine.tick();
   expect(env.repo.getRun(env.run.id)!.state).toBe('checking');
   env.git.snapshot = snapshot;

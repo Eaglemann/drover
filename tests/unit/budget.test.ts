@@ -468,7 +468,7 @@ test.each(['test', 'fake'])('a move to a stage that is not held (%s) supersedes 
   await env.engine.moveTicket('S-1', target);
   await env.engine.idle();
   expect(env.repo.getAsk(env.held.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
-  await expect(env.engine.answerAsk(env.held.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'already_answered' });
+  await expect(env.engine.answerAsk(env.held.id, { answer: 'approve', why: 'test' })).rejects.toMatchObject({ code: 'already_answered' });
   await env.engine.idle();
   expect(env.repo.runsFor('S-1').filter(r => r.stageId === target)).toHaveLength(1);
   expect(env.repo.openAsks().filter(a => a.ticket === 'S-1')).toHaveLength(target === 'test' ? 1 : 0); // the human stage's own task
@@ -721,7 +721,7 @@ test('a retry supersedes a failed run\'s budget ask; the stage is held again wit
   const ask = openAsk(env.repo, 'S-1');
   env.repo.setRunState(env.run.id, 'failed');
   env.repo.setTicketState('S-1', 'failed');
-  await expect(env.engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'bad_state' });
+  await expect(env.engine.answerAsk(ask.id, { answer: 'approve', why: 'test' })).rejects.toMatchObject({ code: 'bad_state' });
   await env.engine.moveTicket('S-1', 'build');
   await env.engine.idle();
   expect(env.repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'superseded' });

@@ -331,7 +331,7 @@ test('a ticket that reached its token budget while the seat waited for its input
   expect(env.seatOf('reviewer')).toMatchObject({ try: 2, state: 'queued' });
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'budget' });
   env.herdr.startScreen = { claude: box };
-  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve', why: 'test' });
   await passes(env, 1);
   expect(env.seatOf('reviewer')).toMatchObject({ try: 2, state: 'working' });
   expect(prompts(env)).toHaveLength(1);

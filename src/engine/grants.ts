@@ -104,7 +104,7 @@ export function applyGrant(core: Core, ask: Ask): void {
     const { repo: name, path, category } = detailOf(g);
     if (name === undefined || path === undefined) continue;
     const why = category !== undefined && widenProblem({ path, why: ask.title }) === null ? ask.title : undefined;
-    widen(core.deps, ask.ticket, { repo: name, path, category, why });
+    widen(core.deps, ask.ticket, { repo: name, path, category, why, reason: ask.why ?? undefined });
   }
   repo.atomically(() => {
     for (const g of grants) repo.updateGrant(g.id, { state: approved ? 'granted' : 'rejected' });

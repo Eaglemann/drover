@@ -28,7 +28,7 @@ import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } f
 import { stopStage } from './rounds';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
 import { supervise } from './supervisor';
-import { carried, closeAwaited, closeWaitOver, recordBase, resumeCommit } from './stage-diff';
+import { approval, carried, closeAwaited, closeWaitOver, recordBase, resumeCommit } from './stage-diff';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
@@ -240,7 +240,7 @@ export class Engine {
     return this.enqueue(() => raiseBudget(this.core, key));
   }
 
-  answerAsk(askId: number, a: { answer: string; note?: string; notes?: string; warn?(text: string): void }): Promise<void> {
+  answerAsk(askId: number, a: { answer: string; note?: string; notes?: string; why?: string; warn?(text: string): void }): Promise<void> {
     return this.enqueue(() => answer(this.core, askId, a));
   }
 
@@ -543,7 +543,7 @@ export class Engine {
     // Read first: a bad file changes nothing. The run directory is only read, never created again.
     const kept = stage.id === 'intake' ? keptRepos(ticket, readRepos(runPath(ticket.key, run.n, stage.id))) : null;
     if (kept) writeRepos(ticket.key, kept);
-    if (stage.id === 'spec' && run.persona !== null) approveSpec(ticket, run, stage.gate === 'human'); // the scope it held at its pass
+    if (stage.id === 'spec' && run.persona !== null) approveSpec(ticket, run, stage.gate === 'human', (answered ?? approval(this.core, run))?.why ?? undefined); // the scope it held at its pass, with the gate's reason (a committing persona's approval was recorded before its commit)
     recordResult(this.core, ticket, run, { status: 'pass', summary, proof });
     this.timers.drop(run.id);
     runTo(repo, run.id, 'passed', { proof, summary, endedAt: clock.now() });

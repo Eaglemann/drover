@@ -3,12 +3,15 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
 import type { CheckRunner } from '../../src/engine/check';
+import { answer as answerAsk } from '../../src/engine/asks';
 import { Engine } from '../../src/engine/engine';
+import { accept, setAuto } from '../../src/engine/proposals';
+import { BAD_WHY, WHY_REQUIRED } from '../../src/engine/why';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
-import type { StageRun } from '../../src/types';
-import { answer, atStage, checks, edited, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, setup, teardown } from './helpers';
+import type { Proposal, StageRun } from '../../src/types';
+import { answer, atStage, checks, edited, type FakeGit, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, setup, teardown, withSupervisor } from './helpers';
 
 afterEach(teardown);
 
@@ -705,4 +708,121 @@ test('an open ask of a run that failed is superseded by the retry, and an ask of
   await answer(env.engine, env.repo, 'SHOP-1', 'postgres'); // the new run's own question is answered as usual
   expect(env.repo.getAsk(q2.id)!.answer).toBe('postgres');
   expect(env.repo.getRun(run2.id)!.state).toBe('working');
+});
+
+// ---- a reason on an approval ----
+
+/** S-1 at build with an open ask of `kind`, raised as the daemon raises it. */
+async function askedFor(kind: 'grant' | 'diff' | 'budget', overrides: Record<string, unknown> = {}) {
+  const env = await atStage('S-1', 'build', undefined, { ...(kind === 'budget' ? { limits: { tokens_per_ticket: 1000 } } : {}), ...overrides });
+  const run = liveRun(env.repo);
+  if (kind === 'grant') {
+    const grant = env.repo.insertGrant({ ticket: 'S-1', runId: run.id, kind: 'once', key: 'shell:git push', detail: '{}', state: 'pending', askId: null });
+    await env.engine.raiseGrantAsk(run.id, grant.id, 'push: x', 'body');
+  } else if (kind === 'diff') {
+    (env.git as FakeGit).edit(env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path, [{ path: 'package.json', status: 'M' }]);
+    await done(env.engine, run.id);
+  } else {
+    env.repo.updateRun(run.id, { tokens: 1000, cacheTokens: 0 });
+    await env.engine.checkBudget('S-1');
+  }
+  await env.engine.idle();
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask).toMatchObject({ kind, type: 'approve', why: null });
+  return { ...env, run, ask };
+}
+
+test.each(['grant', 'diff', 'budget'] as const)('approving a %s ask without a reason is refused and changes nothing', async kind => {
+  const { engine, repo, herdr, ask, run } = await askedFor(kind);
+  const before = { log: repo.logFor('S-1').length, prompts: herdr.prompts(run.paneId!).length, grants: repo.grantsForTicket('S-1').map(g => g.state) };
+  await expect(engine.answerAsk(ask.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'why_required', message: WHY_REQUIRED });
+  await expect(engine.answerAsk(ask.id, { answer: 'approve', note: 'a note is not a reason' })).rejects.toMatchObject({ code: 'why_required' });
+  for (const why of ['', '   ', '\n', 'x'.repeat(301)]) {
+    await expect(engine.answerAsk(ask.id, { answer: 'approve', why })).rejects.toMatchObject({ code: 'bad_answer', message: BAD_WHY });
+  }
+  await engine.idle();
+  expect(repo.getAsk(ask.id)).toMatchObject({ state: 'open', why: null, answer: null, answeredAt: null });
+  expect(repo.getTicket('S-1')!.state).toBe('waiting_human');
+  expect({ log: repo.logFor('S-1').length, prompts: herdr.prompts(run.paneId!).length, grants: repo.grantsForTicket('S-1').map(g => g.state) }).toEqual(before);
+  await engine.answerAsk(ask.id, { answer: 'approve', why: ' it is\nadditive ' });
+  await engine.idle();
+  expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'approve', why: 'it is additive', appliedAt: expect.any(Number) });
+  expect(repo.logFor('S-1').findLast(e => e.action === 'ask.answer')).toMatchObject({ actor: 'human', reason: 'approve', source: 'it is additive' });
+  expect(repo.getTicket('S-1')!.state).toBe('active');
+  expect(herdr.calls.filter(c => c.method === 'prompt').some(c => String(c.args[1]).includes('additive'))).toBe(false); // never typed
+});
+
+test('with a reason and a note both given, the log\'s source is the reason', async () => {
+  const { engine, repo } = await atStage('S-1', 'spec');
+  await done(engine, liveRun(repo).id);
+  const gate = openAsk(repo, 'S-1');
+  await engine.answerAsk(gate.id, { answer: 'approve', note: 'n', why: 'w' });
+  await engine.idle();
+  expect(repo.getAsk(gate.id)).toMatchObject({ state: 'answered', note: 'n', why: 'w' });
+  expect(repo.logFor('S-1').findLast(e => e.action === 'ask.answer')).toMatchObject({ reason: 'approve', source: 'w' });
+});
+
+test('with a proposal applied, the log\'s source is the proposal\'s, whatever reason came with it', async () => {
+  const { engine, repo } = await atStage('S-1', 'spec');
+  await done(engine, liveRun(repo).id);
+  const gate = openAsk(repo, 'S-1');
+  await engine.op(core => answerAsk(core, gate.id, { answer: 'approve', note: 'n', why: 'w' }, { id: 9, source: 'ticket.md' } as Proposal));
+  await engine.idle();
+  expect(repo.getAsk(gate.id)).toMatchObject({ state: 'answered', why: 'w' });
+  expect(repo.logFor('S-1').findLast(e => e.action === 'ask.answer')).toMatchObject({ reason: 'approve', source: 'proposal 9: ticket.md' });
+});
+
+test('a reason is optional at a gate, and refused with anything but approve', async () => {
+  const { engine, repo } = await atStage('S-1', 'spec');
+  await done(engine, liveRun(repo).id);
+  const gate = openAsk(repo, 'S-1');
+  for (const a of [{ answer: 'reject', why: 'x' }, { answer: 'approve', why: '' }, { answer: 'approve', why: ' \n ' }, { answer: 'approve', why: 'x'.repeat(301) }]) {
+    await expect(engine.answerAsk(gate.id, a)).rejects.toMatchObject({ code: 'bad_answer', message: BAD_WHY });
+  }
+  expect(repo.getAsk(gate.id)).toMatchObject({ state: 'open', why: null });
+  expect(repo.getTicket('S-1')).toMatchObject({ state: 'waiting_human', stageId: 'spec' });
+  await engine.answerAsk(gate.id, { answer: 'approve' }); // no reason: a gate needs none
+  await engine.idle();
+  expect(repo.getAsk(gate.id)).toMatchObject({ state: 'answered', answer: 'approve', why: null });
+  expect(liveRun(repo).stageId).toBe('build');
+  // An agent's own question takes no reason, and its own approve ask may have one.
+  const q = await engine.raiseAsk({ runId: liveRun(repo).id }, { type: 'question', title: 'Q?' });
+  await expect(engine.answerAsk(q.id, { answer: 'yes', why: 'x' })).rejects.toMatchObject({ code: 'bad_answer', message: BAD_WHY });
+  expect(repo.getAsk(q.id)).toMatchObject({ state: 'open', why: null });
+  await engine.answerAsk(q.id, { answer: 'yes' });
+  await engine.idle();
+  const own = await engine.raiseAsk({ runId: liveRun(repo).id }, { type: 'approve', title: 'May I?' });
+  await engine.answerAsk(own.id, { answer: 'approve', why: 'fine\u0007by me' });
+  await engine.idle();
+  expect(repo.getAsk(own.id)).toMatchObject({ state: 'answered', kind: 'agent', why: 'fine?by me' });
+});
+
+test('a gate approved with a reason keeps it on the ask', async () => {
+  const { engine, repo } = await atStage('S-1', 'spec');
+  await done(engine, liveRun(repo).id);
+  const gate = openAsk(repo, 'S-1');
+  await engine.answerAsk(gate.id, { answer: 'approve', why: 'fine' });
+  await engine.idle();
+  expect(repo.getAsk(gate.id)).toMatchObject({ state: 'answered', why: 'fine', appliedAt: expect.any(Number) });
+  expect(liveRun(repo).stageId).toBe('build');
+});
+
+test('rejecting a diff ask needs no reason', async () => {
+  const { engine, repo, ask } = await askedFor('diff');
+  await engine.answerAsk(ask.id, { answer: 'reject' });
+  await engine.idle();
+  expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'reject', why: null });
+});
+
+test('the supervisor and autonomous mode still never approve', async () => {
+  const { engine, repo, ask } = await askedFor('grant', withSupervisor());
+  await engine.op(core => setAuto(core, { project: 'shop' }, true));
+  await tick(engine);
+  expect(repo.proposalFor(ask.id)).toBeFalsy();
+  expect(repo.turnsForAsk(ask.id)).toEqual([]);
+  expect(repo.liveTurns()).toEqual([]);
+  await expect(engine.op(core => accept(core, ask.id))).rejects.toMatchObject({ code: 'why_required', message: WHY_REQUIRED });
+  await expect(engine.op(core => accept(core, ask.id, 1))).rejects.toMatchObject({ code: 'why_required' });
+  expect(repo.getAsk(ask.id)).toMatchObject({ state: 'open', why: null });
+  expect(repo.grantsForTicket('S-1').map(g => g.state)).toEqual(['pending']);
 });

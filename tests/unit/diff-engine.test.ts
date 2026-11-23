@@ -207,7 +207,7 @@ test('a diff ask of a run that failed is superseded by the retry: approving it l
   const run2 = liveRun(env.repo);
   expect(env.repo.getAsk(diffAsk.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
   const q = await env.engine.raiseAsk({ runId: run2.id }, { type: 'question', title: 'q' });
-  await expect(env.engine.answerAsk(diffAsk.id, { answer: 'approve' })).rejects.toMatchObject({ code: 'already_answered' });
+  await expect(env.engine.answerAsk(diffAsk.id, { answer: 'approve', why: 'test' })).rejects.toMatchObject({ code: 'already_answered' });
   expect(env.repo.grantsForTicket('S-1').filter(g => g.key.startsWith('diff:'))).toEqual([]);
   expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
   expect(env.repo.openAsks().map(a => a.id)).toEqual([q.id]);
@@ -274,12 +274,12 @@ test('an ask-first change approved at the diff check is listed at the pr gate', 
   await done(env);
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', body: 'ask_first: api:package.json: dependencies' });
   await answer(env.engine, env.repo, 'S-1', 'approve');
-  expect(readApproved('S-1')!.important).toEqual([{ category: 'dependencies', repo: 'api', file: 'package.json', why: 'approved at the build diff check', approved: 'later' }]);
+  expect(readApproved('S-1')!.important).toEqual([{ category: 'dependencies', repo: 'api', file: 'package.json', why: 'approved at the build diff check', approved: 'later', reason: 'test' }]);
   await done(env); // review: the change is in its base, and approved
   await answer(env.engine, env.repo, 'S-1', 'pass');
   await done(env); // pr
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'pr ready' });
-  expect(openAsk(env.repo, 'S-1').body).toStartWith('Important changes:\n- dependencies in api: approved at the build diff check\n    package.json\n');
+  expect(openAsk(env.repo, 'S-1').body).toStartWith('Important changes:\n- dependencies in api: approved at the build diff check (your reason: test)\n    package.json\n');
 });
 
 test('an approval given between a spec pass and its gate answer survives the gate', async () => {
@@ -293,10 +293,10 @@ test('an approval given between a spec pass and its gate answer survives the gat
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', runId: spec.id, body: 'ask_first: api:docs/decisions/0001.md: architecture' });
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'spec ready' });
-  expect(openAsk(env.repo, 'S-1').body).toContain('Approved earlier, kept:\nImportant changes:\n- architecture in api: approved at the spec diff check\n    docs/decisions/0001.md');
+  expect(openAsk(env.repo, 'S-1').body).toContain('Approved earlier, kept:\nImportant changes:\n- architecture in api: approved at the spec diff check (your reason: test)\n    docs/decisions/0001.md');
   await answer(env.engine, env.repo, 'S-1', 'approve');
   const scope = readApproved('S-1')!;
-  expect(scope.important).toEqual([{ category: 'architecture', repo: 'api', file: 'docs/decisions/0001.md', why: 'approved at the spec diff check', approved: 'later' }]);
+  expect(scope.important).toEqual([{ category: 'architecture', repo: 'api', file: 'docs/decisions/0001.md', why: 'approved at the spec diff check', approved: 'later', reason: 'test' }]);
   expect(scope.fence.api).toEqual(['src', 'docs/decisions/0001.md']);
   expect(liveRun(env.repo).stageId).toBe('build');
 });
@@ -491,7 +491,7 @@ test('restart after approve was carried out and before the diff was judged again
   await done(env);
   const snapshot = env.git.snapshot;
   env.git.snapshot = () => new Promise(() => {});
-  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve' });
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve', why: 'test' });
   expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build' });
   expect(liveRun(env.repo).state).toBe('checking');
   env.git.snapshot = snapshot;

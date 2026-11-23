@@ -4,7 +4,7 @@ import { type BoardIO, boardOnTerminal, keyReader, PASTE_HELD, PASTE_IGNORED, PA
 import { type BoardView, press, type Ui } from '../../src/board/keys';
 import { RpcError, WRONG_VERSION } from '../../src/daemon/protocol';
 import { NO_DAEMON } from '../../src/board/render';
-import { project, reviewing, sketch, ui } from './helpers-board';
+import { ask, project, reviewing, sketch, ticket, ui } from './helpers-board';
 
 afterEach(() => { setSystemTime(); });
 
@@ -916,4 +916,30 @@ test('the board\'s own requests go out with autoStart off, so none of them start
     spy.mockRestore();
   }
   expect(NO_DAEMON).toBe('drover daemon is not running; retrying (start it: drover daemon ensure)');
+});
+
+test('on an ask that needs a reason, a held or pasted enter approves nothing; the reason typed and a second enter do', async () => {
+  const view = (): BoardView => ({ projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'build: 1 change(s) need your approval', { kind: 'diff' })] })] });
+  const PASTED = PASTE_IGNORED;
+  for (const [reads, want, shows] of [
+    [['\r', '\r', '\r', '\r'], [], 'reason: '], // enter held down: the first opens the line, the rest send nothing
+    [['\rok\r'], [], PASTED], // a paste the terminal did not bracket, enters and all: not even the line opens
+    [['\r\r'], [], PASTED],
+    [['\x1b[200~\rok\r\x1b[201~'], [], PASTED],
+    [['\r', '\x1b[200~because\rit is small\r\x1b[201~'], [], 'reason: because it is small '], // a paste into the line is text
+    [['\r', 'because\rit is small\r'], [], 'reason: because it is small '],
+    [['w', '\x1b[200~ok\r\x1b[201~'], [], 'reason: ok '],
+    [['\r', 'o', 'k', '\r'], [['ask.answer', { id: 7, answer: 'approve', why: 'ok' }]], ''],
+  ] as const) {
+    const io = scripted(m => (m === 'board' ? view() : { ok: true }));
+    const done = runBoard(io, { intervalMs: 1000 });
+    await until(() => io.screen().includes('+ BOARD'), 'a frame');
+    const r = keyReader();
+    io.press('tab', ...reads.flatMap(c => r.feed(c)));
+    await tick(40);
+    expect(io.calls.filter(c => c[0] !== 'board')).toEqual(want as unknown as [string, object][]);
+    expect(io.screen()).toContain(shows);
+    io.press('ctrl-c');
+    await done;
+  }
 });

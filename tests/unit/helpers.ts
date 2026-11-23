@@ -8,6 +8,7 @@ import { openRun } from '../../src/engine/control';
 import { feedbackFile, resultFile, runDir } from '../../src/engine/folder';
 import type { Change, Committed, GitReader } from '../../src/engine/git';
 import { openSeats, type Settler, settlers, type Vetter, vetters } from '../../src/engine/seats';
+import { needsWhy } from '../../src/engine/why';
 import { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
@@ -400,9 +401,10 @@ export function openAsk(repo: Repo, ticket: string): Ask {
   return ask;
 }
 
-/** Answers the ticket's open ask as a human and waits for what follows. */
+/** Answers the ticket's open ask as a human and waits for what follows; an approval that needs a reason (engine/why.ts) is given `test`. */
 export async function answer(engine: Engine, repo: Repo, ticket: string, text: string, note?: string): Promise<void> {
-  await engine.answerAsk(openAsk(repo, ticket).id, { answer: text, note });
+  const ask = openAsk(repo, ticket);
+  await engine.answerAsk(ask.id, { answer: text, note, ...(needsWhy(ask, text) ? { why: 'test' } : {}) });
   await engine.idle();
 }
 

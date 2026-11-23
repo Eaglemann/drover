@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { type BoardView, boardOrder, follow, press, selection, type Ui } from '../../src/board/keys';
+import { BOARD_WHY_KINDS, type BoardView, boardOrder, follow, PASTE, press, selection, type Ui, WHY_HINT } from '../../src/board/keys';
+import { WHY_KINDS } from '../../src/engine/why';
 import { ask, project, review, reviewing, sketch, ticket, ui } from './helpers-board';
 
 /** One project with an inbox of every kind of ask and a board holding a taken-over ticket. */
@@ -485,3 +486,83 @@ test('t takes over a ticket marked z, p pauses it and g goes to its pane', () =>
   expect(press(ui(), 'p', view).send).toEqual({ method: 'ticket.pause', params: { key: 'S-1' } });
   expect(press(ui(), 'g', view).send).toEqual({ method: 'ticket.focus', params: { key: 'S-1' } });
 });
+
+// ---- the reason on an approval ----
+
+const viewWith = (a: Partial<BoardView['projects'][number]['inbox'][number]>): BoardView =>
+  ({ projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'needs you', a), ask(8, 'S-1', 'question', 'Q?')] })] });
+const inbox = ui({ focus: 'inbox' });
+const whyLine = (text: string): Ui => ({ ...inbox, mode: { input: 'why', text } });
+
+test.each(BOARD_WHY_KINDS)('enter on a %s ask opens the reason line and sends nothing', kind => {
+  const view = viewWith({ kind });
+  const r = press(inbox, 'enter', view);
+  expect(r.send).toBeUndefined();
+  expect(r.ui.mode).toEqual({ input: 'why', text: '' });
+  // From its detail too; and an enter held down opens the line and then sends nothing, however often it repeats.
+  const detail = press(inbox, 'o', view).ui;
+  expect(press(detail, 'enter', view)).toMatchObject({ ui: { mode: { input: 'why', text: '' } } });
+  expect(press(detail, 'enter', view).send).toBeUndefined();
+  let held = r.ui;
+  for (let i = 0; i < 5; i++) {
+    const next = press(held, 'enter', view);
+    expect(next.send).toBeUndefined();
+    expect(next.ui).toMatchObject({ mode: { input: 'why', text: '' }, status: WHY_HINT });
+    held = next.ui;
+  }
+});
+
+test('the reason line sends approve with the reason, and nothing while it is empty', () => {
+  const view = viewWith({ kind: 'diff' });
+  expect(press(whyLine(''), 'enter', view).send).toBeUndefined();
+  expect(press(whyLine('   '), 'enter', view).send).toBeUndefined();
+  expect(press(whyLine(''), 'enter', view).ui).toMatchObject({ mode: { input: 'why', text: '' }, status: WHY_HINT });
+  expect(WHY_HINT).toBe('type your reason, then enter; esc leaves the ask open');
+  const sent = press(whyLine('it is additive'), 'enter', view);
+  expect(sent.send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: 'it is additive' } });
+  expect(sent.ui.mode).toBe('list');
+  expect(press(whyLine('it is additive'), 'esc', view)).toEqual({ ui: { ...inbox, mode: 'list' } }); // esc leaves the ask open
+  expect(keys(inbox, view, 'enter', 'o', 'k', 'enter').send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: 'ok' } });
+});
+
+test('a paste into the reason line is text and never sends', () => {
+  const view = viewWith({ kind: 'diff' });
+  const r = press(whyLine(''), `${PASTE}because\nit is small\n`, view);
+  expect(r.send).toBeUndefined();
+  expect(r.ui.mode).toEqual({ input: 'why', text: 'because it is small ' });
+  const more = press(r.ui, `${PASTE}\r\n\x1b[201~\x07y`, view);
+  expect(more.send).toBeUndefined();
+  expect(more.ui.mode).toEqual({ input: 'why', text: 'because it is small  [201~y' });
+  // Outside a line a paste opens nothing and sends nothing, whatever it holds.
+  for (const text of ['\n', 'w', 'enter', 'w\nok\n']) {
+    const out = press(inbox, `${PASTE}${text}`, view);
+    expect(out.send).toBeUndefined();
+    expect(out.ui.mode).toBe('list');
+  }
+});
+
+test('enter on a gate still approves with one key, and w opens the optional reason', () => {
+  const gate = viewWith({ kind: 'gate' });
+  expect(press(inbox, 'enter', gate).send).toMatchObject({ method: 'ask.accept', params: { id: 7 } });
+  expect(press(inbox, 'w', gate).ui.mode).toEqual({ input: 'why', text: '' });
+  expect(press(inbox, 'w', gate).send).toBeUndefined();
+  expect(keys(inbox, gate, 'w', 'o', 'k', 'enter').send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: 'ok' } });
+  expect(press(inbox, 'w', viewWith({ kind: 'diff' })).ui.mode).toEqual({ input: 'why', text: '' });
+  // Not an approve ask: w does nothing.
+  const question = { ...inbox, row: 1 };
+  expect(press(question, 'w', gate)).toEqual({ ui: question });
+});
+
+test('a reason line whose ask went can no longer send', () => {
+  const view = viewWith({ kind: 'diff' });
+  const gone: BoardView = { projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(8, 'S-1', 'question', 'Q?')] })] };
+  const after = follow(whyLine('it is additive'), view, gone);
+  expect(after.stale).toBe('ask 7 is no longer open');
+  expect(press(after, 'enter', gone).send).toBeUndefined();
+  // The selection moved while the list was shown: the first enter on the ask that took the row is held back.
+  const moved = follow({ ...inbox, row: 0 }, { projects: [project({ inbox: [ask(6, 'S-1', 'question', 'Q?'), ...view.projects[0]!.inbox] })] }, view);
+  expect(press(moved, 'enter', view)).toMatchObject({ ui: { mode: 'list' } });
+  expect(press(moved, 'enter', view).send).toBeUndefined();
+});
+
+test('the board\'s list of kinds that need a reason is the engine\'s', () => expect(BOARD_WHY_KINDS).toEqual(WHY_KINDS));

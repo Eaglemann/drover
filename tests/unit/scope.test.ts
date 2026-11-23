@@ -8,9 +8,9 @@ import { feedbackFile } from '../../src/engine/folder';
 import { ticketDir } from '../../src/paths';
 import { evaluate } from '../../src/policy/evaluate';
 import { policyFor } from '../../src/policy/run-policy';
-import { type Approved, parseScope, readApproved, type Scope, scopeText, widen } from '../../src/policy/scope';
+import { type Approved, importantText, merge, parseScope, readApproved, type Scope, scopeText, widen } from '../../src/policy/scope';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, liveRun, openAsk, runDirOf, started, teardown, writePrText } from './helpers';
+import { answer, atStage, type FakeGit, liveRun, openAsk, runDirOf, started, teardown, writePrText } from './helpers';
 
 const temps: string[] = [];
 afterEach(() => {
@@ -639,4 +639,88 @@ test('a later spec\'s list replaces the one approved before', async () => {
   expect(readApproved('S-1')!.criteria).toEqual([c('AC-1')]); // not before the human approves
   await answer(engine, repo, 'S-1', 'approve');
   expect(readApproved('S-1')!.criteria).toEqual([c('AC-7'), c('AC-8')]);
+});
+
+// ---- the reason of an approval ----
+
+/** S-1 at its spec gate, the spec declaring `important`; `overrides` as `atStage` takes them. */
+async function atSpecGate(important: unknown[], overrides: Record<string, unknown> = {}) {
+  const env = await atStage('S-1', 'spec', undefined, overrides);
+  writeFileSync(join(runDirOf(liveRun(env.repo)), 'scope.json'), JSON.stringify({ fence: { api: ['.'], web: ['.'] }, important }));
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'ok' });
+  await env.engine.idle();
+  return { ...env, gate: openAsk(env.repo, 'S-1') };
+}
+const DECLARED = [{ category: 'dependencies', repo: 'api', files: ['package.json', 'sub/package.json'], why: 'adds a retry library' }];
+
+test('an approval\'s reason is kept on the change it approved', async () => {
+  const env = await atSpecGate(DECLARED);
+  await env.engine.answerAsk(env.gate.id, { answer: 'approve', why: ' as\ndiscussed ' });
+  await env.engine.idle();
+  expect(readApproved('S-1')!.important).toEqual([
+    { category: 'dependencies', repo: 'api', file: 'package.json', why: 'adds a retry library', approved: 'spec', reason: 'as discussed' },
+    { category: 'dependencies', repo: 'api', file: 'sub/package.json', why: 'adds a retry library', approved: 'spec', reason: 'as discussed' },
+  ]);
+  // An ask-first edit the hook denied (its grant, as daemon/agents.ts records it), approved with a reason of its own.
+  const run = liveRun(env.repo);
+  env.repo.insertGrant({
+    ticket: 'S-1', runId: run.id, kind: 'file', key: 'file:api:Dockerfile', detail: JSON.stringify({ repo: 'api', path: 'Dockerfile', category: 'infra' }), state: 'pending', askId: null,
+  });
+  await env.engine.raiseAsk({ runId: run.id }, { type: 'approve', title: 'infra: Dockerfile', body: 'need it' }); // the agent asks, as the hook told it to
+  await env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'approve', why: 'needed for the tax lib' });
+  await env.engine.idle();
+  const important = readApproved('S-1')!.important;
+  expect(important.find(i => i.file === 'Dockerfile')).toEqual({ category: 'infra', repo: 'api', file: 'Dockerfile', why: 'infra: Dockerfile', approved: 'later', reason: 'needed for the tax lib' });
+  expect(important.find(i => i.file === 'package.json')).toMatchObject({ approved: 'spec', reason: 'as discussed' }); // the earlier approval keeps its own
+  expect(importantText(important)).toContain('- infra in api: infra: Dockerfile (your reason: needed for the tax lib)\n    Dockerfile');
+  expect(importantText(important)).toContain('- dependencies in api: adds a retry library (your reason: as discussed)\n    package.json');
+});
+
+test('a gate approved without a reason puts no reason on what it approved', async () => {
+  const env = await atSpecGate(DECLARED);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const important = readApproved('S-1')!.important;
+  expect(important).toHaveLength(2);
+  for (const i of important) expect(Object.hasOwn(i, 'reason')).toBe(false);
+  expect(importantText(important)).not.toContain('your reason');
+});
+
+test('a spec gate\'s reason is kept when the stage\'s persona commits, and after a restart in between', async () => {
+  const flow = { stages: [{ id: 'spec', owner: 'minimalist', prompt: 'prompts/build.md', gate: 'human' }, { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] };
+  const env = await atSpecGate(DECLARED, flow);
+  await env.engine.answerAsk(env.gate.id, { answer: 'approve', why: 'as discussed' });
+  await env.engine.idle();
+  expect(env.repo.getRun(env.gate.runId!)!.state).toBe('passed');
+  expect(readApproved('S-1')!.important.map(i => i.reason)).toEqual(['as discussed', 'as discussed']);
+});
+
+test('a reason an agent writes in its scope is dropped: only an approval gives one', () => {
+  const s = parseScope(JSON.stringify({ ...SCOPE, important: [{ ...SCOPE.important[0], reason: 'the human said so' }] }), ctx);
+  expect(s.important).toEqual([{ category: 'dependencies', repo: 'api', file: 'package.json', why: 'adds a retry library' }]);
+});
+
+test('a finding approved at the diff check carries the reason; a fence path has no entry to carry one', async () => {
+  const env = await atStage('S-1', 'build');
+  const api = env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path;
+  (env.git as FakeGit).edit(api, [{ path: 'package.json', status: 'M' }]);
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'ok' });
+  await env.engine.idle();
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask.kind).toBe('diff');
+  await env.engine.answerAsk(ask.id, { answer: 'approve', why: 'a patch bump' });
+  await env.engine.idle();
+  expect(readApproved('S-1')!.important).toEqual([{ category: 'dependencies', repo: 'api', file: 'package.json', why: 'approved at the build diff check', approved: 'later', reason: 'a patch bump' }]);
+});
+
+test('merge and widen keep a reason only on what they approve', async () => {
+  const scope: Scope = { fence: { api: ['.'] }, important: [{ category: 'infra', repo: 'api', file: 'Dockerfile', why: 'w' }] };
+  expect(merge(scope, null, true, 'r').important).toEqual([{ category: 'infra', repo: 'api', file: 'Dockerfile', why: 'w', approved: 'spec', reason: 'r' }]);
+  expect(merge(scope, null, false, 'r').important).toEqual(scope.important); // not gated: nothing is approved, so no reason
+  const kept: Approved = { fence: {}, widened: {}, declared: true, important: [{ category: 'infra', repo: 'api', file: 'x/Dockerfile', why: 'k', approved: 'later', reason: 'old' }] };
+  expect(merge(scope, kept, true, 'new').important.map(i => i.reason)).toEqual(['new', 'old']);
+  const { repo } = await started('S-1');
+  widen({ repo }, 'S-1', { repo: 'api', path: 'lib', reason: 'r' }); // a fence path: no important change
+  widen({ repo }, 'S-1', { repo: 'api', path: 'Dockerfile', category: 'infra', reason: 'first' });
+  widen({ repo }, 'S-1', { repo: 'api', path: 'Dockerfile', category: 'infra', reason: 'second' }); // approved already: its reason stays
+  expect(readApproved('S-1')!.important).toEqual([{ category: 'infra', repo: 'api', file: 'Dockerfile', why: 'approved during the ticket', approved: 'later', reason: 'first' }]);
 });
