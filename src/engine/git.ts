@@ -27,6 +27,10 @@ export interface Snapshot { tree: string; ignored: string[]; submodules: string[
 export interface SnapOpts { presentSkipAtBase?: string[]; keepLock?: boolean }
 /** `tree`: what was handed to `git commit`. `committed`: the commit's tree, when a hook made it another. */
 export type Committed = { ok: true; sha: string | null; tree: string; committed?: string } | { ok: false; changed: boolean; output: string };
+/** `commitPaths`. `output`: a fixed text that says which step refused, never what git printed. */
+export type PathsCommitted = { ok: true; sha: string; parent: string } | { ok: false; output: string };
+/** A file git ignores, as `lstat` finds it. */
+export interface IgnoredFile { path: string; size: number; mtimeMs: number }
 
 /**
  * What the engine reads from git, and the one thing it writes: the stage's commit. Every method
@@ -139,6 +143,33 @@ export interface GitReader {
   keepRef(co: Checkout, ref: string, at: { commit: string } | { tree: string; parent: string | null }): Promise<string | null>;
   /** Deletes every ref under `prefix`, which must start with `refs/drover/` and end with `/` (else null, and nothing runs); how many, null when git failed. */
   dropRefs(co: Checkout, prefix: string): Promise<number | null>;
+  /*
+   * The five below are for a repository an agent writes in and whose index and uncommitted files are its owner's: the vault (vault.ts).
+   * `co.gitDir` is the repository's own git directory, named by the caller. Every command of theirs runs with the safe settings, every
+   * filter driver of the config emptied, no step into a submodule or a repository inside (`inVault`), and paths taken as names only.
+   */
+  /**
+   * Every path `git status` names as uncommitted: staged, changed, deleted and untracked files one by one, both names of a rename; not
+   * what git ignores. A repository inside is one entry that ends in `/`. Paths only, sorted. Null when git fails or a path is not UTF-8.
+   */
+  dirty(co: Checkout): Promise<string[] | null>;
+  /** Every file git ignores in the working tree, one by one; null when git fails, a path is not UTF-8 or there are more than 5000. */
+  ignoredFiles(co: Checkout): Promise<IgnoredFile[] | null>;
+  /** Whether a merge, a cherry-pick, a revert, a bisect or a rebase is under way there, by what its git directory holds; no git is run. */
+  midway(co: Checkout): boolean;
+  /**
+   * Commits exactly `paths` (1 to 5000, each a name from the top: relative, no `.` or `..` part, not a folder) and nothing else, as
+   * drover's own fixed identity, with no hook and no signing. What else is staged stays staged and is not in the commit; no other file
+   * is touched. Refused with nothing changed unless the paths are such, `branch` is checked out with a commit and `midway` is false;
+   * a commit git refuses leaves the paths unstaged again.
+   */
+  commitPaths(co: Checkout, paths: string[], message: string, branch: string): Promise<PathsCommitted>;
+  /**
+   * A new commit that undoes exactly the commit `sha`, limited to that commit's paths; its id. Only while `branch` is checked out,
+   * `midway` is false, `sha` has one parent and none of its paths differs from `sha` in the index, the working tree or the head: else
+   * null, and nothing is changed. It removes from the working tree only files `sha` added, and the branch stays checked out.
+   */
+  revertPaths(co: Checkout, sha: string, branch: string): Promise<string | null>;
 }
 
 const TIMEOUT_MS = 30_000;
@@ -147,6 +178,13 @@ const COMMIT_TIMEOUT_MS = 120_000;
 const MAX_OUTPUT = 32 * 1024 * 1024;
 const MAX_LINKS = 200;
 const MAX_FILES = 200; // paths per `addedLines` call
+const MAX_PATHS = 5000; // of one `commitPaths`
+const MAX_IGNORED = 5000;
+const MIDWAY = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply'];
+/** A command's paths come NUL-separated on its input, never as arguments: none is an option, and none is too long a list. */
+const FROM_STDIN = ['--pathspec-from-file=-', '--pathspec-file-nul'];
+const NOT_PATHS = 'these are not paths drover commits';
+const NOT_READY = 'the repository is not on its branch, has no commit yet or is in the middle of something';
 /** In a worktree's git directory: the tree drover last put in its index, and the mark of an `index.lock` that is drover's own. */
 const OURS = 'drover-staged';
 const LOCK_MARK = 'drover-index-lock';
@@ -405,6 +443,52 @@ export async function gitTooOld(version = (): Promise<string | null> => text({ p
   if (!m) return `drover needs ${need}, and the version of git could not be read (git --version)`;
   const [major, minor] = [Number(m[2]), Number(m[3])];
   return major > GIT_FLOOR[0] || (major === GIT_FLOOR[0] && minor >= GIT_FLOOR[1]) ? null : `drover needs ${need} and found git ${m[1]}`;
+}
+
+type Ran = Promise<{ code: number; out: Buffer }>;
+/**
+ * `run` for a repository an agent writes in and whose index is its owner's (the vault): every filter driver of its config emptied
+ * (`run` empties only those it is given) and no step into a submodule or a repository inside it, whose own config the safe settings
+ * never read. Never `plain`, never `magic`. Null when the config cannot be read: nothing is run then.
+ */
+async function inVault(co: Checkout): Promise<((args: string[], o?: Pick<Opts, 'stdin' | 'env'>) => Ran) | null> {
+  const keys = co.gitDir ? await driverKeys(co) : null; // the git directory is named, never found through a `.git` in the tree
+  if (!keys) return null;
+  const filters = filterNames(keys);
+  return (args, o = {}) => run(co, ['-c', 'submodule.recurse=false', '-c', 'diff.ignoreSubmodules=all', ...args], { ...o, filters });
+}
+const printed = async (r: Ran): Promise<string | null> => {
+  const { code, out } = await r;
+  return code === 0 ? out.toString('utf8') : null;
+};
+
+/** Whether each of `paths` names one thing from the top of `co` and nothing more: `.` would be everything, a folder everything in it. */
+function namesOnly(co: Checkout, paths: string[]): boolean {
+  const folder = (rel: string): boolean => {
+    try {
+      return lstatSync(join(co.path, rel)).isDirectory();
+    } catch {
+      return false; // not there: a removal
+    }
+  };
+  return paths.length >= 1 && paths.length <= MAX_PATHS
+    && paths.every(p => !p.includes('\0') && p.split('/').every(part => part !== '' && part !== '.' && part !== '..') && !folder(p));
+}
+
+/**
+ * `git commit --only` of `paths`: git builds the commit from the head and those paths alone, so whatever else is staged stays staged
+ * and is not in it. As drover (`KEEPER`), unsigned; `--no-verify` and the safe settings between them leave no hook. The new commit and
+ * its parent; null when git refused.
+ */
+async function commitOnly(git: NonNullable<Awaited<ReturnType<typeof inVault>>>, paths: string[], message: string): Promise<{ sha: string; parent: string } | null> {
+  if ((await git(['commit', '-q', '--only', '--no-verify', '--no-gpg-sign', '-m', message, ...FROM_STDIN], { stdin: nul(paths), env: KEEPER })).code !== 0) return null;
+  const [sha, parent] = (await printed(git(['log', '-1', '--no-show-signature', '--format=%H%x00%P', ...revs('HEAD')])))?.trim().split('\0') ?? [];
+  return sha && parent && OBJECT_ID.test(sha) && OBJECT_ID.test(parent) ? { sha, parent } : null;
+}
+
+/** Whether `branch` is what is checked out, with a commit on it. */
+async function onBranch(git: NonNullable<Awaited<ReturnType<typeof inVault>>>, branch: string): Promise<boolean> {
+  return (await printed(git(['symbolic-ref', '-q', 'HEAD'])))?.trim() === `refs/heads/${branch}` && (await git(['rev-parse', '-q', '--verify', 'HEAD^{commit}'])).code === 0;
 }
 
 /** `was`: the tree of the checkout's index as it was copied (null: it cannot be a tree), `stamp` what that index file held. */
@@ -879,6 +963,89 @@ export const realGit: GitReader = {
     const refs = (await text(co, ['for-each-ref', '--format=%(refname)', prefix]))?.split('\n').filter(r => r.startsWith(prefix));
     if (!refs) return null;
     return !refs.length || (await run(co, ['update-ref', '--stdin'], { stdin: refs.map(r => `delete ${r}\n`).join('') })).code === 0 ? refs.length : null;
+  },
+
+  // `--ignore-submodules=all`: a repository inside that is in the index is not entered (its own config would decide what runs there).
+  async dirty(co) {
+    const git = await inVault(co);
+    const out = git && await printed(git(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=all']));
+    if (out === null || out.includes('\uFFFD')) return null; // a name that is not UTF-8 is no name to hand on
+    const parts = out.split('\0');
+    const paths = new Set<string>();
+    for (let i = 0; i < parts.length; i++) {
+      const entry = parts[i]!;
+      if (entry.length < 4) continue;
+      paths.add(entry.slice(3));
+      if (/[RC]/.test(entry.slice(0, 2))) paths.add(parts[++i]!); // a rename or a copy: the name it had follows
+    }
+    return [...paths].sort();
+  },
+
+  async ignoredFiles(co) {
+    const git = await inVault(co);
+    const out = git && await printed(git(['ls-files', '--others', '--ignored', '--exclude-standard', '-z']));
+    if (out === null || out.includes('\uFFFD') || list(out).length > MAX_IGNORED) return null;
+    return list(out).flatMap(path => {
+      try {
+        const st = lstatSync(join(co.path, path));
+        return [{ path, size: st.size, mtimeMs: st.mtimeMs }];
+      } catch {
+        return []; // gone since it was listed
+      }
+    });
+  },
+
+  midway: co => !co.gitDir || MIDWAY.some(name => lstatSync(join(co.gitDir, name), { throwIfNoEntry: false }) !== undefined),
+
+  /*
+   * An empty list is refused first of all: `git add -A` with no path stages everything, and `git reset` with none unstages the owner's
+   * whole index. `git add -A` of the paths makes a new file known to git and stages a removed one as removed; then `commitOnly`.
+   */
+  async commitPaths(co, paths, message, branch) {
+    const refused = (output: string): PathsCommitted => ({ ok: false, output });
+    if (!namesOnly(co, paths)) return refused(NOT_PATHS);
+    const git = await inVault(co);
+    if (!git || realGit.midway(co) || !await onBranch(git, branch)) return refused(NOT_READY);
+    const stdin = nul(paths);
+    const unstage = (): Ran => git(['reset', '-q', ...FROM_STDIN], { stdin }); // a path reset: it unstages them and touches no file
+    if ((await git(['add', '-A', ...FROM_STDIN], { stdin })).code !== 0) return (await unstage(), refused('the paths could not be staged'));
+    const made = await commitOnly(git, paths, message);
+    return made ? { ok: true, ...made } : (await unstage(), refused('git refused the commit'));
+  },
+
+  /*
+   * `git rm` of the paths the commit added, `git restore` from its parent of the others (never `git checkout <parent>`: with no path
+   * that moves the head off the branch, where `git restore` refuses), each only with a path; then `commitOnly` of all of them. A step
+   * that fails puts the paths back as `sha` has them, which is how they were found.
+   */
+  async revertPaths(co, sha, branch) {
+    const git = await inVault(co);
+    if (!git || !OBJECT_ID.test(sha) || realGit.midway(co) || !await onBranch(git, branch)) return null;
+    const [parent, subject] = (await printed(git(['log', '-1', '--no-show-signature', '--format=%P%x00%s', ...revs(sha)])))?.replace(/\n$/, '').split('\0') ?? [];
+    if (!parent || !OBJECT_ID.test(parent) || subject === undefined) return null; // no parent, or a merge
+    const raw = await printed(git(['diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-renames', ...revs(parent, sha)]));
+    if (raw === null || raw.includes('\uFFFD')) return null;
+    const parts = raw.split('\0');
+    const added: string[] = [];
+    const others: string[] = [];
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const [oldMode, mode, , , status] = parts[i]!.slice(1).split(' ');
+      if (oldMode === '160000' || mode === '160000') return null; // a repository inside: never entered, never removed
+      (status === 'A' ? added : others).push(parts[i + 1]!);
+    }
+    const all = [...added, ...others];
+    if (!namesOnly(co, all)) return null;
+    // None of them may have changed since: not in a later commit, not in the index, not on disk (a repository that appeared over one too).
+    const since = await printed(git(['diff-tree', '-r', '-z', '--name-only', '--no-renames', ...revs(sha, 'HEAD')]));
+    const dirty = await realGit.dirty(co);
+    if (since === null || !dirty) return null;
+    const moved = new Set([...list(since), ...dirty]);
+    const inside = dirty.filter(d => d.endsWith('/'));
+    if (all.some(p => moved.has(p) || inside.some(d => p.startsWith(d)))) return null;
+    const back = async (): Promise<null> => (await git(['restore', `--source=${sha}`, '--staged', '--worktree', ...FROM_STDIN], { stdin: nul(all) }), null);
+    if (added.length && (await git(['rm', '-q', ...FROM_STDIN], { stdin: nul(added) })).code !== 0) return back();
+    if (others.length && (await git(['restore', `--source=${parent}`, '--staged', '--worktree', ...FROM_STDIN], { stdin: nul(others) })).code !== 0) return back();
+    return (await commitOnly(git, all, `Revert "${subject}"`))?.sha ?? back();
   },
 };
 

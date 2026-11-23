@@ -6,7 +6,7 @@ import type { CheckRunner } from '../../src/engine/check';
 import { Engine, type EngineDeps } from '../../src/engine/engine';
 import { openRun } from '../../src/engine/control';
 import { feedbackFile, resultFile, runDir } from '../../src/engine/folder';
-import type { Change, Committed, GitReader } from '../../src/engine/git';
+import type { Change, Committed, GitReader, IgnoredFile } from '../../src/engine/git';
 import { openSeats, type Settler, settlers, type Vetter, vetters } from '../../src/engine/seats';
 import { needsWhy } from '../../src/engine/why';
 import { MockHerdr } from '../../src/herdr/mock';
@@ -56,6 +56,9 @@ export interface FakeGit extends GitReader {
   refuse(path: string, ...results: Committed[]): void;
   /** What the worktree's snapshots give as `presentSkip` from now on. */
   presentSkip(path: string, paths: string[]): void;
+  /** What `dirty` and `ignoredFiles` answer, wherever they are asked: a test sets them. */
+  dirtyNow: string[];
+  ignoredNow: IgnoredFile[];
 }
 
 /**
@@ -95,6 +98,28 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     revert: path => void of(path).pop(),
     refuse: (path, ...results) => void refusals.set(path, [...(refusals.get(path) ?? []), ...results]),
     presentSkip: (path, paths) => void presentSkip.set(path, paths),
+    dirtyNow: [],
+    ignoredNow: [],
+    dirty: async co => (calls.push(`dirty ${co.path}`), [...git.dirtyNow]),
+    ignoredFiles: async co => (calls.push(`ignoredFiles ${co.path}`), [...git.ignoredNow]),
+    midway: co => (calls.push(`midway ${co.path}`), false),
+    // A commit of paths, and its revert, are commits on the head with the head's tree: what they hold is not modelled.
+    commitPaths: async (co, paths, message, branch) => {
+      calls.push(`commitPaths ${co.path} ${branch} ${message} ${paths.join(',')}`);
+      const parent = head(co.path);
+      const sha = `v${++n}`;
+      made.set(sha, { parents: [parent.sha], subject: message, tree: parent.tree });
+      heads.set(co.path, { sha, tree: parent.tree });
+      return { ok: true, sha, parent: parent.sha };
+    },
+    revertPaths: async (co, sha, branch) => {
+      calls.push(`revertPaths ${co.path} ${branch} ${sha}`);
+      const parent = head(co.path);
+      const back = `v${++n}`;
+      made.set(back, { parents: [parent.sha], subject: `Revert "${made.get(sha)?.subject ?? ''}"`, tree: parent.tree });
+      heads.set(co.path, { sha: back, tree: parent.tree });
+      return back;
+    },
     branch: async path => branchOf(path),
     ignored: async () => [],
     gitDir: async (_main, path) => join(path, '.git'),

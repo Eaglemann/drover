@@ -1,0 +1,193 @@
+import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
+import { vaultPathProblem } from '../config/vault';
+import { stateDir } from '../paths';
+import { real } from '../policy/actions';
+import { neverAuto } from '../policy/never';
+import type { ProjectConfig } from '../types';
+import { ownDir, validKey } from './folder';
+import type { Change, Checkout, GitReader, IgnoredFile } from './git';
+import { unsafeConfig } from './repo-config';
+
+/*
+ * The vault as a repository. Its notes, its index and whatever is uncommitted in it are its owner's; a Keeper seat writes note files
+ * there and nothing else (the vault's `.git` is denied to it), and the daemon commits what that seat changed: exactly those paths,
+ * around the owner's own uncommitted work, with no hook, no filter and no signing (git.ts). That one commit is then checked, and
+ * undone by a commit of the same paths when it holds what a vault must not. Nothing here pushes, fetches or names a remote.
+ */
+
+export const MAX_VAULT_FILES = 200;
+export const MAX_VAULT_BYTES = 2 * 1024 * 1024;
+export const MAX_HITS_SHOWN = 50;
+export const MAX_DIRTY = 500;
+
+/** The subject of the vault's commit: the ticket's key, validated here, a trigger of the daemon's own, and nothing an agent wrote. */
+export function vaultSubject(key: string, trigger: string): string {
+  if (!validKey(key)) throw new Error('a vault commit is named after a valid ticket key');
+  return `drover: ${key} notes (${trigger})`;
+}
+
+export const SECRET_PATTERNS: { name: string; re: RegExp }[] = [
+  { name: 'private key', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+  { name: 'aws access key', re: /\b(AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  { name: 'github token', re: /\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b/ },
+  { name: 'slack token', re: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
+  { name: 'api key', re: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
+  { name: 'jwt', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
+  { name: 'assigned secret', re: /\b(password|passwd|secret|token|api[_-]?key|private[_-]?key)\b\s*[:=]\s*["']?[^\s"']{12,}/i },
+  { name: 'url with a password', re: /\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@]+:[^\s:\/@]{6,}@/i },
+];
+
+/** `what`: a pattern's name or one of the fixed reasons of this file; never a text from a file. `line`: in the file as the commit left it. */
+export interface Hit { path: string; line: number | null; what: string }
+
+export const SKIP = {
+  gone: 'the vault folder is not there', notRepo: 'the vault is not the top of a git repository', unread: 'git could not read the vault',
+  empty: 'the vault has no commit yet', detached: 'the vault is on no branch', midway: 'the vault is in the middle of a merge, a rebase or a cherry-pick',
+  unsafe: 'the vault\'s git config names a program drover does not know as safe', tooDirty: 'the vault has more than 500 uncommitted paths',
+} as const;
+
+/**
+ * Whether a Keeper seat may start on the project's vault now, and what its owner has uncommitted there (`dirty`: no reason to skip;
+ * those paths are the owner's for the run). Else why not, a fixed text. The path is judged as a string first (`vaultPathProblem`: under
+ * test the real vault is refused there, before any file or git call); then the folder, its `.git` (a directory of its own: the git
+ * directory is named, never found through a pointer), a branch with a commit, nothing half done, a git config held to the allow-list
+ * with the vault itself as a tree an agent writes, and the bound on the dirty set.
+ */
+export async function vaultReady(deps: { git: GitReader }, config: ProjectConfig): Promise<{ co: Checkout; branch: string; head: string; dirty: string[] } | { skip: string }> {
+  const path = config.vault?.path;
+  if (path === undefined) return { skip: SKIP.gone };
+  const problem = vaultPathProblem(path, { root: config.root, repos: Object.values(config.repos), state: stateDir() });
+  if (problem !== null) return { skip: problem };
+  if (!ownDir(path)) return { skip: SKIP.gone };
+  if (!lstatSync(join(path, '.git'), { throwIfNoEntry: false })?.isDirectory()) return { skip: SKIP.notRepo };
+  const co: Checkout = { path, gitDir: join(path, '.git') };
+  const facts = await deps.git.facts(co);
+  if (!facts || (facts.head === null && facts.branch === null)) return { skip: SKIP.unread };
+  if (facts.head === null) return { skip: SKIP.empty };
+  if (facts.branch === null) return { skip: SKIP.detached };
+  if (deps.git.midway(co)) return { skip: SKIP.midway };
+  if (await unsafeConfig(deps.git, 'vault', co, { trusted: config.trustedGitPrograms ?? [], trees: [path] }) !== null) return { skip: SKIP.unsafe };
+  const dirty = await deps.git.dirty(co);
+  if (!dirty) return { skip: SKIP.unread };
+  if (dirty.length > MAX_DIRTY) return { skip: SKIP.tooDirty };
+  return { co, branch: facts.branch, head: facts.head, dirty };
+}
+
+/** The paths of `now` that are not in `before`: what a seat changed, given the dirty set at its start and the one after it. */
+export function keeperPaths(before: string[], now: string[]): string[] {
+  const had = new Set(before);
+  return now.filter(path => !had.has(path));
+}
+
+const NESTED = 'a repository appeared inside the vault';
+const holdsGit = (dir: string): boolean => {
+  try {
+    return lstatSync(join(dir, '.git'), { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return false; // a file: nothing lies in it
+  }
+};
+
+/**
+ * Commits what the seat that started at `at` changed: the paths dirty now that were not dirty then, and no other. `'none'` when there
+ * are none. A path among them that ends in `/` (git lists a repository inside so) or is a folder holding a `.git`: `failed`, before
+ * anything is staged. Once such a folder is in the index, git run on the vault starts that repository's own filters and hooks, which
+ * the safe settings never read.
+ */
+export async function commitKeeper(
+  deps: { git: GitReader }, at: { co: Checkout; branch: string; dirty: string[] }, message: string,
+): Promise<{ sha: string; parent: string; paths: string[] } | 'none' | { failed: string }> {
+  const now = await deps.git.dirty(at.co);
+  if (!now) return { failed: SKIP.unread };
+  const paths = keeperPaths(at.dirty, now);
+  if (!paths.length) return 'none';
+  if (paths.some(path => path.endsWith('/') || holdsGit(join(at.co.path, path)))) return { failed: NESTED };
+  const made = await deps.git.commitPaths(at.co, paths, message, at.branch);
+  return made.ok ? { sha: made.sha, parent: made.parent, paths } : { failed: made.output };
+}
+
+/** The paths of `now` that are not in `before`, or are there with another size or time: what was written where git does not look. */
+export function ignoredChanges(before: IgnoredFile[], now: IgnoredFile[]): string[] {
+  const had = new Map(before.map(f => [f.path, f]));
+  return now.filter(f => had.get(f.path)?.size !== f.size || had.get(f.path)?.mtimeMs !== f.mtimeMs).map(f => f.path);
+}
+
+/**
+ * Two of the patterns take time that grows with the square of a line's length on text made for it, so a line longer than this is
+ * searched in pieces of this length, each starting half a piece after the last: whatever is shorter than half a piece is whole in one.
+ */
+const PIECE = 2048;
+function pieces(line: string): string[] {
+  if (line.length <= PIECE) return [line];
+  const parts: string[] = [];
+  for (let from = 0; from < line.length; from += PIECE / 2) parts.push(line.slice(from, from + PIECE));
+  return parts;
+}
+
+/**
+ * `scanDiff`, and how many file sections the diff has. The lines of a hunk are counted off by its header, so a note's own text is never
+ * taken for a header; a file's name is never read from the diff (git quotes and escapes it there): the n-th section is `names[n]`.
+ */
+function scan(diff: string, names: string[]): { hits: Hit[]; files: number } {
+  const hits: Hit[] = [];
+  let files = 0;
+  let line = 0;
+  let oldLeft = 0;
+  let newLeft = 0;
+  for (const text of diff.split('\n')) {
+    if (oldLeft <= 0 && newLeft <= 0) {
+      const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(text);
+      if (hunk) [oldLeft, line, newLeft] = [Number(hunk[1] ?? 1), Number(hunk[2]), Number(hunk[3] ?? 1)];
+      else if (text.startsWith('diff --git ')) files++;
+    } else if (text.startsWith('-')) oldLeft--;
+    else if (text.startsWith('+')) {
+      const parts = pieces(text.slice(1));
+      for (const p of SECRET_PATTERNS) if (parts.some(part => p.re.test(part))) hits.push({ path: names[files - 1] ?? '.', line, what: p.name });
+      newLeft--;
+      line++;
+    } else if (!text.startsWith('\\')) { // context; `\ No newline at end of file` is no line
+      oldLeft--;
+      newLeft--;
+      line++;
+    }
+  }
+  return { hits, files };
+}
+
+/**
+ * For each added line of a unified diff, one hit per secret pattern it matches, with the line's number in the new file. `names`: the
+ * paths of the diff's file sections in its own order, as `changes` gives them (a removed file has a section too); a section past the
+ * list is reported at `.`. `diffTrees` runs `git diff --text`, so every file is scanned as text.
+ */
+export const scanDiff = (diff: string, names: string[]): Hit[] => scan(diff, names).hits;
+
+/** The hits of a commit's paths, each with no line: a link, a submodule, a path inside a `.git` folder, and whatever `never` names. */
+export function pathHits(changes: Change[], never: (rel: string) => string | null): Hit[] {
+  return changes.flatMap(c => [
+    c.link !== undefined ? 'a link' : null, c.gitlink ? 'a submodule' : null, /(^|\/)\.git(\/|$)/i.test(c.path) ? 'inside a .git folder' : null, never(c.path),
+  ].filter((what): what is string => what !== null).map(what => ({ path: c.path, line: null, what })));
+}
+
+/**
+ * What the one commit `c` changed, and nothing else, judged: its paths (`pathHits`, with the never-auto list over the vault as the only
+ * tree: secrets, agent and config files, the files read at a commit), then the added lines of its diff (`scanDiff`). More than the
+ * bounds, or a commit that cannot be read, is one hit at `.`; so is a diff whose sections are not one per change (the owner's own diff
+ * settings can lay it out another way), since a hit could then be told at the wrong file.
+ */
+export async function checkCommit(deps: { git: GitReader }, co: Checkout, c: { sha: string; parent: string }): Promise<Hit[]> {
+  const one = (what: string): Hit[] => [{ path: '.', line: null, what }];
+  const changes = await deps.git.changes(co, c.parent, c.sha);
+  if (!changes) return one('the commit could not be read');
+  if (changes.length > MAX_VAULT_FILES) return one(`more than ${MAX_VAULT_FILES} files`);
+  const top = real(co.path);
+  // Nothing of a project lies in a vault: its config folders (`prompts/`, `scripts/`) are ordinary names here, so the project root is a place no commit reaches.
+  const ctx = { cwd: top, worktrees: [top], runDir: join(top, '.git'), projectRoot: join(top, '.git'), extra: [] };
+  const hits = pathHits(changes, rel => neverAuto({ kind: 'write', path: join(top, rel) }, ctx));
+  if (changes.some(ch => ch.gitlink)) return hits; // its diff is not asked for: git may step into the repository inside to print it
+  const diff = await deps.git.diffTrees(co, c.parent, c.sha, MAX_VAULT_BYTES);
+  if (!diff) return one('the commit could not be read');
+  if (diff.cut) return one('more than 2 MiB of text');
+  const found = scan(diff.text, changes.map(ch => ch.path));
+  return found.files === changes.length ? [...hits, ...found.hits] : one('the commit could not be read');
+}

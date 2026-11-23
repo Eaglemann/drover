@@ -1228,3 +1228,32 @@ test('entries lists what lies directly in a folder of a tree, and blob reads a r
   for (const dir of ['nothere', 'a.txt', 'ldocs/decisions', 'docs/decisions/S-1.md']) expect(await realGit.entries(co, tree, dir)).toEqual([]);
   expect(await realGit.entries(co, 'nosuchtree', 'docs/decisions')).toBeNull();
 });
+
+// Plan 5 Task 8: the vault's calls take the git directory they are given, as every other call here does.
+test('dirty, commitPaths and revertPaths never read a worktree\'s .git pointer and never run a hook', async () => {
+  const main = repository();
+  const wt = worktree(main);
+  const co = await checkout(main, wt);
+  // An agent's own git directory in place of the pointer: hooks that `--no-verify` does not skip, and another history.
+  const theirs = repository({ 'theirs.txt': 't\n' });
+  const marker = join(tmp('drover-git-mark-'), 'ran');
+  for (const dir of [join(theirs, '.git'), join(main, '.git')]) for (const hook of ['post-commit', 'prepare-commit-msg', 'reference-transaction']) trap(join(dir, 'hooks', hook), marker);
+  const theirHead = sh(theirs, '-c', 'core.hooksPath=/dev/null', 'rev-parse', 'HEAD');
+  writeFileSync(join(wt, '.git'), `gitdir: ${join(theirs, '.git')}\n`);
+  write(wt, { 'new.txt': 'n\n', 'a.txt': 'changed\n' });
+  expect(await realGit.dirty(co)).toEqual(['a.txt', 'new.txt']);
+  const made = await realGit.commitPaths(co, ['a.txt', 'new.txt'], 'drover: S-1 notes (outcome)', BRANCH);
+  if (!made.ok) throw new Error(made.output);
+  const quiet = ['-c', 'core.hooksPath=/dev/null'];
+  expect(sh(main, ...quiet, 'rev-parse', BRANCH).trim()).toBe(made.sha); // on the ticket's own branch, in the main repository
+  expect(sh(main, ...quiet, 'log', '-1', '--format=%an %s', BRANCH)).toBe('drover drover: S-1 notes (outcome)\n');
+  expect(await realGit.dirty(co)).toEqual([]);
+  expect(await realGit.revertPaths(co, made.sha, BRANCH)).toMatch(/^[0-9a-f]{40}$/);
+  expect([existsSync(join(wt, 'new.txt')), readFileSync(join(wt, 'a.txt'), 'utf8')]).toEqual([false, 'a\n']);
+  expect(sh(main, ...quiet, 'rev-list', '--count', `main..${BRANCH}`)).toBe('2\n');
+  expect(realGit.midway(co)).toBe(false);
+  expect(ran(marker)).toBe(false);
+  expect(sh(theirs, '-c', 'core.hooksPath=/dev/null', 'rev-parse', 'HEAD')).toBe(theirHead);
+  sh(wt, '-c', 'user.name=x', '-c', 'user.email=x@x', 'commit', '-q', '--allow-empty', '-m', 'by hand'); // a person's git follows the pointer, and its hooks fire
+  expect(ran(marker)).toBe(true);
+});
