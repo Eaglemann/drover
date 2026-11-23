@@ -219,6 +219,7 @@ test('a run\'s rules result is in the evidence', async () => { // plan 5, Task 5
   mkdirSync(join(api, 'node_modules/.bin'), { recursive: true });
   writeFileSync(join(api, 'node_modules/.bin/depcruise'), '#!/bin/sh\nexit 0\n');
   chmodSync(join(api, 'node_modules/.bin/depcruise'), 0o755);
+  keepFile(join(ticketDir('S-1'), 'rules', 'programs.json'), JSON.stringify({ api: ['node_modules/.bin/depcruise'] })); // as the daemon keeps it for a linter that setup installed
   expect(textOf(env)).not.toContain('rules ');
   await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
   await env.engine.idle();

@@ -43,7 +43,7 @@ import { feedbackAfter } from './recovery';
 import { editsCode, keepRound, rejectedTrees } from './kept';
 import { markTouched } from './reject-notes';
 import { stopStage } from './rounds';
-import { rulesHold } from './rules';
+import { rulesBase, rulesHold, rulesReported } from './rules';
 import { runTo, ticketTo } from './transitions';
 import { gitEntry, isGitEntry, neverCtx, watchedFiles as look } from './watched';
 import { orderedWorktrees } from './worktrees';
@@ -234,6 +234,7 @@ export async function recordBase(core: Core, ticket: Ticket, run: StageRun): Pro
   const bad = worktrees.find(wt => !ownDir(wt.path));
   if (bad) throw new Error(`the worktree for ${bad.repo} at ${bad.path} is not a folder of its own (it is a link, a file, or gone)`);
   try {
+    rulesBase(core, ticket, run); // which linter programs are there before the ticket's first agent that edits code (rules.ts)
     const prev = previous(core, ticket, run);
     const carried = (wt: Worktree): State | undefined => {
       const before = prev?.base[wt.repo];
@@ -739,6 +740,7 @@ export const forgetClose = (core: Core, runId: number): void => void meantToGo.g
 export function forgetStale(ticket: Ticket, run: StageRun): void {
   const rec = readRec(ticket, run);
   if (rec?.stale !== undefined) writeRec(ticket, run, { ...rec, stale: undefined });
+  rulesReported(ticket, run); // nor are the linter jobs of an earlier pass (rules.ts)
 }
 
 /** Whether the run's pane is meant to go for its commit (`meantToGo`): a review, a resume or the scheduler finding it gone does not interrupt the run, and the next look confirms the close. */

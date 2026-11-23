@@ -9,17 +9,20 @@
  * the daemon's user, in no sandbox, on code an agent wrote, with the reduced environment, in a process
  * group of its own that is killed at the time limit, its last 64 KiB of output kept. The command is
  * built here from fixed parts, each quoted (`ruleCommand`): no script of the repo names it and nothing
- * an agent wrote is read by the shell. It starts only under a check's conditions: the worktrees' `.git`
- * pointers are as drover made them, the repo's git config, read anew in the worktree, is safe, and the
- * rule file is the one the ticket started with or a change of it a human approved. `drift.linters:
- * false` in the project switches it off.
+ * an agent wrote is read by the shell. It starts only under a check's conditions (the worktrees' `.git`
+ * pointers are as drover made them, the repo's git config, read anew in the worktree, is safe) and only
+ * when two things are what a human let them be: the rule file's content is the one the ticket started
+ * with or the one an approved change of it was accepted with (`pins`), and the program was in the
+ * worktree before the ticket's first agent that edits code started (`rulesBase`) and is no file the
+ * ticket changed. `drift.linters: false` in the project switches it off.
  *
  * What became of it is kept per run where no agent can write (`rulesFile`), said at any gate
  * (`rulesLine`) and in the evidence file (`ruleWords`). A linter that fails is a failed round like a
  * failed check: its output goes to a note the agent is given by path, never typed. A rule file with
- * no linter installed is not run and is no failure. No result changes a proof level.
+ * no linter installed is not run and is no failure. No result changes a proof level. For one report
+ * of the agent the linters are started twice at most: a third start stops the stage.
  */
-import { lstatSync, statSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { cliPath, quote } from '../agents/channel';
 import { ticketDir } from '../paths';
@@ -28,7 +31,7 @@ import type { Stage, StageRun, Ticket } from '../types';
 import { rootGone } from './commands';
 import type { Core } from './core';
 import { keepFile, readKept, runPath } from './folder';
-import type { Checkout } from './git';
+import type { Change, Checkout } from './git';
 import { editsCode } from './kept';
 import type { CheckOutcome, CheckStep } from './loop';
 import { firstBase } from './panel';
@@ -39,40 +42,64 @@ import { orderedWorktrees, pointerChanged } from './worktrees';
 
 export interface Linter { name: 'dependency-cruiser' | 'import-linter'; files: string[]; bins: string[]; args(file: string, target: string): string[] }
 
-/** The linters drover knows, in the order they are looked for: the rule files at a repo's top, the programs in its worktree, the arguments. */
+/**
+ * The linters drover knows, in the order they are looked for: the rule files at a repo's top, the programs in its worktree, the
+ * arguments. Both command lines were run against the real tools. import-linter keeps a cache in the folder it runs in unless told not to.
+ */
 export const LINTERS: Linter[] = [
   {
     name: 'dependency-cruiser', files: ['.dependency-cruiser.js', '.dependency-cruiser.cjs', '.dependency-cruiser.mjs', '.dependency-cruiser.json'],
     bins: ['node_modules/.bin/depcruise'], args: (file, target) => ['--config', file, '--output-type', 'err', target],
   },
-  { name: 'import-linter', files: ['.importlinter'], bins: ['.venv/bin/lint-imports', 'venv/bin/lint-imports'], args: file => ['--config', file] },
+  { name: 'import-linter', files: ['.importlinter'], bins: ['.venv/bin/lint-imports', 'venv/bin/lint-imports'], args: file => ['--config', file, '--no-cache'] },
 ];
 export const RULES_LIMIT_MS = 10 * 60_000;
-export type RuleOutcome = 'passed' | 'failed' | 'not installed' | 'switched off' | 'rule file changed without approval' | 'unsafe git config';
+export const MAX_JOBS = 2; // linter jobs for one reported pass
+export type RuleOutcome = 'passed' | 'failed' | 'not installed' | 'switched off' | 'rule file changed without approval' | 'unsafe git config'
+  | 'rule file removed' | 'rule file changed after approval' | 'program changed';
 export interface RuleResult { repo: string; linter: Linter['name']; file: string; outcome: RuleOutcome }
 
 export const RULES_FAILED = (repo: string, linter: string, file: string, cli: string): string =>
   `The architecture rules failed in ${repo} (${linter}). The linter's output is in ${file}. Change the code so that it keeps the rules. A change to the rule file or to ARCHITECTURE.md needs a human's approval first: raise it with ${cli} ask --type approve. Then run ${cli} done again.`;
 export const RULES_MOVED = 'the worktree changed while its architecture rules ran';
+export const RULES_MOVED_BODY = 'Twice for one report of the agent the worktree was not what the linters had run on when the diff was read after them. Either the agent kept '
+  + 'changing files while they ran, or a linter itself writes files git does not ignore (a cache, a report): add those to .gitignore, then choose more rounds.';
+export const RULES_UNREAD = 'git could not answer what the architecture rules need';
 export const NOT_REGULAR = 'the rule file is not a regular file';
 
 /**
  * What is kept of a run's linters. `trees`: the trees they ran on (`checkedTrees`), or, when none was run, the judged ones.
- * `moved`: the round in which the linters last ran on other trees than the judged ones and were due again (`applyRules`).
+ * `jobs`: the linter jobs started since the run's agent last reported a pass (`rulesReported`).
  */
-interface Kept { trees: string; results: RuleResult[]; moved?: number }
+interface Kept { trees: string; results: RuleResult[]; jobs?: number }
 
 const STEP = '@rules:'; // a linter's step is named `@rules:<repo>`: no repo of a project has such a name
 const GIT_MS = 5000; // each git call here runs inside the engine's queue
 
-/** The run's record, where no agent can write: in the ticket folder under the run directory's name. */
-export const rulesFile = (ticket: Ticket, run: StageRun): string => join(ticketDir(ticket.key), 'rules', `${basename(runPath(ticket.key, run.n, run.stageId))}.json`);
+/** A question git did not answer in time: the stage stops for the human with this as its text (`rulesHold`). */
+class Unread extends Error {}
 
-function readRec(ticket: Ticket, run: StageRun): Kept | null {
-  const text = readKept(rulesFile(ticket, run));
+const dir = (key: string): string => join(ticketDir(key), 'rules');
+/** The run's record, where no agent can write: in the ticket folder under the run directory's name. */
+export const rulesFile = (ticket: Ticket, run: StageRun): string => join(dir(ticket.key), `${basename(runPath(ticket.key, run.n, run.stageId))}.json`);
+/** Per repo, the linter programs (as in `Linter.bins`) that were in its worktree when the ticket's first run that edits code was about to start (`rulesBase`). */
+const programsFile = (key: string): string => join(dir(key), 'programs.json');
+/** Per repo and rule file, the content (a blob) an approved change of it was first accepted with (`pins`). */
+const pinsFile = (key: string): string => join(dir(key), 'approved.json');
+
+const kept = <T>(file: string): T | null => {
+  const text = readKept(file);
   return text === undefined ? null : JSON.parse(text);
+};
+const readRec = (ticket: Ticket, run: StageRun): Kept | null => kept<Kept>(rulesFile(ticket, run));
+/** Writes the run's record; the count of its jobs stays as it is unless given. */
+function keep(ticket: Ticket, run: StageRun, rec: Kept): void {
+  const jobs = rec.jobs ?? readRec(ticket, run)?.jobs;
+  keepFile(rulesFile(ticket, run), `${JSON.stringify({ trees: rec.trees, results: rec.results, ...(jobs === undefined ? {} : { jobs }) })}\n`);
 }
-const keep = (ticket: Ticket, run: StageRun, rec: Kept): void => keepFile(rulesFile(ticket, run), `${JSON.stringify(rec)}\n`);
+
+/** Whether the daemon runs linters after `run`: its persona holds `edit_code`, on a ticket or a loop; never on a review of someone else's pull request or a drift report. */
+const applies = (ticket: Ticket, run: StageRun): boolean => editsCode(ticket, run) && (ticket.kind === 'ticket' || ticket.kind === 'loop');
 
 /** The command line of a linter for `sh -c`: the program and each argument quoted, so the shell reads none of them. */
 export const ruleCommand = (bin: string, args: string[]): string => [bin, ...args].map(quote).join(' ');
@@ -93,9 +120,12 @@ const WORDS: Record<RuleOutcome, (r: RuleResult) => string> = {
   'switched off': r => `${r.file} found, not run: drift.linters is false in drover.yaml`,
   'rule file changed without approval': r => `${r.file} found, not run: it was changed in this ticket and that change is not approved`,
   'unsafe git config': r => `${r.file} found, not run: the repo's git config is not safe`,
+  'rule file removed': r => `${r.linter} not run: its rule file was removed in this ticket`,
+  'rule file changed after approval': r => `${r.linter} not run: its rule file changed after it was approved`,
+  'program changed': r => `${r.linter} not run: the linter program appeared or changed in this ticket; install it in setup`,
 };
 
-/** Per repo the run's record names, in order: the repo and what became of its linter, in the words a gate and the evidence file use. */
+/** Per result of the run's record, in order: the repo and what became of that linter, in the words a gate and the evidence file use. */
 export const ruleWords = (ticket: Ticket, run: StageRun): [repo: string, words: string][] =>
   (readRec(ticket, run)?.results ?? []).map(r => [r.repo, WORDS[r.outcome](r)]);
 
@@ -106,49 +136,92 @@ export function rulesLine(ticket: Ticket, run: StageRun): string | null {
 }
 
 /**
+ * The base of `run` is being recorded, right before its agent starts and after any `setup`: for the ticket's first run that edits code,
+ * which linter programs each worktree holds is kept, once. A program that is not on that list was put there while agents ran.
+ */
+export function rulesBase(core: Core, ticket: Ticket, run: StageRun): void {
+  if (!applies(ticket, run) || readKept(programsFile(ticket.key)) !== undefined) return;
+  const there = orderedWorktrees(core.deps.repo, ticket).map(wt => [wt.repo, LINTERS.flatMap(l => l.bins).filter(b => runnable(join(wt.path, b)))]);
+  keepFile(programsFile(ticket.key), `${JSON.stringify(Object.fromEntries(there))}\n`);
+}
+
+/** A new reported pass of the run: the linter jobs of an earlier one do not count towards this one's stop. */
+export function rulesReported(ticket: Ticket, run: StageRun): void {
+  const rec = readRec(ticket, run);
+  if (rec?.jobs !== undefined) keepFile(rulesFile(ticket, run), `${JSON.stringify({ trees: rec.trees, results: rec.results })}\n`);
+}
+
+/**
  * The run's diff was read and accepted: its repos' linters, when it has any to run. True when the run
  * was handed to a linter job, sent back or stopped (the caller returns); false when nothing applies
- * or the rules passed for exactly the judged trees.
- *
- * It applies to a run whose persona holds `edit_code`, on a ticket or a loop: never on a review of
- * someone else's pull request or a drift report. Per worktree, in config order, the linter is the
- * first of `LINTERS` one of whose rule files the judged tree holds at its top. A record for the judged
- * trees that holds no failure is not run again. Otherwise, per repo with a rule file: nothing is run
- * when the project switched the linters off, when its git config is no longer safe (`unsafeConfig`,
- * read in the worktree), when the rule file differs from where the ticket's work started and that
- * change is not an approved important change, or when the linter is not installed; each is said at
- * the gate and logged (`rules.skip`). A rule file that is no regular file on disk fails the round with
- * nothing run. Before any command is built the worktrees' `.git` pointers are looked at, as before a
- * check: one that changed fails the run.
+ * or the rules passed for exactly the judged trees. A record for the judged trees that holds no failure
+ * is not run again. A question git does not answer stops the stage for the human (`RULES_UNREAD`).
  */
 export async function rulesHold(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Promise<boolean> {
-  const { repo, git } = core.deps;
   const trees = judged(ticket, run);
-  if (trees === null || !editsCode(ticket, run) || (ticket.kind !== 'ticket' && ticket.kind !== 'loop')) return false;
+  if (trees === null || !applies(ticket, run)) return false;
   const rec = readRec(ticket, run);
   if (rec?.trees === trees && !rec.results.some(r => r.outcome === 'failed')) return false;
+  try {
+    return await lint(core, ticket, run, stage, trees, rec);
+  } catch (e) {
+    if (!(e instanceof Unread)) throw e;
+    stopStage(core, ticket, run, stage, RULES_UNREAD, e.message);
+    return true;
+  }
+}
+
+/** One linter of one repo: its rule file in the tree the ticket started with (`removed`: gone from the judged tree) or in the judged tree. */
+interface Found { name: string; path: string; co(): Checkout; base: string; tree: string; linter: Linter; file: string; target: string; removed: boolean }
+
+/**
+ * Per worktree, in config order, and per linter of `LINTERS`: the first of its rule files the judged
+ * tree holds at its top, and the first the tree the ticket started with (`firstBase`) held. A rule
+ * file of that first tree that the judged one no longer holds was removed in the ticket: said, and
+ * nothing is run for it. The target (`src` or `.`) is that first tree's too, so no stage narrows it.
+ *
+ * Per rule file found, nothing is run, and the gate says why and it is logged (`rules.skip`), when: the
+ * project switched the linters off; the repo's git config is no longer safe (`unsafeConfig`, read in the
+ * worktree); the file's content is neither the first tree's nor the one an approved change was accepted
+ * with (`pins`); the linter is not installed; or its program was not in the worktree when the ticket's
+ * first editing agent was about to start, or is a file the ticket changed (itself, or what its link
+ * leads to inside the worktree). A rule file that is no regular file on disk fails the round with nothing
+ * run. Before any command is built the worktrees' `.git` pointers are looked at, as before a check: one
+ * that changed fails the run. A third job for one reported pass stops the stage instead (`RULES_MOVED`).
+ */
+async function lint(core: Core, ticket: Ticket, run: StageRun, stage: Stage, trees: string, rec: Kept | null): Promise<boolean> {
+  const { repo, git } = core.deps;
   const config = ticket.config!;
-  const found: { name: string; path: string; co(): Checkout; tree: string; linter: Linter; file: string; target: string }[] = [];
+  const names = LINTERS.flatMap(l => l.files);
+  const found: Found[] = [];
   for (const wt of orderedWorktrees(repo, ticket)) {
     const tree = runTrees(ticket, run, wt.repo).end;
     const gitDir = tree === null ? null : await git.gitDir(config.repos[wt.repo]!, wt.path);
     const co = (): Checkout => ({ path: wt.path, gitDir: gitDir!, until: Date.now() + GIT_MS });
-    const held = gitDir === null ? null : await git.holds(co(), tree!, [...LINTERS.flatMap(l => l.files), 'src']);
-    if (held === null) throw new Error(`${wt.repo}: git could not say whether the judged tree holds a rule file`);
-    const linter = LINTERS.find(l => l.files.some(f => held.includes(f)));
-    if (linter) found.push({ name: wt.repo, path: wt.path, co, tree: tree!, linter, file: linter.files.find(f => held.includes(f))!, target: held.includes('src') ? 'src' : '.' });
+    const base = firstBase(repo, ticket, wt.repo);
+    const now = gitDir === null ? null : await git.holds(co(), tree!, names);
+    const was = now === null ? null : await git.holds(co(), base, [...names, 'src']);
+    if (now === null || was === null) throw new Unread(`${wt.repo}: git could not say which rule files its trees hold.`);
+    for (const linter of LINTERS) {
+      const at = { name: wt.repo, path: wt.path, co, base, tree: tree!, linter, target: was.includes('src') ? 'src' : '.' };
+      const before = linter.files.find(f => was.includes(f));
+      const file = linter.files.find(f => now.includes(f));
+      if (before !== undefined && !now.includes(before)) found.push({ ...at, file: before, removed: true });
+      if (file !== undefined) found.push({ ...at, file, removed: false });
+    }
   }
   if (!found.length) {
-    if (rec) keep(ticket, run, { trees, results: [] }); // the rule file is gone from the judged tree: what was said of it no longer holds
+    if (rec?.results.length) keep(ticket, run, { trees, results: [] }); // what was said of an earlier tree no longer holds
     return false;
   }
   const results: RuleResult[] = [];
-  const skip = (f: (typeof found)[number], outcome: RuleOutcome, reason: string): void => {
+  const skip = (f: Found, outcome: RuleOutcome, reason: string): void => {
     results.push({ repo: f.name, linter: f.linter.name, file: f.file, outcome });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'rules.skip', reason });
   };
-  if (!config.drift.linters) {
-    for (const f of found) skip(f, 'switched off', `${f.name}: drift.linters is false`);
+  const gone = (f: Found): void => skip(f, 'rule file removed', `${f.name}: ${f.file} was removed in this ticket`);
+  if (!config.drift.linters || found.every(f => f.removed)) {
+    for (const f of found) f.removed ? gone(f) : skip(f, 'switched off', `${f.name}: drift.linters is false`);
     keep(ticket, run, { trees, results });
     return false;
   }
@@ -159,17 +232,32 @@ export async function rulesHold(core: Core, ticket: Ticket, run: StageRun, stage
   }
   const approved = readApproved(ticket.key)?.important ?? [];
   const trust = { trusted: config.trustedGitPrograms ?? [], trees: knownTrees(repo, config) };
+  const programs = kept<Record<string, string[]>>(programsFile(ticket.key)) ?? {};
+  const changed = new Map<string, Change[]>(); // per repo: what the ticket changed, first tree to judged tree
   const steps: CheckStep[] = [];
   for (const f of found) {
+    if (f.removed) {
+      gone(f);
+      continue;
+    }
+    if (!changed.has(f.name)) {
+      const changes = await git.changes(f.co(), f.base, f.tree);
+      if (!changes) throw new Unread(`${f.name}: git could not say what the ticket changed.`);
+      changed.set(f.name, changes);
+    }
+    const changes = changed.get(f.name)!;
+    const content = contentOf(ticket, f, changes, approved.some(i => i.approved && i.repo === f.name && i.file === f.file));
     const unsafe = await unsafeConfig(git, f.name, f.co(), trust);
     if (unsafe !== null) {
       skip(f, 'unsafe git config', unsafe);
       continue;
     }
-    const changes = await git.changes(f.co(), firstBase(repo, ticket, f.name), f.tree);
-    if (!changes) throw new Error(`${f.name}: git could not say whether the ticket changed the rule file`);
-    if (changes.some(c => c.path === f.file) && !approved.some(i => i.approved && i.repo === f.name && i.file === f.file)) {
+    if (content === 'unapproved') {
       skip(f, 'rule file changed without approval', `${f.name}: ${f.file} was changed in this ticket and that change is not approved`);
+      continue;
+    }
+    if (content === 'other') {
+      skip(f, 'rule file changed after approval', `${f.name}: ${f.file} changed after it was approved`);
       continue;
     }
     const result: RuleResult = { repo: f.name, linter: f.linter.name, file: f.file, outcome: 'passed' }; // as it will be said when its step passes
@@ -177,20 +265,59 @@ export async function rulesHold(core: Core, ticket: Ticket, run: StageRun, stage
       await failedRules(core, ticket, run, stage, [...results, { ...result, outcome: 'failed' }], result, NOT_REGULAR, trees);
       return true;
     }
-    const bin = f.linter.bins.map(b => join(f.path, b)).find(runnable);
+    const bin = f.linter.bins.find(b => runnable(join(f.path, b)));
     if (bin === undefined) {
       skip(f, 'not installed', `${f.name}: ${f.linter.name} is not installed in the worktree`);
       continue;
     }
+    const files = [bin, ...linked(f.path, bin)];
+    if (!programs[f.name]?.includes(bin) || changes.some(c => files.includes(c.path) || (c.from !== undefined && files.includes(c.from)))) {
+      skip(f, 'program changed', `${f.name}: ${bin} appeared or changed in this ticket`);
+      continue;
+    }
     results.push(result);
-    steps.push({ repo: `${STEP}${f.name}`, cwd: f.path, command: ruleCommand(bin, f.linter.args(f.file, f.target)), setup: null });
+    steps.push({ repo: `${STEP}${f.name}`, cwd: f.path, command: ruleCommand(join(f.path, bin), f.linter.args(f.file, f.target)), setup: null });
   }
   if (!steps.length) {
     keep(ticket, run, { trees, results });
     return false;
   }
+  const jobs = rec?.jobs ?? 0;
+  if (jobs >= MAX_JOBS) {
+    stopStage(core, ticket, run, stage, RULES_MOVED, RULES_MOVED_BODY);
+    return true;
+  }
+  keep(ticket, run, { trees: rec?.trees ?? '', results: rec?.results ?? [], jobs: jobs + 1 }); // counted before it starts: a daemon that stops meanwhile has started it
   core.startCheck(run.id, steps, Math.min(RULES_LIMIT_MS, stage.timeoutMin * 60_000), outcome => applyRules(core, run.id, run.round, results, outcome), checkedTrees(core, ticket, run));
   return true;
+}
+
+/**
+ * Whether the rule file's content in the judged tree is one a human let stand: `same` as in the tree
+ * the ticket started with; `approved`: the content an approved important change of the file was first
+ * accepted with, which is kept here the first time a diff with that change is accepted (an approval
+ * names a file, and holds for the rest of the ticket: without this, one approval would cover every
+ * later rewrite of the rules); `other`: approved, and changed again since; `unapproved`: changed with
+ * no approved change of it.
+ */
+function contentOf(ticket: Ticket, f: Found, changes: Change[], approved: boolean): 'same' | 'approved' | 'other' | 'unapproved' {
+  const change = changes.findLast(c => c.path === f.file);
+  if (!change) return 'same';
+  if (!approved) return 'unapproved';
+  const pins = kept<Record<string, Record<string, string>>>(pinsFile(ticket.key)) ?? {};
+  const pinned = pins[f.name]?.[f.file];
+  if (pinned === undefined && change.sha !== undefined) keepFile(pinsFile(ticket.key), `${JSON.stringify({ ...pins, [f.name]: { ...pins[f.name], [f.file]: change.sha } })}\n`);
+  return change.sha !== undefined && (pinned ?? change.sha) === change.sha ? 'approved' : 'other';
+}
+
+/** The file the program `bin` of the worktree at `path` is a link to, from the worktree's top, when it lies inside the worktree. */
+function linked(path: string, bin: string): string[] {
+  try {
+    const [root, real] = [realpathSync(path), realpathSync(join(path, bin))];
+    return real.startsWith(`${root}/`) && real !== join(root, bin) ? [real.slice(root.length + 1)] : [];
+  } catch {
+    return [];
+  }
 }
 
 /** The linter of `at` did not hold: the record says so, and the round is a failed round as a failed check's is (rounds.ts), its output in a note. */
@@ -206,13 +333,14 @@ function failedRules(core: Core, ticket: Ticket, run: StageRun, stage: Stage, re
 /**
  * A finished linter job of `round`, applied inside the queue and discarded as a check's is (killed, the
  * run no longer `checking` in that round, the ticket no longer active: `rules.discard`). `results`: what
- * `rulesHold` found, each repo that was to be run as `passed`.
+ * `lint` found, each linter that was to be run as `passed`, in the order of the steps.
  *
- * A step that failed or ran out of time: a failed round (`failedRules`); the repos after it were not run
- * and are not in the record. Every step passed: the record is written for the trees the linters ran on,
- * and the diff is read again; `rulesHold` then finds the record for the trees it judged and the stage
- * goes on. Trees other than the judged ones (the agent wrote on, or the linter itself writes files git
- * does not ignore) have the linters run again, and the second time in a row in one round the stage stops.
+ * A step that failed or ran out of time: a failed round (`failedRules`); the linters after it were not run
+ * and are not in the record. Every step passed: the record is written for the trees the linters ran on
+ * (looked at right before the first of them), and the diff is read again: `rulesHold` then finds the record
+ * for the trees it judged and the stage goes on. When the judged trees are others (the agent wrote on, or
+ * a linter itself wrote a file git does not ignore), the linters are started again, `MAX_JOBS` times for
+ * one reported pass in all (`lint`).
  */
 async function applyRules(core: Core, runId: number, round: number, results: RuleResult[], outcome: CheckOutcome | null): Promise<void> {
   const { repo } = core.deps;
@@ -225,15 +353,15 @@ async function applyRules(core: Core, runId: number, round: number, results: Rul
   try {
     const stage = core.stage(ticket, run.stageId);
     if (outcome.gone !== undefined) return rootGone(core, ticket, run, outcome.gone.slice(STEP.length));
-    const failed = outcome.failure?.repo.slice(STEP.length);
-    const said = results.filter(r => r.outcome !== 'passed' || r.repo === failed || outcome.passed.includes(`${STEP}${r.repo}`))
-      .map(r => (r.repo === failed ? { ...r, outcome: 'failed' as const } : r));
-    if (outcome.failure) return await failedRules(core, ticket, run, stage, said, said.find(r => r.repo === failed)!, outcome.failure.output, outcome.trees);
+    let step = 0; // the steps are the results that were to be run, in order; they ran one after another up to the first failure
+    const said = results.flatMap(r => {
+      if (r.outcome !== 'passed') return [r];
+      const k = step++;
+      return k < outcome.passed.length ? [r] : k === outcome.passed.length && outcome.failure ? [{ ...r, outcome: 'failed' as const }] : [];
+    });
+    if (outcome.failure) return await failedRules(core, ticket, run, stage, said, said.find(r => r.outcome === 'failed')!, outcome.failure.output, outcome.trees);
     for (const r of said) if (r.outcome === 'passed') repo.log({ ticket: ticket.key, actor: 'daemon', action: 'rules.pass', reason: `${r.repo}: ${r.linter}` });
-    const same = outcome.trees === judged(ticket, run);
-    const again = !same && readRec(ticket, run)?.moved === run.round;
-    keep(ticket, run, { trees: outcome.trees ?? '', results: said, ...(same || again ? {} : { moved: run.round }) });
-    if (again) return stopStage(core, ticket, run, stage, RULES_MOVED, '');
+    keep(ticket, run, { trees: outcome.trees ?? '', results: said });
     diffCheck(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
   } catch (e) {
     core.failRun(ticket, run, e);
