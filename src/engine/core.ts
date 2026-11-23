@@ -1,6 +1,7 @@
 import type { PaneInfo } from '../herdr/driver';
 import type { Actor, Ask, Proof, Stage, StageRun, Ticket } from '../types';
 import type { Job } from './commands';
+import type { CheckOutcome, CheckStep } from './loop';
 import type { EngineDeps } from './engine';
 import type { PendingPrompts } from './pending';
 
@@ -20,6 +21,8 @@ export interface Core {
   hasCheck(runId: number): boolean; // whether this engine has a check of the run in flight, or other work of it outside the queue
   // Work of the run outside the queue, one piece at a time; `apply` gets what it found inside the queue, null when it was killed (commands.ts).
   startJob<T>(runId: number, job: Job<T>, apply: (outcome: T | null) => Promise<void>): void;
+  // The run's check commands outside the queue (`InFlight.start`, commands.ts); `apply` gets the outcome inside the queue, null when it was killed.
+  startCheck(runId: number, steps: CheckStep[], timeoutMs: number, apply: (outcome: CheckOutcome | null) => Promise<void>, look?: (ctl: { signal: AbortSignal; until: number }) => Promise<string | null>): void;
   // A stage that cannot start fails the ticket instead of throwing; only an error in recording that is thrown (engine.ts).
   startStage(ticket: Ticket, stage: Stage, feedback?: string): Promise<void>;
   // `answered`: the gate or human-stage ask this carries out; its `ask.apply` is logged with the run's new state.
