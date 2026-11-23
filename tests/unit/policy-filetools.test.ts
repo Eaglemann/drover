@@ -1306,7 +1306,7 @@ test('what the refusals say', () => {
     [`CODEX apply_patch {"command":"*** Begin Patch\\n+x\\n*** End Patch"}`, 'drover could not read that as a patch: a file line reads'],
     [`CODEX apply_patch {"command":"*** Begin Patch\\n\u0085*** Add File: AGENTS.md\\n+x\\n*** End Patch"}`, 'Patch lines must start at the first column'], [`TOOL Grep {"pattern":"x","file_path":"${wt}/src"}`, 'drover does not know the argument `file_path` of Grep'],
     [`CODEX apply_patch {"command":"*** Begin Patch\\n\u00a0*** Add File: AGENTS.md\\n+x\\n*** End Patch"}`, 'Patch lines must start at the first column'],
-    [`TOOL Write {"file_path":"${ticketDir}/notes/mine.md","content":""}`, `write only inside ${runDir}`], [`TOOL Grep {"pattern":"x","path":"${ticketDir}"}`, 'you may read ticket.md, scope.json, repos.json, worktrees.txt, reject.human.json, notes/, feedback/, results/']] as [string, string][]) {
+    [`TOOL Write {"file_path":"${ticketDir}/notes/mine.md","content":""}`, `write only inside ${runDir}`], [`TOOL Grep {"pattern":"x","path":"${ticketDir}"}`, 'you may read ticket.md, scope.json, repos.json, worktrees.txt, reject.human.json, evidence.md, notes/, feedback/, results/']] as [string, string][]) {
     expect([input, verdict(who.builder!, input)]).toEqual([input, expect.objectContaining({ reason: 'hard', message: expect.stringContaining(says) })]);
   }
   for (const input of [`TOOL Grep {"pattern":"x","glob":"*.ts ../.env"}`, `TOOL Glob {"pattern":"/etc/*"}`, `TOOL Glob {"pattern":"../*"}`]) {

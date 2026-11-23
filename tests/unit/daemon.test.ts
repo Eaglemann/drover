@@ -884,6 +884,6 @@ test('ask.notes opens an editor on the ask\'s notes file beside the board, and a
   expect(existsSync(join(stateDirOf(), 'tickets', 'SHOP-1', 'reject.human.json'))).toBe(false);
 });
 
-test('the socket protocol is at the version whose ask.answer takes a reason', () => {
-  expect(PROTOCOL).toBe(8);
+test('the socket protocol is at the version whose ticket.show takes evidence', () => {
+  expect(PROTOCOL).toBe(9);
 });

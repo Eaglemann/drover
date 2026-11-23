@@ -88,7 +88,7 @@ const tidy = (entry: string): string => entry.replace(/^\.\/+/, '').replace(/\/+
 const covers = (entry: string, path: string): boolean => inside(tidy(entry), path);
 const POINTER = "The .git file of a worktree is drover's own: it names that worktree's git directory. The action is denied.";
 const REVIEWED = 'Your work is being reviewed: nothing may be read, changed or run until its verdict is in. Stop and wait; you will be told.';
-const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt', 'reject.human.json'];
+const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt', 'reject.human.json', 'evidence.md'];
 const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks', 'traces'];
 const FILE_FLAGS = ['--summary-file', '--body-file', '--artifact'];
 

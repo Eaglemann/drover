@@ -7,6 +7,7 @@ import type { Actor, Ask, ProjectConfig, Proof, RunState, StageRun, Ticket, Tick
 import { answersAsFeedback, applyGateAnswer, FAILED_OPTIONS, insertAsk, logApplied, unappliedGate, undeliveredAnswers } from './asks';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
+import { writeEvidence } from './evidence';
 import { branchName, realInside, resultFile, runPath, writeResult } from './folder';
 import { markPrune } from './kept';
 import { isOwnerless, startOwnerless } from './ownerless';
@@ -221,6 +222,7 @@ export function failTicket(core: Core, ticket: Ticket, reason: string, run?: Sta
   const ended = now === 'done' || now === 'cancelled';
   if (!ended) ticketTo(repo, ticket.key, 'failed');
   repo.log({ ticket: ticket.key, actor: 'daemon', action, reason });
+  writeEvidence(core, ticket.key);
   if (ended || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'failed')) return;
   insertAsk(core, {
     ticket: ticket.key, runId: null, type: 'choice', title: `${ticket.key} failed`, body: reason, options: [...FAILED_OPTIONS],
@@ -407,6 +409,7 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   cancelSeats(core, ticket.key, 'ticket cancelled');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
   if (answered) logApplied(repo, answered);
+  writeEvidence(core, ticket.key);
   for (const turn of repo.liveTurns().filter(t => t.ticket === ticket.key)) await endTurn(core, turn, 'superseded', 'ticket cancelled');
   await closeLeftPanes(core, ticket.key);
   const panes = await core.snapshot(); // after the panes were closed: a workspace may have closed with its last pane
@@ -445,6 +448,7 @@ export async function finishTicket(core: Core, key: string): Promise<void> {
       'Nothing was pushed.'].join('\n'),
     }, 'daemon');
   }
+  writeEvidence(core, key);
   await closeLeftPanes(core, key);
   if (!cleansAtEnd(repo, ticket)) return;
   const panes = await core.snapshot(); // after the panes were closed: a workspace may have closed with its last pane

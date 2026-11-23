@@ -816,18 +816,20 @@ test('ticket show gives the kind, the pull requests and the reviewers and judges
   expect(ticketLine({ key: 'api-pr-17', project: 'p', title: 't', state: 'active', stageId: 'brief', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'review', flow: null })).toBe('api-pr-17  active  brief  review');
 });
 
-/** A stand-in for a daemon of another version on a state directory of its own: `pong` is what its `ping` answers; every other method answers `{ ok: true }`. */
-async function otherDaemon(pong: object) {
+/** A stand-in for a daemon of another version on a state directory of its own: `pong` is what its `ping` answers; every other method answers what `answers` holds for it, else `{ ok: true }`. */
+async function otherDaemon(pong: object, answers: Record<string, unknown> = {}) {
   const dir = mkdtempSync('/tmp/drv-old-');
   const had = process.env.DROVER_STATE_DIR;
   process.env.DROVER_STATE_DIR = dir;
   const asked: string[] = [];
+  const asks: unknown[] = []; // the params of each request, in order
   const server = createServer(conn => {
     conn.setEncoding('utf8');
     conn.on('data', (line: string) => {
       const req = JSON.parse(line);
       asked.push(req.method);
-      conn.write(`${JSON.stringify({ id: req.id, result: req.method === 'ping' ? pong : { ok: true } })}\n`);
+      conn.write(`${JSON.stringify({ id: req.id, result: req.method === 'ping' ? pong : answers[req.method] ?? { ok: true } })}\n`);
+      asks.push(req.params);
     });
   });
   await new Promise<void>(r => server.listen(socketPath(), r));
@@ -837,7 +839,7 @@ async function otherDaemon(pong: object) {
     if (had === undefined) delete process.env.DROVER_STATE_DIR;
     else process.env.DROVER_STATE_DIR = had;
   };
-  return { dir, asked, close };
+  return { dir, asked, asks, close };
 }
 
 test.each([
@@ -878,6 +880,31 @@ test('the daemon\'s version is asked once per daemon, and again when another one
   } finally {
     await d.close();
   }
+});
+
+test('ticket show --evidence prints the evidence, cleaned', async () => { // plan 5, Task 4
+  const evidence = '# Evidence: S-1\nx\u0007y\n\u202ez\u001b[31m\n';
+  const d = await otherDaemon({ type: 'pong', protocol: PROTOCOL }, { 'ticket.show': { evidence } });
+  try {
+    expect(await run('ticket', 'show', 'S-1', '--evidence')).toEqual({ code: 0, out: '# Evidence: S-1\nx?y\n?z?[31m\n', err: '' });
+    expect(d.asks.at(-1)).toEqual({ key: 'S-1', evidence: true });
+    const json = await run('ticket', 'show', 'S-1', '--evidence', '--json');
+    expect(json.code).toBe(0);
+    expect(JSON.parse(json.out)).toEqual({ evidence });
+  } finally {
+    await d.close();
+  }
+  // from a real daemon: computed then, and nothing else in the answer
+  const env = await withStartedTicket();
+  const shown = await run('ticket', 'show', 'SHOP-1', '--evidence');
+  expect(shown.code).toBe(0);
+  expect(shown.out).toStartWith('# Evidence: SHOP-1\nWritten by the drover daemon from its store. No agent can change this file.\n');
+  expect(shown.out).toContain('### 01-intake: working, proof none, planner, round 1, tokens unknown\n');
+  expect(existsSync(join(ticketDir('SHOP-1'), 'evidence.md'))).toBe(false); // asking writes nothing
+  expect(Object.keys(JSON.parse((await run('ticket', 'show', 'SHOP-1', '--evidence', '--json')).out))).toEqual(['evidence']);
+  expect(Object.keys(JSON.parse((await run('ticket', 'show', 'SHOP-1', '--json')).out))).not.toContain('evidence');
+  expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
+  expect(PROTOCOL).toBe(9);
 });
 
 test('ticket show prints an answer that has no pull requests or seats in it', () => {

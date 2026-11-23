@@ -93,7 +93,7 @@ const WRITES: Power[] = ['edit_code', 'edit_docs', 'run_tests'];
  */
 const READ_BY_GIT = ['**/.gitconfig'];
 /** What the daemon keeps in a ticket folder; no file tool may change them (the run directories beside them are the agents'). A test reads the names the source joins to a ticket folder and holds this list to them. */
-export const TICKET_FILES = ['scope.json', 'repos.json', 'worktrees.txt', 'setup.sh', 'notes/**', 'scopes/**', 'results/**', 'feedback/**', 'diffs/**', 'asks/**', 'scripts/**', 'briefs/**', 'brief.md', 'traces/**', 'reject.human.json', 'pr/**', 'kept/**', 'panels/**', 'pending-feedback.md', 'ticket.md'];
+export const TICKET_FILES = ['scope.json', 'repos.json', 'worktrees.txt', 'setup.sh', 'notes/**', 'scopes/**', 'results/**', 'feedback/**', 'diffs/**', 'asks/**', 'scripts/**', 'briefs/**', 'brief.md', 'traces/**', 'reject.human.json', 'pr/**', 'kept/**', 'panels/**', 'pending-feedback.md', 'ticket.md', 'evidence.md'];
 /**
  * At the top of each worktree, never written by a sandboxed command: what an agent's program loads
  * when it starts, and what the shell of a new pane (direnv, mise, asdf, nvm, a `.env` autoloader)

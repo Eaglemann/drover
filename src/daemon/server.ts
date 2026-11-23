@@ -11,6 +11,7 @@ import { chosenFlow } from '../engine/commands';
 import { takeOver } from '../engine/control';
 import type { Core } from '../engine/core';
 import { EngineError } from '../engine/errors';
+import { evidenceText } from '../engine/evidence';
 import { ownDir, readKept, resultFile } from '../engine/folder';
 import { keptRounds, roundsDiff } from '../engine/kept';
 import { clearHold, limitsView } from '../engine/limits';
@@ -306,6 +307,7 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     'ticket.list': p => repo.listTickets(optStr(p, 'project')).map(t => ({ ...view(repo, t, p), runCount: repo.runsFor(t.key).length, ...budgetView(repo, t) })),
     'ticket.show': p => {
       const ticket = ticketOrThrow(str(p, 'key'));
+      if (p.evidence === true) return { evidence: evidenceText(repo, ticket, Date.now()) }; // computed now, not read from the file
       return {
         ...budgetView(repo, ticket),
         ticket: view(repo, ticket, p),

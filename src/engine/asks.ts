@@ -6,6 +6,7 @@ import { applyBudget, budgetGate, startHeld } from './budget';
 import { cancel, closePane, fakeRun, findRun, move, paneToTake, pause, requireAtWork, restartStage, takeOver } from './control';
 import type { Core } from './core';
 import { EngineError } from './errors';
+import { writeEvidence } from './evidence';
 import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
 import { applyGrant, marked, requestLine, unasked } from './grants';
@@ -189,6 +190,7 @@ export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Sta
   ticketTo(repo, ticket.key, 'waiting_human');
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'gate.wait', reason: stage.id });
   insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body, options: [], kind: 'gate', subject: judged(ticket, run) }, 'daemon');
+  writeEvidence(core, ticket.key);
 }
 
 /**
@@ -376,9 +378,14 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
 /**
  * The answered ask of a gate (`approve`) or of a human-owned stage (`task`) on its `waiting_gate`
  * run: the ticket is active again and the run passes, or is rejected with the note as feedback (`rejected`).
- * `ask.apply` is logged with the run's new state (see `logApplied`).
+ * `ask.apply` is logged with the run's new state (see `logApplied`). The ticket's evidence is written again once that is done (evidence.ts).
  */
 export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun, stage: Stage, ask: Ask): Promise<void> {
+  await gateAnswered(core, ticket, run, stage, ask);
+  writeEvidence(core, ticket.key);
+}
+
+async function gateAnswered(core: Core, ticket: Ticket, run: StageRun, stage: Stage, ask: Ask): Promise<void> {
   ticketTo(core.deps.repo, ticket.key, 'active');
   const reason = ask.note ?? ask.answer!;
   if (ask.type === 'task') {

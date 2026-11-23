@@ -188,8 +188,12 @@ const commands: Record<string, Cmd> = {
     },
   },
   'ticket show': {
-    usage: 'ticket show <key>', args: 1,
-    run: async ([key]) => {
+    usage: 'ticket show <key> [--evidence]', args: 1, options: { evidence: { type: 'boolean' } },
+    run: async ([key], v) => {
+      if (v.evidence === true) {
+        const data = await call<{ evidence: string }>('ticket.show', { key, evidence: true });
+        return { data, text: data.evidence.replace(/\n$/, '').split('\n').map(plain).join('\n') }; // the daemon's text, cleaned for the terminal all the same
+      }
       const s = await call<Parameters<typeof showText>[0]>('ticket.show', { key });
       return { data: s, text: showText(s) };
     },

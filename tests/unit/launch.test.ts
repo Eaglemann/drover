@@ -4,7 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { cliPath, codexHookCommand, codexHookFile, ctlDir, hookArgv, hookScript, turnCtl, turnDir } from '../../src/agents/channel';
-import { agentHomes, codexLogin, KEPT_FEATURES, kindsOf, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, prepareLaunch, type Probe, realProbe, TOOL_ENV } from '../../src/agents/launch';
+import { agentHomes, codexLogin, KEPT_FEATURES, kindsOf, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, prepareLaunch, type Probe, realProbe, TICKET_FILES, TOOL_ENV } from '../../src/agents/launch';
 import { parsePersona } from '../../src/config/persona';
 import { loadProject } from '../../src/config/project';
 import { agentHandlers, ASTRAY, decide, REWRAPPED } from '../../src/daemon/agents';
@@ -122,7 +122,7 @@ test('claude, builder: every flag, the environment and every settings key', () =
     'Edit(//s/tickets/*/scopes/**)', 'Edit(//s/tickets/*/results/**)', 'Edit(//s/tickets/*/feedback/**)', 'Edit(//s/tickets/*/diffs/**)', 'Edit(//s/tickets/*/asks/**)', 'Edit(//s/tickets/*/scripts/**)',
     'Edit(//s/tickets/*/briefs/**)', 'Edit(//s/tickets/*/brief.md)', 'Edit(//s/tickets/*/traces/**)', 'Edit(//s/tickets/*/reject.human.json)',
     'Edit(//s/tickets/*/pr/**)', 'Edit(//s/tickets/*/kept/**)', 'Edit(//s/tickets/*/panels/**)', 'Edit(//s/tickets/*/pending-feedback.md)', // P-F3, S-M2
-    'Edit(//s/tickets/*/ticket.md)', 'Edit(//w/api/.git)', 'Edit(//w/web/.git)', 'Edit(//s/tickets/*/*/findings.*.json)', // EN-F3.1, EN-F3.2: the ticket's own text, and a panel's checked findings in its run directory
+    'Edit(//s/tickets/*/ticket.md)', 'Edit(//s/tickets/*/evidence.md)', 'Edit(//w/api/.git)', 'Edit(//w/web/.git)', 'Edit(//s/tickets/*/*/findings.*.json)', // EN-F3.1, EN-F3.2: the ticket's own text, and a panel's checked findings in its run directory
   ]);
   // No Read rule covers the run's own control directory: its `drover` command lies there.
   expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(//s/runs'))).toEqual([]);
@@ -1755,6 +1755,14 @@ test('a claude launch denies Edit on the traces folder', () => { // Task A2, D3:
     expect(deny).toContain('Edit(//s/tickets/*/traces/**)');
     expect(deny).toContain('Edit(//s/tickets/*/scope.json)');
     expect(deny.filter(r => r.includes('traces'))).toEqual(['Edit(//s/tickets/*/traces/**)']); // readable: no Read rule
+  }
+});
+
+test('the Edit deny list holds evidence.md', () => { // plan 5, Task 4: written by the daemon alone, readable by an agent
+  expect(TICKET_FILES).toContain('evidence.md');
+  for (const can of [BUILDER, READER]) {
+    const deny: string[] = settingsOf({ ...base, persona: persona('claude', can) }).permissions.deny;
+    expect(deny.filter(r => r.includes('evidence.md'))).toEqual(['Edit(//s/tickets/*/evidence.md)']); // readable: no Read rule
   }
 });
 

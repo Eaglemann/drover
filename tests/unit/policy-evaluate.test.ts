@@ -1033,6 +1033,24 @@ test('a run may read reject.human.json and no tool may write it', () => { // Tas
   expect(call('claude', 'Read', { file_path: join(stateDir, 'tickets', 'OTHER', 'reject.human.json') }, reader)).toMatchObject({ decision: 'deny' });
 });
 
+test('an agent may read evidence.md and no tool may write it', () => { // plan 5, Task 4: the daemon's evidence file, read by Keeper
+  const path = join(ticketDir, 'evidence.md');
+  l.file(path, '# Evidence: S-1\n');
+  const reader = policy({ can: ['read_code'] });
+  for (const at of [path, unreal(path)]) {
+    expect(call('claude', 'Read', { file_path: at }, reader)).toMatchObject({ decision: 'allow' });
+    expect(evaluate(reader, shell(`cat ${at}`))).toMatchObject({ decision: 'allow' });
+    for (const p of [reader, policy(), policy({ can: ['read_code', 'edit_code', 'edit_docs', 'write_vault', 'run_tests', 'commit'], grants: [`write:${path}`] })]) {
+      expect(call('claude', 'Edit', { file_path: at }, p)).toMatchObject({ decision: 'deny', reason: 'hard', message: expect.stringContaining("drover's own files are not yours to touch") });
+      expect(call('claude', 'Write', { file_path: at, content: '' }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      expect(call('codex', 'apply_patch', { command: `*** Begin Patch\n*** Update File: ${at}\n*** End Patch` }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      for (const c of [`echo x > ${at}`, `rm ${at}`, `mv ${at} ${at}.old`, `cp src/a.ts ${at}`, `ln -sf /tmp/x ${at}`]) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'deny', reason: 'hard' });
+    }
+  }
+  expect(call('claude', 'Read', { file_path: join(stateDir, 'tickets', 'OTHER', 'evidence.md') }, reader)).toMatchObject({ decision: 'deny' }); // another ticket's
+  expect(TICKET_FILES).toContain('evidence.md'); // and the second layer holds it (the test below holds the two lists together)
+});
+
 // P-F3, S-M2: two lists say what the daemon keeps in a ticket folder: the hook's policy (everything but the run directories is refused to
 // a write) and Claude Code's Edit deny list (`TICKET_FILES`, launch.ts), the second layer. Read from the source, so that a new name in
 // one cannot be missed in the other: every `join(ticketDir(...), '<name>'` of src/.

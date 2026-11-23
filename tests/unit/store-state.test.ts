@@ -24,7 +24,16 @@ const emptyLog = (repo: Repo) => (repo as unknown as { db: { run(sql: string): v
 test('no engine file reads the log to decide', () => {
   const files = [...new Bun.Glob('*.ts').scanSync('src/engine')];
   expect(files).toContain('engine.ts');
-  for (const f of files) expect(readFileSync(`src/engine/${f}`, 'utf8')).not.toMatch(/logFor\(|lastLogId\(|\bFROM\s+log\b/i);
+  // evidence.ts reads it to show it (plan 5, P15: check results, applied verdicts, dropped findings): once, and no engine file takes anything
+  // from that module but the function that writes the file.
+  for (const f of files.filter(f => f !== 'evidence.ts')) {
+    const text = readFileSync(`src/engine/${f}`, 'utf8');
+    expect(text).not.toMatch(/logFor\(|lastLogId\(|\bFROM\s+log\b/i);
+    for (const m of text.matchAll(/import \{([^}]*)\} from '\.\/evidence'/g)) expect(m[1]!.trim()).toBe('writeEvidence');
+  }
+  const evidence = readFileSync('src/engine/evidence.ts', 'utf8');
+  expect(evidence.match(/logFor\(|lastLogId\(|\bFROM\s+log\b/gi)).toEqual(['logFor(']);
+  expect(evidence).not.toMatch(/\b(runTo|ticketTo|seatTo|insertAsk|updateRun|updateTicket|answerAsk|markAsk|atomically)\(/); // it changes nothing in the store
 });
 
 test('a decision survives an emptied log', async () => {
