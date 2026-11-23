@@ -5,6 +5,7 @@ import type { PrDriver } from '../pr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Actor, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import { answer, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHumanStage, stopRejects } from './asks';
+import { audit } from './audit';
 import { holdForBudget, raiseBudget } from './budget';
 import type { CheckRunner } from './check';
 import { applySetup, chosenFlow, InFlight, rootGone, setupBefore } from './commands';
@@ -190,6 +191,7 @@ export class Engine {
       if (r.status === 'pass' && stage.id === 'intake' && !stage.check) readRepos(runPath(ticket.key, run.n, stage.id)); // so is a bad repo list
       vetReport(this.core, ticket, run, r); // so is this
       if (r.status === 'pass' && stage.id === 'pr') await holdPr(this.core, ticket, run); // and a pr stage without its text; what is kept is what its gate shows
+      if (r.status === 'pass') await audit(this.core, ticket, run, stage); // and an audited stage's pass before its agent audited itself
       if (scope) holdSpec(ticket, run, scope);
       const actor: Actor = `persona:${run.persona}`;
       if (r.status === 'reject') await this.rejectRun(ticket, run, stage, r.summary, actor);

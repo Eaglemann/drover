@@ -433,7 +433,9 @@ export function judged(ticket: Ticket, run: StageRun): string | null {
 /** The commit the daemon made for the run in `repo` (stage-diff.ts `applyCommit`), when it made one: the only commit of its own a run puts on a branch. */
 export const madeFor = (ticket: Ticket, run: StageRun, repo: string): string | undefined => readRec(ticket, run)?.made?.[repo];
 
-const trees = (end: Record<string, State>): string => JSON.stringify(Object.keys(end).sort().map(name => [name, end[name]!.tree]));
+/** Each repo's tree as one text: the JSON of `[repo, tree]` pairs sorted by repo. What a run keeps of trees is in this form (`audit.trees`, `lastTrees`, a gate's subject). */
+export const treesOf = (trees: Record<string, string | null>): string => JSON.stringify(Object.keys(trees).sort().map(name => [name, trees[name]]));
+const trees = (end: Record<string, State>): string => treesOf(Object.fromEntries(Object.entries(end).map(([name, state]) => [name, state.tree])));
 
 /**
  * The gate's approval that stands for the run now: its latest gate ask, approved and carried out,

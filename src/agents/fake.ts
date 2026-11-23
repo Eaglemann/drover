@@ -16,6 +16,11 @@
  * `spec` it writes the stage's `scope.json` (`writeScope`), before a pass of stage `pr` its `pr.md` (`writePrText`),
  * before a pass of the `brief` stage of a review (a ticket of kind `review`) its `brief.md` (`writeBrief`).
  *
+ * A pass the daemon refuses as `audit_required` (a stage with the self-audit on, engine/audit.ts) is answered as the checklist asks:
+ * it writes `trace.json` in the run directory unless a `trace` step made one (`writeTrace`) and reports once more. A `trace` step writes
+ * `trace.json` with exactly what it holds and is taken like a `write`; `pass-unaudited` reports a pass and does not answer the refusal.
+ * `bad_trace` is refused for good, like `not_permitted`: printed, not tried again.
+ *
  * Started in a supervisor turn's directory (`sup-<n>`, `supervisor`), it takes its steps from
  * `fake.json["@supervisor"]` instead, one per turn, counted across turns as a stage's are: `propose`
  * sends exactly what it holds, `none` proposes nothing, `hang` does nothing; an exhausted list means
@@ -36,7 +41,8 @@ import { seatIdOf, turnIdOf } from '../paths';
 import { realNearest } from '../policy/actions';
 import type { AskType } from '../types';
 
-export type Step = 'pass' | 'reject'
+export type Step = 'pass' | 'reject' | 'pass-unaudited'
+  | { trace: unknown }
   | { ask: { type: AskType; title: string; options?: string[] } }
   | { write: { file: string; text: string } };
 
@@ -44,7 +50,7 @@ export type SupervisorStep = { propose: { answer: string; source: string } } | '
 
 export type SeatStep = { findings: unknown[] } | { verdict: object } | { write: { file: string; text: string } } | 'hang' | 'done';
 
-export interface FakeContext { ticket: string; stageId: string; runDir: string; ticketDir: string; worktrees: { repo: string; path: string }[]; kind?: string }
+export interface FakeContext { ticket: string; stageId: string; runDir: string; ticketDir: string; worktrees: { repo: string; path: string }[]; kind?: string; criteria?: string[] }
 
 export interface FakeDeps {
   call(method: AgentMethod, params: object): Promise<unknown>;
@@ -128,6 +134,22 @@ function writeBrief(ctx: FakeContext): void {
   if (!existsSync(file)) writeFileSync(file, 'fake brief');
 }
 
+/** The self-audit's trace, unless a `trace` step made one: each approved criterion (`AC-1` when there is no list) with one saved output, `audit.txt`, which it writes too. */
+function writeTrace(ctx: FakeContext): void {
+  const file = join(ctx.runDir, 'trace.json');
+  if (existsSync(file)) return;
+  writeFileSync(join(ctx.runDir, 'audit.txt'), 'fake audit');
+  const ids = ctx.criteria?.length ? ctx.criteria : ['AC-1'];
+  writeFileSync(file, JSON.stringify({ criteria: ids.map(id => ({ id, evidence: [{ kind: 'output', path: 'audit.txt' }] })) }));
+}
+
+/** A `trace` step: `trace.json` in the run directory with exactly `value`; returns its path. */
+function writeGiven(ctx: FakeContext, value: unknown): string {
+  const file = join(ctx.runDir, 'trace.json');
+  writeFileSync(file, JSON.stringify(value));
+  return file;
+}
+
 /** Runs one turn; an error is printed and the agent waits for the next line. */
 export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps): Promise<void> {
   let ctx: FakeContext | undefined;
@@ -178,12 +200,18 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
       return;
     }
   };
-  const done = async (status: 'pass' | 'reject', summary: string) => {
+  const done = async (status: 'pass' | 'reject', summary: string, audited = true): Promise<void> => {
     try {
       await call('done', { status, summary });
     } catch (e) {
-      // Refused for good (a reject from a persona without `reject_stage`): trying again would never end.
-      if ((e as { code?: string }).code !== 'not_permitted') throw e;
+      const { code } = e as { code?: string };
+      // Asked to audit itself first: it writes its trace and reports once more; a refusal of that report is not answered again.
+      if (code === 'audit_required' && audited && ctx) {
+        writeTrace(ctx);
+        return done(status, summary, false);
+      }
+      // Refused for good (a reject from a persona without `reject_stage`, a trace that does not hold): trying again would never end.
+      if (code !== 'not_permitted' && code !== 'bad_trace') throw e;
       return print(`error: ${message(e)}`);
     }
     print(`done: ${status}`);
@@ -198,6 +226,12 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
         if (step === 'pass' && stageId === 'pr') writePrText(ctx);
         if (step === 'pass' && stageId === 'brief' && ctx.kind === 'review') writeBrief(ctx);
         await done(step, `fake ${step}`);
+      } else if (step === 'pass-unaudited') {
+        await done('pass', 'fake pass', false);
+      } else if (typeof step === 'object' && step && 'trace' in step) {
+        print(`wrote ${writeGiven(ctx, step.trace)}`);
+        takeStep(ticketDir, stageId);
+        continue;
       } else if (typeof step === 'object' && step && 'ask' in step) {
         await call('ask', step.ask);
         print(`asked: ${step.ask.title}`);

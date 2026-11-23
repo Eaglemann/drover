@@ -11,11 +11,13 @@ import { readKept, writeAtomic } from '../engine/folder';
 import { SUMMARY_HEADING } from '../engine/heading';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
+import type { Criterion } from '../types';
 import { matches } from './glob';
 
 /** One important change: one file, as approvals are (an approval covers exactly that file). */
 export interface Important { category: string; repo: string; file: string; why: string; approved?: 'spec' | 'later' }
-export interface Scope { fence: Record<string, string[]>; important: Important[] }
+/** `criteria`: the acceptance criteria the spec stage listed, when it listed any; a self-audit's trace maps each to evidence (engine/audit.ts). */
+export interface Scope { fence: Record<string, string[]>; important: Important[]; criteria?: Criterion[] }
 /**
  * The ticket's scope as approved. `widened` holds the fence paths `widen` added; `declared` is false
  * while no spec has passed, when the rest of the fence is only the default whole of each worktree.
@@ -28,6 +30,10 @@ const MAX_IMPORTANT = 100;
 const MAX_FILES = 50;
 const MAX_PATH = 300;
 const MAX_WHY = 200;
+const MAX_CRITERIA = 200;
+const MAX_CRITERION = 500;
+const CRITERION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
+const BAD_CRITERIA = `criteria must be a list of at most ${MAX_CRITERIA} entries {"id", "text"}: each id 1 to 32 letters, digits, _ or -, starting with a letter or digit, and none twice; each text one line of 1 to ${MAX_CRITERION} characters`;
 // Control and format characters (bidi overrides, zero-width), line and paragraph separators: nothing that can reorder or hide a gate line.
 const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 
@@ -46,9 +52,10 @@ function pathProblem(p: unknown): string | null {
   return null;
 }
 
-/** Whether `why` is one line a gate can show: 1 to MAX_WHY characters, nothing that hides, reorders or breaks a line, no summary heading. */
-const goodWhy = (why: unknown): why is string =>
-  typeof why === 'string' && why.length >= 1 && why.length <= MAX_WHY && !CONTROL.test(why) && !why.includes(SUMMARY_HEADING);
+/** Whether `text` is one line a gate can show: 1 to `max` characters, nothing that hides, reorders or breaks a line, no summary heading. */
+const oneLine = (text: unknown, max: number): text is string =>
+  typeof text === 'string' && text.length >= 1 && text.length <= max && !CONTROL.test(text) && !text.includes(SUMMARY_HEADING);
+const goodWhy = (why: unknown): why is string => oneLine(why, MAX_WHY);
 
 /** Whether two important changes are the same change: category, repo and file. */
 const sameChange = (a: Important, b: Important): boolean => a.category === b.category && a.repo === b.repo && a.file === b.file;
@@ -60,6 +67,7 @@ const sameChange = (a: Important, b: Important): boolean => a.category === b.cat
  * only the human approves. Repos are the ticket's worktrees (`ctx.worktrees`, repo -> path), so no
  * fence line grants nothing. An important change names files, each matched by one of its own
  * category's `ask_first` patterns and none a folder: approving it approves no more than its line says.
+ * `criteria` may be left out; a list that is not one is refused with one fixed text.
  */
 export function parseScope(text: string, ctx: { worktrees: Record<string, string>; askFirst: Record<string, string[]> }): Scope {
   const repos = Object.keys(ctx.worktrees);
@@ -122,8 +130,16 @@ export function parseScope(text: string, ctx: { worktrees: Record<string, string
       }
     });
   }
+  let criteria: Criterion[] | undefined;
+  if (v.criteria !== undefined) {
+    const list: unknown[] = Array.isArray(v.criteria) && v.criteria.length <= MAX_CRITERIA ? v.criteria : [null];
+    const good = (c: unknown, i: number): boolean => isObject(c) && typeof c.id === 'string' && CRITERION_ID.test(c.id) && oneLine(c.text, MAX_CRITERION)
+      && !list.some((d, j) => j < i && isObject(d) && d.id === c.id);
+    if (list.every(good)) criteria = (list as Criterion[]).map(c => ({ id: c.id, text: c.text }));
+    else problems.push(BAD_CRITERIA);
+  }
   if (problems.length) throw refuse(problems);
-  return { fence, important };
+  return { fence, important, ...(criteria ? { criteria } : {}) };
 }
 
 function isDir(path: string): boolean {
@@ -208,9 +224,10 @@ export function importantText(list: Important[]): string {
 const fenceText = (groups: [string, string[]][]): string =>
   ['Scope fence:', ...(groups.length ? groups.flatMap(([head, paths]) => [`- ${head}:`, ...pathLines(paths)]) : ['- none'])].join('\n');
 
-/** What the human reads at the spec gate: the important changes, then the fence per repo, one path per line. */
+/** What the human reads at the spec gate: the important changes, then the fence per repo, one path per line, then the acceptance criteria when the spec listed any, `<id>: <text>` each. */
 export function scopeText(scope: Scope): string {
-  return `${importantText(scope.important)}\n\n${fenceText(Object.entries(scope.fence))}`;
+  const criteria = scope.criteria?.length ? `\n\nAcceptance criteria:\n${scope.criteria.map(c => `${c.id}: ${c.text}`).join('\n')}` : '';
+  return `${importantText(scope.important)}\n\n${fenceText(Object.entries(scope.fence))}${criteria}`;
 }
 
 /**
@@ -241,12 +258,12 @@ export function union(a: Approved | null, b: Approved | null): Approved | null {
 export const newChanges = (scope: Scope, kept: Approved | null): Scope =>
   ({ ...scope, important: scope.important.filter(i => !(kept?.important ?? []).some(k => sameChange(k, i))) });
 
-/** The new spec's scope and what it keeps, as the ticket's scope; at a gate its own important changes are approved with it. */
+/** The new spec's scope and what it keeps, as the ticket's scope; at a gate its own important changes are approved with it. The criteria are the new spec's own: the latest spec run's list. */
 export function merge(scope: Scope, kept: Approved | null, gated: boolean): Approved {
   const fence: Record<string, string[]> = {};
   for (const [repo, paths] of [...Object.entries(scope.fence), ...Object.entries(kept?.fence ?? {})]) addPaths(fence, repo, paths);
   const own = newChanges(scope, kept).important.map(i => (gated ? { ...i, approved: 'spec' as const } : i));
-  return { fence, important: [...own, ...(kept?.important ?? [])], widened: kept?.widened ?? {}, declared: true };
+  return { fence, important: [...own, ...(kept?.important ?? [])], widened: kept?.widened ?? {}, declared: true, ...(scope.criteria ? { criteria: scope.criteria } : {}) };
 }
 
 /** What the spec gate shows after the new spec's own lists: what the ticket keeps, widened paths in their own group per repo. */

@@ -6,8 +6,8 @@ import { main } from '../../src/cli/main';
 import { loadProject } from '../../src/config/project';
 import { seatHandlers } from '../../src/daemon/seats';
 import { projectName, TEMPLATE_FILES } from '../../src/init/init';
-import { seatDir } from '../../src/paths';
-import { answer, openAsk, setup, teardown, writeDefaultScope, writePrText } from './helpers';
+import { seatDir, ticketDir } from '../../src/paths';
+import { answer, openAsk, passAudited, setup, teardown, writeDefaultScope, writePrText } from './helpers';
 
 const FILES = ['drover.yaml', 'personas/planner.md', 'personas/minimalist.md', 'personas/skeptic.md', 'personas/dispatcher.md',
   'personas/security.md', 'personas/standards.md', 'personas/coverage.md', 'personas/scribe.md',
@@ -265,11 +265,13 @@ test('a dry run of the template goes through the panel, the skipped push and not
       } else {
         if (live.stageId === 'spec') writeDefaultScope(live);
         if (live.stageId === 'pr') writePrText(live);
-        await env.engine.agentDone({ runId: live.id }, { status: 'pass', summary: 'ok' });
+        await passAudited(env); // the template's build stage audits itself: the report comes twice, as drover's fake agent sends it
       }
       await env.engine.idle();
     }
     expect(env.repo.getTicket('DEMO-1')!.state).toBe('done');
+    expect(env.repo.logFor('DEMO-1').filter(e => e.action.startsWith('audit.')).map(e => `${e.action} ${e.reason}`)).toEqual(['audit.required build round 1', 'audit.pass build round 1']);
+    expect(readdirSync(join(ticketDir('DEMO-1'), 'traces'))).toEqual(['03-build.json']); // one kept trace
     expect(asks).toEqual(['approve spec ready', 'task test to do', 'approve pr ready']);
     expect(env.repo.runsFor('DEMO-1').map(r => `${r.stageId} ${r.state} ${r.proof}`)).toEqual([
       'intake passed reported', 'spec passed reported', 'build passed reported', 'review passed judged', 'test passed verified', 'pr passed reported', 'watch passed reported',

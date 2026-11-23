@@ -140,14 +140,15 @@ function refreshPersonas(): void {
   for (const [name] of PROJECT_LIST) for (const p of ['builder-claude', 'reader-codex']) writeFileSync(join(PROJECTS, name, 'personas', `${p}.md`), personaText(p));
 }
 
+// `self_audit: false` on the stages `builder-claude` owns (it edits code): these lines are not about the self-audit, and each has one prompt to spend.
 const PROJECT_LIST:[string, string, Record<string, unknown>[]][] = [
-  ['smoke-claude', REPO, [{ id: 'build', owner: 'builder-claude', prompt: 'prompts/build-claude.md', check: { app: 'test -f hello.txt' }, max_attempts: 1, timeout: 5 }]],
-  ['smoke-c17', REPO, [{ id: 'probe', owner: 'builder-claude', prompt: 'prompts/c17-claude.md', max_attempts: 1, timeout: 5 }]],
+  ['smoke-claude', REPO, [{ id: 'build', owner: 'builder-claude', prompt: 'prompts/build-claude.md', check: { app: 'test -f hello.txt' }, max_attempts: 1, timeout: 5, self_audit: false }]],
+  ['smoke-c17', REPO, [{ id: 'probe', owner: 'builder-claude', prompt: 'prompts/c17-claude.md', max_attempts: 1, timeout: 5, self_audit: false }]],
   ['smoke-codex', CODEX_REPO, [{ id: 'read', owner: 'reader-codex', prompt: 'prompts/read-codex.md', max_attempts: 1, timeout: 5 }]],
   ['smoke-v11', CODEX_REPO, [{ id: 'idle', owner: 'reader-codex', prompt: 'prompts/v11-codex.md', max_attempts: 1, timeout: 5 }]],
   ['smoke-mixed', REPO, [
     { id: 'wait', owner: 'human', instructions: 'prompts/human.md' },
-    { id: 'build', owner: 'builder-claude', prompt: 'prompts/build-claude.md', max_attempts: 1, timeout: 5 },
+    { id: 'build', owner: 'builder-claude', prompt: 'prompts/build-claude.md', max_attempts: 1, timeout: 5, self_audit: false },
     { id: 'read', owner: 'reader-codex', prompt: 'prompts/read-codex.md', max_attempts: 1, timeout: 5 },
   ]],
 ];

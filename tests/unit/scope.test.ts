@@ -591,3 +591,52 @@ test.each(['the scope alone', 'scope and kept'])('an old-shape kept scope copy (
     ],
   });
 });
+
+// Acceptance criteria (Task A2): the spec stage may list them in its scope; they are shown at the gate and kept with the approved scope.
+const c = (id: string) => ({ id, text: 'the total adds tax' });
+
+test('criteria in scope.json are parsed, shown at the spec gate and kept when approved', async () => {
+  // scope.json { fence, important: [], criteria: [{ id: 'AC-1', text: 'the total adds tax' }] }
+  const { engine, repo } = await atStage('S-1', 'spec');
+  writeFileSync(scopeFile(repo), JSON.stringify({ fence: { api: ['.'] }, important: [], criteria: [{ id: 'AC-1', text: 'the total adds tax', more: 'dropped' }, { id: 'b_2', text: 'x'.repeat(500) }] }));
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'spec written' });
+  expect(openAsk(repo, 'S-1').body).toContain('Acceptance criteria:\nAC-1: the total adds tax');
+  expect(openAsk(repo, 'S-1').body).toBe(`Important changes:\n- none\n\nScope fence:\n- api:\n    .\n\nAcceptance criteria:\nAC-1: the total adds tax\nb_2: ${'x'.repeat(500)}\n\n${HEADING}\nspec written`);
+  await answer(engine, repo, 'S-1', 'approve'); expect(readApproved('S-1')!.criteria).toEqual([{ id: 'AC-1', text: 'the total adds tax' }, { id: 'b_2', text: 'x'.repeat(500) }]);
+  widen({ repo }, 'S-1', { repo: 'api', path: 'lib' }); // a later approval keeps the list
+  expect(readApproved('S-1')!.criteria).toHaveLength(2);
+});
+
+test('a scope without criteria parses as before, and the gate shows no criteria heading', () => {
+  expect(parseScope(JSON.stringify(SCOPE), ctx)).toEqual(PARSED);
+  expect('criteria' in parseScope(JSON.stringify(SCOPE), ctx)).toBe(false);
+  expect(scopeText(PARSED)).not.toContain('Acceptance criteria');
+  expect(parseScope(JSON.stringify({ ...SCOPE, criteria: [c('AC-1')] }), ctx)).toEqual({ ...PARSED, criteria: [c('AC-1')] });
+  expect(scopeText({ ...PARSED, criteria: [c('AC-1'), c('AC-2')] })).toBe(`${SCOPE_TEXT}\n\nAcceptance criteria:\nAC-1: the total adds tax\nAC-2: the total adds tax`);
+  expect(parseScope(JSON.stringify({ ...SCOPE, criteria: Array.from({ length: 200 }, (_, i) => c(`AC-${i}`)) }), ctx).criteria).toHaveLength(200);
+});
+
+test.each([['an id twice', [c('AC-1'), c('AC-1')]], ['a bad id', [c('a b')]], ['an empty text', [{ id: 'AC-1', text: '' }]], ['201 entries', Array.from({ length: 201 }, (_, i) => c(`AC-${i}`))],
+  ['a control character', [{ id: 'AC-1', text: 'a\u001bb' }]],
+  ['an id of 33 characters', [c('a'.repeat(33))]], ['an id that starts with a dash', [c('-a')]], ['a text of 501 characters', [{ id: 'AC-1', text: 'x'.repeat(501) }]], ['a line feed', [{ id: 'AC-1', text: 'a\nb' }]],
+  ['a bidi override', [{ id: 'AC-1', text: 'a‮b' }]], ['the gate\'s summary heading', [{ id: 'AC-1', text: `x ${HEADING}` }]], ['no list', { id: 'AC-1', text: 'x' }], ['an entry that is no object', ['AC-1']],
+  ['an id that is no string', [{ id: 1, text: 'x' }]], ['no text', [{ id: 'AC-1' }]],
+])('criteria with %s are bad_scope', (_name, criteria) => {
+  expect(() => parseScope(JSON.stringify({ fence: { api: ['.'] }, important: [], criteria }), ctx)).toThrow(expect.objectContaining({ code: 'bad_scope' }));
+  let thrown: unknown;
+  try { parseScope(JSON.stringify({ fence: { api: ['.'] }, important: [], criteria: [{ id: SECRET, text: SECRET }, { id: SECRET, text: SECRET }] }), ctx); } catch (e) { thrown = e; }
+  expect(refused(thrown)).toBe('scope.json: criteria must be a list of at most 200 entries {"id", "text"}: each id 1 to 32 letters, digits, _ or -, starting with a letter or digit, and none twice; each text one line of 1 to 500 characters');
+});
+
+test('a later spec\'s list replaces the one approved before', async () => {
+  const { engine, repo } = await atStage('S-1', 'spec');
+  writeFileSync(scopeFile(repo), JSON.stringify({ fence: { api: ['.'] }, important: [], criteria: [c('AC-1')] }));
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'one' });
+  await answer(engine, repo, 'S-1', 'approve');
+  await engine.moveTicket('S-1', 'spec');
+  writeFileSync(scopeFile(repo), JSON.stringify({ fence: { api: ['.'] }, important: [], criteria: [c('AC-7'), c('AC-8')] }));
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'two' });
+  expect(readApproved('S-1')!.criteria).toEqual([c('AC-1')]); // not before the human approves
+  await answer(engine, repo, 'S-1', 'approve');
+  expect(readApproved('S-1')!.criteria).toEqual([c('AC-7'), c('AC-8')]);
+});

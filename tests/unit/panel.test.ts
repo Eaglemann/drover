@@ -21,7 +21,7 @@ type Env = Awaited<ReturnType<typeof setup>>;
 
 const HOUR = 60 * 60_000; // the stages have the default timeout
 const REVIEW = { id: 'review', owners: ['skeptic', 'planner2'], on_reject: 'build', max_attempts: 2 };
-const STAGES = [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }, REVIEW, { id: 'pr', owner: 'planner', prompt: 'prompts/pr.md', gate: 'human' }];
+const STAGES = [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', self_audit: false }, REVIEW, { id: 'pr', owner: 'planner', prompt: 'prompts/pr.md', gate: 'human' }];
 const READER = (agent = 'fake') => `---\nagent: ${agent}\ncan: [read_code]\n---\nYou review.\n`;
 const NOT_READ = 'findings.skeptic.json in the seat\'s directory must be a regular file of at most 256 KiB';
 

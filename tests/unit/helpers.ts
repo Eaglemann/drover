@@ -353,7 +353,7 @@ export async function realSeats(agent: AgentKind = 'claude', o: { judge?: boolea
   writeFileSync(`${env.projectRoot}/personas/planner2.md`, '---\nagent: fake\ncan: [read_code]\n---\nYou review.\n');
   const file = join(env.projectRoot, 'drover.yaml'); // read again when the ticket starts
   writeFileSync(file, stringify({ ...parse(readFileSync(file, 'utf8')), stages: [
-    { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', ...(o.judge ? { goal: SEAT_GOAL, judge: 'skeptic', max_attempts: 3 } : {}) },
+    { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', self_audit: false, ...(o.judge ? { goal: SEAT_GOAL, judge: 'skeptic', max_attempts: 3 } : {}) },
     ...(o.panel === null ? [] : [{ id: 'review', owners: o.panel ?? ['skeptic'], prompt: 'prompts/review.md', on_reject: 'build', max_attempts: 3 }]),
   ] }));
   await env.engine.addTicket({ project: 'shop', key: 'S-1', title: o.title ?? 'T', body: 'B' });
@@ -392,6 +392,23 @@ export const resultPath = (run: StageRun): string => resultFile(run.ticket, run.
 export function blockRunDir(key: string, n: number, stageId: string): void {
   mkdirSync(ticketDir(key), { recursive: true });
   writeFileSync(join(ticketDir(key), `${String(n).padStart(2, '0')}-${stageId}`), 'not a directory');
+}
+
+/**
+ * A `done --status pass` of the live run as an agent that audited itself makes it (Task A2), and what follows: a one-criterion `trace.json`
+ * in the run directory, the report, and, when that is refused as `audit_required`, the report again. For a test that drives a stage with
+ * an editing persona by hand with the self-audit on.
+ */
+export async function passAudited(env: { engine: Engine; repo: Repo }, summary = 'ok'): Promise<void> {
+  const run = liveRun(env.repo);
+  writeFileSync(join(runDirOf(run), 'audit.txt'), 'audited');
+  writeFileSync(join(runDirOf(run), 'trace.json'), JSON.stringify({ criteria: [{ id: 'AC-1', evidence: [{ kind: 'output', path: 'audit.txt' }] }] }));
+  const report = () => env.engine.agentDone({ runId: run.id }, { status: 'pass', summary });
+  await report().catch(e => {
+    if ((e as { code?: string }).code !== 'audit_required') throw e;
+    return report();
+  });
+  await env.engine.idle();
 }
 
 export function liveRun(repo: Repo): StageRun {

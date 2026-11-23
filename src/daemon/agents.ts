@@ -17,7 +17,7 @@ import { ticketDir } from '../paths';
 import { realNearest } from '../policy/actions';
 import type { RunPolicy } from '../policy/evaluate';
 import { inRunDir, policyFor } from '../policy/run-policy';
-import { widenProblem } from '../policy/scope';
+import { readApproved, widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { AgentKind, Seat, StageRun, SupervisorRun, Ticket } from '../types';
 import { type Judge, type Judged, JUDGE_DEADLINE_MS } from './judge';
@@ -304,6 +304,7 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
     context: run => ({
       ticket: run.ticket, stageId: run.stageId, runDir: runPath(run.ticket, run.n, run.stageId), ticketDir: ticketDir(run.ticket),
       worktrees: orderedWorktrees(repo, repo.getTicket(run.ticket)!).map(w => ({ repo: w.repo, path: w.path })), kind: repo.getTicket(run.ticket)!.kind,
+      criteria: (readApproved(run.ticket)?.criteria ?? []).map(c => c.id), // the approved acceptance criteria's ids: what a self-audit's trace must hold (engine/audit.ts)
     }),
   };
 }

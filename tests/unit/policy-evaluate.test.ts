@@ -944,3 +944,23 @@ test('spellings a shell has that drover must read the same way', () => {
     expect(evaluate(reader, shell(c))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^secrets: /) });
   }
 });
+
+test('a run may read <ticketDir>/traces/ and no tool may write it', () => { // Task A2, D3: a reviewer's prompt names the folder
+  const tracePath = join(ticketDir, 'traces', '03-build.json');
+  l.file(tracePath, '{"criteria":[]}');
+  l.file(join(ticketDir, 'kept', 'index.json'), '{}');
+  const reader = policy({ can: ['read_code'] });
+  for (const path of [tracePath, unreal(tracePath)]) {
+    expect(call('claude', 'Read', { file_path: path }, reader)).toMatchObject({ decision: 'allow' });
+    expect(evaluate(reader, shell(`cat ${path}`))).toMatchObject({ decision: 'allow' });
+    for (const p of [reader, policy()]) {
+      expect(call('claude', 'Edit', { file_path: path }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      expect(call('claude', 'Write', { file_path: path, content: '' }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      expect(call('codex', 'apply_patch', { command: `*** Begin Patch\n*** Update File: ${path}\n*** End Patch` }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      for (const c of [`echo x > ${path}`, `rm ${path}`, `cp src/a.ts ${join(ticketDir, 'traces', 'new.json')}`]) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'deny', reason: 'hard' });
+    }
+  }
+  expect(call('claude', 'Grep', { pattern: 'x', path: join(ticketDir, 'traces') }, policy({ secretFiles: [] })).decision).toBe('allow');
+  expect(call('claude', 'Read', { file_path: join(ticketDir, 'kept', 'index.json') }, reader)).toMatchObject({ decision: 'deny' });   // kept/ stays unreadable
+  expect(call('claude', 'Read', { file_path: join(stateDir, 'tickets', 'OTHER', 'traces', '03-build.json') }, reader)).toMatchObject({ decision: 'deny' }); // another ticket's
+});

@@ -85,7 +85,7 @@ const tidy = (entry: string): string => entry.replace(/^\.\/+/, '').replace(/\/+
 /** `entry` of a fence is `path` or a folder containing it. */
 const covers = (entry: string, path: string): boolean => inside(tidy(entry), path);
 const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt'];
-const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks'];
+const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks', 'traces'];
 const FILE_FLAGS = ['--summary-file', '--body-file', '--artifact'];
 
 /** Whether `text` spells one of `dirs` out, other than as the start of one of `except`. Case is ignored; option letters may be glued on in front. */

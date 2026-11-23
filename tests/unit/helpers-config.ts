@@ -32,13 +32,24 @@ export function removeTempProjects(): void {
   for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true });
 }
 
-/** Copy the fixture to a temp dir, replace top-level drover.yaml keys, create repo dirs, return the root. Removed by `removeTempProjects`. */
+/** The stage list with `self_audit: false` on every stage a persona owns that does not set the key. */
+const unaudited = (stages: unknown): unknown => (Array.isArray(stages)
+  ? stages.map(s => (s && typeof s === 'object' && typeof s.owner === 'string' && s.owner !== 'human' && s.self_audit === undefined ? { ...s, self_audit: false } : s))
+  : stages);
+
+/**
+ * Copy the fixture to a temp dir, replace top-level drover.yaml keys, create repo dirs, return the root. Removed by `removeTempProjects`.
+ * The self-audit (default on for a persona that edits code) is switched off on every persona-owned stage that does not set `self_audit`,
+ * in `stages` and in each flow: a test about audits sets the key.
+ */
 export function writeTempProject(overrides: Record<string, unknown>): string {
   const root = mkdtempSync(join(tmpdir(), 'drover-proj-'));
   made.push(root);
   cpSync(FIXTURE, root, { recursive: true, filter: src => !src.startsWith(join(FIXTURE, 'repos')) });
   const file = join(root, 'drover.yaml');
   const cfg = { ...parse(readFileSync(file, 'utf8')), ...overrides };
+  cfg.stages = unaudited(cfg.stages);
+  if (cfg.flows && typeof cfg.flows === 'object' && !Array.isArray(cfg.flows)) cfg.flows = Object.fromEntries(Object.entries(cfg.flows).map(([name, stages]) => [name, unaudited(stages)]));
   writeFileSync(file, stringify(cfg));
   for (const p of Object.values(cfg.repos as Record<string, string>)) {
     if (typeof p !== 'string' || p.startsWith('~')) continue;

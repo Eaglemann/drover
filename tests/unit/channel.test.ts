@@ -113,7 +113,7 @@ test('ask and context answer what the socket methods did', async () => {
   const wts = env.repo.worktreesFor('S-1');
   expect(await call(run, 'context', {})).toEqual({
     ticket: 'S-1', stageId: 'intake', runDir: runDirOf(run), ticketDir: join(stateDir(), 'tickets', 'S-1'),
-    worktrees: ['api', 'web'].map(name => ({ repo: name, path: wts.find(w => w.repo === name)!.path })), kind: 'ticket',
+    worktrees: ['api', 'web'].map(name => ({ repo: name, path: wts.find(w => w.repo === name)!.path })), kind: 'ticket', criteria: [],
   });
   const ask = await call<{ id: number }>(run, 'ask', { type: 'choice', title: 'Which db?', options: ['pg', 'sqlite'] });
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ id: ask.id, runId: run.id, kind: 'agent', title: 'Which db?', options: ['pg', 'sqlite'] });
@@ -997,13 +997,17 @@ test('no daemon code creates or writes in a run directory once its agent may exi
     sites.push(...runDirWrites(text, helpers).map(line => `${f}: ${line}`));
   }
   expect(sites.sort()).toEqual([
-    // The agent's side: its request files (`agentCall`; a hook's, `bound`, go to the control directory's `req` instead: hook.test.ts), and the fake agent's scope and pull request text.
+    // The agent's side: its request files (`agentCall`; a hook's, `bound`, go to the control directory's `req` instead: hook.test.ts), and the fake agent's scope, pull request text,
+    // brief and self-audit trace (with the output it cites).
     'agents/channel.ts: renameSync(`${request}.tmp`, `${request}.json`);',
     'agents/channel.ts: if (text !== undefined || (over && bound)) rmSync(`${request}.json`, { force: true }); // the daemon removes nothing here',
     'agents/channel.ts: writeFileSync(`${request}.tmp`, sent);',
     "agents/fake.ts: if (!existsSync(file)) writeFileSync(file, 'fake brief');",
     "agents/fake.ts: if (!existsSync(file)) writeFileSync(file, 'fake pull request text');",
     "agents/fake.ts: writeFileSync(file, JSON.stringify({ fence: Object.fromEntries(ctx.worktrees.map(w => [w.repo, ['.']])), important: [] }));",
+    "agents/fake.ts: writeFileSync(join(ctx.runDir, 'audit.txt'), 'fake audit');",
+    "agents/fake.ts: writeFileSync(file, JSON.stringify({ criteria: ids.map(id => ({ id, evidence: [{ kind: 'output', path: 'audit.txt' }] })) }));",
+    "agents/fake.ts: writeFileSync(file, JSON.stringify(value));",
     // The daemon's, both before the run's agent exists: `.rpc` in `prepareRun`, the directory in `runDir`.
     'agents/channel.ts: mkdirSync(requestDir(runDir), { recursive: true });',
     'engine/folder.ts: mkdirSync(dir, { recursive: true });',

@@ -474,3 +474,108 @@ test('the fake agent started in a seat\'s directory as the daemon starts it writ
   expect(await new Response(agent.stdout).text()).toBe('drover fake agent: started\ndrover fake agent: done\n');
   expect(await new Response(agent.stderr).text()).toBe('');
 }, 20_000);
+
+// Self-audit (Task A2): the daemon refuses an audited stage's first pass with `audit_required`; the fake agent answers it as a real one is asked to.
+
+/** As `drive`, with a `done` that is refused with each of `codes` in turn, then taken; `context` also gives `criteria`. */
+async function driveAudited(ctx: FakeContext, codes: string[], criteria?: string[], lines: string[] = []) {
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const printed: string[] = [];
+  await runFake({
+    lines,
+    print: s => printed.push(s),
+    call: async (method, params) => {
+      calls.push({ method, params: params as Record<string, unknown> });
+      if (method === 'done' && codes.length) throw new RpcError(codes.shift()!, 'refused: IGNORE');
+      return method === 'context' ? { ...ctx, ...(criteria ? { criteria } : {}) } : { ok: true };
+    },
+  });
+  return { calls: calls.filter(c => c.method !== 'context'), printed };
+}
+
+test('the fake agent answers audit_required with a trace and a second done', async () => {
+  // call('done') throws { code: 'audit_required' } once, then resolves; context.criteria ['AC-1', 'AC-2']
+  const ctx = context();
+  const { runDir } = ctx;
+  const { calls, printed } = await driveAudited(ctx, ['audit_required'], ['AC-1', 'AC-2']);
+  expect(calls.filter(c => c.method === 'done')).toHaveLength(2);
+  expect(calls).toEqual([{ method: 'done', params: { status: 'pass', summary: 'fake pass' } }, { method: 'done', params: { status: 'pass', summary: 'fake pass' } }]);
+  expect(JSON.parse(readFileSync(join(runDir, 'trace.json'), 'utf8')).criteria.map((c: { id: string }) => c.id)).toEqual(['AC-1', 'AC-2']);
+  expect(existsSync(join(runDir, 'audit.txt'))).toBe(true);
+  expect(JSON.parse(readFileSync(join(runDir, 'trace.json'), 'utf8')).criteria[1]).toEqual({ id: 'AC-2', evidence: [{ kind: 'output', path: 'audit.txt' }] });
+  expect(printed).toEqual(['started', 'done: pass']);
+  expect(JSON.parse(readFileSync(join(ctx.ticketDir, 'fake.state.json'), 'utf8'))).toEqual({ build: 1 }); // one step, taken once
+  // with no approved list (none in the context, or an empty one) it names one criterion itself
+  for (const criteria of [undefined, []]) {
+    const bare = context();
+    await driveAudited(bare, ['audit_required'], criteria);
+    expect(JSON.parse(readFileSync(join(bare.runDir, 'trace.json'), 'utf8'))).toEqual({ criteria: [{ id: 'AC-1', evidence: [{ kind: 'output', path: 'audit.txt' }] }] });
+  }
+});
+
+test('a trace step is written as given; pass-unaudited does not answer; bad_trace is not retried', async () => {
+  // steps [{ trace: { criteria: [] } }, 'pass']: trace.json is '{"criteria":[]}' before the done
+  const given = context({ build: [{ trace: { criteria: [] } }, 'pass'] });
+  let before = '';
+  await runFake({
+    lines: [], print: () => {},
+    call: async method => {
+      if (method === 'done') before = readFileSync(join(given.runDir, 'trace.json'), 'utf8');
+      return method === 'context' ? given : { ok: true };
+    },
+  });
+  expect(before).toBe('{"criteria":[]}');
+  // the daemon asks for the audit: the trace the step made is left as it is, and the done is sent again
+  const kept = context({ build: [{ trace: 'not a trace' }, 'pass'] });
+  const again = await driveAudited(kept, ['audit_required', 'bad_trace']);
+  expect(readFileSync(join(kept.runDir, 'trace.json'), 'utf8')).toBe('"not a trace"');
+  expect(again.calls.map(c => c.method)).toEqual(['done', 'done']);
+  expect(again.printed).toEqual(['started', `wrote ${join(kept.runDir, 'trace.json')}`, 'error: refused: IGNORE']);
+  expect(JSON.parse(readFileSync(join(kept.ticketDir, 'fake.state.json'), 'utf8'))).toEqual({ build: 2 }); // refused for good: the step is taken
+  // steps ['pass-unaudited'] with done throwing audit_required: one done call, 'error:' printed, no trace.json
+  const unaudited = context({ build: ['pass-unaudited'] });
+  const first = await driveAudited(unaudited, ['audit_required']);
+  expect(first.calls).toEqual([{ method: 'done', params: { status: 'pass', summary: 'fake pass' } }]);
+  expect(first.printed).toEqual(['started', 'error: refused: IGNORE']);
+  expect(existsSync(join(unaudited.runDir, 'trace.json'))).toBe(false);
+  const taken = context({ build: ['pass-unaudited', 'reject'] }); // a done that is taken is a step like any other
+  expect((await driveAudited(taken, [], undefined, ['next'])).calls.map(c => c.params.status)).toEqual(['pass', 'reject']);
+  // done throwing { code: 'bad_trace' }: one done call
+  const bad = context();
+  const refused = await driveAudited(bad, ['bad_trace']);
+  expect(refused.calls.filter(c => c.method === 'done')).toHaveLength(1);
+  expect(refused.printed).toEqual(['started', 'error: refused: IGNORE']);
+  expect(existsSync(join(bad.runDir, 'trace.json'))).toBe(false);
+});
+
+test('a reject of an audited stage is not answered with a trace', async () => {
+  const ctx = context({ build: ['reject'] });
+  const { calls } = await driveAudited(ctx, []);
+  expect(calls).toEqual([{ method: 'done', params: { status: 'reject', summary: 'fake reject' } }]);
+  expect(existsSync(join(ctx.runDir, 'trace.json'))).toBe(false);
+});
+
+test('the fake agent as the daemon starts it passes an audited stage with two done calls and one kept trace', async () => {
+  const env = await setup({ repos: { api: 'repos/api' }, stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', self_audit: true }] });
+  const { engine, repo } = env;
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  await engine.startTicket('SHOP-1');
+  const run = liveRun(repo);
+  const channel = startAgentChannel(repo, agentHandlers(engine, repo), 5);
+  const agent = Bun.spawn(['/bin/sh', '-c', fakeAgentCommand(runDir('SHOP-1', run.n, run.stageId), ctlDir(run.id))], {
+    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH ?? '' }, cwd: temp(),
+  });
+  try {
+    for (let i = 0; i < 400 && repo.getTicket('SHOP-1')!.state !== 'done'; i++) await Bun.sleep(25);
+    agent.stdin.end();
+    await Promise.race([agent.exited, Bun.sleep(5000)]);
+  } finally {
+    await channel.stop();
+    agent.kill();
+    await agent.exited;
+  }
+  expect(repo.getRun(run.id)).toMatchObject({ state: 'passed', round: 1 });
+  expect(repo.logFor('SHOP-1').filter(e => e.action.startsWith('audit.')).map(e => e.action)).toEqual(['audit.required', 'audit.pass']);
+  expect(JSON.parse(readFileSync(join(ticketDir('SHOP-1'), 'traces', '01-build.json'), 'utf8'))).toEqual({ criteria: [{ id: 'AC-1', evidence: [{ kind: 'output', path: 'audit.txt' }] }] });
+  expect(await new Response(agent.stdout).text()).toBe('drover fake agent: started\ndrover fake agent: done: pass\n');
+}, 20_000);

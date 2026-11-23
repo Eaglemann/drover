@@ -454,6 +454,41 @@ drover loop "The cart total includes tax for every country in the fixtures" --un
 - When the condition holds, the ticket is done and the inbox gets a note; answer it (`pass`) to close it. Nothing is pushed and no pull request is opened. If the persona holds `commit`, drover has committed what it changed on the ticket's branch, the note is `LOOP-<n> finished on branch <branch>`, and the clean worktree is removed. If it holds no `commit`, the note is `LOOP-<n> finished: its changes are not committed` and names the worktree, which is kept while it has uncommitted changes.
 - What the command itself refuses (no goal, no `--persona`, no `--repo`, `--rounds` that is no number) is a usage error, exit 2; what the daemon refuses (`bad_loop`: a bound out of range, an unknown persona or repo, a judge that may write) exits 1 and creates nothing.
 
+## Self-audit
+
+A stage whose agent edits code has the agent look at its own work once more before the stage's condition is checked. The stage key is `self_audit: true | false`. It is on by default for a stage whose `owner` is a persona holding `edit_code`, and off for every other; it cannot be set on a panel (`owners`), a `human` stage or a script-only stage. A one-off loop follows the same default for its `--persona`. Tickets started before this version are not audited.
+
+```yaml
+  - id: build
+    owner: minimalist
+    prompt: prompts/build.md
+    self_audit: false   # this stage reports done without an audit
+```
+
+- **The first `done`.** When the agent of an audited stage runs `done --status pass`, drover takes the tree of each worktree, keeps them on the run, and refuses the `done` with the code `audit_required` and a fixed checklist: read `ticket.md` and the approved spec again; write `trace.json`; look at boundaries and failure paths; fix what is missing; run the same `done` again. The checklist is one constant text. Nothing of the ticket, the spec or the agent's summary is in it. The log says `audit.required`.
+- **The next `done`** is taken only when every worktree's tree is exactly as it was at that refusal, and then the trace is checked. An agent that writes its trace after the refusal, as the checklist says, is refused once. If any file of a worktree changed since the refusal, the `done` is a first one again: the new trees are kept and the checklist comes back. So the same rule covers every round: after a failed `check` or a judge's "not met" the agent edits, and audits again.
+- **Not a round.** A refusal counts nowhere: no round, no reject. The round's time limit (twice the stage's `timeout`), which a refusal does not start again, and the ticket's token budget end a stage whose agent never gets past its audit. `done --status reject` is never audited.
+- **The trace** is `trace.json` in the stage's run directory, at most 256 KiB:
+
+  ```json
+  {
+    "criteria": [
+      { "id": "AC-1", "evidence": [
+        { "kind": "file", "repo": "api", "path": "src/cart.ts", "line": 41, "note": "total() adds the tax of the order's country" },
+        { "kind": "test", "repo": "api", "path": "test/cart.test.ts", "line": 12 },
+        { "kind": "output", "path": "test-output.txt", "note": "12 pass, 0 fail" }
+      ] }
+    ]
+  }
+  ```
+
+  It has 1 to 200 criteria, no id twice, each with 1 to 20 evidence entries. `kind` is `file`, `test` or `output`. `path` is relative, with no `..`. For `file` and `test` it is a file in the worktree of `repo` (which may be left out when the ticket has one worktree), and `line`, when given, is a line that file has. For `output` it is a file the agent saved in its run directory. `note` is optional, 1 to 500 characters.
+- **Criteria in `scope.json`.** The spec stage may list the acceptance criteria in its `scope.json`: `"criteria": [{"id": "AC-1", "text": "The total includes tax."}]`, at most 200, each `id` 1 to 32 letters, digits, `_` or `-` (starting with a letter or digit, none twice), each `text` one line of 1 to 500 characters. The spec gate shows them under `Acceptance criteria:` and approving the gate keeps them with the scope, in the ticket's `scope.json`, which the builder can read. A later spec's list replaces it. With an approved list, a trace must hold exactly those ids, each once. Without one (a flow with no `spec` stage, a spec that listed none, a one-off loop) the agent names the criteria itself, from the ticket, and needs at least one.
+- **What drover checks, and what it does not.** drover reads the trace as data: a regular file in the run's own directory, not a link, of bounded size and of this shape, with every cited path a regular file by its real path inside a worktree of the ticket or the run directory, and every cited line present. A trace that fails refuses the `done` with the code `bad_trace` and a fixed text that names the place by number and field (`criterion 2, evidence 1: line`) and nothing the file holds; the agent mends it and runs `done` again. drover does not judge whether the evidence proves the criterion. That is the agent grading itself, so an audit never changes the proof level: a stage passes as `reported`, `judged` or `verified` exactly as it would without one.
+- **The kept copy.** A trace that passed is kept as checked in `<ticket folder>/traces/<nn>-<stage>.json` (the log says `audit.pass`). Agents may read that folder and none can write it. Every panel reviewer's prompt names it as data to read; the template's `coverage` reviewer checks each criterion's evidence against the change.
+- **A restart** between the two calls loses nothing: the trees of the refusal are in the store. If drover cannot take a worktree's tree, the `done` is refused and nothing is kept.
+- **Dry runs.** drover's fake agent answers `audit_required` by writing a trace (one saved output per approved criterion) and reporting again, so a dry run passes an audited stage with two `done` calls.
+
 ## The review panel
 
 A stage with `owners` instead of `owner` is a review panel: several reviewers read the ticket's work at the same time, and drover computes the verdict from what they found.

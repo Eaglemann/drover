@@ -11,24 +11,17 @@ import { ticketDir } from '../../src/paths';
 import { evaluate } from '../../src/policy/evaluate';
 import { policyFor } from '../../src/policy/run-policy';
 import { readApproved } from '../../src/policy/scope';
-import { answer, checks, lastPrompt, liveRun, openAsk, setup, teardown, tempProject } from './helpers';
+import { answer, checks, lastPrompt, liveRun, openAsk, passAudited, setup, teardown, tempProject } from './helpers';
 
 afterEach(teardown);
 
 // drover loop (oneoff.ts): a one-off bounded loop as a ticket of kind `loop` with one stage. Review Focus 5, the loop half.
-// D1: these tests report a pass by hand. Self-audit (Task A2) is not built yet, so `selfAudit: true` on the stage changes nothing here;
-// Task A2 moves the passes below to its `passAudited` helper.
+// D1: these tests report a pass by hand, and a loop's editing persona audits itself (`loopConfig`): they report through `passAudited`.
 
 /** `goal` on `api` by the fake `minimalist`; neither `until` nor `judge`, which each test adds. */
 const base: LoopInput = { goal: 'make it green', persona: 'minimalist', repo: 'api' };
 const withUntil: LoopInput = { ...base, until: 'true' };
 const loop = (engine: Engine, i: LoopInput) => engine.op(c => startLoop(c, i));
-
-/** A `done --status pass` of the loop's live run, and what follows it (the check runs outside the queue). */
-async function reportPass(env: { engine: Engine; repo: Awaited<ReturnType<typeof setup>>['repo'] }): Promise<void> {
-  await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'ok' });
-  await env.engine.idle();
-}
 
 const OPENCODE_READER = '---\nagent: opencode\ncan: [read_code]\n---\nYou read.\n';
 
@@ -206,8 +199,8 @@ async function looping(script: string[], over: Partial<LoopInput> = {}, override
 
 test('check output that differs only in timestamps ends the loop for no progress, with the choice ask', async () => {
   const env = await looping(['fail:at 10:00:01 took 12ms', 'fail:at 10:00:09 took 15ms']);
-  await reportPass(env);
-  await reportPass(env);
+  await passAudited(env);
+  await passAudited(env);
   expect(openAsk(env.repo, 'LOOP-1')).toMatchObject({ kind: 'stopped_stage', type: 'choice', options: ['more rounds', 'take over', 'cancel'], title: 'loop stopped: no progress' });
   expect(env.repo.getTicket('LOOP-1')!.state).toBe('waiting_human');
   expect(env.runCheck.calls.map(c => c.command)).toEqual(['just test', 'just test']);
@@ -215,8 +208,8 @@ test('check output that differs only in timestamps ends the loop for no progress
 
 test('--rounds 2 stops after two failing rounds', async () => {
   const env = await looping(['fail:a', 'fail:b'], { rounds: 2 });
-  await reportPass(env);
-  await reportPass(env);
+  await passAudited(env);
+  await passAudited(env);
   expect(openAsk(env.repo, 'LOOP-1')).toMatchObject({ kind: 'stopped_stage', title: 'loop stopped: rounds used up' });
   expect(env.repo.runsFor('LOOP-1')[0]!.round).toBe(2);
   expect(env.runCheck.calls).toHaveLength(2);
@@ -242,7 +235,7 @@ test('a loop that succeeds commits, ends, removes its clean worktree, leaves a n
   const [wt] = repo.worktreesFor('LOOP-1');
   expect(wt!.branch).toBe('feat/LOOP-1-make-it-green');
   git.edit(wt!.path, [{ path: 'src/cart.ts', status: 'M' }]);
-  await reportPass(env);
+  await passAudited(env);
   expect(git.calls.filter(c => c.startsWith('commit'))).toHaveLength(1); // the daemon's commit: `minimalist` holds `commit`
   expect(repo.getTicket('LOOP-1')!.state).toBe('done');
   expect(repo.runsFor('LOOP-1')).toEqual([expect.objectContaining({ state: 'passed', proof: 'verified' })]);
@@ -263,7 +256,7 @@ test('a loop whose persona holds no `commit` ends with a note that says its chan
   const env = await looping([], { persona: 'planner' }); // `planner` holds no `commit`
   const [wt] = env.repo.worktreesFor('LOOP-1');
   env.herdr.markDirty(wt!.workspaceId);
-  await reportPass(env);
+  await passAudited(env);
   expect(env.repo.getTicket('LOOP-1')!.state).toBe('done');
   expect(env.git.calls.filter(c => c.startsWith('commit'))).toEqual([]);
   expect(env.repo.worktreesFor('LOOP-1')).toEqual([expect.objectContaining({ repo: 'api', kept: true })]);
@@ -280,7 +273,7 @@ test('a ticket that is no loop ends without a note', async () => {
   const { engine, repo } = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
   await engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
   await engine.startTicket('S-1');
-  await reportPass({ engine, repo });
+  await passAudited({ engine, repo });
   expect(repo.getTicket('S-1')!.state).toBe('done');
   expect(repo.openAsks()).toEqual([]);
 });
