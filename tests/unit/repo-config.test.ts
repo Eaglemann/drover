@@ -1,11 +1,12 @@
 import { afterAll, afterEach, beforeAll, expect, test } from 'bun:test';
-import { mkdirSync, symlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { stateDir } from '../../src/paths';
 import { realGit } from '../../src/engine/git';
 import { unsafeConfig } from '../../src/engine/repo-config';
 import { createWorktrees } from '../../src/engine/worktrees';
 import { loadProject } from '../../src/config/project';
+import { IN_TREES } from '../../src/config/vault';
 import { checks, setup, teardown, tempProject } from './helpers';
 import { isolate, ran, repository, restore, sh, tmp, trap, worktree, write } from './helpers-git';
 
@@ -277,4 +278,28 @@ test('every ticket\'s worktree and drover\'s own review folder count as trees at
     await env.engine.addTicket({ project: 'shop', key: `S-${inside.length}`, title: 'T', body: 'B' });
     await expect(env.engine.startTicket(`S-${inside.length}`)).rejects.toMatchObject({ code: 'unsafe_repo_config' });
   }
+});
+
+test('a vault in or over a worktree drover recorded starts no ticket, and project add warns with the same text', async () => {
+  const env = await setup();
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  await env.engine.idle();
+  const theirs = join(tmp('drover-rc-wt-'), 'S-1', 'api'); // another ticket's worktree, in a folder that is neither the project's nor the state's
+  env.repo.upsertWorktree({ ...env.repo.worktreesFor('S-1')[0]!, path: theirs });
+  const file = join(env.projectRoot, 'drover.yaml');
+  const yaml = readFileSync(file, 'utf8');
+  const vaultAt = (path: string) => writeFileSync(file, `${yaml}vault:\n  path: ${JSON.stringify(path)}\n`);
+  let n = 1;
+  for (const path of [theirs, join(theirs, 'notes'), join(theirs, '..')]) {
+    vaultAt(path);
+    expect(await env.engine.repoWarnings(env.projectRoot)).toEqual([IN_TREES]);
+    await env.engine.addTicket({ project: 'shop', key: `S-${++n}`, title: 'T', body: 'B' });
+    await expect(env.engine.startTicket(`S-${n}`)).rejects.toMatchObject({ name: 'ConfigError', problems: [IN_TREES] });
+    expect(env.repo.getTicket(`S-${n}`)).toMatchObject({ state: 'new', config: null });
+  }
+  vaultAt(tmp('drover-rc-vault-'));
+  expect(await env.engine.repoWarnings(env.projectRoot)).toEqual([]);
+  await env.engine.startTicket(`S-${n}`);
+  expect(env.repo.getTicket(`S-${n}`)!.state).not.toBe('new');
 });

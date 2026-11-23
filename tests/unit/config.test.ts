@@ -469,3 +469,9 @@ test('a vault folder that does not exist still loads', () => {
   const tmp = outsideDir();
   expect(loadProject(project({ vault: { path: join(tmp, 'not-there') } })).vault!.path).toBe(join(tmp, 'not-there'));
 });
+
+test('on_reject cannot name the remember stage', () => {
+  const stages = [...six(), REMEMBER, { id: 'after', owner: 'planner', on_reject: 'remember' }];
+  expect(problemsOf(kept({ stages }))).toEqual(['stage after: on_reject cannot name remember: nothing is sent back to the stage that keeps the vault']);
+  expect(problemsOf(kept(twoFlows(stages)))).toEqual(['flow bug: stage after: on_reject cannot name remember: nothing is sent back to the stage that keeps the vault']);
+});

@@ -1,5 +1,7 @@
 import { basename, isAbsolute } from 'node:path';
 import { plain } from '../cli/format';
+import { ConfigError } from '../config/persona';
+import { vaultTreesProblem } from '../config/vault';
 import { stateDir } from '../paths';
 import { realNearest } from '../policy/actions';
 import { fold } from '../policy/glob';
@@ -108,9 +110,14 @@ export async function unsafeConfig(git: Pick<GitReader, 'programs'>, name: strin
 export const knownTrees = (repo: Repo, config: ProjectConfig): string[] =>
   [...Object.values(config.repos), ...repo.listTickets().flatMap(t => repo.worktreesFor(t.key).map(w => w.path)), `${stateDir()}-worktrees`];
 
-/** `unsafeConfig` of every repo of `config`, in its main checkout: what `drover project add` warns of. `trees`: `knownTrees`. */
+/** What is wrong with a vault that is, lies in or holds one of `trees` (`knownTrees`: the store's worktrees, which `loadProject` cannot know), or null. */
+const vaultAmong = (config: ProjectConfig, trees: string[]): string | null => (config.vault ? vaultTreesProblem(config.vault.path, trees) : null);
+
+/** `unsafeConfig` of every repo of `config`, in its main checkout: what `drover project add` warns of, after a vault among the worktrees. `trees`: `knownTrees`. */
 export async function unsafeRepos(git: Pick<GitReader, 'programs'>, config: ProjectConfig, trees: string[]): Promise<string[]> {
   const found: string[] = [];
+  const held = vaultAmong(config, trees);
+  if (held !== null) found.push(held);
   const trust = { trusted: config.trustedGitPrograms ?? [], trees };
   for (const [name, main] of Object.entries(config.repos)) {
     const why = await unsafeConfig(git, name, { path: main, gitDir: '' }, trust);
@@ -119,8 +126,9 @@ export async function unsafeRepos(git: Pick<GitReader, 'programs'>, config: Proj
   return found;
 }
 
-/** Before a ticket takes `config`: refused (`unsafe_repo_config`) for the first repo `unsafeRepos` names. */
+/** Before a ticket takes `config`: refused (`unsafe_repo_config`) for the first repo `unsafeRepos` names, and as a config error for a vault among the worktrees. */
 export async function requireSafeRepos(git: Pick<GitReader, 'programs'>, config: ProjectConfig, trees: string[]): Promise<void> {
   const [why] = await unsafeRepos(git, config, trees);
+  if (why !== undefined && why === vaultAmong(config, trees)) throw new ConfigError(`invalid project config:\n- ${why}`, [why]);
   if (why !== undefined) throw new EngineError('unsafe_repo_config', why);
 }

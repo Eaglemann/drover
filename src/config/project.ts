@@ -254,7 +254,8 @@ export function loadProject(rootArg: string): ProjectConfig {
         say(`${label}: needs gate: human and a persona owner (drover pushes only after you approve)`);
       }
       if (s.id === 'pr') seatAgent(`${prefix}${label}: owner`, s.owner); // nothing holds an OpenCode or Cursor agent off the branch that is pushed
-      if (s.on_reject !== undefined && !ids.includes(s.on_reject)) {
+      if (s.on_reject === 'remember') say(`${label}: on_reject cannot name remember: nothing is sent back to the stage that keeps the vault`);
+      else if (s.on_reject !== undefined && !ids.includes(s.on_reject)) {
         say(`${label}: on_reject names unknown stage ${s.on_reject}`);
       }
       for (const k of ['prompt', 'instructions'] as const) {
