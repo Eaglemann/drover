@@ -14,7 +14,7 @@ import { FakePr } from '../../src/pr/fake';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
 import type { AgentKind, Ask, Seat, SeatRole, StageRun } from '../../src/types';
-import { removeTempProjects, writeTempProject } from './helpers-config';
+import { FIXTURE, removeTempProjects, writeTempProject } from './helpers-config';
 
 const dirs: string[] = [];
 const herdrs: MockHerdr[] = [];
@@ -294,6 +294,18 @@ export async function atWatch(o: { repos?: string[]; dry?: boolean; overrides?: 
   };
   return { ...env, add, url, views, poll };
 }
+
+/** The fixture's `bug` flow: build, a review that sends back to build, then the gated pr. */
+export const BUG_FLOW: Record<string, unknown>[] = [
+  { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' },
+  { id: 'review', owner: 'skeptic', prompt: 'prompts/review.md', on_reject: 'build' },
+  { id: 'pr', owner: 'planner', prompt: 'prompts/pr.md', gate: 'human' },
+];
+
+/** The drover.yaml override for two flows in place of top-level `stages`: `feature` (the fixture's six stages, the default) and `bug`. */
+export const withFlows = (bug: Record<string, unknown>[] = BUG_FLOW): Record<string, unknown> => ({
+  stages: undefined, flows: { feature: parse(readFileSync(join(FIXTURE, 'drover.yaml'), 'utf8')).stages, bug }, default_flow: 'feature',
+});
 
 /** The drover.yaml override that names the fixture's `dispatcher` (a fake agent) as the supervisor: `atStage(key, stage, undefined, withSupervisor())`. */
 export const withSupervisor = (): Record<string, unknown> => ({ supervisor: 'dispatcher' });

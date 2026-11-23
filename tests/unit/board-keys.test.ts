@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { type BoardView, follow, press, type Ui } from '../../src/board/keys';
+import { type BoardView, boardOrder, follow, press, selection, type Ui } from '../../src/board/keys';
 import { ask, project, review, reviewing, sketch, ticket, ui } from './helpers-board';
 
 /** One project with an inbox of every kind of ask and a board holding a taken-over ticket. */
@@ -405,4 +405,43 @@ test('t and T on a review row act as on a ticket row: hand back when taken over,
   v.projects[0]!.reviews[0]!.auto = false;
   expect(press(at, 'T', v).ui.mode).toEqual({ confirm: 'auto-ticket' });
   expect(keys(at, v, 'T', 'y').send).toEqual({ method: 'auto.set', params: { ticket: 'api-pr-17', on: true } });
+});
+
+/** One column ticket, F-1; B-1 and B-2 in the row of flow bug, D-1 in the row of flow docs; one review. `what`: the ticket the selection is on. */
+const flowsOn = (what: string): [Ui, BoardView] => {
+  const v: BoardView = { projects: [project({
+    tickets: [ticket('F-1', 'build', '*')],
+    flows: [{ name: 'bug', tickets: [ticket('B-1', 'review', '*'), ticket('B-2', 'build', '=', { takenOver: true })] }, { name: 'docs', tickets: [ticket('D-1', 'write', '^')] }],
+    reviews: [review('api-pr-17', 'review', '*')],
+    inbox: [ask(9, 'B-1', 'question', 'Which queue?')],
+  })] };
+  return [ui({ row: ['F-1', 'B-1', 'B-2', 'D-1', 'api-pr-17'].indexOf(what) }), v];
+};
+
+test('the selection reaches a ticket in a flow row and its keys act on it', () => {
+  const [u, view] = flowsOn('F-1');
+  expect(boardOrder(view.projects[0]!).map(t => t.key)).toEqual(['F-1', 'B-1', 'B-2', 'D-1', 'api-pr-17']); // the columns, the flow rows, then the reviews
+  const afterDown = press(u, 'down', view).ui;
+  expect(selection(view, afterDown).ticket!.key).toBe('B-1');
+  expect(press(afterDown, 'p', view).send).toEqual({ method: 'ticket.pause', params: { key: 'B-1' } });
+  expect(on(flowsOn('B-1'), 'g').send).toEqual({ method: 'ticket.focus', params: { key: 'B-1' } });
+  expect(on(flowsOn('B-2'), 't').send).toEqual({ method: 'ticket.handback', params: { key: 'B-2' } });
+  expect(on(flowsOn('D-1'), 'd').send).toEqual({ method: 'ticket.diff', params: { key: 'D-1' } });
+  expect(keys(...flowsOn('D-1'), 'x', 'y').send).toEqual({ method: 'ticket.cancel', params: { key: 'D-1' } });
+  expect(selection(view, press(press(u, 'down', view).ui, 'down', view).ui).ticket!.key).toBe('B-2');
+  // An ask of a ticket in a flow row finds its ticket.
+  expect(selection(view, ui({ focus: 'inbox' })).ticket!.key).toBe('B-1');
+  expect(on([ui({ focus: 'inbox' }), view], 'g').send).toEqual({ method: 'ticket.focus', params: { key: 'B-1' } });
+});
+
+test('no key of the board chooses or changes a flow', () => {
+  const sent = new Set<string>();
+  for (const what of ['F-1', 'B-1', 'D-1']) {
+    for (let c = 32; c < 127; c++) {
+      const r = keys(...flowsOn(what), String.fromCharCode(c), 'y');
+      if (r.send) sent.add(r.send.method);
+      expect(JSON.stringify(r.send ?? {})).not.toContain('flow');
+    }
+  }
+  expect([...sent].filter(m => m === 'ticket.add' || m === 'ticket.start')).toEqual([]);
 });

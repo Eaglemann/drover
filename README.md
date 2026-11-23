@@ -42,7 +42,7 @@ $ drover project add my-shop
 error: could not start the drover daemon: error: herdr is not running (start it with: herdr) (see <state directory>/daemon.log)
 ```
 
-Create a project folder. `init` writes a flow, eight personas and the prompts: a planner, a builder, a panel of four reviewers (security, skeptic, standards, coverage), a scribe for the pull request's text and for review briefs, and a dispatcher as the supervisor. It does not contact the daemon.
+Create a project folder. `init` writes two flows (`feature`, the default one this walkthrough runs, and a shorter `bug`; see [Flows](#flows)), eight personas and the prompts: a planner, a builder, a panel of four reviewers (security, skeptic, standards, coverage), a scribe for the pull request's text and for review briefs, and a dispatcher as the supervisor. It does not contact the daemon.
 
 ```
 $ drover init my-shop
@@ -306,9 +306,9 @@ What `v` does, exactly. The board sends the daemon the ticket's key and its own 
 | `drover daemon ensure` | Start the daemon if it is not running; print its status. |
 | `drover daemon status` | Print `running (pid N)` or `not running` (exit 1). |
 | `drover daemon stop` | Stop the daemon. |
-| `drover ticket add <key> --project <p> --title <t> [--body-file <f>]` | Add a ticket. `--body-file -` reads the body from stdin. |
-| `drover ticket start <key> [--dry]` | Start a ticket. `--dry` runs the fake agent in every stage. Without it, a flow with real agents starts only when the preflight finds nothing (see Real agents). |
-| `drover ticket list` | List tickets with state and stage, and the kind of one that is a `loop` or a `review`. |
+| `drover ticket add <key> --project <p> --title <t> [--body-file <f>] [--flow <name>]` | Add a ticket. `--body-file -` reads the body from stdin. `--flow` names the flow it will run (see Flows). |
+| `drover ticket start <key> [--dry] [--flow <name>]` | Start a ticket. `--flow` names its flow, over the one given at `ticket add`; with neither, the project's `default_flow`. `--dry` runs the fake agent in every stage. Without it, a flow with real agents starts only when the preflight finds nothing (see Real agents). |
+| `drover ticket list` | List tickets with state and stage, the kind of one that is a `loop` or a `review`, and `flow <name>` for one whose flow is not `default`. |
 | `drover ticket show <key>` | Show pull requests, runs, reviewers and judges, asks (with the body of each open ask) and worktrees. With `--json` also `kind`, `prs` and `seats`. |
 | `drover ticket pause <key>` | Pause a ticket. Not for a ticket that is watching its pull requests. |
 | `drover ticket resume <key>` | Resume a paused ticket. |
@@ -368,6 +368,27 @@ To use a named herdr session instead of the default one, set `DROVER_HERDR_SESSI
 The daemon keeps running across commands, so after you update drover an older one may still be there. Every command, and the board, first asks the daemon which version of the socket's protocol it speaks; when it is not this checkout's, nothing else is sent and you get `the running daemon is from another version of drover: run drover daemon stop, then try again` (the board shows it on its status line and keeps trying). `drover daemon status`, `ensure` and `stop` work against any daemon. The next command after the stop starts the new one, which picks up where the old one left off.
 
 To stop the daemon, run `drover daemon stop`. A check command that is running is killed and runs again after the restart; a stage script that is running is killed too, and you are asked before it runs again. Restarting the daemon picks up where it left off. A commit drover was making when it stopped (or when the ticket was paused) is found and kept at the restart by its subject, `<key>: <stage>`; if a `prepare-commit-msg` or `commit-msg` hook of the repository rewrote that subject, it is not found, which is safe (the stage is still not committed twice, and nothing goes unjudged) but leaves no `stage.commit` line for that commit in the log.
+
+## Flows
+
+`drover.yaml` may hold several flows, and each ticket runs one of them. Two keys replace top-level `stages`:
+
+```yaml
+flows:
+  feature: [ ...stages... ]
+  bug:     [ ...stages... ]
+default_flow: feature   # required when `flows` has more than one entry
+```
+
+A file with top-level `stages` and no `flows` still loads: it is one flow named `default`. Setting both is refused (`stages and flows are both set`). Every rule of a flow's stages is checked in each flow by itself: `on_reject` names a stage of the same flow, `pr` needs its human gate, `watch` needs a `pr` before it.
+
+- **Choosing.** `drover ticket add <key> --flow <name>` records the flow; `drover ticket start <key> --flow <name>` may still change it while the ticket is `new`. With neither, the ticket takes `default_flow` as the project has it when the ticket starts. A name the project does not have is a usage error that lists the names it has (`unknown flow nope; flows: feature, bug`), and nothing is created or started. A flow removed from `drover.yaml` after `ticket add` refuses the start the same way, and the ticket stays `new`.
+- **Fixed at start.** The ticket's snapshot holds its flow alone. No command changes the flow of a started ticket: `ticket start` on it answers `ticket <key> is <state>, not new`.
+- **Only you choose.** The flow comes from these two commands. No agent command names one, and nothing in a ticket's text, an intake result or a supervisor's proposal is read as one. The board shows flows and has no key that picks one.
+- **A short flow shortens the ceremony, never a limit.** A flow without a `spec` stage declares no scope: the fence is the ticket's repos, nothing is approved in advance, and every ask-first change asks you. A flow without a `pr` stage never pushes and opens no pull request. The limits of the project (the token budget, the caps on tickets and agents) apply to every flow; `max_attempts`, the gates and `on_reject` are each flow's own stages'.
+- **On the board.** The columns are the default flow's stages. A ticket of another flow is in a row of its flow under the columns, above the reviews: `bug  SHOP-201 * (review)  SHOP-204 ^ (pr)`. The selection runs through these rows after the columns, and every ticket key works there. `drover ticket list` and `ticket show` say `flow <name>` for a ticket whose flow is not `default`.
+
+`drover loop` and `drover review` do not use the project's flows: a one-off loop has its one stage, and a review runs the `review:` block.
 
 ## Loops
 

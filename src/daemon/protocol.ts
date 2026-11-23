@@ -7,9 +7,10 @@ export const MAX_LINE = 1024 * 1024;
  * The version of what goes over the socket. Raise it by one whenever the shape of a method's answer or of its params changes (a field
  * added, removed or given another meaning; a method added that a client relies on): a client and a daemon from different checkouts then
  * tell each other apart by `ping`, which carries it, instead of reading each other's answers wrongly. 1: the first numbered one
- * (the board view's `reviews`, `ticket.show`'s `prs` and `seats`); a daemon from before answers `ping` without the field.
+ * (the board view's `reviews`, `ticket.show`'s `prs` and `seats`); a daemon from before answers `ping` without the field. 2: named flows
+ * (the board view's `flows`; `flow` in the params of `ticket.add` and `ticket.start`).
  */
-export const PROTOCOL = 1;
+export const PROTOCOL = 2;
 /** What a client says of a daemon whose `ping` gives another `PROTOCOL`, or none. */
 export const WRONG_VERSION = 'the running daemon is from another version of drover: run drover daemon stop, then try again';
 

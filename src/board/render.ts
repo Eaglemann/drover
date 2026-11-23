@@ -126,13 +126,13 @@ function boardLines(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols
 }
 
 /**
- * The row of reviews under the columns: `Reviews`, then each as `<key> <mark> (<stage>)`, the selected one in reverse video. When the
- * reviews up to the selected one do not fit, the row starts at the selected one.
+ * A row under the columns, of the tickets of a flow that is not the default one or of the reviews: its name, then each of `items` as
+ * `<key> <mark> (<stage>)`, the selected one in reverse video. When the items up to the selected one do not fit, the row starts at the selected one.
  */
-function reviewLine(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols: number): string {
-  const label = ' Reviews  ';
-  const cells = p.reviews.map(r => plain(`${r.key} ${r.mark} (${r.stageId})`));
-  const at = ui.focus === 'board' ? p.reviews.findIndex(r => r.key === ticketKey) : -1;
+function rowLine(name: string, items: { key: string; mark: string; stageId: string }[], ui: Ui, ticketKey: string | undefined, cols: number): string {
+  const label = plain(` ${name}  `);
+  const cells = items.map(r => plain(`${r.key} ${r.mark} (${r.stageId})`));
+  const at = ui.focus === 'board' ? items.findIndex(r => r.key === ticketKey) : -1;
   const room = cols - 2 - Bun.stringWidth(label);
   const lead = (from: number) => cells.slice(from, Math.max(at, 0)).map(c => `${c}  `).join('');
   const from = at > 0 && Bun.stringWidth(lead(0) + cells[at]!) > room ? at : 0;
@@ -140,7 +140,7 @@ function reviewLine(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols
   const rest = cells.slice(at < 0 ? from : at + 1).join('  ');
   if (at < 0) return `|${fit(before + rest, cols - 2)}|`;
   const used = Bun.stringWidth(before) + Bun.stringWidth(cells[at]!);
-  // A pane too narrow for the selected review whole: the row is cut as one, all of it marked.
+  // A pane too narrow for the selected one whole: the row is cut as one, all of it marked.
   if (used > cols - 2) return `|${REVERSE}${fit(before + cells[at]!, cols - 2)}${RESET}|`;
   return `|${before}${REVERSE}${cells[at]!}${RESET}${fit(rest && `  ${rest}`, cols - 2 - used)}|`;
 }
@@ -249,8 +249,11 @@ export function render(view: BoardView | null, ui: Ui, cols: number, rows: numbe
     const from = Math.min(ui.scroll ?? 0, Math.max(0, lines.length - room));
     return [rule(d.title, '+', cols), ...lines.slice(from, from + room).map(l => boxed(l, cols)), ...footer].slice(0, rows);
   }
-  // Seven lines are fixed: the header, the column ids, the inbox's title and the footer; and the row of reviews when there are any. The rest goes to the board, then the inbox, each at least half when both want more.
-  const reviews = project.reviews.length ? [reviewLine(project, ui, ticket?.key, cols)] : [];
+  // Seven lines are fixed: the header, the column ids, the inbox's title and the footer; and a row per other flow, and the row of reviews when there are any. The rest goes to the board, then the inbox, each at least half when both want more.
+  const reviews = [
+    ...project.flows.map(f => rowLine(f.name, f.tickets, ui, ticket?.key, cols)),
+    ...(project.reviews.length ? [rowLine('Reviews', project.reviews, ui, ticket?.key, cols)] : []),
+  ];
   const room = Math.max(0, rows - 7 - reviews.length);
   const deepest = Math.max(0, ...columnsOf(project).map(c => c.tickets.length));
   const depth = Math.min(deepest, Math.max(Math.floor(room / 2), room - project.inbox.length));

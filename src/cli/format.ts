@@ -12,8 +12,9 @@ export const plain = (text: string): string => String(text).replace(/[\x00-\x1f\
 
 const stateLabel = (t: TicketRow): string => (t.state === 'queued' && t.runCount ? 'queued (slot)' : t.state);
 
-/** A ticket's key, state and stage; its kind too when it is a one-off loop or a review. */
-export const ticketLine = (t: TicketRow): string => plain(`${t.key}  ${stateLabel(t)}  ${t.stageId ?? '-'}${t.kind === 'ticket' ? '' : `  ${t.kind}`}`);
+/** A ticket's key, state and stage; its kind too when it is a one-off loop or a review, and its flow when it has one other than `default`. */
+export const ticketLine = (t: TicketRow): string =>
+  plain(`${t.key}  ${stateLabel(t)}  ${t.stageId ?? '-'}${t.kind === 'ticket' ? '' : `  ${t.kind}`}${t.flow === null || t.flow === 'default' ? '' : `  flow ${t.flow}`}`);
 
 export const askLine = (a: Ask): string => plain(`#${a.id}  ${a.ticket}  ${a.type}  ${a.title}`);
 

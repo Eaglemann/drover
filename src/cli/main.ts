@@ -151,17 +151,17 @@ const commands: Record<string, Cmd> = {
     },
   },
   'ticket add': {
-    usage: 'ticket add <key> --project <p> --title <t> [--body-file <f>]', args: 1,
-    options: { project: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' } },
+    usage: 'ticket add <key> --project <p> --title <t> [--body-file <f>] [--flow <name>]', args: 1,
+    options: { project: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' }, flow: { type: 'string' } },
     run: async ([key], v, io) => {
       const project = need(v, 'project'), title = need(v, 'title');
-      const t = await call('ticket.add', { project, key, title, body: await readBody(v['body-file'], io) });
+      const t = await call('ticket.add', { project, key, title, body: await readBody(v['body-file'], io), flow: v.flow });
       return { data: t, text: plain(`${key} added`) };
     },
   },
   'ticket start': {
-    usage: 'ticket start <key> [--dry]', args: 1, options: { dry: { type: 'boolean' } },
-    run: async ([key], v) => (await call('ticket.start', { key, dry: v.dry === true }), { data: { ok: true }, text: `${key} started` }),
+    usage: 'ticket start <key> [--dry] [--flow <name>]', args: 1, options: { dry: { type: 'boolean' }, flow: { type: 'string' } },
+    run: async ([key], v) => (await call('ticket.start', { key, dry: v.dry === true, flow: v.flow }), { data: { ok: true }, text: `${key} started` }),
   },
   'ticket list': {
     usage: 'ticket list', args: 0,
@@ -366,6 +366,7 @@ export async function main(argv: string[], io: IO = defaultIO): Promise<number> 
     return r.code ?? 0;
   } catch (e) {
     if (e instanceof Usage) return fail(2, 'usage', e.message);
+    if (e instanceof RpcError && e.code === 'unknown_flow') return fail(2, e.code, e.message); // a flow the project does not have: a usage error, with the names it has
     return fail(1, e instanceof RpcError ? e.code : 'error', e instanceof Error ? e.message : String(e));
   }
 }

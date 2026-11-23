@@ -200,7 +200,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
       const got = await io.call<BoardView>('board', opts.project === undefined ? {} : { project: opts.project });
       // What an answer leaves out reads as none: a daemon of another version is refused by the client (client.ts), and whatever still
       // gets here in an older shape must not end the board.
-      const next: BoardView = { projects: got.projects.map(p => ({ ...p, reviews: p.reviews ?? [], tickets: p.tickets.map(t => ({ ...t, prs: t.prs ?? [], seats: t.seats ?? 0 })) })) };
+      const next: BoardView = { projects: got.projects.map(p => ({ ...p, flows: p.flows ?? [], reviews: p.reviews ?? [], tickets: p.tickets.map(t => ({ ...t, prs: t.prs ?? [], seats: t.seats ?? 0 })) })) };
       if (seen !== null) set(follow(ui, seen, next));
       if (note !== null) {
         set({ ...ui, status: note }); // a confirm the outage closed has no stale line of its own to say so

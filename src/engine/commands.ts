@@ -149,3 +149,10 @@ export async function openTicket(core: Core, o: {
   park(repo, o.key);
   return core.ticket(o.key);
 }
+
+/** The flow a ticket takes: `name`, or the project's default flow when none is given. A name the project does not have is refused with the names it has. */
+export function chosenFlow(config: ProjectConfig, name: string | null | undefined): string {
+  const flow = name ?? config.defaultFlow;
+  if (!Object.hasOwn(config.flows, flow)) throw new EngineError('unknown_flow', `unknown flow ${flow}; flows: ${Object.keys(config.flows).join(', ')}`);
+  return flow;
+}

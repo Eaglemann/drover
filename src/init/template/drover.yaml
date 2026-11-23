@@ -20,7 +20,10 @@ limits:
 # The persona that drafts answers to your inbox (personas/dispatcher.md); it reads, it never edits.
 supervisor: dispatcher
 
-# The flow. A ticket moves through these stages in order.
+# The flows. A flow is a list of stages; a ticket moves through the stages of one flow, in order. You choose the flow
+# with --flow at `drover ticket add` or `drover ticket start` (none given: default_flow); after the start it is fixed.
+# A short flow shortens the ceremony, never a limit: a flow without a `spec` stage declares no scope, so nothing is approved in advance
+# and every important change (a dependency, a migration, ...) asks you. A flow without a `pr` stage pushes nothing. Each stage has:
 #   owner         a persona from personas/, or `human`. A persona's file names its agent (claude, codex, opencode,
 #                 cursor, fake) and its powers (`can:`); without --dry, claude and codex agents really run (see README, Real agents)
 #   owners        instead of owner: a review panel of 1 to 8 read-only personas, each a reviewer in its own pane. drover
@@ -36,46 +39,70 @@ supervisor: dispatcher
 #   max_attempts  rounds before the ticket waits for you with a choice: more rounds, take over, or cancel (default 3)
 #   timeout       minutes of agent work per round (default 60)
 # Three stage ids have a fixed meaning: `spec` (its gate approves the scope), `pr` and `watch` (below).
-stages:
-  - id: intake
-    owner: planner
-    prompt: prompts/intake.md
+flows:
+  feature:
+    - id: intake
+      owner: planner
+      prompt: prompts/intake.md
 
-  - id: spec
-    owner: planner
-    prompt: prompts/spec.md
-    gate: human
+    - id: spec
+      owner: planner
+      prompt: prompts/spec.md
+      gate: human
 
-  - id: build
-    owner: minimalist
-    prompt: prompts/build.md
-    # check: {api: "just test"}   # keys must match the repo names above
-    # goal: Every acceptance criterion of the spec has a test that would fail without the change.
-    # judge: skeptic
-    max_attempts: 3
+    - id: build
+      owner: minimalist
+      prompt: prompts/build.md
+      # check: {api: "just test"}   # keys must match the repo names above
+      # goal: Every acceptance criterion of the spec has a test that would fail without the change.
+      # judge: skeptic
+      max_attempts: 3
 
-  # The review panel: four reviewers read the change at once, each through one lens.
-  - id: review
-    owners: [security, skeptic, standards, coverage]
-    prompt: prompts/review.md
-    on_reject: build
+    # The review panel: four reviewers read the change at once, each through one lens.
+    - id: review
+      owners: [security, skeptic, standards, coverage]
+      prompt: prompts/review.md
+      on_reject: build
 
-  - id: test
-    owner: human
-    instructions: prompts/manual-test.md
-    on_reject: build
+    - id: test
+      owner: human
+      instructions: prompts/manual-test.md
+      on_reject: build
 
-  # scribe writes the pull request's text. Once you approve this gate, drover pushes the ticket's branches and opens
-  # draft pull requests (not on a dry run, and not for a repo without a remote named origin).
-  - id: pr
-    owner: scribe
-    prompt: prompts/pr.md
-    gate: human
+    # scribe writes the pull request's text. Once you approve this gate, drover pushes the ticket's branches and opens
+    # draft pull requests (not on a dry run, and not for a repo without a remote named origin).
+    - id: pr
+      owner: scribe
+      prompt: prompts/pr.md
+      gate: human
 
-  # drover's own stage: it reads the ticket's pull requests every minute until they are merged or closed. Failing
-  # checks or a new comment send the ticket back to on_reject; it passes the pr gate again before anything is pushed.
-  - id: watch
-    on_reject: build
+    # drover's own stage: it reads the ticket's pull requests every minute until they are merged or closed. Failing
+    # checks or a new comment send the ticket back to on_reject; it passes the pr gate again before anything is pushed.
+    - id: watch
+      on_reject: build
+
+  # A short flow for a small fix: no intake, no spec, no manual test.
+  bug:
+    - id: build
+      owner: minimalist
+      prompt: prompts/build.md
+      max_attempts: 3
+
+    - id: review
+      owners: [security, skeptic, standards, coverage]
+      prompt: prompts/review.md
+      on_reject: build
+
+    - id: pr
+      owner: scribe
+      prompt: prompts/pr.md
+      gate: human
+
+    - id: watch
+      on_reject: build
+
+# The flow of a ticket that names none. Required when there is more than one flow.
+default_flow: feature
 
 # `drover review <pr-url>`: a panel reads someone else's pull request and you get a brief. Nothing is written to the
 # pull request. Every persona named here is launched read-only, whatever its file says.

@@ -186,11 +186,20 @@ test('a project folder named .drover takes its name from the folder above it', (
   expect(projectName('/work/shop-api')).toBe('shop-api');
 });
 
-test('the template loads with a panel, a scribe pr stage, watch and the review block', async () => {
+test('the template loads with two flows, feature the default', async () => {
   const dir = tmp();
   await run('init', dir);
   addRepo(dir);
   const c = loadProject(dir);
+  expect(Object.keys(c.flows)).toEqual(['feature', 'bug']);
+  expect(c.defaultFlow).toBe('feature');
+  expect(c.stages).toBe(c.flows.feature!);
+  expect(c.flows.bug!.map(s => s.id)).toEqual(['build', 'review', 'pr', 'watch']);
+  expect(c.flows.bug![1]).toMatchObject({ owners: ['security', 'skeptic', 'standards', 'coverage'], owner: undefined, prompt: 'prompts/review.md', onReject: 'build' });
+  expect(c.flows.bug![2]).toMatchObject({ id: 'pr', owner: 'scribe', gate: 'human', prompt: 'prompts/pr.md' });
+  expect(c.flows.bug![3]).toMatchObject({ id: 'watch', onReject: 'build' });
+  expect(c.flows.bug![0]).toEqual(c.stages[2]!); // the same build stage in both
+  expect(readFileSync(join(dir, 'drover.yaml'), 'utf8')).toMatch(/^# .*a flow without a `spec` stage.*nothing is approved in advance/im);
   expect(c.stages.map(s => s.id)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr', 'watch']);
   expect(c.stages[3]!.owners).toEqual(['security', 'skeptic', 'standards', 'coverage']);
   expect(c.review).toMatchObject({ owners: ['security', 'skeptic', 'standards', 'coverage'], brief: 'scribe' });

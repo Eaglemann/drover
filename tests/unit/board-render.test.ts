@@ -287,3 +287,33 @@ test('a review\'s key and stage are cleaned like any agent-influenced text', () 
     for (const l of lines) expect(width(l)).toBe(60);
   }
 });
+
+test('a flow row is drawn above the Reviews row, every line exactly the width', () => {
+  const v = reviewing();
+  v.projects[0]!.flows = [{ name: 'bug', tickets: [ticket('B-1', 'review', '*'), ticket('B-2', 'build', '^')] }, { name: 'docs', tickets: [ticket('D-1', 'write', ' ')] }];
+  const lines = render(v, ui({ focus: 'inbox' }), 80, 24);
+  const i = lines.findIndex(l => l.startsWith('| bug  B-1 * (review)  B-2 ^ (build) '));
+  const j = lines.findIndex(l => l.startsWith('| Reviews '));
+  expect(i).toBeGreaterThan(2); // under the columns' tickets
+  expect(lines[i + 1]).toStartWith('| docs  D-1   (write) ');
+  expect(j).toBe(i + 2);
+  expect(lines).toHaveLength(15); // the sketch's twelve, the two flow rows and the review row
+  for (const l of lines) expect(width(l)).toBe(80);
+  expect(render(reviewing(), ui(), 80, 24).some(l => l.startsWith('| bug'))).toBe(false); // no ticket of another flow, no row
+});
+
+test('the selected ticket of a flow row alone is in reverse video; the row is cut to the width and cleaned', () => {
+  const v = sketch();
+  v.projects[0]!.flows = [{ name: 'bug', tickets: [ticket('B-1', 'review', '*'), ticket(`B-2${NASTY[0]}`, `bu${NASTY[1]}ild`, '^'), ...Array.from({ length: 30 }, (_, i) => ticket(`B-${i + 10}`, 'build', ' '))] }];
+  const row = (u: Parameters<typeof render>[1], cols = 80) => render(v, u, cols, 24).find(l => l.startsWith('| bug'))!;
+  expect(row(ui({ row: 6 }))).toStartWith('| bug  \x1b[7mB-1 * (review)\x1b[0m  B-2'); // after the six tickets of the columns
+  expect(row(ui({ row: 0 }))).not.toContain('\x1b');
+  for (const cols of [80, 30, 12]) {
+    for (const r of [0, 6, 7, 30]) {
+      const lines = render(v, ui({ row: r }), cols, 24);
+      for (const l of lines) expect(width(l)).toBe(cols);
+      clean(lines);
+    }
+  }
+  expect(row(ui({ row: 36 }))).toContain('\x1b[7mB-38   (build)\x1b[0m'); // a row of more tickets than fit starts at the selected one
+});

@@ -20,7 +20,8 @@ export interface BoardAsk {
 export interface BoardProject {
   name: string; active: number; maxActive: number; agents: number; maxAgents: number; auto: boolean;
   supervisor: { persona: string | null; working: boolean; over: boolean; tokens: number | null; cap: number };
-  columns: string[]; tickets: BoardTicket[]; reviews: BoardReview[]; inbox: BoardAsk[];
+  /** `flows`: the tickets of every flow but the project's default one, a row each under the columns. */
+  columns: string[]; tickets: BoardTicket[]; flows: { name: string; tickets: BoardTicket[] }[]; reviews: BoardReview[]; inbox: BoardAsk[];
 }
 export interface BoardView { projects: BoardProject[] }
 
@@ -68,8 +69,8 @@ export function columnsOf(p: BoardProject): { id: string; tickets: BoardTicket[]
 /** A review as the keys take it: a ticket whose one pull request is the one it reviews. */
 const reviewTicket = ({ url, ...r }: BoardReview): BoardTicket => ({ ...r, prs: url ? [url] : [], seats: 0 });
 
-/** The order the board's rows run in: column by column, each top to bottom, then the reviews. */
-export const boardOrder = (p: BoardProject): BoardTicket[] => [...columnsOf(p).flatMap(c => c.tickets), ...p.reviews.map(reviewTicket)];
+/** The order the board's rows run in: column by column, each top to bottom, then the row of each other flow, then the reviews. */
+export const boardOrder = (p: BoardProject): BoardTicket[] => [...columnsOf(p).flatMap(c => c.tickets), ...p.flows.flatMap(f => f.tickets), ...p.reviews.map(reviewTicket)];
 
 const clamp = (n: number, len: number) => Math.max(0, Math.min(n, len - 1));
 
@@ -181,7 +182,7 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
     if (key === 'down' || key === 'j') return { ui: { ...ui, scroll: (ui.scroll ?? 0) + 1 } };
     if (MOVES.has(key) || key === 'o') return { ui };
   }
-  const len = !project ? 0 : ui.focus === 'inbox' ? project.inbox.length : project.tickets.length + project.reviews.length;
+  const len = !project ? 0 : ui.focus === 'inbox' ? project.inbox.length : boardOrder(project).length;
   const input = (kind: 'answer' | 'edit' | 'note' | 'move', text = '') => ({ ui: { ...ui, mode: { input: kind, text } } });
   const send = (method: string, params: Record<string, unknown>) => ({ ui, send: req(method, params) });
   switch (key) {

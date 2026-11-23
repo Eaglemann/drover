@@ -1,5 +1,5 @@
 import { cliPath, ctlDir, prepareRun } from '../agents/channel';
-import { loadProject } from '../config/project';
+import { flowConfig, loadProject } from '../config/project';
 import { type AgentStatus, type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
 import type { PrDriver } from '../pr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
@@ -7,7 +7,7 @@ import type { Actor, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket
 import { answer, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHumanStage, stopRejects } from './asks';
 import { holdForBudget, raiseBudget } from './budget';
 import type { CheckRunner } from './check';
-import { applySetup, InFlight, rootGone, setupBefore } from './commands';
+import { applySetup, chosenFlow, InFlight, rootGone, setupBefore } from './commands';
 import { cancel, close, closePane, type CloseReport, endRun, failTicket, fakeRun, findRun, finishTicket, move, pause, recordResult, requireAtWork, resume, vetReport } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
@@ -141,16 +141,17 @@ export class Engine {
     });
   }
 
-  addTicket(input: { project: string; key: string; title: string; body: string }): Promise<Ticket> {
+  addTicket(input: { project: string; key: string; title: string; body: string; flow?: string }): Promise<Ticket> {
     return this.enqueue(() => {
       const { repo } = this.deps;
       if (!validKey(input.key)) throw new EngineError('invalid_key', `invalid ticket key: ${input.key}`);
       if (!repo.getProject(input.project)) throw new EngineError('unknown_project', `unknown project: ${input.project}`);
       if (repo.getTicket(input.key)) throw new EngineError('duplicate_ticket', `ticket ${input.key} already exists`);
+      const flow = input.flow === undefined ? null : chosenFlow(loadProject(repo.getProject(input.project)!.path), input.flow); // refused before anything is made
       createTicketFolder(input.key, input.title, input.body);
       const ticket: Ticket = {
         key: input.key, project: input.project, title: input.title, state: 'new', stageId: null, dry: false, config: null,
-        queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null,
+        queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow,
       };
       repo.insertTicket(ticket);
       repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.add' });
@@ -158,8 +159,8 @@ export class Engine {
     });
   }
 
-  /** `vet` may refuse the project's config, by throwing, before anything changes. */
-  startTicket(key: string, opts: { dry?: boolean; vet?: (config: ProjectConfig) => void | Promise<void> } = {}): Promise<void> {
+  /** `flow`: the human's choice, over the one given at `addTicket`; none: the project's default. `vet` may refuse the config the ticket would take (its flow alone), by throwing, before anything changes. */
+  startTicket(key: string, opts: { dry?: boolean; flow?: string; vet?: (config: ProjectConfig) => void | Promise<void> } = {}): Promise<void> {
     return this.enqueue(async () => {
       this.requireStarted();
       const { repo } = this.deps;
@@ -167,9 +168,10 @@ export class Engine {
       if (ticket.state !== 'new') throw new EngineError('bad_state', `ticket ${key} is ${ticket.state}, not new`);
       const project = repo.getProject(ticket.project);
       if (!project) throw new EngineError('unknown_project', `unknown project: ${ticket.project}`);
-      const config = loadProject(project.path);
+      const loaded = loadProject(project.path);
+      const config = flowConfig(loaded, chosenFlow(loaded, opts.flow ?? ticket.flow))!;
       await opts.vet?.(config);
-      repo.updateTicket(key, { config, dry: opts.dry ?? false });
+      repo.updateTicket(key, { config, dry: opts.dry ?? false, flow: config.defaultFlow });
       repo.log({ ticket: key, actor: 'human', action: 'ticket.start' });
       park(repo, key);
     });

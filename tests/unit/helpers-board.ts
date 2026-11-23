@@ -14,7 +14,7 @@ export const ask = (id: number, key: string, type: BoardAsk['type'], title: stri
 export const project = (extra: Partial<BoardProject> = {}): BoardProject => ({
   name: 'shop', active: 3, maxActive: 5, agents: 2, maxAgents: 8, auto: false,
   supervisor: { persona: 'dispatcher', working: false, over: false, tokens: null, cap: 2_000_000 },
-  columns: ['intake', 'spec', 'build', 'review', 'test', 'pr', 'watch'], tickets: [], reviews: [], inbox: [], ...extra,
+  columns: ['intake', 'spec', 'build', 'review', 'test', 'pr', 'watch'], tickets: [], flows: [], reviews: [], inbox: [], ...extra,
 });
 
 /** The spec's sketch: shop at 3/5 active, SHOP-150 ^ in spec, SHOP-142 * in build, three asks, one with a proposal. */

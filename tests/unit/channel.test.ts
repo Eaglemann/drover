@@ -15,7 +15,7 @@ import { seatCtl, seatDir, stateDir, ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun, SupervisorRun } from '../../src/types';
-import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, seated, started, teardown, withSupervisor, writeDefaultScope } from './helpers';
+import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, seated, started, teardown, withFlows, withSupervisor, writeDefaultScope } from './helpers';
 
 type Env = Awaited<ReturnType<typeof started>>;
 
@@ -1337,4 +1337,20 @@ test('propose from a seat and done from a turn are unknown_method', async () => 
   expect(env.repo.getTurn(turn.id)!.state).toBe('working');
   expect(env.repo.getSeat(seat!.id)!.state).toBe('working');
   expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human'); // the ask's, not a pause
+});
+
+test('the agent channel has no way to choose a flow', async () => {
+  const env = await started('F-1', withFlows());
+  const run = liveRun(env.repo);
+  const c = channel(env);
+  ['flow', 'ticket.flow', 'ticket.start', 'ticket.add'].forEach((method, i) => write(run, { method, params: { key: 'F-1', project: 'shop', title: 'x', name: 'bug', flow: 'bug' } }, `000000000000000${i}`));
+  await c.pass();
+  for (const i of [0, 1, 2, 3]) expect(answerTo(run, `000000000000000${i}`)).toEqual({ error: { code: 'unknown_method', message: 'unknown method' } });
+  expect(env.repo.getTicket('F-1')!.flow).toBe('feature');
+  write(run, { method: 'done', params: { status: 'pass', summary: 'ok', flow: 'bug' } }); // a param nothing reads
+  await c.pass();
+  await env.engine.idle();
+  expect(answerTo(run)).toEqual({ result: { ok: true } });
+  expect(env.repo.getTicket('F-1')).toMatchObject({ flow: 'feature', stageId: 'spec' });
+  expect(env.repo.getTicket('F-1')!.config!.stages.map(s => s.id)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr']);
 });

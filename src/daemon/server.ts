@@ -4,9 +4,10 @@ import { createServer, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { kindsOf, otherWorktrees, preflight, prepareHomes, type Probe, realProbe } from '../agents/launch';
-import { ConfigError, loadProject } from '../config/project';
+import { ConfigError, flowConfig, loadProject } from '../config/project';
 import { agentFileDrift, driftError } from '../engine/agent-files';
 import { budgetView } from '../engine/budget';
+import { chosenFlow } from '../engine/commands';
 import { takeOver } from '../engine/control';
 import type { Core } from '../engine/core';
 import { EngineError } from '../engine/errors';
@@ -66,11 +67,12 @@ const int = (p: Params, name: string): number => (Number.isInteger(p[name]) ? p[
  * made first, so that what a refusal tells the human to run (a login for drover's Claude Code folder)
  * has its folder; what was taken out of them is logged (`home.clean`).
  */
-async function vetRealAgents(probe: Probe, repo: Repo, key: string): Promise<string | undefined> {
+async function vetRealAgents(probe: Probe, repo: Repo, key: string, flow?: string): Promise<string | undefined> {
   const ticket = repo.getTicket(key);
   const project = ticket?.state === 'new' ? repo.getProject(ticket.project) : undefined;
   if (!project) return undefined;
-  const config = loadProject(project.path);
+  const loaded = loadProject(project.path);
+  const config = flowConfig(loaded, chosenFlow(loaded, flow ?? ticket!.flow))!; // the flow the start takes, as `startTicket` reads it
   const homes = prepareHomes(kindsOf(config));
   if (homes.removed.length) repo.log({ ticket: key, actor: 'daemon', action: 'home.clean', reason: homes.removed.join(', ') });
   const problems = await preflight(config, probe, stateDir(), homes, otherWorktrees(repo, key));
@@ -226,14 +228,14 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     },
     'project.list': () => repo.listProjects(),
     'ticket.add': async p => view(await engine.addTicket({
-      project: str(p, 'project'), key: str(p, 'key'), title: str(p, 'title'), body: optStr(p, 'body') ?? '',
+      project: str(p, 'project'), key: str(p, 'key'), title: str(p, 'title'), body: optStr(p, 'body') ?? '', flow: optStr(p, 'flow'),
     }), p),
     'ticket.start': async p => {
-      const dry = p.dry === true;
-      const vetted = dry ? undefined : await vetRealAgents(deps.probe ?? realProbe, repo, str(p, 'key'));
+      const dry = p.dry === true, flow = optStr(p, 'flow');
+      const vetted = dry ? undefined : await vetRealAgents(deps.probe ?? realProbe, repo, str(p, 'key'), flow);
       // What the start finds must be what was checked; a flow with real agents that was not checked at all (the ticket was not new yet
       // when it was read above) does not start unchecked.
-      await engine.startTicket(str(p, 'key'), { dry, vet: dry ? undefined : config => {
+      await engine.startTicket(str(p, 'key'), { dry, flow, vet: dry ? undefined : config => {
         if (vetted === undefined ? kindsOf(config).length > 0 : JSON.stringify(config) !== vetted) {
           throw new EngineError('preflight_failed', 'the project changed while it was being checked; start the ticket again');
         }

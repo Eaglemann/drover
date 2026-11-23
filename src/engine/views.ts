@@ -1,9 +1,10 @@
 /**
  * What the board, the inbox and `drover stats` show (spec sections 11 "Board and inbox pane" and 13
- * "Persona stats"), read from the store alone. Titles, bodies and proposals are agent-influenced text:
- * whatever prints them cleans them first (`plain`), and nothing here is typed into a pane.
+ * "Persona stats"), read from the store alone, but for the name of a project's default flow, which its file
+ * has. Titles, bodies and proposals are agent-influenced text: whatever prints them cleans them first
+ * (`plain`), and nothing here is typed into a pane.
  */
-import { DEFAULT_LIMITS } from '../config/project';
+import { DEFAULT_LIMITS, loadProject } from '../config/project';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, Proof, Proposal, ProjectConfig, Ticket, TicketState } from '../types';
 import { supervisorCap, supervisorOver, supervisorUsage } from './budget';
@@ -12,12 +13,16 @@ import { agentsLive } from './seats';
 /** `*` agent working, `^` waiting on you, `~` watching its pull requests, `=` paused, `!` failed (spec section 11's legend). */
 export type Mark = '*' | '^' | '~' | '=' | '!' | ' ';
 export interface InboxRow extends Ask { mark: '^' | '!'; stageId: string | null; proposal: Pick<Proposal, 'id' | 'answer' | 'source' | 'sourceOk'> | null }
+/** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended. */
+export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number }
 export interface ProjectView {
   name: string; active: number; maxActive: number; agents: number; maxAgents: number; auto: boolean;
   supervisor: { persona: string | null; working: boolean; over: boolean; tokens: number | null; cap: number };
+  /** The stages of the tickets of the project's default flow (and of its one-off loops), which `tickets` are. */
   columns: string[];
-  /** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended. */
-  tickets: { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number }[];
+  tickets: BoardTicket[];
+  /** The unfinished tickets of every other flow, by flow: a row each under the columns, not in them. */
+  flows: { name: string; tickets: BoardTicket[] }[];
   /** Reviews of someone else's pull request (tickets of kind `review`): a row of their own, not in the columns. `url`: the pull request's link, '' when none is stored. */
   reviews: { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; url: string }[];
   inbox: InboxRow[];
@@ -55,13 +60,29 @@ function byStart(repo: Repo, tickets: Ticket[]): (Ticket & { config: ProjectConf
   return tickets.filter((t): t is Ticket & { config: ProjectConfig } => t.config !== null).sort((a, b) => at(a) - at(b));
 }
 
-function projectView(repo: Repo, project: { name: string; auto: boolean }): ProjectView {
+/** The project's default flow as its file names it now; null when the file cannot be loaded, and then no ticket is taken for another flow's. */
+function defaultFlowOf(path: string): string | null {
+  try {
+    return loadProject(path).defaultFlow;
+  } catch {
+    return null;
+  }
+}
+
+function projectView(repo: Repo, project: { name: string; path: string; auto: boolean }): ProjectView {
   const all = repo.listTickets(project.name);
+  const defaultFlow = defaultFlowOf(project.path);
+  // A ticket of another flow than the default one. One with no flow recorded (not started, or started before a start recorded it) is the default flow's.
+  const other = (t: Ticket): boolean => t.kind === 'ticket' && t.flow !== null && defaultFlow !== null && t.flow !== defaultFlow;
   const started = byStart(repo, all);
   const latest = started.at(-1)?.config;
   const limits = latest?.limits ?? DEFAULT_LIMITS; // until a ticket of the project has started
   const onBoard = all.filter(t => !OFF_BOARD.includes(t.state)).sort((a, b) => (a.queuedSeq ?? Infinity) - (b.queuedSeq ?? Infinity));
   const seats = repo.liveSeats();
+  const row = (t: Ticket): BoardTicket => ({
+    key: t.key, title: t.title, stageId: t.stageId ?? '', mark: ticketMark(repo, t), takenOver: t.takenOver, auto: t.auto,
+    prs: repo.prsFor(t.key).flatMap(p => (p.state === 'open' && p.url !== null ? [p.url] : [])), seats: seats.filter(s => s.ticket === t.key).length,
+  });
   return {
     name: project.name,
     active: all.filter(t => t.state === 'active' && t.kind !== 'review').length, // as `max_active_tickets` is enforced: a review takes no ticket slot (schedule.ts `slotFree`)
@@ -76,11 +97,9 @@ function projectView(repo: Repo, project: { name: string; auto: boolean }): Proj
       tokens: supervisorUsage(repo, project.name)?.tokens ?? null,
       cap: supervisorCap(repo, project.name),
     },
-    columns: [...new Set(started.filter(t => t.kind !== 'review').flatMap(t => t.config.stages.map(s => s.id)))],
-    tickets: onBoard.filter(t => t.kind !== 'review').map(t => ({
-      key: t.key, title: t.title, stageId: t.stageId ?? '', mark: ticketMark(repo, t), takenOver: t.takenOver, auto: t.auto,
-      prs: repo.prsFor(t.key).flatMap(p => (p.state === 'open' && p.url !== null ? [p.url] : [])), seats: seats.filter(s => s.ticket === t.key).length,
-    })),
+    columns: [...new Set(started.filter(t => t.kind !== 'review' && !other(t)).flatMap(t => t.config.stages.map(s => s.id)))],
+    tickets: onBoard.filter(t => t.kind !== 'review' && !other(t)).map(row),
+    flows: [...new Set(onBoard.filter(other).map(t => t.flow!))].map(name => ({ name, tickets: onBoard.filter(t => other(t) && t.flow === name).map(row) })),
     reviews: onBoard.filter(t => t.kind === 'review').map(t => ({
       key: t.key, title: t.title, stageId: t.stageId ?? '', mark: ticketMark(repo, t), takenOver: t.takenOver, auto: t.auto, url: repo.prsFor(t.key)[0]?.url ?? '',
     })),

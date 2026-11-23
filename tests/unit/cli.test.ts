@@ -17,7 +17,7 @@ import { PROTOCOL, WRONG_VERSION } from '../../src/daemon/protocol';
 import { socketPath } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
 import type { PrRow, Seat } from '../../src/types';
-import { liveRun, openAsk, runDirOf, teardown, tempProject, withSupervisor, writeDefaultScope } from './helpers';
+import { liveRun, openAsk, runDirOf, teardown, tempProject, withFlows, withSupervisor, writeDefaultScope } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const AGENT_ENV = ['DROVER_RUN_DIR', 'DROVER_CTL_DIR', 'DROVER_TEST', 'DROVER_AGENT_TIMEOUT_MS'] as const;
@@ -883,4 +883,39 @@ test('the daemon\'s version is asked once per daemon, and again when another one
 test('ticket show prints an answer that has no pull requests or seats in it', () => {
   const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'active', stageId: 'build', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null } as const;
   expect(showText({ ticket, runs: [], asks: [], worktrees: [], tokens: null, cacheTokens: null, budget: null })).toBe('S-1  active  build\ntokens unknown');
+});
+
+test('ticket add --flow and ticket start --flow reach the daemon; an unknown flow is a usage error', async () => {
+  const { repo } = await serve(withFlows());
+  expect((await run('ticket', 'add', 'B-1', '--project', 'shop', '--title', 'x', '--flow', 'bug')).code).toBe(0);
+  expect(repo.getTicket('B-1')).toMatchObject({ state: 'new', flow: 'bug' });
+  expect(await run('ticket', 'start', 'B-1', '--flow', 'nope')).toEqual({ code: 2, out: '', err: 'error: unknown flow nope; flows: feature, bug\n' });
+  expect(await run('ticket', 'add', 'X-1', '--project', 'shop', '--title', 'x', '--flow', 'nope')).toEqual({ code: 2, out: '', err: 'error: unknown flow nope; flows: feature, bug\n' });
+  expect(repo.getTicket('X-1')).toBeNull();
+  const json = await run('ticket', 'start', 'B-1', '--flow', 'nope', '--json');
+  expect(json.code).toBe(2);
+  expect(JSON.parse(json.out)).toEqual({ ok: false, error: { code: 'unknown_flow', message: 'unknown flow nope; flows: feature, bug' } });
+  expect(repo.getTicket('B-1')).toMatchObject({ state: 'new', flow: 'bug' });
+  expect((await run('ticket', 'start', 'B-1', '--flow', 'feature', '--dry')).code).toBe(0);
+  expect(repo.getTicket('B-1')).toMatchObject({ state: 'active', flow: 'feature', stageId: 'intake', dry: true });
+  expect(await run('ticket', 'start', 'B-1', '--flow', 'bug')).toEqual({ code: 1, out: '', err: 'error: ticket B-1 is active, not new\n' }); // after start the flow is fixed
+  expect(repo.getTicket('B-1')!.flow).toBe('feature');
+});
+
+test('ticket list and ticket show name a flow other than default', async () => {
+  const env = await serve(withFlows());
+  await env.engine.addProject(tempProject({ name: 'blog' })); // a project of top-level stages: its one flow is `default`
+  await run('ticket', 'add', 'B-1', '--project', 'shop', '--title', 'x', '--flow', 'bug');
+  await run('ticket', 'add', 'N-1', '--project', 'shop', '--title', 'x');
+  await run('ticket', 'add', 'P-1', '--project', 'blog', '--title', 'x');
+  for (const key of ['B-1', 'P-1']) expect((await run('ticket', 'start', key, '--dry')).code).toBe(0);
+  const { out } = await run('ticket', 'list');
+  expect(out).toMatch(/^B-1 .* flow bug$/m);
+  expect(out).toBe('B-1  active  build  flow bug\nN-1  new  -\nP-1  active  intake\n');
+  expect(out).not.toContain('flow default');
+  expect((await run('ticket', 'show', 'B-1')).out).toStartWith('B-1  active  build  flow bug\n');
+  expect((await run('ticket', 'show', 'P-1')).out).toStartWith('P-1  active  intake\n');
+  expect(JSON.parse((await run('ticket', 'show', 'P-1', '--json')).out).ticket.flow).toBe('default');
+  expect(ticketLine({ key: 'L-1', project: 'p', title: 't', state: 'active', stageId: 'loop', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'loop', flow: null })).toBe('L-1  active  loop  loop');
+  expect(ticketLine({ key: 'B\n2', project: 'p', title: 't', state: 'active', stageId: 'build', dry: false, queuedSeq: 1, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: 'bug' })).toBe('B?2  active  build  flow bug');
 });
