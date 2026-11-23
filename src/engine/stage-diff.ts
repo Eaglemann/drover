@@ -235,7 +235,7 @@ export async function recordBase(core: Core, ticket: Ticket, run: StageRun): Pro
   const bad = worktrees.find(wt => !ownDir(wt.path));
   if (bad) throw new Error(`the worktree for ${bad.repo} at ${bad.path} is not a folder of its own (it is a link, a file, or gone)`);
   try {
-    rulesBase(core, ticket, run); // which linter programs are there before the ticket's first agent that edits code (rules.ts)
+    rulesBase(core, ticket, run); // which linter programs are there before the ticket's first agent (rules.ts)
     const prev = previous(core, ticket, run);
     const carried = (wt: Worktree): State | undefined => {
       const before = prev?.base[wt.repo];

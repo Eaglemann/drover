@@ -10,6 +10,7 @@ import type { Core } from './core';
 import { EngineError } from './errors';
 import { createTicketFolder, note, ownDir, validKey } from './folder';
 import { type CheckOutcome, type CheckStep, runCheckSteps, setupSteps } from './loop';
+import { rulesSetUp } from './rules';
 import { notReconciled } from './recovery'; // a cycle (recovery.ts reaches this file through control.ts): used only when called
 import { park } from './schedule';
 
@@ -106,6 +107,7 @@ export async function applySetup(
   if (outcome.gone !== undefined) return rootGone(core, ticket, run, outcome.gone);
   try {
     for (const wt of repo.worktreesFor(ticket.key)) if (outcome.passed.includes(wt.repo)) repo.upsertWorktree({ ...wt, setupDone: true });
+    rulesSetUp(core, ticket, outcome.passed); // the linter programs setup brought (rules.ts)
     const { failure } = outcome;
     if (!failure) return await launch(ticket, run);
     const file = note(ticket.key, run.n, 'setup-output', failure.output);

@@ -744,27 +744,88 @@ test('a linter program that appears during the ticket is not run, and the gate s
   expect(logged(env, 'rules.skip').map(e => e.reason)).toEqual(['api: node_modules/.bin/depcruise appeared or changed in this ticket']);
 });
 
-test('the look at the linter programs is taken once, when the first run that edits code is about to start, after setup', async () => {
-  const env = await begin({ stages: [{ id: 'spec', owner: 'planner', prompt: 'prompts/spec.md' }, BUILD, { ...BUILD, id: 'polish' }], install: BOTH });
-  expect(existsSync(programsFile())).toBe(false); // spec edits no code: no setup yet, no look
+const NO_LOOK = 'dependency-cruiser not run: the linter programs were not looked at when this ticket started';
+const SPEC = { id: 'spec', owner: 'planner', prompt: 'prompts/spec.md' };
+
+test('the look at the linter programs is taken once, before the ticket\'s first agent; what setup then installs is added, and nothing after', async () => {
+  const env = await begin({ stages: [SPEC, BUILD, { ...BUILD, id: 'polish' }], install: BOTH });
+  expect(JSON.parse(readFileSync(programsFile(), 'utf8'))).toEqual({ api: [] }); // before spec's agent: setup has not run (spec edits no code)
   writeDefaultScope(runOf(env, 'spec'));
   await done(env);
-  expect(ticketOf(env).stageId).toBe('build');
+  expect(ticketOf(env).stageId).toBe('build'); // setup ran before the builder
   expect(JSON.parse(readFileSync(programsFile(), 'utf8'))).toEqual({ api: ['node_modules/.bin/depcruise', '.venv/bin/lint-imports'] });
+  ruleFile(env.api);
   linter(env.api, 'venv/bin/lint-imports');
   await done(env);
+  expect(linterCalls(env.runCheck)).toHaveLength(1); // what setup installed runs
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(ticketOf(env).stageId).toBe('polish');
   expect(JSON.parse(readFileSync(programsFile(), 'utf8'))).toEqual({ api: ['node_modules/.bin/depcruise', '.venv/bin/lint-imports'] }); // not taken again
 });
 
-test('a ticket without a look at its linter programs runs none', async () => { // one started before the look was kept
-  const env = await begin();
-  rmSync(programsFile());
+test('a program planted during a spec stage, by a persona without edit_code, is not run in build', async () => { // re-review, minor 2
+  const env = await begin({ stages: [SPEC, BUILD], install: () => {} });
+  linter(env.api); // planted while the planner runs
+  writeDefaultScope(runOf(env, 'spec'));
+  await done(env);
+  expect(ticketOf(env).stageId).toBe('build');
   ruleFile(env.api);
   await done(env);
   expect(linterCalls(env.runCheck)).toEqual([]);
   expect(openAsk(env.repo, 'S-1').body).toContain(`Architecture rules: api: ${PROGRAM}`);
+});
+
+test('a program planted before setup ran is not run even when setup installs the linters; what setup alone brought is', async () => {
+  const env = await begin({ stages: [SPEC, BUILD], install: BOTH });
+  linter(env.api); // planted while the planner runs; setup, before the builder, then installs both
+  writeDefaultScope(runOf(env, 'spec'));
+  await done(env);
+  expect(JSON.parse(readFileSync(programsFile(), 'utf8'))).toEqual({ api: ['.venv/bin/lint-imports'] });
+  ruleFile(env.api);
+  ruleFile(env.api, '.importlinter');
+  await done(env);
+  expect(linterCalls(env.runCheck).map(c => c.command)).toEqual([`'${env.api}/.venv/bin/lint-imports' '--config' '.importlinter' '--no-cache'`]);
+  expect(openAsk(env.repo, 'S-1').body).toContain(`Architecture rules: api: ${PROGRAM}; api: import-linter passed`);
+});
+
+test('a ticket without a look at its linter programs runs none, in no stage, and says so in its own words', async () => { // re-review, minor 1: one started by an older daemon
+  const env = await begin({ stages: [{ ...BUILD, gate: undefined }, { ...BUILD, id: 'polish' }] });
+  rmSync(programsFile());
+  ruleFile(env.api);
+  const build = runOf(env);
+  await done(env);
+  expect(rulesLine(ticketOf(env), build)).toBe(`Architecture rules: api: ${NO_LOOK}`);
+  expect(ticketOf(env).stageId).toBe('polish');
+  expect(existsSync(programsFile())).toBe(false); // no later look
+  edited(env, 'S-1');
+  await done(env);
+  expect(linterCalls(env.runCheck)).toEqual([]);
+  expect(openAsk(env.repo, 'S-1').body).toContain(`Architecture rules: api: ${NO_LOOK}`);
+  expect(evidenceText(env.repo, ticketOf(env), 0)).toContain(`rules api: ${NO_LOOK}\n`);
+  expect(existsSync(programsFile())).toBe(false);
+});
+
+test('a linter that passed on an approved change of its rule file says so at the gate and in the evidence', async () => { // re-review, minor 3
+  const env = await begin();
+  ruleFile(env.api);
+  editRules(env);
+  await done(env);
+  await answer(env.engine, env.repo, 'S-1', 'approve'); // the diff ask
+  const said = 'dependency-cruiser passed, with .dependency-cruiser.cjs as changed in this ticket';
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate' });
+  expect(openAsk(env.repo, 'S-1').body).toContain(`Architecture rules: api: ${said}\n`);
+  expect(evidenceText(env.repo, ticketOf(env), 0)).toContain(`rules api: ${said}\n`);
+});
+
+test('an approved change of the rule file whose content git does not give is not run, in its own words, and nothing is pinned', async () => { // re-review, minor 4
+  const env = await begin();
+  ruleFile(env.api);
+  env.git.edit(env.api, [{ path: RULE_FILE, status: 'M' }]); // no blob
+  await done(env);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(linterCalls(env.runCheck)).toEqual([]);
+  expect(openAsk(env.repo, 'S-1').body).toContain('Architecture rules: api: dependency-cruiser not run: its rule file was changed and its content could not be read');
+  expect(existsSync(join(ticketDir('S-1'), 'rules', 'approved.json'))).toBe(false);
 });
 
 test.each([

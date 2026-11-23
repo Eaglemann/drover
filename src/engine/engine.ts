@@ -26,6 +26,7 @@ import { sameHead } from './prreview';
 import { knownTrees, requireSafeRepos, unsafeRepos } from './repo-config';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { stopStage } from './rounds';
+import { rulesBeforeSetup } from './rules';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
 import { supervise } from './supervisor';
 import { approval, carried, closeAwaited, closeWaitOver, recordBase, resumeCommit } from './stage-diff';
@@ -426,6 +427,7 @@ export class Engine {
     const root = rootPane(this.core, ticket, panes);
     const steps = setupBefore(repo, ticket, stage, persona);
     if (steps.length) {
+      rulesBeforeSetup(this.core, ticket); // what setup finds there is not what it brings (rules.ts)
       const launch = (t: Ticket, r: StageRun) => this.launchAgent(t, r, stage, dir, feedback);
       const failed = (t: Ticket, r: StageRun, e: unknown) => this.launchFailed(t, r, e);
       return this.inFlight.start(run.id, steps, stage.timeoutMin * 60_000, outcome => applySetup(this.core, run.id, outcome, launch, failed));
