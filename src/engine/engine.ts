@@ -33,7 +33,7 @@ import { runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
 import { agentReported, held, limited, limitMarked } from './limits';
-import { keptRepos, orderedWorktrees, pruneWorktrees, rootPane, writeWorktreeList } from './worktrees';
+import { keptRepos, orderedWorktrees, pointerChanged, pruneWorktrees, rootPane, writeWorktreeList } from './worktrees';
 
 export interface Clock { now(): number }
 export interface EngineDeps {
@@ -475,6 +475,8 @@ export class Engine {
   private async considerCheck(ticket: Ticket, run: StageRun, stage: Stage, status: AgentStatus | undefined): Promise<void> {
     const { repo, clock } = this.deps;
     if (this.inFlight.has(run.id) || judging(this.core, run)) return;
+    const moved = await pointerChanged(this.deps, ticket); // an agent-made `.git` in a worktree: nothing more runs (worktrees.ts)
+    if (moved !== null) return this.core.failRun(ticket, run, new Error(moved));
     if (!stage.check || run.proof) return conditionMet(this.core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
     const steps = checkSteps(repo, ticket, stage);
     if (!steps.length) {

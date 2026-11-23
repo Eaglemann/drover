@@ -293,6 +293,8 @@ test.each<[string, (main: string) => void, string]>([
   // PR-R1: any git status in the worktree (herdr's, a prompt's) runs a clean filter or a file-system monitor program on the pull request's files.
   ['a configured clean filter', main => void sh(['git', '-C', main, 'config', 'filter.strip.clean', './tools/strip']), CLEAN('strip')],
   ['a core.fsmonitor program', main => void sh(['git', '-C', main, 'config', 'core.fsmonitor', 'tools/watch']), FSMONITOR],
+  // G3: a program a person's own git command starts there (`git diff` in the review's pane), named so that it would be the pull request's file.
+  ['a relative diff.external', main => void sh(['git', '-C', main, 'config', 'diff.external', './tools/show']), "a new worktree of api has diff.external set to a command that names a relative path, which git run there could start from the pull request's files, outside any sandbox: drover review cannot be used with this repository yet"],
   ['a configured smudge filter', main => void sh(['git', '-C', main, 'config', 'filter.lfs.smudge', 'git-lfs smudge -- %f']), FILTER('lfs')],
   ['a configured process filter', main => { sh(['git', '-C', main, 'config', 'filter.crypt.process', 'tools/crypt']); sh(['git', '-C', main, 'config', 'filter.lfs.smudge', 'x']); }, FILTER('crypt, lfs')],
 ])('a repository with %s is refused before anything is fetched into a branch', async (_what, prepare, message) => {
@@ -539,6 +541,16 @@ test('a review\'s worktree that went missing is made again by drover\'s own git,
   await env.engine.idle();
   expect(env.herdr.calls.filter(c => c.method === 'createWorktree').length).toBe(2); // one per repo
   expect(env.added.length).toBe(2);
+});
+
+test('a review whose worktree git refuses to make fails with the key that refused it, and leaves no empty folder', async () => { // last touch 2, item 6
+  const env = await reviewEnv();
+  env.git.addWorktree = async () => 'its git config, as the new worktree reads it, sets filter.evil.smudge to a program that git run there would start among the pull request\'s files';
+  await env.review();
+  expect(env.repo.getTicket(KEY)!.state).toBe('failed');
+  expect(env.repo.openAsks().find(a => a.kind === 'failed')!.body).toContain('was not made: its git config, as the new worktree reads it, sets filter.evil.smudge to a program');
+  expect(existsSync(join(`${stateDir()}-worktrees`, KEY))).toBe(false);
+  expect(env.herdr.calls.filter(c => /Worktree$/.test(c.method))).toEqual([]);
 });
 
 test('a review whose branch was moved under it starts no agent: the ticket fails with the reason', async () => {

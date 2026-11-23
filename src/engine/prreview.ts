@@ -35,6 +35,7 @@ import { keepFile, ownDir, readKept, readRegular, runPath, validKey } from './fo
 import type { GitReader } from './git';
 import { marked } from './grants';
 import { panelFindings } from './panel';
+import { unsafeTyped } from './repo-config';
 
 export const BRIEF_MAX = 256 * 1024;
 
@@ -194,6 +195,8 @@ export async function prepareReview(deps: { repo: Repo; pr: PrDriver; git: GitRe
     const named = (names: string[]): string => `${names.slice(0, MAX_FILTERS).map(f => plain(f.slice(0, 40))).join(', ')}${names.length > MAX_FILTERS ? `, and ${names.length - MAX_FILTERS} more` : ''}`;
     if (runs.fsmonitor !== null) throw new EngineError('unsafe_checkout', `${worktree} has core.fsmonitor set to a program, which any git status there would run among the pull request's files, outside any sandbox: ${NOT_YET_SHORT}`);
     if (runs.clean.length) throw new EngineError('unsafe_checkout', `${worktree} has the git filter ${named(runs.clean)} (filter.<name>.clean), which any git status there would run on the pull request's files, outside any sandbox: ${NOT_YET_SHORT}`);
+    const other = runs.others.find(f => unsafeTyped(f.command) !== null);
+    if (other) throw new EngineError('unsafe_checkout', `${worktree} has ${plain(other.key.slice(0, 100))} set to ${unsafeTyped(other.command)}, which git run there could start from the pull request's files, outside any sandbox: ${NOT_YET_SHORT}`);
     if (runs.filters.length) {
       const names = `${runs.filters.slice(0, MAX_FILTERS).map(f => plain(f.slice(0, 40))).join(', ')}${runs.filters.length > MAX_FILTERS ? `, and ${runs.filters.length - MAX_FILTERS} more` : ''}`;
       throw new EngineError('unsafe_checkout', `${worktree} would run the git filter ${names} (smudge or process, as git-lfs has) ${NOT_YET}`);

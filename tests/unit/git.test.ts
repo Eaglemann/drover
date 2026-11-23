@@ -997,7 +997,7 @@ test.each(['relative', 'absolute'] as const)('a review worktree is made with no 
 
   const path = join(tmp('drover-git-review-'), 'wt');
   // A relative hooks folder would be read from the pull request's files by any later git there: no worktree is left (last touch, PR-R1).
-  expect(await realGit.addWorktree(main, path, 'pr')).toBe(kind === 'absolute');
+  expect(await realGit.addWorktree(main, path, 'pr')).toBe(kind === 'absolute' ? null : "its git config, as the new worktree reads it, sets core.hooksPath to a program that git run there would start among the pull request's files");
   expect(existsSync(path)).toBe(kind === 'absolute');
   if (kind === 'absolute') {
     expect(sh(path, '-c', 'core.hooksPath=/dev/null', 'rev-parse', 'HEAD')).toBe(sh(main, 'rev-parse', 'pr'));
@@ -1007,10 +1007,10 @@ test.each(['relative', 'absolute'] as const)('a review worktree is made with no 
     const co = await checkout(main, path);
     expect((await realGit.snapshot(co, index()))!.tree).toBe(sh(main, 'rev-parse', 'pr^{tree}').trim());
     expect((await realGit.facts(co))!.head).toBe(sh(main, 'rev-parse', 'pr').trim());
-    expect(await realGit.addWorktree(main, path, 'pr')).toBe(false); // a path that is taken
+    expect(await realGit.addWorktree(main, path, 'pr')).not.toBeNull(); // a path that is taken
     expect(await realGit.removeWorktree(main, path)).toBe('removed');
   }
-  expect(await realGit.addWorktree(main, join(tmp('drover-git-review-'), 'wt'), 'no-such-branch')).toBe(false);
+  expect(await realGit.addWorktree(main, join(tmp('drover-git-review-'), 'wt'), 'no-such-branch')).not.toBeNull();
   expect(readdirSync(marks)).toEqual([]);
 
   // The control: the same worktree made by a plain git, as herdr makes one, does run them. The test would see a hook that fired.
@@ -1068,7 +1068,7 @@ test('a program the config names only as the new worktree reads it (includeIf.on
   write(join(extra, '..'), { 'extra.config': '[filter "evil"]\n\tsmudge = ./.tools/run\n' });
   sh(main, 'config', 'includeIf.onbranch:pr.path', extra);
   expect(await realGit.checkoutRuns(main)).toMatchObject({ filters: [], clean: [], fsmonitor: null }); // the main checkout does not see it
-  expect(await realGit.addWorktree(main, path, 'pr')).toBe(false);
+  expect(await realGit.addWorktree(main, path, 'pr')).toBe("its git config, as the new worktree reads it, sets filter.evil.smudge to a program that git run there would start among the pull request's files"); // the human is told which key
   expect(ran(mark)).toBe(false);
   expect(existsSync(path)).toBe(false);
   expect(sh(main, 'worktree', 'list', '--porcelain')).not.toContain(path);
@@ -1079,9 +1079,13 @@ test('a program the config names only as the new worktree reads it (includeIf.on
 
 test('a review worktree whose folder went missing is made again', async () => { // PR-N1
   const { main, path } = withProgram();
-  expect(await realGit.addWorktree(main, path, 'pr')).toBe(true);
+  // Somebody's own worktree whose folder is away just now (a disk that is not mounted): its registration is theirs, and stays.
+  const theirs = join(tmp('drover-git-theirs-'), 'wt');
+  sh(main, 'worktree', 'add', '-q', '-b', 'theirs', theirs);
+  renameSync(theirs, `${theirs}.away`);
+  expect(await realGit.addWorktree(main, path, 'pr')).toBeNull();
   rmSync(path, { recursive: true });
-  expect(await realGit.addWorktree(main, path, 'pr')).toBe(true);
+  expect(await realGit.addWorktree(main, path, 'pr')).toBeNull();
   expect(readFileSync(join(path, 'b.txt'), 'utf8')).toBe('b\n');
   // A worktree with a change of somebody's is not removed, and says so.
   write(path, { 'mine.txt': 'x\n' });
@@ -1090,4 +1094,44 @@ test('a review worktree whose folder went missing is made again', async () => { 
   rmSync(join(path, 'mine.txt'));
   expect(await realGit.removeWorktree(main, path)).toBe('removed');
   expect(await realGit.removeWorktree(main, path)).toBe('removed'); // gone already: nothing left to remove
+  expect(sh(main, 'worktree', 'list', '--porcelain')).toContain(theirs); // no prune: only drover's own path was ever unregistered
+  expect(sh(main, 'worktree', 'list', '--porcelain')).not.toContain(path);
+});
+
+// G2, the daemon's own look: the `.git` of a worktree is the file git made, naming the git directory the main repository has for it.
+test('pointerIntact holds for the file git made and for nothing else: other content, a link, a folder, nothing', async () => {
+  const main = repository();
+  const wt = worktree(main);
+  expect(await realGit.pointerIntact(main, wt)).toBe(true);
+  const made = readFileSync(join(wt, '.git'), 'utf8');
+  const put = (how: () => void): void => {
+    rmSync(join(wt, '.git'), { recursive: true, force: true });
+    how();
+  };
+  mkdirSync(join(wt, '.cache/g'), { recursive: true });
+  put(() => writeFileSync(join(wt, '.git'), `gitdir: ${join(wt, '.cache/g')}\n`)); // an agent's own git directory
+  expect(await realGit.pointerIntact(main, wt)).toBe(false);
+  put(() => writeFileSync(join(wt, '.git'), `${made}core.fsmonitor = x\n`));
+  expect(await realGit.pointerIntact(main, wt)).toBe(false);
+  writeFileSync(join(wt, 'kept'), made);
+  put(() => symlinkSync(join(wt, 'kept'), join(wt, '.git'))); // a link, even to the right text
+  expect(await realGit.pointerIntact(main, wt)).toBe(false);
+  put(() => mkdirSync(join(wt, '.git')));
+  expect(await realGit.pointerIntact(main, wt)).toBe(false);
+  put(() => {});
+  expect(await realGit.pointerIntact(main, wt)).toBe(false);
+  put(() => writeFileSync(join(wt, '.git'), made));
+  expect(await realGit.pointerIntact(main, wt)).toBe(true);
+});
+
+// Ruling B: the daemon's commit keeps the human's signing setting (a `gpg.program` that could be a worktree's file refuses the ticket's start: repo-config.ts).
+test('the daemon\'s commit is signed as the config says: its gpg program is started, no override of commit.gpgsign is passed', async () => {
+  const { main, co, tree } = await edited();
+  const mark = join(tmp('drover-git-marks-'), 'signed');
+  const gpg = trap(join(tmp('drover-git-gpg-'), 'gpg'), mark, 'exit 1'); // the human's own, by its absolute path; it refuses to sign
+  sh(main, 'config', 'commit.gpgsign', 'true');
+  sh(main, 'config', 'gpg.program', gpg);
+  expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: false, changed: false });
+  expect(ran(mark)).toBe(true);
+  expect(readFileSync(new URL('../../src/engine/git.ts', import.meta.url), 'utf8')).not.toContain("'commit.gpgsign'");
 });

@@ -3,6 +3,7 @@ import { constants, copyFileSync, existsSync, lstatSync, readdirSync, readFileSy
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { KEEP_ENV, runGroup } from './check';
 import { ownDir } from './folder';
+import { unsafeTyped } from './repo-config';
 
 /**
  * A ticket's worktree as the daemon runs git on it after an agent may have edited it. `gitDir` is the
@@ -35,7 +36,13 @@ export type Committed = { ok: true; sha: string | null; tree: string; committed?
 export interface Ahead { commits: number; files: number; added: number; deleted: number }
 
 /** `hooksPath`: `core.hooksPath` (`~` expanded). `fsmonitor`: `core.fsmonitor` when it is no boolean. `filters`: every filter driver command that is not empty, by its key. */
-export interface Programs { hooksPath: string | null; fsmonitor: string | null; filters: { key: string; command: string }[] }
+/**
+ * `others`: the other commands git starts when a person asks it to, by their key (lower case, as git lists it), each not empty: diff
+ * and merge drivers (`diff.*.textconv|command`, `diff.external`, `merge.*.driver`), `core.pager` and `pager.*`, `core.editor`, `sequence.editor`,
+ * `core.sshcommand`, credential helpers and gpg programs (the general key and each per-URL or per-format one), and every alias that is
+ * a shell line (`!...`, kept with its `!`).
+ */
+export interface Programs { hooksPath: string | null; fsmonitor: string | null; filters: { key: string; command: string }[]; others: { key: string; command: string }[] }
 
 export interface GitReader {
   /** The branch checked out at `path`, a worktree of the repository whose main checkout is `main`; null when it is none, its HEAD is detached, or git fails. */
@@ -83,7 +90,13 @@ export interface GitReader {
    * a hook runs in: in a new worktree, from the files checked out there.
    */
   /** `clean`: the filter drivers that have a `clean` command and are not among `filters` (any `git status` in the worktree runs one). `fsmonitor`: `core.fsmonitor` when it names a program. */
-  checkoutRuns(main: string): Promise<{ hook: boolean; filters: string[]; clean: string[]; fsmonitor: string | null; hooksPath: string | null } | null>;
+  checkoutRuns(main: string): Promise<{ hook: boolean; filters: string[]; clean: string[]; fsmonitor: string | null; hooksPath: string | null; others: Programs['others'] } | null>;
+  /**
+   * Whether the `.git` of the worktree at `path` of `main` is what git made it: a regular file (no link) that holds `gitdir: ` and the
+   * git directory the main repository has for that worktree, and nothing else. An agent that rewrote it would lead every plain git
+   * run there (herdr's, a person's) to a git directory, a config and its programs, of its own. drover's own git never reads it.
+   */
+  pointerIntact(main: string, path: string): Promise<boolean>;
   /** What the git config names, as git reads it at `co` (conditional includes as they hold there), that git itself starts; read only, nothing is run. Null when git cannot say. */
   programs(co: Checkout): Promise<Programs | null>;
   /**
@@ -98,9 +111,11 @@ export interface GitReader {
    * so nothing of the files checked out and nothing of a hooks folder is run, whatever `core.hooksPath` is. It is registered with nothing
    * checked out first, and the config is read as that worktree sees it (`programs`): a relative `core.hooksPath`, a `core.fsmonitor`
    * program or any filter command there (git that herdr or a person runs in it later would start it on the stranger's files) takes the
-   * worktree away again. False then, and when git fails. A registration whose folder is gone is pruned first, so a lost one is made again.
+   * worktree away again, and so does any other command of the config that could start a file of the worktree (`unsafeTyped`, repo-config.ts).
+   * Null when it is made; else why not, a fixed text that names the config key when one refused it. The registration of this same path
+   * whose folder is gone is removed first (no other registration is touched), so a lost one is made again.
    */
-  addWorktree(main: string, path: string, branch: string): Promise<boolean>;
+  addWorktree(main: string, path: string, branch: string): Promise<string | null>;
   /** A commit's parents, subject and tree; null when git fails. */
   commitInfo(co: Checkout, sha: string): Promise<{ parents: string[]; subject: string; tree: string } | null>;
   /**
@@ -254,19 +269,25 @@ async function driverKeys(co: Checkout): Promise<string[] | null> {
 }
 
 const BOOLEAN = /^(true|false|yes|no|on|off|1|0|)$/i;
+/** The config keys whose value is a command git starts (`Programs`), as a pattern for `git config --get-regexp` (names are matched in lower case). */
+const PROGRAM_KEYS = '^(filter\\..*\\.(clean|smudge|process)|diff\\..*\\.(textconv|command)|diff\\.external|merge\\..*\\.driver|core\\.(pager|editor|sshcommand)|pager\\..*|sequence\\.editor|credential\\.(.*\\.)?helper|gpg\\.(.*\\.)?program|alias\\..*)$';
 
 /** `GitReader.programs`. */
 async function programsAt(co: Checkout): Promise<Programs | null> {
   if ((await run(co, ['rev-parse', '--git-dir'], { plain: true })).code !== 0) return null; // no repository: `git config` would answer from the user's own config alone
   const hooks = await run(co, ['config', '--type=path', '--get', 'core.hooksPath'], { plain: true });
   const monitor = await run(co, ['config', '--get', 'core.fsmonitor'], { plain: true });
-  const drivers = await run(co, ['config', '-z', '--get-regexp', '^filter\\..*\\.(clean|smudge|process)$'], { plain: true });
+  const drivers = await run(co, ['config', '-z', '--get-regexp', PROGRAM_KEYS], { plain: true });
   if ([hooks, monitor, drivers].some(r => r.code !== 0 && r.code !== 1)) return null; // 1: none
   const value = (r: { code: number; out: Buffer }): string | null => (r.code === 0 ? r.out.toString('utf8').replace(/\n$/, '') : null);
   // Each entry is `<key>\n<value>`; a driver whose command is empty is switched off.
-  const filters = list(drivers.out.toString('utf8')).filter(e => e.includes('\n') && !e.endsWith('\n')).map(e => ({ key: e.slice(0, e.indexOf('\n')), command: e.slice(e.indexOf('\n') + 1) }));
+  const all = list(drivers.out.toString('utf8')).filter(e => e.includes('\n') && !e.endsWith('\n')).map(e => ({ key: e.slice(0, e.indexOf('\n')), command: e.slice(e.indexOf('\n') + 1) }));
   const fsmonitor = value(monitor);
-  return { hooksPath: value(hooks), fsmonitor: fsmonitor !== null && !BOOLEAN.test(fsmonitor) ? fsmonitor : null, filters };
+  const filter = (f: { key: string }): boolean => f.key.startsWith('filter.');
+  return {
+    hooksPath: value(hooks), fsmonitor: fsmonitor !== null && !BOOLEAN.test(fsmonitor) ? fsmonitor : null, filters: all.filter(filter),
+    others: all.filter(f => !filter(f) && (!f.key.startsWith('alias.') || f.command.startsWith('!'))), // an alias that is no shell line is git's own command
+  };
 }
 
 /** The filter drivers among `keys` that have one of `vars`, by name. */
@@ -522,30 +543,44 @@ export const realGit: GitReader = {
     } catch { /* no such hook */ }
     const names = (...vars: string[]): string[] => [...new Set(found.filters.filter(f => vars.some(v => f.key.endsWith(`.${v}`))).map(f => f.key.slice('filter.'.length, f.key.lastIndexOf('.'))))].sort();
     const filters = names('smudge', 'process');
-    return { hook: (mode & 0o111) !== 0, filters, clean: names('clean').filter(n => !filters.includes(n)), fsmonitor: found.fsmonitor, hooksPath: found.hooksPath };
+    return { hook: (mode & 0o111) !== 0, filters, clean: names('clean').filter(n => !filters.includes(n)), fsmonitor: found.fsmonitor, hooksPath: found.hooksPath, others: found.others };
   },
 
   programs: programsAt,
 
+  async pointerIntact(main, path) {
+    const gitDir = await realGit.gitDir(main, path);
+    const file = join(path, '.git');
+    const st = lstatSync(file, { throwIfNoEntry: false });
+    if (gitDir === null || !st?.isFile() || st.size > 8192) return false;
+    const named = /^gitdir: ([^\n]+)\n?$/.exec(readText(file) ?? '')?.[1];
+    return named !== undefined && isAbsolute(named) && real(named) === real(gitDir);
+  },
+
   // The safe settings travel in the environment (`run`), so the checkout git starts for the new worktree has them too. No submodule is entered.
   async addWorktree(main, path, branch) {
     const co = { path: main, gitDir: '' };
-    if (!branch || branch.startsWith('-')) return false;
-    await run(co, ['worktree', 'prune']); // a registration whose folder is gone would refuse the branch
-    if ((await run(co, ['worktree', 'add', '--no-checkout', '--end-of-options', path, branch])).code !== 0) return false;
+    const failed = 'git could not make it';
+    if (!branch || branch.startsWith('-')) return failed;
+    // A registration of this very path whose folder is gone would refuse the branch. Not `worktree prune`: that drops every such
+    // registration, a person's own on a disk that is not mounted among them.
+    if (!existsSync(path)) await run(co, ['worktree', 'remove', '--force', '--end-of-options', path]);
+    if ((await run(co, ['worktree', 'add', '--no-checkout', '--end-of-options', path, branch])).code !== 0) return failed;
     const gitDir = await realGit.gitDir(main, path);
     const at = gitDir === null ? null : { path, gitDir };
     const found = at && await programsAt(at);
     const keys = at && await driverKeys(at);
-    const clear = found && keys && (found.hooksPath === null || isAbsolute(found.hooksPath)) && found.fsmonitor === null && !found.filters.length;
-    if (clear && (await run(at!, ['-c', 'submodule.recurse=false', 'reset', '--hard'], { filters: filterNames(keys) })).code === 0) return true;
+    const key = !found || !keys ? null
+      : found.hooksPath !== null && !isAbsolute(found.hooksPath) ? 'core.hooksPath' : found.fsmonitor !== null ? 'core.fsmonitor'
+      : (found.filters[0] ?? found.others.find(f => unsafeTyped(f.command) !== null))?.key;
+    if (found && keys && key === undefined && (await run(at!, ['-c', 'submodule.recurse=false', 'reset', '--hard'], { filters: filterNames(keys) })).code === 0) return null;
     await run(co, ['worktree', 'remove', '--force', '--end-of-options', path], { filters: keys ? filterNames(keys) : [] });
-    return false;
+    return key ? `its git config, as the new worktree reads it, sets ${key.replace(/[^\w.:/-]/g, '?').slice(0, 100)} to a program that git run there would start among the pull request's files` : failed;
   },
 
   async removeWorktree(main, path) {
     const co = { path: main, gitDir: '' };
-    if (!ownDir(path)) return (await run(co, ['worktree', 'prune'])).code === 0 ? 'removed' : 'failed';
+    if (!ownDir(path)) return existsSync(path) ? 'failed' : (await run(co, ['worktree', 'remove', '--force', '--end-of-options', path]), 'removed'); // gone already: its registration, and no other, goes
     const gitDir = await realGit.gitDir(main, path);
     const keys = gitDir === null ? null : await driverKeys({ path, gitDir });
     if (gitDir === null || !keys) return 'failed';

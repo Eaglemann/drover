@@ -36,7 +36,7 @@
  * wildcard words (64 patterns once brace lists are written out), or a patch of more than 1 MiB or
  * 2000 files, is denied before the work is done.
  */
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { seatIdOf, turnIdOf } from '../paths';
 import type { AgentKind, Power } from '../types';
 import { type Action, actionKey, findUnder, inside, kindOf, looksInto, lookups, MAX_COMMAND, Over, patchActions, real, realNearest, realPaths } from './actions';
@@ -86,6 +86,7 @@ const OWN = "drover's own files are not yours to touch: ";
 const tidy = (entry: string): string => entry.replace(/^\.\/+/, '').replace(/\/+$/, '');
 /** `entry` of a fence is `path` or a folder containing it. */
 const covers = (entry: string, path: string): boolean => inside(tidy(entry), path);
+const POINTER = "The .git file of a worktree is drover's own: it names that worktree's git directory. The action is denied.";
 const REVIEWED = 'Your work is being reviewed: nothing may be read, changed or run until its verdict is in. Stop and wait; you will be told.';
 const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt', 'reject.human.json'];
 const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks', 'traces'];
@@ -302,6 +303,10 @@ function judge(p: RunPolicy, a: Action): Verdict {
   // `echo <state>/*`, `test -r <state>/human.key`: text to those programs, but the shell lists the names and the test tells what is there
   const peeked = parsed.commands.flatMap(c => c.mentioned).find(q => ownFiles(q, false, false) === 'deny');
   if (peeked !== undefined) return own(peeked);
+  // A worktree's `.git` file, named by anything but a read: denied outright, before any grant or rule a human could lift (launch.ts has the same for the sandbox).
+  const pointers = worktrees.map(w => join(w.path, '.git'));
+  const names = (c: { named: string[]; args: string[] }): string[] => [...c.named, ...c.args.map(w => resolve(cwd, w))];
+  if (parsed.cls !== 'read' && (parsed.commands.some(c => names(c).some(n => pointers.includes(n))) || parsed.loose.some(t => /(^|[\s'"=<>/])\.git(\s|['"<>;|&)]|$)/.test(t)))) return hard(POINTER);
   if (spells(a.command, [state, p.stateDir], [ticket, p.ticketDir])) return own(state);
   // a second name for the disk (`/Volumes/<disk>/...`, `/proc/<pid>/root/...`): refused where the line is held to reading, asked about below otherwise
   const aliased = parsed.commands.find(c => c.elsewhere !== null)?.elsewhere;

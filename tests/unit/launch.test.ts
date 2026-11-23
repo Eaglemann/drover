@@ -81,7 +81,10 @@ test('claude, builder: every flag, the environment and every settings key', () =
   expect(fs.disabled).toBe(false);
   expect(fs.allowWrite).toEqual(['/s/tickets/S-1/03-build', '/w/api', '/w/web']);
   // Claude Code lets a sandboxed command in a linked worktree write the shared git directory: every git directory is denied, and what agents and shells load.
-  expect(fs.denyWrite).toEqual([...GIT_DIRS, ...loadedIn(['/w/api', '/w/web'])]);
+  // G2: each worktree's `.git` file, which names its git directory, is no agent's to write (it would point git at a directory of the agent's own).
+  expect(fs.denyWrite).toEqual(['/w/api/.git', '/w/web/.git', ...GIT_DIRS, ...loadedIn(['/w/api', '/w/web'])]);
+  expect(s.permissions.deny).toContain('Edit(//w/api/.git)');
+  expect(s.permissions.deny).toContain('Edit(//w/web/.git)');
   // The whole state directory, the user's own Claude Code and Codex folders (history, session records, settings), other tickets' worktrees, then the secret files.
   const own = ['/s', '/s/tickets/S-1/scopes', '/s/tickets/S-1/diffs', '/h/.claude', '/h/.codex', '/w/other-ticket'];
   expect(fs.denyRead.slice(0, own.length)).toEqual(own);
@@ -119,7 +122,7 @@ test('claude, builder: every flag, the environment and every settings key', () =
     'Edit(//s/tickets/*/scopes/**)', 'Edit(//s/tickets/*/results/**)', 'Edit(//s/tickets/*/feedback/**)', 'Edit(//s/tickets/*/diffs/**)', 'Edit(//s/tickets/*/asks/**)', 'Edit(//s/tickets/*/scripts/**)',
     'Edit(//s/tickets/*/briefs/**)', 'Edit(//s/tickets/*/brief.md)', 'Edit(//s/tickets/*/traces/**)', 'Edit(//s/tickets/*/reject.human.json)',
     'Edit(//s/tickets/*/pr/**)', 'Edit(//s/tickets/*/kept/**)', 'Edit(//s/tickets/*/panels/**)', 'Edit(//s/tickets/*/pending-feedback.md)', // P-F3, S-M2
-    'Edit(//s/tickets/*/ticket.md)', 'Edit(//s/tickets/*/*/findings.*.json)', // EN-F3.1, EN-F3.2: the ticket's own text, and a panel's checked findings in its run directory
+    'Edit(//s/tickets/*/ticket.md)', 'Edit(//w/api/.git)', 'Edit(//w/web/.git)', 'Edit(//s/tickets/*/*/findings.*.json)', // EN-F3.1, EN-F3.2: the ticket's own text, and a panel's checked findings in its run directory
   ]);
   // No Read rule covers the run's own control directory: its `drover` command lies there.
   expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(//s/runs'))).toEqual([]);
@@ -174,7 +177,7 @@ test('claude, reviewer: worktrees are write-denied, the run directory is not; no
   const l = launch({ ...base, persona: persona('claude', READER) });
   const s = JSON.parse(l.files[0]!.text);
   expect(s.sandbox.filesystem.allowWrite).toEqual(['/s/tickets/S-1/03-build']);
-  expect(s.sandbox.filesystem.denyWrite).toEqual(['/w/api', '/w/web', ...GIT_DIRS, ...loadedIn(['/w/api', '/w/web'])]);
+  expect(s.sandbox.filesystem.denyWrite).toEqual(['/w/api', '/w/web', '/w/api/.git', '/w/web/.git', ...GIT_DIRS, ...loadedIn(['/w/api', '/w/web'])]);
   expect(l.args).toEqual(CLAUDE_ARGS);
   expect(l.env).toEqual({ CLAUDE_CONFIG_DIR: '/s/claude-home', DISABLE_AUTOUPDATER: '1' });
   // Everything else is what a builder gets.
@@ -182,7 +185,7 @@ test('claude, reviewer: worktrees are write-denied, the run directory is not; no
   expect({ ...s, sandbox: { ...s.sandbox, filesystem: { ...s.sandbox.filesystem, allowWrite: 0, denyWrite: 0 } } })
     .toEqual({ ...b, sandbox: { ...b.sandbox, filesystem: { ...b.sandbox.filesystem, allowWrite: 0, denyWrite: 0 } } });
   for (const power of ['edit_code', 'edit_docs', 'run_tests'] as const) {
-    expect(settingsOf({ ...base, persona: persona('claude', ['read_code', power]) }).sandbox.filesystem).toMatchObject({ allowWrite: ['/s/tickets/S-1/03-build', '/w/api', '/w/web'], denyWrite: [...GIT_DIRS, ...loadedIn(['/w/api', '/w/web'])] });
+    expect(settingsOf({ ...base, persona: persona('claude', ['read_code', power]) }).sandbox.filesystem).toMatchObject({ allowWrite: ['/s/tickets/S-1/03-build', '/w/api', '/w/web'], denyWrite: ['/w/api/.git', '/w/web/.git', ...GIT_DIRS, ...loadedIn(['/w/api', '/w/web'])] });
   }
 });
 
@@ -1023,7 +1026,7 @@ test('on Linux only the loaded names that exist are write-denied; on macOS all o
   expect(loadedPaths(['/w/api', '/w/web'], 'darwin', () => false)).toEqual(loadedIn(['/w/api', '/w/web']));
   for (const name of ['.env', '.env.local', 'mise.local.toml', '.mise']) expect(loadedPaths(['/w/api'], 'darwin')).toContain(`/w/api/${name}`);
   const s = settingsOf({ ...base, loaded: loadedPaths(['/w/api', '/w/web'], 'linux', exists), persona: persona('claude', BUILDER) });
-  expect(s.sandbox.filesystem.denyWrite).toEqual([...GIT_DIRS, '/w/api/CLAUDE.md', '/w/web/.env']);
+  expect(s.sandbox.filesystem.denyWrite).toEqual(['/w/api/.git', '/w/web/.git', ...GIT_DIRS, '/w/api/CLAUDE.md', '/w/web/.env']);
 });
 
 // ---- persona loading ----

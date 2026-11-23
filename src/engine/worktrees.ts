@@ -26,8 +26,12 @@ export async function makeWorktree({ herdr, git }: Pick<Deps, 'herdr' | 'git'>, 
   const main = ticket.config!.repos[name]!;
   if (ticket.kind !== 'review') return herdr.createWorktree(main, branch);
   const path = reviewTree(ticket.key, name);
-  if (!(ownDir(path) && await git.branch(path, main) === branch) && !await git.addWorktree(main, path, branch)) {
-    throw new HerdrError('failed', `git could not make the worktree of ${name} at ${path} on ${branch}`);
+  const refused = ownDir(path) && await git.branch(path, main) === branch ? null : await git.addWorktree(main, path, branch);
+  if (refused !== null) {
+    try {
+      rmdirSync(dirname(path)); // the review's own folder, which the add made and left empty
+    } catch { /* not empty, or not there */ }
+    throw new HerdrError('failed', `the worktree of ${name} at ${path} on ${branch} was not made: ${refused}`);
   }
   return herdr.openWorktree(path, main);
 }
@@ -47,7 +51,8 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
   const safe = async (name: string, main: string): Promise<void> => {
     const wt = repo.worktreesFor(ticket.key).find(w => w.repo === name)!;
     const gitDir = await git.gitDir(main, wt.path);
-    const why = gitDir === null ? null : await unsafeConfig(git, name, { path: wt.path, gitDir }); // as the worktree sees it: a conditional include
+    const why = gitDir === null ? `${name}: drover cannot find the git directory of its new worktree, so it cannot tell whether git would start a file from that worktree.`
+      : await unsafeConfig(git, name, { path: wt.path, gitDir }); // as the worktree sees it: a conditional include
     if (why !== null) throw new Error(why);
   };
   for (const [name, path] of Object.entries(config.repos)) {
@@ -118,6 +123,19 @@ export async function closeMainWorkspaces(core: Core, panes: PaneInfo[]): Promis
     repo.dropMainWorkspace(main.repoPath);
     repo.log({ ticket: null, actor: 'daemon', action: 'workspace.close', reason: main.repoPath });
   }
+}
+
+/**
+ * The daemon's own look at each worktree's `.git` (git.ts `pointerIntact`), before a stage's check and before herdr is asked to open
+ * a worktree: why nothing more may run on the ticket, a fixed sentence that names the repo; null when every one is as it was made.
+ */
+export async function pointerChanged({ repo, git }: Pick<Deps, 'repo' | 'git'>, ticket: Ticket, only?: string): Promise<string | null> {
+  for (const wt of orderedWorktrees(repo, ticket).filter(w => only === undefined || w.repo === only)) {
+    if (!await git.pointerIntact(ticket.config!.repos[wt.repo]!, wt.path)) {
+      return `${wt.repo}: the .git file of its worktree is not the one drover made the worktree with (changed, replaced or gone), so git run there could be led to a git directory of an agent's making. drover runs nothing more on this ticket: look at the worktree before you retry.`;
+    }
+  }
+  return null;
 }
 
 /** The ticket's worktrees in config repo order; agents work in a pane of the first. */
@@ -228,7 +246,7 @@ export async function removeWorktree(
       if (present(wt, panes)) await herdr.closeWorkspace(wt.workspaceId);
     } else if (!present(wt, panes)) {
       const main = repo.getTicket(wt.ticket)?.config?.repos[wt.repo];
-      if (main === undefined || !ownDir(wt.path) || await git.branch(wt.path, main) !== wt.branch) {
+      if (main === undefined || !ownDir(wt.path) || await git.branch(wt.path, main) !== wt.branch || !await git.pointerIntact(main, wt.path)) { // a `.git` that is not git's own: herdr is not led there
         repo.deleteWorktree(wt.ticket, wt.repo);
         const reason = `${wt.repo}: its workspace is gone from herdr; what is at ${wt.path} was left as it is (${why})`;
         repo.log({ ticket: wt.ticket, actor: 'daemon', action: 'worktree.gone', reason });

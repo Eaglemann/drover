@@ -704,7 +704,7 @@ test('B1: a read-only persona cannot write through uniq', () => {
   const reader = policy({ can: ['read_code'] });
   expect(evaluate(reader, shell('echo evil | uniq - src/a.ts'))).toMatchObject({ reason: 'power', title: expect.stringContaining('(run_tests)') });
   expect(evaluate(reader, shell('echo evil | uniq - CLAUDE.md'))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^config: /) });
-  expect(evaluate(reader, shell('echo x | uniq - .git'))).toMatchObject({ reason: 'never_auto', title: expect.stringMatching(/^config: /) });
+  expect(evaluate(reader, shell('echo x | uniq - .git'))).toMatchObject({ reason: 'hard', message: expect.stringMatching(/^The \.git file of a worktree is drover's own/) }); // G2: no ask a human could approve
   for (const p of [reader, policy()]) {
     expect(evaluate(p, shell(`echo '{}' | uniq - ${ticketDir}/scope.json`))).toMatchObject({ reason: 'hard', message: expect.stringContaining(`drover's own files are not yours to touch: ${ticketDir}/scope.json. Of this ticket's folder you may read ticket.md`) });
     expect(evaluate(p, shell(`sort -o ${ticketDir}/scope.json src/a.ts`))).toMatchObject({ reason: 'hard' });
@@ -1000,6 +1000,12 @@ test.each([
 test('git commands that neither write a ref nor name refs/drover/ are judged as before', () => {
   const p = policy({ can: ['read_code', 'edit_code', 'run_tests'] });
   for (const c of ['git status', 'git log --oneline', 'git diff HEAD', 'git show-ref', 'ls refs', 'cat docs/drover.md']) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'allow' });
+  // G5: a colon and a star in a command that takes no refspec are no refspec
+  for (const c of ["git log --format='%h:*'", 'git show HEAD:*', "git grep -n 'a:*'", "git log --grep 'fix:*'"]) expect(evaluate(p, shell(c))).not.toMatchObject({ message: KEPT });
+  // ... while one in a fetch, push, pull or remote, or in a config value, still is
+  for (const c of ["git pull . 'refs/heads/zz*:*'", "git remote add x . && git -c 'remote.x.fetch=refs/heads/*:refs/dro*' fetch x", "git config remote.x.fetch 'refs/heads/*:*'", "git remote set-branches x 'a:*'"]) {
+    expect(evaluate(p, shell(c))).toEqual({ decision: 'deny', reason: 'hard', message: KEPT });
+  }
   // a refspec whose destination only looks alike is no kept ref: it is judged as any fetch
   for (const c of ["git fetch origin 'refs/heads/*:refs/remotes/origin/*'", "git fetch . 'refs/heads/*:refs/drafts/*'", "git fetch . 'refs/heads/a:refs/heads/dr*'"]) expect(evaluate(p, shell(c))).not.toMatchObject({ message: KEPT });
   // a push stays the never-auto ask a human may approve, and so does a git call whose sub-command cannot be told (n7)
@@ -1046,4 +1052,19 @@ test('every name the daemon keeps in a ticket folder is on the Edit deny list, a
       expect(evaluate(p, shell(`echo x > ${at}`))).toMatchObject({ decision: 'deny', reason: 'hard' });
     }
   }
+});
+
+// G2: a worktree's `.git` is a file that names its git directory. Rewritten, any plain git there (herdr's, the human's) would read a git
+// directory, and so a config and its programs, of the agent's own making. No tool call may write, move, remove or replace it; no grant lifts that.
+test('the .git file of a worktree is denied outright to every write, by a file tool and by a shell line, whatever was granted', () => {
+  const POINTER = "The .git file of a worktree is drover's own: it names that worktree's git directory. The action is denied.";
+  const lines = ['echo "gitdir: .cache/g" > .git', `rm ${wt}/.git`, 'mv .git .git2', 'ln -sf /tmp/x .git', `cp /tmp/g ${wt}/.git`, 'rm -f ./.git && mkdir .git', 'tee .git < /tmp/g', "sh -c 'echo x > .git'"];
+  for (const p of [policy({ can: ['read_code', 'edit_code', 'run_tests', 'commit'] }), policy({ can: ['read_code', 'edit_code', 'run_tests'], grants: [...lines.map(sk), `write:${wt}/.git`] })]) {
+    for (const c of lines) expect(evaluate(p, shell(c))).toEqual({ decision: 'deny', reason: 'hard', message: POINTER });
+    for (const tool of ['Write', 'Edit']) expect(call('claude', tool, { file_path: `${wt}/.git`, content: 'gitdir: x' }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+    expect(call('codex', 'apply_patch', { command: `*** Begin Patch\n*** Update File: ${wt}/.git\n*** End Patch` }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+  }
+  // Reading it, and a file that only has such a name further down, are judged as before.
+  expect(evaluate(policy(), shell('cat .git'))).toMatchObject({ decision: 'allow' });
+  expect(evaluate(policy({ can: ['read_code', 'edit_code', 'run_tests'] }), shell('echo x > src/notes.git'))).not.toMatchObject({ message: POINTER });
 });

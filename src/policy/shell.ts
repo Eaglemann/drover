@@ -134,6 +134,18 @@ const reachesKept = (word: string): boolean => {
   return at >= 0 && 'refs/drover/'.startsWith(to.slice(0, at)); // a `*` alone too: it takes every ref in
 };
 
+/**
+ * The words of a git command that can be a refspec: every argument of `fetch`, `push`, `pull`, `remote` and `config`, and the value
+ * that follows a `-c`. No other sub-command takes one: `git log --format='%h:*'` or `git show HEAD:*` hold a colon and a star, and no ref.
+ * Where git stands behind another program its sub-command is not known: any of those words among the arguments counts.
+ */
+const REFSPEC_SUBS = ['fetch', 'push', 'pull', 'remote', 'config'];
+const refspecWords = (c: { name: string; unknown?: boolean; args: string[] }): string[] => {
+  const known = c.name === 'git' && !c.unknown;
+  if (known ? REFSPEC_SUBS.includes(gitCall(c.args).sub ?? '') : c.args.some(w => REFSPEC_SUBS.includes(w))) return c.args;
+  return c.args.filter((_, i) => c.args[i - 1] === '-c');
+};
+
 /** What an agent is told of a command `keptRefs` finds, after the hook's `drover: `: denied outright, with no ask a human could approve. */
 export const KEPT_REFS_DENIED = "refs/drover/ is drover's own record; the action is denied.";
 
@@ -150,7 +162,7 @@ export const keptRefs = (parsed: Parsed): boolean => parsed.commands.some(c => {
   const git = c.name === 'git' || c.heads.includes('git');
   const plumbing = (sub: string): boolean => (c.name === 'git' && !c.unknown ? gitCall(c.args).sub === sub : git && c.args.includes(sub));
   return [c.text, ...c.args].some(w => w.includes('refs/drover')) || plumbing('update-ref') || plumbing('fast-import')
-    || (git && c.args.some(reachesKept))
+    || (git && refspecWords(c).some(reachesKept))
     || (c.cls !== 'read' && [...c.named, ...c.args].some(w => /(^|\/)\.git\/packed-refs$/.test(w)));
 });
 

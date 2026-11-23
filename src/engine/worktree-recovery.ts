@@ -8,7 +8,7 @@ import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { hasOpenAsk, settle } from './recovery';
 import { ticketTo } from './transitions';
-import { makeWorktree, refreshWorktreeList } from './worktrees';
+import { makeWorktree, pointerChanged, refreshWorktreeList } from './worktrees';
 
 /*
  * Worktrees whose workspace is gone from herdr, found by reconciliation (recovery.ts): the human is
@@ -109,6 +109,8 @@ export async function answerMissingWorktree(core: Core, ticket: Ticket, ask: Ask
     if (existsSync(wt.path)) {
       const on = await git.branch(wt.path, ticket.config!.repos[name]!);
       if (on !== wt.branch) throw new HerdrError('failed', `the checkout at ${wt.path} is on ${on ?? 'no branch'}, not ${wt.branch}`);
+      const moved = await pointerChanged(core.deps, ticket, name); // before herdr's git is led there
+      if (moved !== null) throw new HerdrError('failed', moved);
       created = await herdr.openWorktree(wt.path, ticket.config!.repos[name]!);
     } else created = await makeWorktree(core.deps, ticket, name, wt.branch);
   } catch (e) {

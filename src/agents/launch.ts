@@ -226,6 +226,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
         ...secrets.deny.map(p => rule('Read', p)),
         rule('Edit', `${state}/human.key`), rule('Edit', `${state}/drover.db*`), rule('Edit', `${state}/runs/**`), rule('Edit', `${state}/supervisor/**`), rule('Edit', `${state}/seats/**`), rule('Edit', `${state}/claude-home/**`), rule('Edit', `${state}/codex-home/**`),
         ...TICKET_FILES.map(f => rule('Edit', `${state}/tickets/*/${f}`)),
+        ...worktrees.map(w => rule('Edit', `${w}/.git`)),
         // The checked findings a panel keeps in its run directory, read again at the pr gate (panel.ts). Not for a seat: a reviewer's own file has that name.
         ...(seatIdOf(i.runDir) === null ? [rule('Edit', `${state}/tickets/*/*/findings.*.json`)] : []),
       ],
@@ -236,7 +237,10 @@ function claude(i: LaunchInput, writable: boolean): Launch {
       filesystem: {
         disabled: false,
         allowWrite: [i.runDir, ...(writable ? worktrees : [])],
-        denyWrite: [...(writable ? [] : worktrees), ...i.gitDirs, ...i.loaded],
+        // Each worktree's `.git`: the file that names its git directory. Rewritten by a command an agent starts (a test, a build), any plain
+        // git there would read a git directory, a config and its programs, of the agent's own. Codex's sandbox refuses that write by
+        // itself in every writable root (0.145, probed with `codex sandbox`), and has no list to add to.
+        denyWrite: [...(writable ? [] : worktrees), ...worktrees.map(w => `${w}/.git`), ...i.gitDirs, ...i.loaded],
         denyRead: [state, `${i.ticketDir}/scopes`, `${i.ticketDir}/diffs`, `${i.home}/.claude`, `${i.home}/.codex`, ...i.others, ...seats, ...secrets.deny],
         // The narrower path wins: this run's control directory and this ticket's folder, inside the state directory.
         allowRead: [i.ctl, i.ticketDir, ...secrets.allow],
