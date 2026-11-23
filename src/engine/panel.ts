@@ -43,7 +43,7 @@ export const MAX_FINDINGS = 200;
 export const MAX_FINDINGS_BYTES = 256 * 1024;
 
 const MAX_TEXT = 2000;
-const MAX_RAISED = 50;
+export const MAX_RAISED = 50; // `raise` findings a pr gate lists (`raiseText`)
 const MAX_SHOWN = 300;
 const SEVERITIES: unknown[] = ['blocking', 'raise', 'nit'];
 const CONTROL = /(?!\n)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u; // what `plain` cleans, but a line feed

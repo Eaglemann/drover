@@ -204,6 +204,7 @@ export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage
   runTo(repo, run.id, 'waiting_gate');
   ticketTo(repo, ticket.key, 'waiting_human');
   insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'task', ...task, options: [], kind: 'human_stage', subject: null }, 'daemon');
+  writeEvidence(core, ticket.key);
 }
 
 /**
@@ -286,8 +287,20 @@ const RUN_BOUND: AskKind[] = ['agent', 'block', 'grant', 'diff', 'gate', 'human_
  *
  * `why`: the human's reason, with `approve` on an approve ask only (why.ts): kept cleaned on the ask with the answer, and never typed.
  * Approving a grant, a diff finding or a budget without one is refused (`why_required`), whoever answers.
+ *
+ * Once an answer is recorded, the ticket's evidence is written again when it has been carried out, or when that threw (evidence.ts):
+ * an approval of a grant, a diff finding or a budget, a retry and a cancel are in the file at once, not at the next gate.
  */
 export async function answer(core: Core, askId: number, a: { answer: string; note?: string; notes?: string; why?: string; warn?(text: string): void }, proposal?: Proposal, actor: Actor = 'human'): Promise<void> {
+  try {
+    await recordAnswer(core, askId, a, proposal, actor);
+  } finally {
+    const ask = core.deps.repo.getAsk(askId);
+    if (ask?.state === 'answered' && ask.kind !== 'gate' && ask.kind !== 'human_stage') writeEvidence(core, ask.ticket); // those two: `applyGateAnswer` wrote it
+  }
+}
+
+async function recordAnswer(core: Core, askId: number, a: { answer: string; note?: string; notes?: string; why?: string; warn?(text: string): void }, proposal: Proposal | undefined, actor: Actor): Promise<void> {
   const { repo } = core.deps;
   const ask = repo.getAsk(askId);
   if (!ask) throw new EngineError('unknown_ask', `unknown ask: ${askId}`);
@@ -381,8 +394,11 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
  * `ask.apply` is logged with the run's new state (see `logApplied`). The ticket's evidence is written again once that is done (evidence.ts).
  */
 export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun, stage: Stage, ask: Ask): Promise<void> {
-  await gateAnswered(core, ticket, run, stage, ask);
-  writeEvidence(core, ticket.key);
+  try {
+    await gateAnswered(core, ticket, run, stage, ask);
+  } finally {
+    writeEvidence(core, ticket.key); // also when carrying it out threw: what was recorded by then is in the file
+  }
 }
 
 async function gateAnswered(core: Core, ticket: Ticket, run: StageRun, stage: Stage, ask: Ask): Promise<void> {

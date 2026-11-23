@@ -12,6 +12,7 @@ import { CHECK_PGID, killRecordedCheck } from './check';
 import { cancel, cleansAtEnd, closeLeftPanes, closePane, openRun, pause, restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
+import { writeEvidence } from './evidence';
 import { feedbackFile, readKept, readTicketRepos } from './folder';
 import { scopeKept } from './gates';
 import { pruneLeft } from './kept';
@@ -113,6 +114,8 @@ export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'star
     }
   }
   if (cause === 'start') await reconcileTurns(core, snapshot); // open proposals stay as stored (spec section 14)
+  // A daemon that starts writes the evidence of every ticket that has not ended once: what an earlier one recorded and did not get to write is in it.
+  if (seen.first) for (const t of repo.ticketRows()) if (!['new', 'done', 'cancelled'].includes(t.state)) writeEvidence(core, t.key);
 }
 
 async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<void> {
