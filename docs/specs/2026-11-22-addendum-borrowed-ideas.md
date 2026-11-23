@@ -1,6 +1,7 @@
 # drover: addendum on six borrowed ideas
 
 Amended 2026-11-22 after the plan's second pre-flight scan (D2, D4, D12, D16).
+Section 9 (two ideas borrowed from EGM, for plan 5) added 2026-11-23.
 
 Date: 2026-11-22. Amends `2026-11-18-engine-and-inbox-design.md` ("the spec"; "spec 10" is its
 section 10) and `../plans/2026-11-22-review-and-loops.md` ("plan 4"; "Task 7" is its task 7).
@@ -293,3 +294,98 @@ fixtures are cut from real records the owner supplies, with tokens and text remo
 
 Smoke cost **(call)**: V6, V7 and V11 need real prompts; plan 4's cap of 4 (Task 14) becomes 7,
 behind `DROVER_SMOKE_PROMPTS=1`.
+
+## 9. Borrowed from EGM (plan 5)
+
+Added 2026-11-23, after the product owner's review of google/elephant-goldfish-model ("EGM"). The
+owner agreed to both items and to their size: small, in plan 5. Nothing is copied from EGM's code or
+prompts. Every rule of section 1 holds. Lines marked **(call)** are the author's.
+
+**Intent.** Layers 2 and 4 of spec 12 (`ARCHITECTURE.md`, decision records) are only as good as
+they are true: a document nobody compares with the code drifts, and reviewers then judge against a
+stale rule (item 1). And a spec is itself a document that can be reviewed before code is written:
+by someone who knows nothing (can it be followed?) and by someone who must build it (can it be
+built?) (item 2).
+
+### 9.1 Drift report
+
+**Behaviour.** `drover drift <project> [--repo <r>] [--persona <p>] [--dry]` creates and starts a
+one-off, read-only ticket (`DRIFT-<n>`, kind `drift`), shaped like `drover loop`'s: a config the
+daemon synthesises, one worktree per repo at the main checkout's head, board, inbox, budget and
+recovery as for any ticket. It counts against `max_active_tickets`. **(call)**
+
+- Two stages: `drift` (a reader persona) and `read` (the human). The reader compares, per repo,
+  `ARCHITECTURE.md` and every file under `docs/decisions/` with the code, and writes `drift.md` in
+  its run directory: one heading per document it read, and under it only the differences, each as
+  what the document says, what the code does, and a `repo:file:line` where the code can be seen;
+  or the one line `No drift detected`. No summary of what agrees, no advice, no rewrite.
+- The reader is launched read-only (`read_code` alone, whatever its file says), in its run
+  directory, like a review's brief writer. Default persona `standards`; it must be one a seat may
+  run (`claude`, `codex`, `fake`). **(call)**
+- The daemon keeps a checked copy (`<ticket folder>/drift.md`: a regular file of at most 256 KiB,
+  taken when the agent reports; a missing or oversized file refuses `done` with a fixed text) and
+  shows it, cleaned, as the `read` task. Marking the task done ends the ticket; the worktrees are
+  removed when clean.
+- A repo with neither document is left out; when no repo of the project has either, the command
+  refuses before any ticket is made and names the onboarding ticket (spec 12).
+
+**Enforced by the daemon.** Only the human starts one, over the socket. The ticket has no `pr`,
+`watch` or `remember` stage and its persona holds no write power, so nothing is edited, committed
+or pushed; a change found in a worktree after the stage is held against `read_code` by the diff
+check, as for any read-only stage. The report is agent-written text: data, shown cleaned, never
+typed, never read as an instruction. The daemon does not judge whether a difference is real.
+
+**What is not built.** Fixing drift (the human starts an ordinary ticket from the report);
+a schedule (`drover drift` is run by hand); comparing any document but these two kinds; a drift
+check inside the ordinary flow (the Standards reviewer already reads both); a score.
+
+### 9.2 Two document reviewers for the spec, before its gate
+
+Changed 2026-11-23 by the product owner's ruling: the reviewers read the spec *before* the human's
+gate, and a finding may point at the spec itself. That needs a small change to the panel; the first
+draft of this section had none, and put the panel after the gate.
+
+**Behaviour.** A stage that has a persona owner and `gate: human` may name a panel:
+
+```yaml
+- id: spec
+  owner: planner
+  prompt: prompts/spec.md
+  gate: human
+  panel: [comprehension, readiness]      # read-only reviewers of this stage's own output
+  panel_prompt: prompts/spec-review.md
+```
+
+- When the stage's agent has reported and its changes were read and accepted, the daemon seats one
+  reviewer per persona of `panel` on that run, and asks the gate only after the panel has passed.
+  So the human approves a reviewed spec.
+- The stage's own output is kept by the daemon when its agent reports (for `spec`: `spec.md`, a
+  regular file of at most 256 KiB; missing: `done` is refused with a fixed text), where no agent
+  can write. Reviewers read that copy.
+- A finding may point at a file and line of a worktree, as today, or at the kept output: repo
+  `@stage`, file `spec.md`, a line of it. The daemon checks it against the kept copy with the same
+  line counter and bounds as a worktree finding; a finding that names any other file of the ticket
+  folder, or a line that does not exist, is dropped and counted.
+- Everything else is plan 4's panel, unchanged: the findings file and its vetting, the verdict the
+  daemon computes, the ask when a reviewer does not finish, the ask when a blocking finding was
+  dropped. A blocking finding rejects the run: the stage starts again (at `on_reject`, by default
+  itself) with the checked findings named to its agent as files, never typed. `raise` findings are
+  listed on that stage's gate.
+- `drover init` ships the two personas, both read-only (`read_code`, `comment`, `reject_stage`),
+  as the `spec` stage's panel, and `prompts/spec-review.md`:
+  - `comprehension`: can a newcomer with no prior context follow this spec? It flags terms used
+    and never defined, steps that are missing, and references to things the reader cannot find.
+  - `readiness`: can this be built as written? It flags interfaces that are named and not
+    specified, acceptance criteria no test or command could check, and decisions the spec leaves
+    to the builder without saying so.
+
+**Enforced by the daemon.** The reviewers are seats: read-only, no ask, no grant. While one is
+seated the stage's own agent is denied everything, so it cannot change what is being read. A panel
+that keeps rejecting is bounded by the stage's `max_attempts`, after which the human chooses (the
+`reject_limit` ask). A finding's text reaches the next agent only as the path of a daemon-written
+file, and the human cleaned.
+
+**What is not built. (call)** A named output for any stage but `spec` (a panel on another gated
+stage can point at worktree files only); a panel on a stage without a gate or with a judge; a
+finding that points at any other file of the ticket folder. A stage with `owners` (plan 4's panel
+stage, after a build) is as it was.
