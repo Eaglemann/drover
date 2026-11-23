@@ -884,6 +884,34 @@ test('ask.notes opens an editor on the ask\'s notes file beside the board, and a
   expect(existsSync(join(stateDirOf(), 'tickets', 'SHOP-1', 'reject.human.json'))).toBe(false);
 });
 
-test('the socket protocol is at the version whose ticket.show takes evidence', () => {
-  expect(PROTOCOL).toBe(9);
+test('the socket protocol is at the version whose project.add answers offers', () => {
+  expect(PROTOCOL).toBe(10);
+});
+
+test('project.add answers the offers, and project.onboard adds a ticket that is not started', async () => {
+  const { projectRoot: path, repo } = await serve();
+  writeFileSync(join(path, 'repos/api/ARCHITECTURE.md'), '# api\n');
+  const added = await call<{ offers: string[] }>('project.add', { path }, noAuto);
+  expect(added.offers).toHaveLength(1);
+  expect(added.offers[0]).toMatch(/^repo web has no ARCHITECTURE\.md: .* drover project onboard shop --repo web$/);
+  expect(await call('project.onboard', { project: 'shop', repo: 'web' }, noAuto)).toMatchObject({ key: 'ONBOARD-web', state: 'new', project: 'shop', flow: null, kind: 'ticket', title: 'Onboard web: ARCHITECTURE.md and dependency rules' });
+  expect(readFileSync(join(stateDirOf(), 'tickets', 'ONBOARD-web', 'ticket.md'), 'utf8')).toContain('Write ARCHITECTURE.md at the top of the repo web');
+  // added as any ticket is, by the human, and not started: no run, no worktree, nothing in herdr
+  expect(repo.logFor('ONBOARD-web').map(e => [e.actor, e.action])).toEqual([['human', 'ticket.add']]);
+  expect(repo.runsFor('ONBOARD-web')).toEqual([]);
+  expect(repo.worktreesFor('ONBOARD-web')).toEqual([]);
+  await expect(call('project.onboard', { project: 'shop', repo: 'web' }, noAuto)).rejects.toMatchObject({ code: 'duplicate_ticket', message: 'ticket ONBOARD-web already exists' });
+});
+
+test('project.onboard refuses what it cannot onboard, and is for the human only', async () => {
+  const { projectRoot: path, repo, socket } = await serve();
+  writeFileSync(join(path, 'repos/api/ARCHITECTURE.md'), '# api\n');
+  await expect(call('project.onboard', { project: 'shop', repo: 'api' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'repo api already has ARCHITECTURE.md' });
+  await expect(call('project.onboard', { project: 'shop', repo: 'nope' }, noAuto)).rejects.toMatchObject({ code: 'unknown_repo', message: 'unknown repo nope; repos: api, web' });
+  await expect(call('project.onboard', { project: 'nope', repo: 'web' }, noAuto)).rejects.toMatchObject({ code: 'unknown_project', message: 'unknown project: nope' });
+  await expect(call('project.onboard', { project: 'shop' }, noAuto)).rejects.toMatchObject({ code: 'bad_params' });
+  await expect(call('project.onboard', { project: 'shop', repo: 7 }, noAuto)).rejects.toMatchObject({ code: 'bad_params' });
+  expect(await ask(socket, { id: '1', method: 'project.onboard', params: { project: 'shop', repo: 'web' } })).toEqual({ id: '1', ...FORBIDDEN });
+  expect(repo.listTickets()).toEqual([]);
+  expect(existsSync(join(stateDirOf(), 'tickets', 'ONBOARD-web'))).toBe(false);
 });

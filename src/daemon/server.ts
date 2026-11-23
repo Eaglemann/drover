@@ -15,6 +15,7 @@ import { evidenceText } from '../engine/evidence';
 import { ownDir, readKept, resultFile } from '../engine/folder';
 import { keptRounds, roundsDiff } from '../engine/kept';
 import { clearHold, limitsView } from '../engine/limits';
+import { onboardOffers, onboardTicket } from '../engine/onboard';
 import { present } from '../engine/ownership';
 import { type LoopInput, LOOP_ROUNDS, loopPlan, startLoop } from '../engine/oneoff';
 import { openReview, prepareReview } from '../engine/prreview';
@@ -267,7 +268,13 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     ping: () => ({ type: 'pong', protocol: PROTOCOL }),
     'project.add': async p => {
       const c = await engine.addProject(str(p, 'path'));
-      return { name: c.name, path: c.root, warnings: [...usageWarnings(c), ...await engine.repoWarnings(c.root)] };
+      return { name: c.name, path: c.root, warnings: [...usageWarnings(c), ...await engine.repoWarnings(c.root)], offers: onboardOffers(c) };
+    },
+    // The onboarding ticket of one repo (onboard.ts): added as `ticket.add` adds one, in the project's default flow, and not started.
+    'project.onboard': async p => {
+      const project = repo.getProject(str(p, 'project')), name = str(p, 'repo');
+      if (!project) throw new EngineError('unknown_project', `unknown project: ${str(p, 'project')}`);
+      return view(repo, await engine.addTicket({ project: project.name, ...onboardTicket(loadProject(project.path), name) }), p);
     },
     'project.list': () => repo.listProjects(),
     'ticket.add': async p => view(repo, await engine.addTicket({

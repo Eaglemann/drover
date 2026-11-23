@@ -89,8 +89,32 @@ test('--json prints one document', async () => {
 
 test('project add and list', async () => {
   const { projectRoot } = await serve();
+  const offer = (r: string) => `repo ${r} has no ARCHITECTURE.md: the architecture file, the dependency rules and the decision records are off for it; the scope fence still applies. To have them written in a ticket: drover project onboard shop --repo ${r}\n`;
+  expect((await run('project', 'add', projectRoot)).out).toBe(`project shop added\n${offer('api')}${offer('web')}`);
+  for (const r of ['api', 'web']) writeFileSync(join(projectRoot, 'repos', r, 'ARCHITECTURE.md'), '');
   expect((await run('project', 'add', projectRoot)).out).toBe('project shop added\n');
   expect((await run('project', 'list')).out).toBe(`shop  ${projectRoot}\n`);
+});
+
+test('project add prints each offer after its warnings, cleaned', async () => {
+  const d = await otherDaemon({ type: 'pong', protocol: PROTOCOL }, { 'project.add': { name: 'shop', warnings: ['w'], offers: ['o\u0007'] } });
+  try {
+    expect(await run('project', 'add', '/p')).toEqual({ code: 0, out: 'project shop added\nw\no?\n', err: '' });
+  } finally {
+    await d.close();
+  }
+});
+
+test('project onboard adds the onboarding ticket of a repo and does not start it', async () => {
+  const { repo } = await serve();
+  expect(await run('project', 'onboard', 'shop', '--repo', 'web')).toEqual({ code: 0, out: 'ONBOARD-web added\n', err: '' });
+  expect(repo.getTicket('ONBOARD-web')).toMatchObject({ state: 'new', title: 'Onboard web: ARCHITECTURE.md and dependency rules' });
+  expect((await run('ticket', 'list')).out).toBe('ONBOARD-web  new  -\n');
+  expect(await run('project', 'onboard', 'shop', '--repo', 'web')).toEqual({ code: 1, out: '', err: 'error: ticket ONBOARD-web already exists\n' });
+  expect(await run('project', 'onboard', 'shop', '--repo', 'nope')).toEqual({ code: 1, out: '', err: 'error: unknown repo nope; repos: api, web\n' });
+  expect(await run('project', 'onboard', 'shop')).toMatchObject({ code: 2, err: expect.stringContaining('missing --repo') });
+  expect(await run('project', 'onboard', '--repo', 'web')).toMatchObject({ code: 2, err: expect.stringContaining('usage: drover project onboard <project> --repo <r>') });
+  expect(JSON.parse((await run('project', 'onboard', 'shop', '--repo', 'api', '--json')).out)).toMatchObject({ key: 'ONBOARD-api', state: 'new' });
 });
 
 test('ticket add reads the body from a file', async () => {
@@ -904,7 +928,7 @@ test('ticket show --evidence prints the evidence, cleaned', async () => { // pla
   expect(Object.keys(JSON.parse((await run('ticket', 'show', 'SHOP-1', '--evidence', '--json')).out))).toEqual(['evidence']);
   expect(Object.keys(JSON.parse((await run('ticket', 'show', 'SHOP-1', '--json')).out))).not.toContain('evidence');
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(PROTOCOL).toBe(9);
+  expect(PROTOCOL).toBe(10);
 });
 
 test('ticket show prints an answer that has no pull requests or seats in it', () => {

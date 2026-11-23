@@ -66,7 +66,10 @@ Register the project. This starts the daemon if it is not running.
 ```
 $ drover project add my-shop
 project my-shop added
+repo api has no ARCHITECTURE.md: the architecture file, the dependency rules and the decision records are off for it; the scope fence still applies. To have them written in a ticket: drover project onboard my-shop --repo api
 ```
+
+The second line is an offer, one per repo that has no `ARCHITECTURE.md`; nothing is done until you run the command it names (see [Onboarding a repo](#onboarding-a-repo)). The walkthrough goes on without it.
 
 The project's name is the `name:` in its `drover.yaml`. `init` takes it from the folder name; for a folder named `.drover` inside a repo it takes the name of the folder above. Two projects cannot share a name: `project add` refuses a second folder with a name that is already registered. Change `name:` in one of them.
 
@@ -325,6 +328,7 @@ What `v` does, exactly. The board sends the daemon the ticket's key and its own 
 |---|---|
 | `drover init [dir]` | Write the template project into `dir` (default: the current directory). Refuses if `drover.yaml` or any template file exists. |
 | `drover project add <path>` | Register a project folder. |
+| `drover project onboard <project> --repo <r>` | Add the ticket `ONBOARD-<r>`, which has `ARCHITECTURE.md` and the dependency rules of that repo written; it is not started (see Onboarding a repo). |
 | `drover project list` | List registered projects. |
 | `drover daemon ensure` | Start the daemon if it is not running; print its status. |
 | `drover daemon status` | Print `running (pid N)` or `not running` (exit 1); after the pid, each limit hold and near-limit warning (see When a plan's limit is hit). |
@@ -625,6 +629,24 @@ A rule file that is a link or anything but a plain file fails the round without 
 **Other languages.** drover runs no other linter by itself. Add one to the stage's `check`: `go-arch-lint` for Go, ArchUnit for Java and Kotlin (as a test), `cargo-deny` for Rust (which crates may be depended on), `eslint-plugin-boundaries` where ESLint already runs.
 
 **What stays uncaught.** A redesign inside fenced files that breaks no dependency rule. The reviewer persona and you at the PR gate are the last checks.
+
+### Onboarding a repo
+
+Layers 2 to 4 need files a repo may not have yet. `drover project add` prints one line for each repo of the project whose folder has no `ARCHITECTURE.md` at its top (a link or a folder of that name counts as none), after its warnings and every time you run it:
+
+```
+repo web has no ARCHITECTURE.md: the architecture file, the dependency rules and the decision records are off for it; the scope fence still applies. To have them written in a ticket: drover project onboard shop --repo web
+```
+
+Doing nothing is declining: the project is added all the same, and that repo keeps the fence only.
+
+`drover project onboard <project> --repo <r>` adds a ticket with the key `ONBOARD-<r>` and the title `Onboard <r>: ARCHITECTURE.md and dependency rules`. It is added, not started: `drover ticket start ONBOARD-<r>` starts it, in the project's default flow unless you give `--flow`. Its body is a fixed text of drover's with the repo's name in it, and nothing read from the repo: write `ARCHITECTURE.md` from the code as it is (layers and modules, which may depend on which, the main entities, the patterns in use, a "never do" list); for TypeScript or JavaScript add dependency-cruiser as a dev dependency and a `.dependency-cruiser.cjs`, for Python import-linter and a `.importlinter`; describe what is, with a rule the code breaks today listed as a known exception; declare each of these files in the spec.
+
+It is a ticket like any other, with no power of its own. `ARCHITECTURE.md`, the rule file and the dependency manifest are on the ask-first list: the planner declares them in the spec as important changes, you approve them at the spec gate (or at the ask an agent raises when it tries one that was not declared), you read and correct the result at the gates, and it arrives as a draft pull request. Nothing is written into a repo outside a ticket.
+
+- The command is refused when the project has no such repo (`unknown repo <r>; repos: ...`), when the repo's folder already has the file (`repo <r> already has ARCHITECTURE.md`), and when a ticket `ONBOARD-<r>` exists in any state, a closed or cancelled one too (`ticket ONBOARD-<r> already exists`): for a second attempt, add an ordinary ticket under a key of your own. A repo whose name is longer than 56 characters makes a key longer than a ticket's may be, and is refused as an invalid key.
+- The offer looks at the repo's folder as it is on disk. The decision records look at the commit a ticket's worktree starts from: they begin with the first ticket started after the onboarding's pull request is merged and your checkout has it.
+- A linter the onboarding ticket adds is not run in that same ticket: its program appeared in the ticket (`<linter> not run: the linter program appeared or changed in this ticket; install it in setup`). It runs from the next ticket on, once your `setup` script installs it in the worktree.
 
 ### Decision records
 
@@ -938,7 +960,6 @@ The stage's commit has the same exposure as a check. Your repository's commit ho
 
 ## Not built yet
 
-- Drift guards: the onboarding ticket (`drover project onboard`, which the `pr` gate's records line names, is not a command yet)
 - Vault keeping
 
 ## Development

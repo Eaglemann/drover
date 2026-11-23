@@ -14,9 +14,9 @@ export const MAX_LINE = 1024 * 1024;
  * answer of `ask.answer`, when a reject could not take its ask's notes file. 6: plan limits (the board view's `limits` and each ticket's
  * `held`, the mark `z`; the methods `limits` and `limits.clear`). 7: `why` and `answeredAt` on every ask a view sends. 8: `why` in the params of
  * `ask.answer` (a client from before would approve with no reason, and a daemon from before would drop one). 9: `evidence` in the params of
- * `ticket.show`, which then answers `{ evidence }` and nothing else.
+ * `ticket.show`, which then answers `{ evidence }` and nothing else. 10: `offers` in the answer of `project.add`; the method `project.onboard`.
  */
-export const PROTOCOL = 9;
+export const PROTOCOL = 10;
 /** What a client says of a daemon whose `ping` gives another `PROTOCOL`, or none. */
 export const WRONG_VERSION = 'the running daemon is from another version of drover: run drover daemon stop, then try again';
 

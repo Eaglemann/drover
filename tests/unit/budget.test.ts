@@ -290,7 +290,7 @@ test('project add warns about agents with unknown usage', async () => {
   expect(added.warnings.sort()).toEqual([warn('dispatcher', 'cursor'), warn('skeptic', 'opencode')]);
   const out: string[] = [];
   await main(['project', 'add', env.projectRoot], { out: t => void out.push(t), err: () => {} });
-  expect(out.join('').trimEnd().split('\n').slice(1).sort()).toEqual([warn('dispatcher', 'cursor'), warn('skeptic', 'opencode')]);
+  expect(out.join('').trimEnd().split('\n').slice(1, 3).sort()).toEqual([warn('dispatcher', 'cursor'), warn('skeptic', 'opencode')]); // after them: the onboarding offers
 });
 
 test('a claude persona run counts against max_agents', async () => {
