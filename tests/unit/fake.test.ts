@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { isRecord } from '../../src/policy/evaluate';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { type FakeContext, peekStep, runFake, type Step, takeStep, stepsTaken } from '../../src/agents/fake';
@@ -634,3 +635,34 @@ test('two fake agents counting their steps at the same time lose none: one count
   expect([stepsTaken(dir, '@seat/skeptic'), stepsTaken(dir, '@seat/critic')]).toEqual([N, N]);
   expect(stepsTaken(dir, 'build')).toBe(0);
 }, 30_000);
+
+// Plan 5 Task 6: a dry run's pr stage leaves the decision record the daemon will ask for.
+test('before a pass of the pr stage the fake agent writes a record in each repo its context names, with the key and each stored reason', async () => {
+  const ctx = { ...context(), stageId: 'pr', ticket: 'S-1', records: ['api'] };
+  writeFileSync(join(ctx.ticketDir, 'scope.json'), JSON.stringify({ fence: {}, important: [
+    { category: 'dependencies', repo: 'api', file: 'package.json', why: 'w', approved: 'later', reason: 'needed for the tax lib' },
+    { category: 'infra', repo: 'api', file: 'Dockerfile', why: 'w', approved: 'spec' },
+    { category: 'infra', repo: 'api', file: 'infra/x', why: 'w', reason: 'never approved' },
+    { category: 'infra', repo: 'web', file: 'Dockerfile', why: 'w', approved: 'later', reason: 'web needs it too' },
+  ] }));
+  const { calls } = await drive(ctx, []);
+  expect(calls.map(c => c.method)).toEqual(['done']);
+  const dir = join(ctx.worktrees[0]!.path, 'docs/decisions');
+  const [name] = readdirSync(dir);
+  expect(readdirSync(dir)).toHaveLength(1);
+  expect(name).toMatch(/^\d{4}-\d{2}-\d{2}-S-1\.md$/);
+  expect(isRecord(`docs/decisions/${name}`, 'S-1')).toBe(true);
+  const text = readFileSync(join(dir, name!), 'utf8');
+  expect(text).toContain('Ticket S-1.');
+  expect(text).toContain('needed for the tax lib');
+  expect(text).not.toContain('never approved');
+  expect(text).not.toContain('web needs it too');
+  expect(existsSync(join(ctx.worktrees[1]!.path, 'docs'))).toBe(false); // web is not named
+  // a record a `write` step or an earlier round made is left as it is; with no repo named nothing is written
+  writeFileSync(join(dir, name!), 'mine S-1');
+  await drive(ctx, []);
+  expect(readFileSync(join(dir, name!), 'utf8')).toBe('mine S-1');
+  const none = { ...context(), stageId: 'pr' };
+  await drive(none, []);
+  expect(existsSync(join(none.worktrees[0]!.path, 'docs'))).toBe(false);
+});

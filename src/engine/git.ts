@@ -79,6 +79,14 @@ export interface GitReader {
   /** Which of `paths` (from the top, no trailing slash) a tree holds, as a file or as a folder with something in it. */
   holds(co: Checkout, tree: string, paths: string[]): Promise<string[] | null>;
   /**
+   * What lies directly in the folder `dir` (from the top, no trailing slash) of a tree, by name: for a regular file its blob and its size in
+   * bytes, `blob` null for anything else (a link, a folder, a submodule). Empty when the tree has no such folder, or `dir` is a file or a
+   * link there. Null when git fails or lists more than its output limit.
+   */
+  entries(co: Checkout, tree: string, dir: string): Promise<{ name: string; blob: string | null; size: number }[] | null>;
+  /** What a blob holds, as text; null when that is more than `max` bytes or git fails. */
+  blob(co: Checkout, sha: string, max: number): Promise<string | null>;
+  /**
    * Commits `tree`, which must be what `snapshot` gives now (else `changed`, nothing committed), on
    * `branch`, which must be what is checked out (else a refusal), as the repository's configured user,
    * its hooks running. Nothing to commit is
@@ -725,6 +733,18 @@ export const realGit: GitReader = {
     const entries = list(out); // a path itself, or, when another of the paths lies inside it, what it holds
     return paths.filter(p => entries.some(e => e === p || e.startsWith(`${p}/`)));
   },
+
+  async entries(co, tree, dir) {
+    const out = await text(co, ['ls-tree', '-z', '-l', '--end-of-options', tree, `${dir}/`]);
+    if (out === null) return null;
+    return list(out).map(line => {
+      const [mode, , sha, size] = line.slice(0, line.indexOf('\t')).split(/ +/);
+      const regular = mode === '100644' || mode === '100755';
+      return { name: line.slice(line.indexOf('\t') + 1 + dir.length + 1), blob: regular ? sha! : null, size: regular ? Number(size) : 0 };
+    });
+  },
+
+  blob: (co, sha, max) => text(co, ['cat-file', 'blob', sha], { max }),
 
   /**
    * The tree is staged without reading the working tree a second time: the private index that `stage`

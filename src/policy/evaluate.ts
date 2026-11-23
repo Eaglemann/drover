@@ -73,8 +73,8 @@ export interface RunPolicy {
    */
   searchIgnores?: boolean;
   /**
-   * Set for a run of the `pr` stage whose persona holds `edit_docs`: the ticket's key and the repos with an important change a human
-   * approved (engine/records.ts `recordRepos`). In those repos a decision record of the ticket (`isRecord`) is written with no ask and
+   * Set for a run of the `pr` stage whose persona holds `edit_docs`: the ticket's key and the repos that had `ARCHITECTURE.md` or
+   * `docs/decisions` when the ticket started and have an important change a human approved (engine/records.ts `recordRepos`). In those repos a decision record of the ticket (`isRecord`) is written with no ask and
    * outside the fence.
    */
   records?: { key: string; repos: string[] };
@@ -109,18 +109,24 @@ function spells(text: string, dirs: string[], except: string[]): boolean {
   return false;
 }
 
+/** Whether `text` holds `word` standing as a word of its own somewhere: no letter or digit right before or after it. */
+export function standsAlone(text: string, word: string): boolean {
+  if (word === '') return false;
+  const alnum = (c: string | undefined): boolean => c !== undefined && /[\p{L}\p{N}]/u.test(c);
+  for (let i = text.indexOf(word); i >= 0; i = text.indexOf(word, i + 1)) if (!alnum(text[i - 1]) && !alnum(text[i + word.length])) return true;
+  return false;
+}
+
 const RECORD = /^docs\/decisions\/([A-Za-z0-9][A-Za-z0-9._-]{0,99})\.md$/;
 /**
  * Whether `rel` (from the top of a worktree) names a decision record of the ticket `key`: `docs/decisions/<name>.md`, one level deep,
  * the name plain letters, digits, `.`, `_` and `-`, and holding the key with no letter or digit right before or after it, so that
- * S-1's record is not S-10's. Compared as written: another case or a look-alike character is another path.
+ * S-1's record is not S-10's (`.`, `_` and `-` are edges and key characters both, so S-1 also owns `S-1-2.md`). Compared as written:
+ * another case or a look-alike character is another path.
  */
 export function isRecord(rel: string, key: string): boolean {
   const name = RECORD.exec(rel)?.[1];
-  if (name === undefined || key === '') return false;
-  const alnum = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9]/.test(c);
-  for (let i = name.indexOf(key); i >= 0; i = name.indexOf(key, i + 1)) if (!alnum(name[i - 1]) && !alnum(name[i + key.length])) return true;
-  return false;
+  return name !== undefined && standsAlone(name, key);
 }
 
 /** The verdict on a tool call: every action it yields must be allowed. This is what a hook calls. */

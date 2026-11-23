@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { diffCommand } from '../../src/daemon/server';
 import { type Change, dropFetchRefs, gitHooksProblem, gitTooOld, hooksStayOn, realGit } from '../../src/engine/git';
@@ -1208,4 +1208,23 @@ test('a wrapped git call is not made when the config\'s hook names cannot be rea
     process.env.PATH = path;
   }
   expect((await realGit.facts({ path: main, gitDir: join(main, '.git') }))!.branch).toBe('main'); // not remembered: read again, and made
+});
+
+// Plan 5 Task 6: a ticket's decision records are read from the judged tree, which is what gets committed.
+test('entries lists what lies directly in a folder of a tree, and blob reads a regular file up to a cap', async () => {
+  const { wt, co } = await edited({ 'docs/decisions/S-1.md': 'S-1 record\n', 'docs/decisions/sub/x.md': 'x\n', 'docs/decisions/big.md': 'b'.repeat(3000), 'debug.log': 'ignored\n' });
+  symlinkSync('S-1.md', join(wt, 'docs/decisions/link.md'));
+  mkdirSync(join(wt, 'ldocs'));
+  symlinkSync('../docs/decisions', join(wt, 'ldocs/decisions'));
+  const tree = (await realGit.snapshot(co, index()))!.tree;
+  const found = (await realGit.entries(co, tree, 'docs/decisions'))!;
+  expect(found.map(e => [e.name, e.blob === null ? null : e.size])).toEqual([['S-1.md', 11], ['big.md', 3000], ['link.md', null], ['sub', null]]);
+  const blob = found[0]!.blob!;
+  expect(await realGit.blob(co, blob, 64)).toBe('S-1 record\n');
+  expect(await realGit.blob(co, found[1]!.blob!, 2999)).toBeNull(); // over the cap
+  expect(await realGit.blob(co, found[1]!.blob!, 3000)).toBe('b'.repeat(3000));
+  expect(await realGit.blob(co, 'nosuchblob', 64)).toBeNull();
+  // no such folder, a file, and a folder that is a link in the tree: nothing lies in it
+  for (const dir of ['nothere', 'a.txt', 'ldocs/decisions', 'docs/decisions/S-1.md']) expect(await realGit.entries(co, tree, dir)).toEqual([]);
+  expect(await realGit.entries(co, 'nosuchtree', 'docs/decisions')).toBeNull();
 });

@@ -42,7 +42,7 @@ import { panelRejects } from './panel';
 import { feedbackAfter } from './recovery';
 import { editsCode, keepRound, rejectedTrees } from './kept';
 import { markTouched } from './reject-notes';
-import { recordsHold } from './records';
+import { recordsBase, recordsHold } from './records';
 import { stopStage } from './rounds';
 import { rulesBase, rulesHold, rulesReported } from './rules';
 import { runTo, ticketTo } from './transitions';
@@ -252,6 +252,7 @@ export async function recordBase(core: Core, ticket: Ticket, run: StageRun): Pro
       const state: State = !kept ? now.state : kept.watched ? kept : { ...kept, watched: now.state.watched, unwatched: now.state.unwatched };
       return [wt.repo, { ...state, head: now.facts?.head ?? null, setupDone: wt.setupDone }];
     })) });
+    await recordsBase(core, ticket, run); // for a pr run: which repos had ARCHITECTURE.md or docs/decisions when the ticket started (records.ts)
   } catch (e) {
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'base.error', reason: `run ${run.id}: ${message(e)}` });
   }

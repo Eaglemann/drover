@@ -314,3 +314,11 @@ test('a new docs folder made for a record is no finding, and anything beside the
   expect(checkDiff(p, wt, d({ changes: [{ path: 'docs/decisions/2026-11-24-S-1.md', status: 'D' }, { path: 'ARCHITECTURE.md', status: 'A' }] }), []).map(v => [v.path, v.reason]))
     .toEqual([['docs/decisions/2026-11-24-S-1.md', 'ask_first'], ['ARCHITECTURE.md', 'ask_first']]);
 });
+
+test('only the record itself is let through under a new docs: a persona that edits code still gets the new folder as a finding', () => {
+  const p = policy({ can: ['read_code', 'edit_code', 'edit_docs', 'commit'], fence: { api: ['.'] }, records: { key: 'S-1', repos: ['api'] } });
+  for (const f of ['docs/decisions/2026-11-24-S-1.md', 'docs/notes.md', 'docs/tool/run.ts']) L.file(join(L.wt, f));
+  const changes: Change[] = ['docs/decisions/2026-11-24-S-1.md', 'docs/notes.md', 'docs/tool/run.ts'].map(path => ({ path, status: 'A' }));
+  expect(checkDiff(p, wt, d({ baseTops: ['src'], changes }), []).map(v => [v.path, v.reason])).toEqual([['docs', 'fence']]);
+  expect(checkDiff(p, wt, d({ baseTops: ['src'], changes: changes.slice(0, 1) }), [])).toEqual([]);
+});

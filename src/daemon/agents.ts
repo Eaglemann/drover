@@ -14,6 +14,7 @@ import { EngineError, message } from '../engine/errors';
 import { ownDir, readRegular, runPath } from '../engine/folder';
 import { resumeFallback, UUID } from '../engine/resume';
 import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
+import { recordRepos } from '../engine/records';
 import { orderedWorktrees } from '../engine/worktrees';
 import { stateDir, ticketDir } from '../paths';
 import { realNearest } from '../policy/actions';
@@ -399,6 +400,7 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
       ticket: run.ticket, stageId: run.stageId, runDir: runPath(run.ticket, run.n, run.stageId), ticketDir: ticketDir(run.ticket),
       worktrees: orderedWorktrees(repo, repo.getTicket(run.ticket)!).map(w => ({ repo: w.repo, path: w.path })), kind: repo.getTicket(run.ticket)!.kind,
       criteria: (readApproved(run.ticket)?.criteria ?? []).map(c => c.id), // the approved acceptance criteria's ids: what a self-audit's trace must hold (engine/audit.ts)
+      records: recordRepos(repo.getTicket(run.ticket)!, run), // the repos a pr run's decision records are asked for (engine/records.ts)
     }),
   };
 }

@@ -2,6 +2,7 @@ import { basename, join } from 'node:path';
 import { ctlDir } from '../agents/channel';
 import { plain } from '../cli/format';
 import { ticketDir } from '../paths';
+import { standsAlone } from '../policy/evaluate';
 import { readApproved } from '../policy/scope';
 import { PrError } from '../pr/driver';
 import type { Ask, PrRow, Stage, StageRun, Ticket } from '../types';
@@ -43,6 +44,8 @@ const MAX_TITLE = 200;
 const MAX_OUTPUT = 4096;
 const BAD_TEXT = `the pr stage must write pr.md, a regular file of at most ${MAX_PR_TEXT / 1024} KiB, in its run directory`;
 export const PR_HOLDS_REASON = 'pr.md holds a human\'s reason for an approval. A reason is quoted in a decision record only: remove it from pr.md, then run done again.';
+const REASON_WORDS = 4;
+const REASON_CHARS = 24;
 const NOT_KEPT = 'No pull request text was kept for this gate: approving it pushes nothing. Move the ticket back to pr to be shown what would be pushed.';
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 const NOT_AHEAD = 'no commits ahead of the main checkout';
@@ -107,19 +110,15 @@ export async function holdPr(core: Core, ticket: Ticket, run: StageRun): Promise
 
 /**
  * Whether the pull request's text holds a reason a human gave with an approval in this ticket: one kept on an important change of its
- * approved scope, or on any of its asks. A reason reaches a pull request only inside a decision record, a file of the diff the human
- * approves at the pr gate; never in the text drover posts. Both sides are compared as a reason is kept (`cleanWhy`: runs of white
- * space one space), and the reason as words of its own: no letter or digit right before or after it.
+ * approved scope, or on any of its asks. A reason reaches a pull request only inside a decision record, a file of the stage's diff;
+ * never in the text drover posts. Only a reason of at least `REASON_WORDS` words or `REASON_CHARS` characters is looked for: a shorter
+ * one (`ok`, `needed`) says nothing of its own and cannot be told from prose. Both sides are compared as a reason is kept (`cleanWhy`:
+ * runs of white space one space) and in lower case, the reason as words of its own: no letter or digit right before or after it.
  */
 function holdsReason(core: Core, ticket: Ticket, text: string): boolean {
   const reasons = [...(readApproved(ticket.key)?.important ?? []).map(i => i.reason), ...core.deps.repo.asksForTicket(ticket.key).map(a => a.why)];
-  const cleaned = plain(text.toWellFormed().replace(/\s+/g, ' '));
-  const alnum = (c: string | undefined): boolean => c !== undefined && /[\p{L}\p{N}]/u.test(c);
-  return reasons.some(r => {
-    if (!r) return false;
-    for (let i = cleaned.indexOf(r); i >= 0; i = cleaned.indexOf(r, i + 1)) if (!alnum(cleaned[i - 1]) && !alnum(cleaned[i + r.length])) return true;
-    return false;
-  });
+  const cleaned = plain(text.toWellFormed().replace(/\s+/g, ' ')).toLowerCase();
+  return reasons.some(r => !!r && (r.split(' ').length >= REASON_WORDS || [...r].length >= REASON_CHARS) && standsAlone(cleaned, r.toLowerCase()));
 }
 
 const commits = (ticket: Ticket, run: StageRun): boolean => run.persona !== null && ticket.config!.personas[run.persona]?.can.includes('commit') === true;

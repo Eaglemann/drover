@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { parse, stringify } from 'yaml';
@@ -130,6 +130,17 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     ahead: async () => ({ commits: 1, files: 0, added: 0, deleted: 0 }), // a branch at its pr stage has something to propose (pr.ts `unchanged`); a test sets 0
     tops: async () => ['src', 'lib', 'docs', 'package.json', 'README.md', 'fixed.txt'],
     holds: async () => [],
+    // A tree's folder is the worktree's folder as it is on disk, read as a tree would hold it: no folder behind a link, a link is no file.
+    entries: async (co, _tree, dir) => {
+      const kind = (p: string) => lstatSync(p, { throwIfNoEntry: false });
+      const parts = dir.split('/');
+      if (!parts.every((_, i) => kind(join(co.path, ...parts.slice(0, i + 1)))?.isDirectory())) return [];
+      return readdirSync(join(co.path, dir)).sort().map(name => {
+        const st = kind(join(co.path, dir, name))!;
+        return { name, blob: st.isFile() ? `disk:${join(co.path, dir, name)}` : null, size: st.isFile() ? st.size : 0 };
+      });
+    },
+    blob: async (_co, sha, max) => (lstatSync(sha.slice('disk:'.length)).size > max ? null : readFileSync(sha.slice('disk:'.length), 'utf8')),
     commit: async (co, message, tree, _branch, _index, _pgid, before) => {
       calls.push(`commit ${co.path} ${message} ${tree}`);
       const scripted = refusals.get(co.path)?.shift();

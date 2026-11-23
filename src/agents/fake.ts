@@ -13,7 +13,7 @@
  * on the next line. How many steps each stage has taken is kept in the folder `fake.state` beside it, one file per stage, supervisor or seat persona, so a
  * later run of the same stage carries on where the last stopped. A `write` step is followed at once
  * by the next step; a write that is refused or fails is reported as a reject. Before a pass of stage
- * `spec` it writes the stage's `scope.json` (`writeScope`), before a pass of stage `pr` its `pr.md` (`writePrText`),
+ * `spec` it writes the stage's `scope.json` (`writeScope`), before a pass of stage `pr` its `pr.md` (`writePrText`) and the decision records it is asked for (`writeRecords`),
  * before a pass of the `brief` stage of a review (a ticket of kind `review`) its `brief.md` (`writeBrief`).
  *
  * A pass the daemon refuses as `audit_required` (a stage with the self-audit on, engine/audit.ts) is answered as the checklist asks:
@@ -36,7 +36,7 @@
  * (into the seat's directory) is followed at once by the next step. With no step left a reviewer writes
  * no findings (`[]`) and a judge the dry run's verdict (`DRY_VERDICT`), and reports.
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
@@ -54,7 +54,7 @@ export type SupervisorStep = { propose: { answer: string; source: string } } | '
 
 export type SeatStep = { findings: unknown[] } | { verdict: object } | { write: { file: string; text: string } } | 'hang' | 'done';
 
-export interface FakeContext { ticket: string; stageId: string; runDir: string; ticketDir: string; worktrees: { repo: string; path: string }[]; kind?: string; criteria?: string[] }
+export interface FakeContext { ticket: string; stageId: string; runDir: string; ticketDir: string; worktrees: { repo: string; path: string }[]; kind?: string; criteria?: string[]; records?: string[] }
 
 export interface FakeDeps {
   call(method: AgentMethod, params: object): Promise<unknown>;
@@ -139,6 +139,22 @@ function writeScope(ctx: FakeContext): void {
 function writePrText(ctx: FakeContext): void {
   const file = join(ctx.runDir, 'pr.md');
   if (!existsSync(file)) writeFileSync(file, 'fake pull request text');
+}
+
+/**
+ * The decision records a pr run is asked for (engine/records.ts): in each repo the context names (`records`), unless a record of the
+ * ticket is there already, `docs/decisions/<today's date>-<key>.md` with the ticket key and each reason the ticket's approved scope
+ * (`scope.json` in the ticket folder) holds for an approved important change of that repo.
+ */
+function writeRecords(ctx: FakeContext): void {
+  for (const name of ctx.records ?? []) {
+    const dir = join(ctx.worktrees.find(w => w.repo === name)!.path, 'docs', 'decisions');
+    if (existsSync(dir) && readdirSync(dir).some(f => f.includes(ctx.ticket))) continue;
+    const important: { repo: string; approved?: string; reason?: string }[] = JSON.parse(readFileSync(join(ctx.ticketDir, 'scope.json'), 'utf8')).important;
+    const reasons = important.filter(i => i.repo === name && i.approved && i.reason !== undefined).map(i => `- ${i.reason}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${new Date().toISOString().slice(0, 10)}-${ctx.ticket}.md`), [`Ticket ${ctx.ticket}. A dry run's record of the important changes approved in this repo.`, ...reasons, ''].join('\n'));
+  }
 }
 
 /** The brief of a review of someone else's pull request, unless a `write` step made one. */
@@ -239,6 +255,7 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
       if (step === 'pass' || step === 'reject') {
         if (step === 'pass' && stageId === 'spec') writeScope(ctx);
         if (step === 'pass' && stageId === 'pr') writePrText(ctx);
+        if (step === 'pass' && stageId === 'pr') writeRecords(ctx);
         if (step === 'pass' && stageId === 'brief' && ctx.kind === 'review') writeBrief(ctx);
         await done(step, `fake ${step}`);
       } else if (step === 'pass-unaudited') {
