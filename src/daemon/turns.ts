@@ -11,7 +11,7 @@ import { ticketDir } from '../paths';
 import { supervisorPolicy } from '../policy/run-policy';
 import type { Repo } from '../store/repo';
 import type { SupervisorRun } from '../types';
-import { type Decision, type HookDeps, judgeCall, keepTranscript, screen, UNJUDGED, UNREADABLE } from './agents';
+import { type Decision, FOREIGN_DENIED, foreignRecord, type HookDeps, judgeCall, keepTranscript, screen, UNJUDGED, UNREADABLE } from './agents';
 import type { Judge } from './judge';
 import { bad, optStr, type Params, str } from './server';
 
@@ -66,6 +66,14 @@ export async function decideTurn(deps: HookDeps, called: SupervisorRun, params: 
   const now = live();
   if (!now) return denied(ENDED, label, 'state');
   if ('failed' in judged) return denied(UNJUDGED[judged.failed], s.tool, judged.failed);
+  const foreign = foreignRecord(s, now.turn.transcript, judged.transcript); // as a run's first judged call (agents.ts)
+  if (foreign !== null) {
+    void deps.engine.op(core => {
+      const turn = repo.getTurn(called.id)!;
+      return turn.state === 'ended' ? false : endTurn(core, turn, 'failed', foreign);
+    }).catch(e => console.error(`drover: ending ${label} failed: ${message(e)}`));
+    return denied(FOREIGN_DENIED, `${label}: ${foreign}`, 'extension');
+  }
   keepTranscript(repo, { key: `t${called.id}`, label, ticket: called.ticket }, s, judged.transcript, now.turn.transcript, path => repo.updateTurn(called.id, { transcript: path }));
   const v = judged.verdict;
   if (v.decision === 'allow') return { decision: 'allow' };

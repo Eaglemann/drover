@@ -120,7 +120,9 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
       for (const k of under) refs.delete(k);
       return under.length;
     },
-    checkoutRuns: async () => ({ hook: false, filters: [], hooksPath: null }),
+    checkoutRuns: async () => ({ hook: false, filters: [], clean: [], fsmonitor: null, hooksPath: null }),
+    programs: async () => ({ hooksPath: null, fsmonitor: null, filters: [] }),
+    removeWorktree: async (_main, path) => (rmSync(path, { recursive: true, force: true }), 'removed'),
     addWorktree: async (_main, path) => (mkdirSync(path, { recursive: true }), true),
     merges: async () => 0,
     ahead: async () => ({ commits: 1, files: 0, added: 0, deleted: 0 }), // a branch at its pr stage has something to propose (pr.ts `unchanged`); a test sets 0

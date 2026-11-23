@@ -67,7 +67,8 @@ test('claude, builder: every flag, the environment and every settings key', () =
   expect(l.args).toEqual(['--model', 'opus', '--effort', 'high', ...CLAUDE_ARGS]);
   expect(l.files.map(f => f.path)).toEqual(['/s/runs/9/claude-settings.json']);
   const s = JSON.parse(l.files[0]!.text);
-  expect(Object.keys(s).sort()).toEqual(['autoMemoryEnabled', 'disableAllHooks', 'hooks', 'permissions', 'sandbox']);
+  expect(Object.keys(s).sort()).toEqual(['autoMemoryEnabled', 'disableAllHooks', 'hooks', 'permissions', 'sandbox', 'syncClaudeAiPlugins', 'syncClaudeAiSkills']);
+  expect([s.syncClaudeAiSkills, s.syncClaudeAiPlugins]).toEqual([false, false]); // EN-F6.1: in the run's own settings file too, which Claude Code never writes
   expect(s.disableAllHooks).toBe(false);
   expect(s.autoMemoryEnabled).toBe(false); // nothing is carried from one agent's session into another's
   expect(Object.keys(s.sandbox).sort()).toEqual(['allowUnsandboxedCommands', 'autoAllowBashIfSandboxed', 'credentials', 'enableWeakerNestedSandbox', 'enableWeakerNetworkIsolation', 'enabled', 'failIfUnavailable', 'filesystem', 'network']);
@@ -113,11 +114,12 @@ test('claude, builder: every flag, the environment and every settings key', () =
     'WebFetch', 'WebSearch', 'mcp__*',
     'Read(//s/human.key)', 'Read(//s/drover.db*)', 'Read(//s/daemon.log)', 'Read(//s/claude-home/**)', 'Read(//s/codex-home/**)', 'Read(//s/tickets/S-1/scopes/**)', 'Read(//s/tickets/S-1/diffs/**)', 'Read(//h/.claude/**)', 'Read(//h/.codex/**)',
     ...fs.denyRead.slice(own.length).map((p: string) => `Read(/${p})`), // the same paths, in the same order
-    'Edit(//s/human.key)', 'Edit(//s/drover.db*)', 'Edit(//s/runs/**)', 'Edit(//s/supervisor/**)', 'Edit(//s/seats/**)',
+    'Edit(//s/human.key)', 'Edit(//s/drover.db*)', 'Edit(//s/runs/**)', 'Edit(//s/supervisor/**)', 'Edit(//s/seats/**)', 'Edit(//s/claude-home/**)', 'Edit(//s/codex-home/**)', // EN-F3.3
     'Edit(//s/tickets/*/scope.json)', 'Edit(//s/tickets/*/repos.json)', 'Edit(//s/tickets/*/worktrees.txt)', 'Edit(//s/tickets/*/setup.sh)', 'Edit(//s/tickets/*/notes/**)',
     'Edit(//s/tickets/*/scopes/**)', 'Edit(//s/tickets/*/results/**)', 'Edit(//s/tickets/*/feedback/**)', 'Edit(//s/tickets/*/diffs/**)', 'Edit(//s/tickets/*/asks/**)', 'Edit(//s/tickets/*/scripts/**)',
     'Edit(//s/tickets/*/briefs/**)', 'Edit(//s/tickets/*/brief.md)', 'Edit(//s/tickets/*/traces/**)', 'Edit(//s/tickets/*/reject.human.json)',
     'Edit(//s/tickets/*/pr/**)', 'Edit(//s/tickets/*/kept/**)', 'Edit(//s/tickets/*/panels/**)', 'Edit(//s/tickets/*/pending-feedback.md)', // P-F3, S-M2
+    'Edit(//s/tickets/*/ticket.md)', 'Edit(//s/tickets/*/*/findings.*.json)', // EN-F3.1, EN-F3.2: the ticket's own text, and a panel's checked findings in its run directory
   ]);
   // No Read rule covers the run's own control directory: its `drover` command lies there.
   expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(//s/runs'))).toEqual([]);
@@ -1758,4 +1760,11 @@ test('a claude launch denies Edit on reject.human.json', () => { // Task A3, D3:
     const deny: string[] = settingsOf({ ...base, persona: persona('claude', can) }).permissions.deny;
     expect(deny.filter(r => r.includes('reject.human.json'))).toEqual(['Edit(//s/tickets/*/reject.human.json)']); // readable: no Read rule
   }
+});
+
+// EN-F3.2: a reviewer writes `findings.<persona>.json` in its own seat directory: the rule for a panel's checked copies is not given to a seat.
+test('a seat\'s launch has no Edit rule on findings files, a stage run\'s has', () => {
+  const rule = 'Edit(//s/tickets/*/*/findings.*.json)';
+  expect(JSON.parse(launch(input('claude')).files[0]!.text).permissions.deny).toContain(rule);
+  expect(JSON.parse(launch({ ...input('claude'), runDir: '/s/tickets/S-1/seat-4', ctl: '/s/seats/4' }).files[0]!.text).permissions.deny).not.toContain(rule);
 });

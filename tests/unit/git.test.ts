@@ -986,36 +986,108 @@ test.each(['relative', 'absolute'] as const)('a review worktree is made with no 
   const main = repository({ 'a.txt': 'a\n', '.githooks/pre-commit': '#!/bin/sh\n' });
   sh(main, 'checkout', '-q', '-b', 'pr'); // the pull request: its author adds hooks to the folder the project keeps them in
   for (const h of HOOKS) trap(join(main, '.githooks', h), join(marks, `theirs-${h}`));
-  write(main, { '.gitattributes': '*.bin filter=big\n', 'x.bin': 'x\n' });
+  write(main, { 'x.bin': 'x\n' });
   sh(main, 'add', '-A');
   sh(main, 'commit', '-q', '-m', 'pr');
   sh(main, 'checkout', '-q', 'main');
   const own = tmp('drover-git-hooks-');
   for (const h of HOOKS) trap(join(own, h), join(marks, `own-${h}`));
-  sh(main, 'config', 'filter.big.smudge', trap(join(own, 'smudge'), join(marks, 'smudge'), 'cat'));
   sh(main, 'config', 'core.hooksPath', kind === 'relative' ? '.githooks' : own);
   expect((await realGit.checkoutRuns(main))!.hooksPath).toBe(kind === 'relative' ? '.githooks' : own);
 
   const path = join(tmp('drover-git-review-'), 'wt');
-  expect(await realGit.addWorktree(main, path, 'pr')).toBe(true);
-  expect(sh(path, '-c', 'core.hooksPath=/dev/null', 'rev-parse', 'HEAD')).toBe(sh(main, 'rev-parse', 'pr'));
-  expect(readFileSync(join(path, 'x.bin'), 'utf8')).toBe('x\n');
-  expect(statSync(join(path, '.githooks/post-index-change')).mode & 0o111).not.toBe(0); // the author's hooks are there, executable
-  // What the daemon runs there afterwards runs none either.
-  const co = await checkout(main, path);
-  expect((await realGit.snapshot(co, index()))!.tree).toBe(sh(main, 'rev-parse', 'pr^{tree}').trim());
-  expect((await realGit.facts(co))!.head).toBe(sh(main, 'rev-parse', 'pr').trim());
-  expect(readdirSync(marks)).toEqual([]);
-  // A path that is taken, or a branch that does not exist, is a failure, and runs nothing.
-  expect(await realGit.addWorktree(main, path, 'pr')).toBe(false);
+  // A relative hooks folder would be read from the pull request's files by any later git there: no worktree is left (last touch, PR-R1).
+  expect(await realGit.addWorktree(main, path, 'pr')).toBe(kind === 'absolute');
+  expect(existsSync(path)).toBe(kind === 'absolute');
+  if (kind === 'absolute') {
+    expect(sh(path, '-c', 'core.hooksPath=/dev/null', 'rev-parse', 'HEAD')).toBe(sh(main, 'rev-parse', 'pr'));
+    expect(readFileSync(join(path, 'x.bin'), 'utf8')).toBe('x\n');
+    expect(statSync(join(path, '.githooks/post-index-change')).mode & 0o111).not.toBe(0); // the author's hooks are there, executable
+    // What the daemon runs there afterwards runs none either.
+    const co = await checkout(main, path);
+    expect((await realGit.snapshot(co, index()))!.tree).toBe(sh(main, 'rev-parse', 'pr^{tree}').trim());
+    expect((await realGit.facts(co))!.head).toBe(sh(main, 'rev-parse', 'pr').trim());
+    expect(await realGit.addWorktree(main, path, 'pr')).toBe(false); // a path that is taken
+    expect(await realGit.removeWorktree(main, path)).toBe('removed');
+  }
   expect(await realGit.addWorktree(main, join(tmp('drover-git-review-'), 'wt'), 'no-such-branch')).toBe(false);
   expect(readdirSync(marks)).toEqual([]);
 
   // The control: the same worktree made by a plain git, as herdr makes one, does run them. The test would see a hook that fired.
   sh(main, 'worktree', 'add', '-q', '--detach', join(tmp('drover-git-plain-'), 'wt'), 'pr');
   const fired = readdirSync(marks);
-  expect(fired).toContain('smudge');
   expect(fired).toContain(kind === 'relative' ? 'theirs-post-index-change' : 'own-post-index-change');
   expect(fired).toContain(kind === 'relative' ? 'theirs-reference-transaction' : 'own-reference-transaction');
   if (kind === 'absolute') expect(fired).toContain('own-post-checkout');
+});
+
+// PR-R1, PR-N2, PR-N1 (last touch): nothing of a pull request's tree runs through drover's git in a review worktree, on the add, on a
+// look and on the removal, also for a program git picks by a clean filter, by `core.fsmonitor`, or by a config that is included only in
+// the new worktree. Each case has its control: a person's plain git in that worktree does run the program.
+/** A repository whose branch `pr` adds `.tools/run` (checked out before the files it filters), an executable that leaves `mark` behind, and gives every file the filter `evil`. */
+function withProgram(then = 'cat'): { main: string; mark: string; path: string } {
+  const mark = join(tmp('drover-git-marks-'), 'ran');
+  const main = repository({ 'a.txt': 'a\n' });
+  sh(main, 'checkout', '-q', '-b', 'pr');
+  trap(join(main, '.tools/run'), mark, then); // a filter passes its input on; a monitor program is given none to read
+  write(main, { '.gitattributes': '*.txt filter=evil\n', 'b.txt': 'b\n' });
+  sh(main, 'add', '-A');
+  sh(main, 'commit', '-q', '-m', 'pr');
+  sh(main, 'checkout', '-q', 'main');
+  return { main, mark, path: join(tmp('drover-git-review-'), 'wt') };
+}
+
+test.each<[string, string[]]>([
+  ['a clean filter', ['filter.evil.clean', './.tools/run']],
+  ['a relative core.fsmonitor', ['core.fsmonitor', '.tools/run']],
+])('with %s in the config, drover\'s add, look and removal of a review worktree run nothing of the pull request', async (_what, config) => {
+  const { main, mark, path } = withProgram(config[0] === 'core.fsmonitor' ? '' : 'cat');
+  sh(main, 'config', ...config);
+  const seen = (await realGit.checkoutRuns(main))!;
+  expect(config[0] === 'core.fsmonitor' ? seen.fsmonitor : seen.clean).toEqual(config[0] === 'core.fsmonitor' ? '.tools/run' : ['evil']); // and the review is refused for it (prreview.ts)
+  // A worktree made all the same (as before the refusal existed) is still handled without running it.
+  sh(main, 'worktree', 'add', '-q', '--no-checkout', path, 'pr');
+  sh(path, '-c', 'core.fsmonitor=false', '-c', 'filter.evil.clean=', 'reset', '-q', '--hard');
+  expect(ran(mark)).toBe(false);
+  const co = await checkout(main, path);
+  expect((await realGit.snapshot(co, index()))!.tree).toBe(sh(main, 'rev-parse', 'pr^{tree}').trim());
+  expect(await realGit.removeWorktree(main, path)).toBe('removed');
+  expect(existsSync(path)).toBe(false);
+  expect(ran(mark)).toBe(false);
+  // The control: herdr's `git worktree remove`, a plain git, runs the pull request's program.
+  const plain = join(tmp('drover-git-plain-'), 'wt');
+  sh(main, 'worktree', 'add', '-q', '--no-checkout', plain, 'pr');
+  sh(plain, '-c', 'core.fsmonitor=false', '-c', 'filter.evil.clean=', 'reset', '-q', '--hard');
+  sh(main, 'worktree', 'remove', plain);
+  expect(ran(mark)).toBe(true);
+});
+
+test('a program the config names only as the new worktree reads it (includeIf.onbranch) is seen before anything is checked out: no worktree is made', async () => {
+  const { main, mark, path } = withProgram();
+  const extra = join(tmp('drover-git-inc-'), 'extra.config');
+  write(join(extra, '..'), { 'extra.config': '[filter "evil"]\n\tsmudge = ./.tools/run\n' });
+  sh(main, 'config', 'includeIf.onbranch:pr.path', extra);
+  expect(await realGit.checkoutRuns(main)).toMatchObject({ filters: [], clean: [], fsmonitor: null }); // the main checkout does not see it
+  expect(await realGit.addWorktree(main, path, 'pr')).toBe(false);
+  expect(ran(mark)).toBe(false);
+  expect(existsSync(path)).toBe(false);
+  expect(sh(main, 'worktree', 'list', '--porcelain')).not.toContain(path);
+  // The control: a plain add runs it.
+  sh(main, 'worktree', 'add', '-q', join(tmp('drover-git-plain-'), 'wt'), 'pr');
+  expect(ran(mark)).toBe(true);
+});
+
+test('a review worktree whose folder went missing is made again', async () => { // PR-N1
+  const { main, path } = withProgram();
+  expect(await realGit.addWorktree(main, path, 'pr')).toBe(true);
+  rmSync(path, { recursive: true });
+  expect(await realGit.addWorktree(main, path, 'pr')).toBe(true);
+  expect(readFileSync(join(path, 'b.txt'), 'utf8')).toBe('b\n');
+  // A worktree with a change of somebody's is not removed, and says so.
+  write(path, { 'mine.txt': 'x\n' });
+  expect(await realGit.removeWorktree(main, path)).toBe('dirty');
+  expect(existsSync(join(path, 'mine.txt'))).toBe(true);
+  rmSync(join(path, 'mine.txt'));
+  expect(await realGit.removeWorktree(main, path)).toBe('removed');
+  expect(await realGit.removeWorktree(main, path)).toBe('removed'); // gone already: nothing left to remove
 });

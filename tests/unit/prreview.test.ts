@@ -64,6 +64,9 @@ async function reviewEnv(o: { overrides?: Record<string, unknown>; personas?: Re
   const added: string[][] = []; // every worktree drover's own git made
   const addWorktree = env.git.addWorktree;
   env.git.addWorktree = (...args) => (added.push(args), addWorktree(...args));
+  const removed: string[][] = []; // every worktree drover's own git removed
+  const removeWorktree = env.git.removeWorktree;
+  env.git.removeWorktree = (...args) => (removed.push(args), removeWorktree(...args));
   const deps = { repo: env.repo, pr: env.pr, git: env.git };
   /** `drover review <url>` as the daemon does it: prepared outside the queue, opened in it, and what follows waited for. */
   const review = async (url = URL) => {
@@ -73,7 +76,7 @@ async function reviewEnv(o: { overrides?: Record<string, unknown>; personas?: Re
     return ticket;
   };
   const driver = () => env.pr.calls.map(c => c.method).filter(m => m !== 'remoteUrl');
-  return { ...env, apiMain, state, deps, review, driver, added };
+  return { ...env, apiMain, state, deps, review, driver, added, removed };
 }
 
 const stageRun = (env: Env, stageId: string, key = KEY): StageRun => env.repo.runsFor(key).findLast(r => r.stageId === stageId)!;
@@ -277,6 +280,8 @@ const hookAt = (dir: string, mode = 0o755): void => {
 };
 const HOOK = 'a new worktree of api would run the repository\'s post-checkout hook on the pull request\'s files, outside any sandbox: drover review cannot be used with this repository yet';
 const RELATIVE = 'a new worktree of api would read its git hooks from the pull request\'s own files (core.hooksPath is not an absolute path): drover review cannot be used with this repository yet';
+const CLEAN = (names: string) => `a new worktree of api has the git filter ${names} (filter.<name>.clean), which any git status there would run on the pull request's files, outside any sandbox: drover review cannot be used with this repository yet`;
+const FSMONITOR = 'a new worktree of api has core.fsmonitor set to a program, which any git status there would run among the pull request\'s files, outside any sandbox: drover review cannot be used with this repository yet';
 const FILTER = (names: string) => `a new worktree of api would run the git filter ${names} (smudge or process, as git-lfs has) on the pull request's files, outside any sandbox: drover review cannot be used with this repository yet`;
 
 test.each<[string, (main: string) => void, string]>([
@@ -285,6 +290,9 @@ test.each<[string, (main: string) => void, string]>([
   // P-F1: a relative hooks folder is read from the new worktree, so from the pull request's own files, whatever hooks the main checkout has there.
   ['a relative core.hooksPath', main => void sh(['git', '-C', main, 'config', 'core.hooksPath', '.githooks']), RELATIVE],
   ['a relative core.hooksPath with a post-checkout hook', main => { sh(['git', '-C', main, 'config', 'core.hooksPath', 'tools/hooks']); hookAt(join(main, 'tools/hooks')); }, RELATIVE],
+  // PR-R1: any git status in the worktree (herdr's, a prompt's) runs a clean filter or a file-system monitor program on the pull request's files.
+  ['a configured clean filter', main => void sh(['git', '-C', main, 'config', 'filter.strip.clean', './tools/strip']), CLEAN('strip')],
+  ['a core.fsmonitor program', main => void sh(['git', '-C', main, 'config', 'core.fsmonitor', 'tools/watch']), FSMONITOR],
   ['a configured smudge filter', main => void sh(['git', '-C', main, 'config', 'filter.lfs.smudge', 'git-lfs smudge -- %f']), FILTER('lfs')],
   ['a configured process filter', main => { sh(['git', '-C', main, 'config', 'filter.crypt.process', 'tools/crypt']); sh(['git', '-C', main, 'config', 'filter.lfs.smudge', 'x']); }, FILTER('crypt, lfs')],
 ])('a repository with %s is refused before anything is fetched into a branch', async (_what, prepare, message) => {
@@ -298,7 +306,7 @@ test('a repository whose checkout runs nothing goes on; when git cannot say, it 
   const env = await realMain(main => {
     hookAt(join(main, '.git/hooks'), 0o644); // not executable: git does not run it
     writeFileSync(join(main, '.git/hooks/pre-commit'), '#!/bin/sh\n', { mode: 0o755 }); // another hook
-    sh(['git', '-C', main, 'config', 'filter.tidy.clean', 'tidy']); // runs when a file is added, never at a checkout
+    sh(['git', '-C', main, 'config', 'core.fsmonitor', 'true']); // git's own monitor: no program of anybody's
     sh(['git', '-C', main, 'config', 'filter.off.smudge', '']); // a driver switched off
   });
   expect(await prepareReview(env.deps, URL)).toMatchObject({ key: KEY });
@@ -438,7 +446,11 @@ test('marking the task done ends the review and removes the worktree; nothing wa
   await answer(env.engine, repo, KEY, 'pass');
   expect(repo.getTicket(KEY)!.state).toBe('done');
   expect(repo.worktreesFor(KEY)).toEqual([]);
-  expect(env.herdr.calls.filter(c => c.method === 'removeWorktree')).toHaveLength(1);
+  // PR-R1: drover's own git removes a review's worktree (herdr's would be a plain git on the author's files); herdr only closes its workspace.
+  expect(env.herdr.calls.filter(c => c.method === 'removeWorktree')).toEqual([]);
+  expect(env.removed).toEqual([[env.apiMain, join(`${stateDir()}-worktrees`, KEY, 'api')]]);
+  expect(env.herdr.calls.filter(c => c.method === 'closeWorkspace')).toHaveLength(1);
+  expect(existsSync(join(`${stateDir()}-worktrees`, KEY))).toBe(false);
   expect(pr.calls.filter(c => c.method === 'branchAt')).toHaveLength(1); // the branch was not touched again
   expect(repo.openAsks()).toEqual([]);
   expect(pr.calls.filter(c => c.method === 'push' || c.method === 'createDraft')).toEqual([]);

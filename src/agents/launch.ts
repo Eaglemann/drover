@@ -52,6 +52,7 @@
  * powers (persona.ts).
  */
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { readRegular, writeAtomic } from '../engine/folder';
@@ -92,7 +93,7 @@ const WRITES: Power[] = ['edit_code', 'edit_docs', 'run_tests'];
  */
 const READ_BY_GIT = ['**/.gitconfig'];
 /** What the daemon keeps in a ticket folder; no file tool may change them (the run directories beside them are the agents'). A test reads the names the source joins to a ticket folder and holds this list to them. */
-export const TICKET_FILES = ['scope.json', 'repos.json', 'worktrees.txt', 'setup.sh', 'notes/**', 'scopes/**', 'results/**', 'feedback/**', 'diffs/**', 'asks/**', 'scripts/**', 'briefs/**', 'brief.md', 'traces/**', 'reject.human.json', 'pr/**', 'kept/**', 'panels/**', 'pending-feedback.md'];
+export const TICKET_FILES = ['scope.json', 'repos.json', 'worktrees.txt', 'setup.sh', 'notes/**', 'scopes/**', 'results/**', 'feedback/**', 'diffs/**', 'asks/**', 'scripts/**', 'briefs/**', 'brief.md', 'traces/**', 'reject.human.json', 'pr/**', 'kept/**', 'panels/**', 'pending-feedback.md', 'ticket.md'];
 /**
  * At the top of each worktree, never written by a sandboxed command: what an agent's program loads
  * when it starts, and what the shell of a new pane (direnv, mise, asdf, nvm, a `.env` autoloader)
@@ -215,6 +216,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
   const settings = {
     disableAllHooks: false,
     autoMemoryEnabled: false,
+    ...CLAUDE_SYNC_OFF, // also here: this file is the daemon's alone and above the home's settings, which Claude Code itself may rewrite
     permissions: {
       defaultMode: 'dontAsk', disableBypassPermissionsMode: 'disable',
       deny: [
@@ -222,8 +224,10 @@ function claude(i: LaunchInput, writable: boolean): Launch {
         ...['human.key', 'drover.db*', 'daemon.log', 'claude-home/**', 'codex-home/**'].map(f => rule('Read', `${state}/${f}`)),
         rule('Read', `${i.ticketDir}/scopes/**`), rule('Read', `${i.ticketDir}/diffs/**`), rule('Read', `${i.home}/.claude/**`), rule('Read', `${i.home}/.codex/**`), ...seats.map(dir => rule('Read', `${dir}/**`)),
         ...secrets.deny.map(p => rule('Read', p)),
-        rule('Edit', `${state}/human.key`), rule('Edit', `${state}/drover.db*`), rule('Edit', `${state}/runs/**`), rule('Edit', `${state}/supervisor/**`), rule('Edit', `${state}/seats/**`),
+        rule('Edit', `${state}/human.key`), rule('Edit', `${state}/drover.db*`), rule('Edit', `${state}/runs/**`), rule('Edit', `${state}/supervisor/**`), rule('Edit', `${state}/seats/**`), rule('Edit', `${state}/claude-home/**`), rule('Edit', `${state}/codex-home/**`),
         ...TICKET_FILES.map(f => rule('Edit', `${state}/tickets/*/${f}`)),
+        // The checked findings a panel keeps in its run directory, read again at the pr gate (panel.ts). Not for a seat: a reviewer's own file has that name.
+        ...(seatIdOf(i.runDir) === null ? [rule('Edit', `${state}/tickets/*/*/findings.*.json`)] : []),
       ],
     },
     sandbox: {
@@ -385,7 +389,8 @@ function putFile(file: string, text: string): void {
  * downloading the skills and plugins of the claude.ai account drover's login is for into this home (`skills/synced`, `plugins/synced`)
  * and loading them. Not seen with a real agent yet: `sweepClaudeHome` and the first-call look at the record (daemon/agents.ts) hold either way.
  */
-const CLAUDE_HOME_SETTINGS = `${JSON.stringify({ syncClaudeAiSkills: false, syncClaudeAiPlugins: false })}\n`;
+const CLAUDE_SYNC_OFF = { syncClaudeAiSkills: false, syncClaudeAiPlugins: false };
+const CLAUDE_HOME_SETTINGS = `${JSON.stringify(CLAUDE_SYNC_OFF)}\n`;
 
 /** Removes what `FOREIGN` names from the home `dir` of `kind`, and returns the paths it removed. */
 function sweep(dir: string, kind: keyof typeof FOREIGN): string[] {
@@ -401,9 +406,26 @@ function sweep(dir: string, kind: keyof typeof FOREIGN): string[] {
 
 /**
  * Once a Claude Code agent shows its input box, before it is typed anything: Claude Code 2.1.330 makes `skills`, `plugins` and
- * `dev-mods` again in its home while it starts, after `prepareHomes` removed them. They are removed again; what was removed is returned.
+ * `dev-mods` again in its home while it starts, after `prepareHomes` removed them. They are removed again; what was removed is returned,
+ * with what could not be. Its download runs in the background and may bring them back after this.
  */
-export const sweepClaudeHome = (state: string = stateDir()): string[] => sweep(agentHomes(state).claude, 'claude');
+export async function sweepClaudeHome(state: string = stateDir()): Promise<string[]> {
+  const dir = agentHomes(state).claude;
+  const each: (string | undefined)[] = []; // in the list's order, whichever removal ends first
+  // Not `rmSync`: Claude Code may still be downloading into these folders, and a removal that meets a writer waits for it (seconds, seen):
+  // the daemon's thread is not held, and what is not gone in `SWEEP_MS` is said, not waited for.
+  const all = Promise.all(FOREIGN.claude.map(async (name, i) => {
+    const path = join(dir, name);
+    if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return;
+    each[i] = await rm(path, { recursive: true, force: true }).then(() => path, e => `${path} (not removed: ${e instanceof Error ? e.message : String(e)})`);
+  }));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = await Promise.race([all.then(() => false), new Promise<boolean>(done => (timer = setTimeout(() => done(true), SWEEP_MS)))]);
+  clearTimeout(timer);
+  const said = each.filter(p => p !== undefined);
+  return late ? [...said, `(not all removed within ${SWEEP_MS / 1000} s)`] : said;
+}
+const SWEEP_MS = 3000;
 
 /**
  * Makes drover's home for the agent kinds in `kinds` (0700, in the state directory: daemon-only, in no

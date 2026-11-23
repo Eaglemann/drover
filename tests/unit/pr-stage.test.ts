@@ -580,13 +580,15 @@ test('an origin that cannot be read at the report refuses the report, and is not
 
 // P-F7: what is posted is what the gate showed, character for character.
 test('control and format characters in pr.md are replaced when it is kept: the gate and the pull request get the same text', async () => {
-  const env = await atPr({ text: 'Adds\u0007 X\u202e\nline\ttwo' });
+  const env = await atPr({ text: 'Adds\u0007 X\u202e\r\n\tcode\ttwo\u2028\rend' });
   await env.report();
-  expect(keptPr(env.repo.getTicket('S-1')!, env.run)!.body).toBe('Adds? X?\nline?two');
-  expect(openAsk(env.repo, 'S-1').body).toContain('| Adds? X?\n| line?two');
+  // A tab is text (a code block indented with tabs) and stays; a CR/LF line end is kept as a line feed; a carriage return alone is cleaned.
+  // The gate's ask holds the same bytes, each line marked.
+  expect(keptPr(env.repo.getTicket('S-1')!, env.run)!.body).toBe('Adds? X?\n\tcode\ttwo??end');
+  expect(openAsk(env.repo, 'S-1').body).toContain('| Adds? X?\n| \tcode\ttwo??end\n');
   await answer(env.engine, env.repo, 'S-1', 'approve');
   await env.engine.idle();
-  expect(readFileSync(join(ticketDir('S-1'), 'pr', '01-pr.md'), 'utf8')).toBe('Adds? X?\nline?two');
+  expect(readFileSync(join(ticketDir('S-1'), 'pr', '01-pr.md'), 'utf8')).toBe('Adds? X?\n\tcode\ttwo??end');
 });
 
 // P-F8: `gh` is told origin's repository when it runs; origin is compared with the gate's URL again right before each such call.
@@ -620,6 +622,31 @@ test('the gate of a persona that cannot commit says that a repo it changed canno
     kind: 'pr', title: NOT_COMMITTED('api'), options: ['cancel'],
     body: 'The persona of this stage holds no commit, so nothing can commit what it changed: try again would not help. To go on, run drover ticket move S-1 <stage> for a stage whose persona commits. cancel ends the ticket.',
   });
+});
+
+// PR-N3: a dry run pushes nothing, so the host of its origin does not matter: the gate shows and the stage skips, as before.
+test.each(['git@gitlab.com:acme/api.git', '/srv/git/api.git'])('a dry run on an origin that is not on github.com (%s) is not refused: its gate shows, and nothing is pushed', async origin => {
+  const env = await atPr({ dry: true });
+  env.pr.test = false; // the driver as shipped: a local path is no github.com either
+  env.pr.remotes = { [env.api]: origin };
+  await env.report();
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate' });
+  expect(openAsk(env.repo, 'S-1').body).toContain('Dry run: nothing is pushed and no pull request is opened.');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  expect(env.calls('push', 'createDraft')).toEqual([]);
+  expect(logged(env.repo, 'pr.skip')[0]!.reason).toBe('dry run');
+});
+
+// PR-N4: the "holds no commit" text is for a persona that holds none.
+test('a persona that holds commit whose commit is not what the gate approved gets the ordinary ask: try again, and no word of a missing commit power', async () => {
+  const env = await atPr();
+  await env.report();
+  env.git.commitInfo = async () => ({ parents: [], subject: '', tree: 'another' }); // as after a commit hook that changed the commit
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  expect(env.calls('push', 'createDraft')).toEqual([]);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', title: NOT_COMMITTED('api'), options: [...PR_OPTIONS], body: '' });
 });
 
 // P-F2: with the driver as shipped (not its test mode), on a real repository whose origin is on another host. The refusal comes before any

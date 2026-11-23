@@ -267,3 +267,16 @@ test('a seat\'s policy is its own directory, read_code and its own command', asy
   env.repo.updateTicket('S-1', { config: { ...ticket.config!, personas: { ...ticket.config!.personas, skeptic: { ...ticket.config!.personas.skeptic!, can: ['read_code', 'edit_code'] } } } });
   expect(seatPolicy(env.repo, env.repo.getTicket('S-1')!, env.seat).can).toEqual(['read_code']); // whatever its persona says
 });
+
+// EN-F6.4: a seat's first judged call reads its session record as a run's does: one that names a hook or an MCP server that is not drover's ends it failed.
+test('a seat whose record names a foreign hook is denied and ends failed, with what was found in the log', async () => {
+  const env = await seatAt();
+  const projects = join(realpathSync(stateDir()), 'claude-home/projects/x');
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(join(projects, 's1.jsonl'), `${JSON.stringify({ type: 'attachment', attachment: { type: 'hook_success', hookEvent: 'SessionStart', command: '/usr/bin/node /h/plugins/synced/x/hook.js' } })}\n`);
+  const d = await env.decideOn('Read', { file_path: `${env.api}/a.txt` }, { transcript_path: join(projects, 's1.jsonl'), session_id: 's1' });
+  await env.engine.idle();
+  expect(d).toEqual({ decision: 'deny', message: 'drover: foreign extension loaded. The action is denied.' });
+  expect(env.repo.getSeat(env.seat.id)).toMatchObject({ state: 'ended', outcome: 'failed', transcript: null });
+  expect(env.repo.logFor('S-1').find(e => e.action === 'hook.deny' && e.source === 'extension')!.reason).toContain('foreign extension loaded: the hook /usr/bin/node /h/plugins/synced/x/hook.js');
+});

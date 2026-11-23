@@ -1,17 +1,18 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { seatCli } from '../../src/agents/channel';
 import { seatHandlers } from '../../src/daemon/seats';
 import { ticketUsage } from '../../src/engine/budget';
 import { Engine } from '../../src/engine/engine';
 import { NOT_READY } from '../../src/engine/launching';
+import { agentHomes } from '../../src/agents/launch';
 import { judgePrompt, reviewerPrompt } from '../../src/engine/seat-launch';
 import { seatedOn } from '../../src/engine/seats';
 import { HerdrError } from '../../src/herdr/driver';
 import { seatCtl, seatDir, stateDir, ticketDir } from '../../src/paths';
 import type { Persona } from '../../src/types';
-import { openAsk, realSeats, SEAT_GOAL, teardown } from './helpers';
+import { openAsk, realSeats, realSupervisor, SEAT_GOAL, teardown } from './helpers';
 
 // Real reviewers and judges (Claude Code, Codex) on MockHerdr: no agent is started here.
 
@@ -392,4 +393,29 @@ test('a flow with owners and a judge now starts without --dry', async () => {
   expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'active', dry: false });
   expect(readFileSync(resolve(import.meta.dir, '../../src/config/project.ts'), 'utf8')).not.toContain('unsupportedFields');
   expect(readFileSync(resolve(import.meta.dir, '../../src/engine/engine.ts'), 'utf8')).not.toContain('unsupported_flow');
+});
+
+// EN-F6.5: a reviewer, a judge and a supervisor turn get the second sweep a stage run gets: what Claude Code put back into drover's
+// home while it started is removed again before anything is typed.
+test.each(['a reviewer seat', 'a supervisor turn'] as const)('the home is swept again at the input box of %s', async who => {
+  const env = who === 'a reviewer seat' ? await realSeats('claude') : await realSupervisor('claude');
+  const synced = join(agentHomes().claude, 'plugins', 'synced', 'org_1');
+  const start = env.herdr.startAgent.bind(env.herdr);
+  env.herdr.startAgent = async (pane, kind, args) => {
+    mkdirSync(synced, { recursive: true });
+    await start(pane, kind, args);
+  };
+  const there: boolean[] = [];
+  const prompt = env.herdr.prompt.bind(env.herdr);
+  env.herdr.prompt = async (pane, text, opts) => {
+    there.push(existsSync(synced));
+    return prompt(pane, text, opts);
+  };
+  const before = env.repo.logFor('S-1').filter(e => e.action === 'home.clean').length;
+  if ('built' in env) await env.built();
+  else await env.raise();
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(there).toEqual([false]);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'home.clean').slice(before).map(e => e.reason)).toEqual([join(agentHomes().claude, 'plugins')]);
 });

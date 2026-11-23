@@ -30,7 +30,7 @@ import type { Core } from './core';
 import { agentFileDrift, driftError } from './agent-files';
 import { message } from './errors';
 import { askFile, writeAskFile } from './folder';
-import { cleaned, notReady, READY_WAIT_MS } from './launching';
+import { cleaned, notReady, READY_WAIT_MS, swept } from './launching';
 import { freeTurn, heldReason, limitKind, MAX_LIMITED, turnLimited } from './limits'; // a cycle: used only when called
 import { ours, present } from './ownership';
 import { turnTo } from './transitions';
@@ -285,7 +285,8 @@ async function startReal(core: Core, ticket: Ticket, ask: Ask, turn: SupervisorR
   await herdr.startAgent(paneId, kind, plan.args);
   // Typed only at the agent's own input box: a dialog on screen all the same (the mark was lost to a live session's rewrite, say)
   // would take the prompt's Enter as its answer.
-  const why = await notReady(core, paneId, kind, READY_WAIT_MS);
+  const { why, removed } = await notReady(core, paneId, kind, READY_WAIT_MS).then(swept(kind));
+  cleaned(core, ticket, removed); // as for a run and a seat: what Claude Code put back in its home while it started
   if (why) throw new Error(`${why}${unmarked ? ` (no trust mark: ${unmarked})` : ''}; the ask is left to you`);
   turnTo(repo, turn.id, 'working'); // before its prompt: the agent's first tool call may come before herdr says the prompt went in
   await herdr.prompt(paneId, turnPrompt(persona, {

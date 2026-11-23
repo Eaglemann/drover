@@ -44,7 +44,7 @@ const NOT_KEPT = 'No pull request text was kept for this gate: approving it push
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 const NOT_AHEAD = 'no commits ahead of the main checkout';
 const NOT_GITHUB = `${REMOTE} is not on github.com: pull requests on another host are not supported yet, so drover pushes nothing and opens no pull request for this ticket`;
-const NOT_TEXT = /(?!\n)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu; // what `plain` cleans where the text is shown, but a line feed
+const NOT_TEXT = /(?![\n\t])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu; // control and format characters, but a line feed and a tab: those are text (a code block indented with tabs)
 const NO_COMMIT = 'this stage changed files and its persona holds no commit: nothing of this repo can be pushed';
 const NO_COMMIT_BODY = (key: string): string => 'The persona of this stage holds no commit, so nothing can commit what it changed: try again would not help. '
   + `To go on, run drover ticket move ${key} <stage> for a stage whose persona commits. cancel ends the ticket.`;
@@ -68,7 +68,7 @@ const prFile = (ticket: Ticket, run: StageRun, ext: string): string =>
  * regular file of at most 64 KiB (the refusal is a fixed text), and kept with the title and with where
  * each worktree's branch would go: origin's URL as the main checkout has it now, and for a repo that
  * has one the commit the branch is at with what it holds beyond the main checkout's HEAD, all read by
- * the daemon. An origin or a commit that cannot be read refuses the report: it is not "no remote". So does an origin that is not on
+ * the daemon. An origin or a commit that cannot be read refuses the report: it is not "no remote". So does, but for a dry run (which pushes nothing), an origin that is not on
  * github.com (`PrDriver.hosted`), with a fixed text, before anything is kept or shown: no gate ever offers a push to it.
  * Nothing else changes.
  */
@@ -77,13 +77,15 @@ export async function holdPr(core: Core, ticket: Ticket, run: StageRun): Promise
   const dir = runPath(ticket.key, run.n, run.stageId);
   const written = ownDir(dir) ? readRegular(join(dir, 'pr.md'), MAX_PR_TEXT) : null;
   if (written === null) throw new EngineError('bad_pr_text', BAD_TEXT);
-  const body = written.replace(NOT_TEXT, '?'); // kept as the gate shows it (`plain`): what is posted is that text, not other bytes
+  // Kept cleaned: the gate's ask holds exactly this text (`marked` adds its line marks), and exactly this text is posted. A CR/LF line
+  // end is kept as a line feed (the gate's lines have no other end); a carriage return by itself is no text.
+  const body = written.replace(/\r\n/g, '\n').replace(NOT_TEXT, '?');
   const repos: Target[] = [];
   for (const w of orderedWorktrees(repo, ticket)) {
     try {
       const main = ticket.config!.repos[w.repo]!;
       const remoteUrl = await pr.remoteUrl(main, REMOTE);
-      if (remoteUrl !== null && !pr.hosted(remoteUrl)) throw new EngineError('pr_remote', `${w.repo}: ${NOT_GITHUB}`);
+      if (!ticket.dry && remoteUrl !== null && !pr.hosted(remoteUrl)) throw new EngineError('pr_remote', `${w.repo}: ${NOT_GITHUB}`);
       const at = remoteUrl === null ? null : await localHead(core, ticket.key, w.repo, w.branch, main);
       const mainDir = at && await git.gitDir(main, main);
       const base = mainDir ? (await git.facts({ path: main, gitDir: mainDir }))?.head : null;
@@ -205,7 +207,8 @@ function mayPush(p: Pass, t: Target, head: string, info: { parents: string[]; tr
   if (head !== t.commit && !own) throw new PrError('failed', 'the branch is not at the commit the gate showed');
   const tree = (JSON.parse(trees) as [string, string][]).find(([name]) => name === t.repo)?.[1];
   if (!info || info.tree !== tree) {
-    throw new (commits(ticket, run) ? PrError : Stuck)('failed', 'the branch does not hold what the gate approved: this stage\'s approved changes are not committed', NO_COMMIT_BODY(p.key));
+    const what = 'the branch does not hold what the gate approved: this stage\'s approved changes are not committed';
+    throw commits(ticket, run) ? new PrError('failed', what) : new Stuck('failed', what, NO_COMMIT_BODY(p.key));
   }
 }
 

@@ -250,9 +250,12 @@ export async function world(o: WorldOptions = {}) {
   async function close(): Promise<void> {
     try {
       // A board goes first: no pane of this world is left once its daemon has stopped (a board starts no daemon, it would only go on asking for one).
-      for (const pane of boards) herdr('pane', 'close', pane);
-      if (boards.length) await noneLeft('cli/main.ts board');
-      await stopDaemon();
+      try {
+        for (const pane of boards) herdr('pane', 'close', pane);
+        if (boards.length) await noneLeft('cli/main.ts board');
+      } finally {
+        await stopDaemon(); // whatever the board check found (another world's board, when this one closes late): its own daemon stops
+      }
     } finally {
       for (const d of [root, state]) rmSync(d, { recursive: true, force: true });
       // Only while the variable is still this world's: a world closed late (its test ran out of time) leaves the next world's alone.

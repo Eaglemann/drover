@@ -136,7 +136,38 @@ test('a starting run with no pane is interrupted and restarted', async () => {
   env.repo.setRunState(run.id, 'starting', { paneId: null });
   await reconciled(env);
   expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
-  expect(env.repo.runsFor('SHOP-1').at(-1)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
+  expect(env.repo.runsFor('SHOP-1').at(-1)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working', round: 1 }); // EN-F5.3: its agent never had a prompt: no attempt was used
+  expect(env.repo.getRun(run.id)!.lastOutput).toBeNull();
+});
+
+// EN-F5.1 (K5): a pane lost while its agent waited on its own ask is an interruption like any other.
+test('a pane lost while its agent waited on its ask uses an attempt at the answer, and in the last round stops instead of starting over', async () => {
+  const env = await atStage('SHOP-1', 'build');
+  const { repo, engine } = env;
+  const lose = async (): Promise<void> => {
+    const run = liveRun(repo);
+    await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
+    env.herdr.killPane(run.paneId!);
+    await answer(engine, repo, 'SHOP-1', 'jobs');
+    await engine.idle();
+  };
+  await lose();
+  expect(liveRun(repo)).toMatchObject({ stageId: 'build', state: 'working', round: 2 });
+  expect(feedbackOf(liveRun(repo))).toContain('jobs'); // the answer still reaches the fresh agent
+  await lose();
+  const last = liveRun(repo);
+  expect(last.round).toBe(3);
+  for (let i = 0; i < 3; i++) {
+    if (repo.openAsks().some(a => a.kind === 'stopped_stage')) break;
+    await lose();
+  }
+  expect(openAsk(repo, 'SHOP-1')).toMatchObject({ kind: 'stopped_stage', title: 'build stopped: interrupted', runId: last.id });
+  expect(repo.runsFor('SHOP-1').filter(r => r.stageId === 'build').map(r => r.round)).toEqual([1, 2, 3]);
+  // The stop's own `more rounds` is the human starting it over: a first round, with the answer that waited.
+  await answer(engine, repo, 'SHOP-1', 'more rounds');
+  await engine.idle();
+  expect(liveRun(repo)).toMatchObject({ stageId: 'build', state: 'working', round: 1 });
+  expect(feedbackOf(liveRun(repo))).toContain('jobs');
 });
 
 test('a starting run whose pane is present has its pane closed and is restarted', async () => {
@@ -461,7 +492,7 @@ test('a worktree whose workspace was closed keeps its checkout: approving opens 
   const created = creates(env.herdr);
   await answer(engine, env.repo, 'SHOP-1', 'approve');
   expect(creates(env.herdr)).toBe(created); // `worktree create` would be refused: the directory exists
-  expect(env.herdr.calls.filter(c => c.method === 'openWorktree').map(c => c.args)).toEqual([[web.path]]);
+  expect(env.herdr.calls.filter(c => c.method === 'openWorktree').map(c => c.args)).toEqual([[web.path, env.repo.getTicket('SHOP-1')!.config!.repos.web]]); // with its main checkout: herdr asks for one when no workspace is active
   const again = env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'web')!;
   expect(again).toMatchObject({ path: web.path, branch: web.branch, setupDone: false });
   expect(again.workspaceId).not.toBe(web.workspaceId);

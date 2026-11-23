@@ -169,3 +169,16 @@ test('the transcript path is stored on the turn', async () => {
   expect(env.repo.getTurn(env.turn.id)!.transcript).toBe(join(projects, 's1.jsonl')); // once per turn
   expect(env.repo.logFor('S-1').filter(e => e.action === 'usage.unknown')).toHaveLength(1);
 });
+
+// EN-F6.4: a turn's first judged call reads its session record as a run's does: one that names a hook or an MCP server that is not drover's ends it failed.
+test('a turn whose record names a foreign hook is denied and ends failed, with what was found in the log', async () => {
+  const env = await turnAt();
+  const projects = join(realpathSync(stateDir()), 'claude-home/projects/x');
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(join(projects, 's1.jsonl'), `${JSON.stringify({ type: 'attachment', attachment: { type: 'hook_success', hookEvent: 'SessionStart', command: '/usr/bin/node /h/plugins/synced/x/hook.js' } })}\n`);
+  const d = await env.decideOn('Read', { file_path: `${ticketDir('S-1')}/ticket.md` }, { transcript_path: join(projects, 's1.jsonl'), session_id: 's1' });
+  await env.engine.idle();
+  expect(d).toEqual({ decision: 'deny', message: 'drover: foreign extension loaded. The action is denied.' });
+  expect(env.repo.getTurn(env.turn.id)).toMatchObject({ state: 'ended', outcome: 'failed', transcript: null });
+  expect(env.repo.logFor('S-1').find(e => e.action === 'hook.deny' && e.source === 'extension')!.reason).toContain('foreign extension loaded: the hook /usr/bin/node /h/plugins/synced/x/hook.js');
+});

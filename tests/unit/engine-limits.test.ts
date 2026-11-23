@@ -390,9 +390,24 @@ test('a parked run whose pane is gone starts its stage again instead of going on
   herdr.killPane(run.paneId!);
   await ask(env, 'B');
   expect(repo.getRun(run.id)!.state).toBe('interrupted');
-  expect(liveOf(repo, 'A')).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working' });
+  expect(liveOf(repo, 'A')).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working', round: 2 }); // EN-F5.2: the same event as a pane lost while active: it counts, once
   expect(stateOf(repo, 'A')).toBe('active');
-  expect(repo.logFor('A').find(e => e.action === 'stage.restart')).toMatchObject({ reason: 'pane gone while waiting for a slot' });
+  expect(repo.logFor('A').filter(e => e.action === 'recover.interrupt').map(e => e.reason)).toEqual([`the pane of run ${run.id} is gone`]);
+});
+
+test('a parked run in its last round whose pane is gone stops for the human when it has its slot: no fresh set of rounds', async () => { // EN-F5.2
+  const env = await atStage('A', 'build', undefined, limits(2));
+  const { engine, herdr, repo } = env;
+  const run = liveOf(repo, 'A')!;
+  await engine.pauseTicket('A');
+  await start(env, 'B');
+  await start(env, 'C');
+  await engine.resumeTicket('A');
+  repo.updateRun(run.id, { round: 3 }); // build has max_attempts 3 (a resume starts the count again: set after it)
+  herdr.killPane(run.paneId!);
+  await ask(env, 'B');
+  expect(repo.runsFor('A').filter(r => r.stageId === 'build')).toHaveLength(1);
+  expect(repo.openAsks().find(a => a.ticket === 'A')).toMatchObject({ kind: 'stopped_stage', title: 'build stopped: interrupted' });
 });
 
 test('pending feedback survives a new Engine on the same store', async () => {

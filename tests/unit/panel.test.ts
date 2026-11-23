@@ -324,7 +324,7 @@ test('findings that point nowhere are dropped and logged, and do not block once 
   // S-M3: the dropped ones were blocking, so the human is asked before the panel goes on without them.
   expect(openAsk(env.repo, 'S-1').body.split('\n').slice(1, 4)).toEqual(['skeptic: api:a.txt:99999: the file has no such line', 'skeptic: api:out.txt:1: no such file in the worktree', 'skeptic: api:gone.txt:1: no such file in the worktree']);
   await answer(env.engine, env.repo, 'S-1', 'approve');
-  expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'judged', summary: '0 blocking, 1 to raise, 1 nits' });
+  expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'reported', summary: '0 blocking, 1 to raise, 1 nits' });
   expect(checked(env, 'skeptic')).toEqual([finding('raise', 'real')]);
   expect(logged(env, 'panel.drop').map(e => [e.actor, e.reason])).toEqual([['daemon', 'skeptic: 3 dropped'], ['daemon', 'skeptic: 3 dropped']]); // checked again after the answer
   // The pr gate says so: the human sees that three findings, all blocking, counted for nothing.
@@ -356,7 +356,8 @@ test('a blocking finding dropped for a file that is gone or too large asks the h
   expect(repo.openAsks()).toHaveLength(1); // asked once
   await answer(env.engine, repo, 'S-1', 'approve');
   expect(logged(env, 'panel.unchecked').map(e => [e.actor, e.reason])).toEqual([['human', 'review: 2 blocking finding(s) passed over']]);
-  expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'judged', summary: '0 blocking, 1 to raise, 0 nits' });
+  // EN-F7.1: nobody judged those findings away: the pass stands on the human's word, so it is `reported`, never `judged`.
+  expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'reported', summary: '0 blocking, 1 to raise, 0 nits' });
   expect(repo.openAsks().filter(a => a.kind === 'reviewer')).toEqual([]);
 
   // (second ticket) reject: the reviewer whose finding was dropped reviews again, the other does not
@@ -370,6 +371,25 @@ test('a blocking finding dropped for a file that is gone or too large asks the h
   expect(reviewRun(two).state).toBe('working');
   await report(two, 'skeptic', [finding('blocking', 'still there, on a line that exists')]);
   expect(reviewRun(two).state).toBe('rejected'); // a checked blocking finding: back to build, without the human
+});
+
+// EN-F7.2: the approval is for the findings the ask named, and for no other.
+test('an approval covers the dropped findings its ask showed: one more dropped since asks again', async () => {
+  const env = await atPanel();
+  const wt = env.repo.worktreesFor('S-1')[0]!.path;
+  writeFileSync(join(wt, 'b.txt'), 'one\n');
+  await report(env, 'skeptic', [finding('blocking', 'deleted', { file: 'gone.txt' }), finding('blocking', 'wrong', { file: 'b.txt' })]);
+  await report(env, 'planner2');
+  const first = openAsk(env.repo, 'S-1');
+  expect(first.title).toBe('review: 1 blocking finding(s) could not be checked');
+  rmSync(join(wt, 'b.txt')); // gone before the answer is carried out
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const second = openAsk(env.repo, 'S-1');
+  expect(second.id).not.toBe(first.id);
+  expect(second).toMatchObject({ kind: 'reviewer', title: 'review: 2 blocking finding(s) could not be checked' });
+  expect(reviewRun(env)).toMatchObject({ state: 'working', proof: null });
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'reported' });
 });
 
 test('a blocking finding dropped because the check had read its fill asks the human too', async () => {

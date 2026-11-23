@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { stillOwn } from './own';
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -27,7 +28,11 @@ let server: Server | undefined;
 let daemon: ReturnType<typeof Bun.spawn> | undefined;
 const keys: string[] = [];
 
-const rpc = <T = any>(method: string, params: object = {}, timeoutMs?: number) => call<T>(method, params, { autoStart: false, timeoutMs });
+// Through the guard a world's requests pass (own.ts): a body of this file that outlived it must not reach the daemon of the file that runs next.
+const rpc = async <T = any>(method: string, params: object = {}, timeoutMs?: number): Promise<T> => { // async: a refusal is a rejection, which `stopDaemon` survives
+  stillOwn(state);
+  return call<T>(method, params, { autoStart: false, timeoutMs });
+};
 const HOOK_RPC_MS = 5000; // every call made in a hook
 const GIT_MS = 5000;
 
@@ -126,7 +131,7 @@ const socketId = (): string | null => {
  */
 async function startDaemon(stale: string | null = null): Promise<void> {
   const log = openSync(join(state, 'daemon.log'), 'a');
-  daemon = Bun.spawn([process.execPath, MAIN], { env: isolated(), stdout: log, stderr: log });
+  daemon = Bun.spawn([process.execPath, MAIN], { env: isolated({ DROVER_STATE_DIR: state }), stdout: log, stderr: log }); // its own state directory by name, not whatever the variable holds then
   closeSync(log);
   await waitFor(() => ![null, stale].includes(socketId()), 10_000, 'the daemon socket');
   await waitFor(async () => rpc('ping', {}, 1000).then(() => true, () => false), 5000, 'the daemon');

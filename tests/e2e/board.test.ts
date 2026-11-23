@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { stillOwn } from './own';
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -34,7 +35,11 @@ let daemon: ReturnType<typeof Bun.spawn> | undefined;
 const keys: string[] = [];
 const h = new RealHerdr({ session: SESSION, bin: HERDR });
 
-const rpc = <T = any>(method: string, params: object = {}, timeoutMs?: number) => call<T>(method, params, { autoStart: false, timeoutMs });
+// Through the guard a world's requests pass (own.ts): a body of this file that outlived it must not reach the daemon of the file that runs next.
+const rpc = async <T = any>(method: string, params: object = {}, timeoutMs?: number): Promise<T> => { // async: a refusal is a rejection, which `stopDaemon` survives
+  stillOwn(state);
+  return call<T>(method, params, { autoStart: false, timeoutMs });
+};
 const serverEnv = () => ({ DROVER_STATE_DIR: state, DROVER_HERDR_SESSION: SESSION });
 
 /** Polls `fn` every 200 ms until it returns something other than undefined. */

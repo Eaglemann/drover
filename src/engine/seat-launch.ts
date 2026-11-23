@@ -25,7 +25,7 @@ import { overBudget } from './budget';
 import type { Core } from './core';
 import { message } from './errors';
 import { note } from './folder';
-import { cleaned, notReady, READY_WAIT_MS } from './launching';
+import { cleaned, notReady, READY_WAIT_MS, swept } from './launching';
 import { firstBase } from './panel';
 import { endSeat, seatedOn, splitSeat } from './seats';
 import { runTrees } from './stage-diff';
@@ -152,12 +152,13 @@ export async function startRealSeat(core: Core, ticket: Ticket, run: StageRun, s
   if (unmarked) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'seat.trust', reason: `seat ${seat.id}: no trust mark: ${unmarked}` });
   const paneId = await splitSeat(core, seat, root, { cwd: plan.cwd, env: plan.env });
   await herdr.startAgent(paneId, kind, plan.args);
-  const waited = notReady(core, paneId, kind, READY_WAIT_MS).then(why => ({ why }), error => ({ error }));
+  const waited = notReady(core, paneId, kind, READY_WAIT_MS).then(swept(kind)).then(seen => seen, error => ({ error }));
   core.startJob(-seat.id, { outcome: waited, kill() {} }, async seen => {
     const now = repo.getSeat(seat.id)!;
     if (!seen || now.state !== 'starting') return;
     try {
       if ('error' in seen) throw seen.error;
+      cleaned(core, ticket, seen.removed); // what Claude Code put back in its home while it started, removed again before anything is typed
       // Typed only at the agent's own input box, looked at once more now: a dialog on screen would take the prompt's Enter as its answer.
       const why = seen.why ?? await notReady(core, paneId, kind);
       if (why) throw new Error(`${why}${unmarked ? ` (no trust mark: ${unmarked})` : ''}`);

@@ -23,6 +23,7 @@ import { nudge, PendingPrompts, sendWaiting } from './pending';
 import { holdPr } from './pr';
 import { sameHead } from './prreview';
 import { conditionMet, judging } from './judging';
+import { requireSafeRepos, unsafeRepos } from './repo-config';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
 import { failedRound, stopStage } from './rounds';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
@@ -145,6 +146,9 @@ export class Engine {
     });
   }
 
+  /** What `drover project add` warns of: the repos of the project at `root` no ticket would start on (repo-config.ts). */
+  repoWarnings = (root: string): Promise<string[]> => unsafeRepos(this.deps.git, loadProject(root));
+
   addTicket(input: { project: string; key: string; title: string; body: string; flow?: string }): Promise<Ticket> {
     return this.enqueue(() => {
       const { repo } = this.deps;
@@ -175,6 +179,7 @@ export class Engine {
       const loaded = loadProject(project.path);
       const config = flowConfig(loaded, chosenFlow(loaded, opts.flow ?? ticket.flow))!;
       await opts.vet?.(config);
+      await requireSafeRepos(this.deps.git, config); // no ticket where git would start an agent-written file (repo-config.ts)
       repo.updateTicket(key, { config, dry: opts.dry ?? false, flow: config.defaultFlow });
       repo.setDefaultFlow(project.name, loaded.defaultFlow); // what the board and `ticket list` take for the project's default
       repo.log({ ticket: key, actor: 'human', action: 'ticket.start' });

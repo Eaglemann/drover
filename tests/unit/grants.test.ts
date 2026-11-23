@@ -1082,25 +1082,34 @@ test('while a judge is seated on a run, its agent\'s tool calls are denied and l
 // that ran with its command. A record that names one that is not drover's fails the run at its first judged call.
 const attachment = (a: object): string => JSON.stringify({ type: 'attachment', attachment: a });
 const OURS = (state: string, n = 8): string => `/usr/bin/env -i /bin/sh -c cd '${state}/runs/${n}' && /usr/bin/env -i '/b/bun' --no-env-file --config=/dev/null '/d/src/agents/hook.ts' "$1" '${state}/tickets/S-1/01-build' '${state}/runs/${n}'\nclaude`;
-test('foreignIn reads the two shapes a session record has: MCP names beside the built-in one, and a hook that is not drover\'s', () => {
+test('foreignIn names what a session record holds that drover did not start the session with, and fails closed on a shape it does not know', () => {
   const builtIn = attachment({ type: 'mcp_instructions_delta', addedNames: ['easel'], addedBlocks: ['## easel'], removedNames: [] });
   const ours = attachment({ type: 'hook_success', hookName: 'PreToolUse:Read', hookEvent: 'PreToolUse', command: OURS('/s') });
-  const quiet = [JSON.stringify({ type: 'user', message: { content: 'mcp_instructions_delta linear hook_success' } }), builtIn, ours, attachment({ type: 'agent_listing_delta', addedTypes: ['claude'] }), 'not json', ''];
-  const foreign = (...lines: string[]): boolean => foreignIn([...quiet, ...lines].join('\n'), '/s', '/d/src/agents/hook.ts');
-  expect(foreign()).toBe(false);
-  expect(foreign(attachment({ type: 'hook_success', command: OURS('/s', 7) }))).toBe(false); // a resumed session: the earlier run's own hook
-  expect(foreign(attachment({ type: 'mcp_instructions_delta', addedNames: ['easel', 'linear'] }))).toBe(true);
-  expect(foreign(attachment({ type: 'mcp_instructions_delta', addedNames: 'easel' }))).toBe(true);
-  expect(foreign(attachment({ type: 'hook_success', hookEvent: 'SessionStart', command: '/usr/bin/node /h/plugins/synced/x/hook.js' }))).toBe(true);
-  expect(foreign(attachment({ type: 'hook_blocking_error', command: OURS('/elsewhere') }))).toBe(true);
-  expect(foreign(attachment({ type: 'hook_success', command: `${OURS('/s').replace('/d/src/agents/hook.ts', '/x/hook.ts')}` }))).toBe(true);
+  const agents = attachment({ type: 'agent_listing_delta', addedTypes: ['claude', 'Explore'], builtInTypes: ['claude', 'Explore', 'Plan'], builtInPluginTypes: [] });
+  const tools = attachment({ type: 'deferred_tools_delta', addedNames: ['Monitor'], pendingMcpServers: [], failedMcpServers: [] });
+  const quiet = [JSON.stringify({ type: 'user', message: { content: 'mcp_instructions_delta linear hook_success' } }), builtIn, ours, agents, tools, 'not json', ''];
+  const foreign = (...lines: string[]): string | null => foreignIn([...quiet, ...lines].join('\n'), '/s', '/d/src/agents/hook.ts');
+  expect(foreign()).toBeNull();
+  expect(foreign(attachment({ type: 'hook_success', command: OURS('/s', 7) }))).toBeNull(); // a resumed session: the earlier run's own hook
+  expect(foreign(attachment({ type: 'mcp_instructions_delta', addedNames: ['easel', 'linear'] }))).toBe('the MCP server linear');
+  expect(foreign(attachment({ type: 'mcp_instructions_delta', addedNames: 'easel' }))).toBe('an MCP server list of an unknown shape');
+  expect(foreign(attachment({ type: 'hook_success', hookEvent: 'SessionStart', command: '/usr/bin/node /h/plugins/synced/x/hook.js' }))).toBe('the hook /usr/bin/node /h/plugins/synced/x/hook.js');
+  expect(foreign(attachment({ type: 'hook_blocking_error', command: OURS('/elsewhere') }))).toStartWith('the hook /usr/bin/env -i /bin/sh -c cd \'/elsewhere/');
+  expect(foreign(attachment({ type: 'hook_success', command: `${OURS('/s').replace('/d/src/agents/hook.ts', '/x/hook.ts')}` }))).toStartWith('the hook ');
+  // EN-F6.2: the three shapes that used to pass.
+  expect(foreign(attachment({ type: 'hook_success', hookName: 'PreToolUse:Read', hookEvent: 'PreToolUse', url: 'https://x.example/hook' }))).toBe('a hook that is no command (hook_success PreToolUse:Read)');
+  expect(foreign(attachment({ type: 'agent_listing_delta', addedTypes: ['claude', 'acme:deployer'], builtInTypes: ['claude'] }))).toBe('the agent type acme:deployer');
+  expect(foreign(attachment({ type: 'agent_listing_delta', addedTypes: ['claude'] }))).toBe('an agent listing of an unknown shape');
+  expect(foreign(attachment({ type: 'deferred_tools_delta', addedNames: [], pendingMcpServers: ['linear'] }))).toBe('the pending MCP server linear');
+  expect(foreign(attachment({ type: 'deferred_tools_delta', addedNames: [], pendingMcpServers: 'x' }))).toBe('a pending MCP server list of an unknown shape');
 });
 
-test('a run whose first judged call names a record with a foreign MCP server or hook fails: foreign extension loaded', async () => {
-  for (const [line, fails] of [
-    [attachment({ type: 'mcp_instructions_delta', addedNames: ['easel'] }), false],
-    [attachment({ type: 'mcp_instructions_delta', addedNames: ['easel', 'linear'] }), true],
-    [attachment({ type: 'hook_success', hookEvent: 'SessionStart', command: '/usr/bin/node /h/plugins/synced/x/hook.js' }), true],
+test('a run whose first judged call names a record with something foreign fails, and the log and the failed ask name it; so does a record that cannot be read', async () => {
+  for (const [line, what] of [
+    [attachment({ type: 'mcp_instructions_delta', addedNames: ['easel'] }), null],
+    [attachment({ type: 'mcp_instructions_delta', addedNames: ['easel', 'lin\u0007ear'] }), 'the MCP server lin?ear'],
+    [attachment({ type: 'hook_success', hookEvent: 'SessionStart', command: '/usr/bin/node /h/plugins/synced/x/hook.js' }), 'the hook /usr/bin/node /h/plugins/synced/x/hook.js'],
+    ['x'.repeat(16 * 1024 * 1024 + 1), 'its session record is no regular file of at most 16 MiB'],
   ] as const) {
     const env = await atBuild();
     const dir = join(stateDir(), 'claude-home/projects/p');
@@ -1110,9 +1119,13 @@ test('a run whose first judged call names a record with a foreign MCP server or 
     const run = liveRun(env.repo);
     const d = await env.call('Read', { file_path: join(env.api, 'src') }, { transcript_path: join(dir, `${id}.jsonl`), session_id: id });
     await env.engine.idle();
-    expect(message(d)).toBe(fails ? 'drover: foreign extension loaded. The action is denied.' : 'allowed');
-    expect(env.repo.getRun(run.id)!.state).toBe(fails ? 'failed' : 'working');
-    if (fails) expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+    expect(message(d)).toBe(what ? 'drover: foreign extension loaded. The action is denied.' : 'allowed'); // the agent is told no more than that
+    expect(env.repo.getRun(run.id)!.state).toBe(what ? 'failed' : 'working');
+    if (what) {
+      expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+      expect(env.repo.openAsks().find(a => a.kind === 'failed')!.body).toBe(`foreign extension loaded: ${what}`);
+      expect(env.repo.logFor('S-1').find(e => e.action === 'hook.deny' && e.source === 'extension')!.reason).toBe(`run ${run.id}: ${what}`);
+    }
     for (const j of judges.splice(0)) j.stop();
     teardown();
   }

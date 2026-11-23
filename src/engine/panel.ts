@@ -19,6 +19,7 @@
  * Findings reach the human cleaned (`raiseText`) and the next agent only as the path of the checked
  * copies: nothing of them is typed into a pane.
  */
+import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { plain } from '../cli/format';
@@ -228,10 +229,14 @@ export const settlePanel: Settler = async (core, run) => {
   keepFile(settledFile(ticket, run), `${JSON.stringify(settled)}\n`);
   // A blocking finding that could not be checked is in no verdict: the panel does not go on without it by itself. Only the human's
   // approve of exactly that ask, the run's latest answer, lets it.
+  // of exactly that ask, the run's latest answer, lets it: the subject holds what the ask named, so a finding dropped since asks again.
   const last = repo.lastAnsweredAsk(run.id);
-  if (unchecked.length && !(last?.kind === 'reviewer' && last.subject === UNCHECKED && last.answer === 'approve')) return askUnchecked(core, ticket, run, stage, unchecked, settled);
+  const shown = `${UNCHECKED} ${createHash('sha256').update(unchecked.join('\n')).digest('hex')}`;
+  if (unchecked.length && !(last?.kind === 'reviewer' && last.subject === shown && last.answer === 'approve')) return askUnchecked(core, ticket, run, stage, unchecked, settled, shown);
   const verdict = tally(all);
-  const proof: Proof = settled.without.length === seats.length ? 'reported' : 'judged';
+  // `judged` is the reviewers' word about findings that were checked. With a blocking finding passed over on the human's word, as with
+  // every reviewer waived, nobody judged that: `reported`.
+  const proof: Proof = settled.without.length === seats.length || unchecked.length ? 'reported' : 'judged';
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'panel.verdict', reason: verdict });
   runTo(repo, run.id, 'checking', { summary: verdict, proof }); // first: `applyDiff` discards the diff of a `working` run
   diffCheck(core, ticket, repo.getRun(run.id)!, stage, proof, verdict);
@@ -276,7 +281,7 @@ const droppedFrom = (settled: Settled): string[] => Object.entries(settled.dropp
  * One approve ask about blocking findings the check dropped (`unchecked`: one cleaned line each, with the fixed reason), in place of
  * the verdict; the ticket waits on the human. Approve: the panel settles again and goes on without them. Reject: their reviewers review again.
  */
-function askUnchecked(core: Core, ticket: Ticket, run: StageRun, stage: Stage, unchecked: string[], settled: Settled): void {
+function askUnchecked(core: Core, ticket: Ticket, run: StageRun, stage: Stage, unchecked: string[], settled: Settled, subject: string): void {
   const { repo } = core.deps;
   const n = unchecked.length;
   repo.atomically(() => {
@@ -288,7 +293,7 @@ function askUnchecked(core: Core, ticket: Ticket, run: StageRun, stage: Stage, u
         ...unchecked.slice(0, MAX_UNCHECKED), ...(n > MAX_UNCHECKED ? [`and ${n - MAX_UNCHECKED} more`] : []),
         `Approve: the panel goes on without them. Reject: ${droppedFrom(settled).join(', ')} review${droppedFrom(settled).length === 1 ? 's' : ''} again.`,
       ].join('\n'),
-      options: [], kind: 'reviewer', subject: UNCHECKED,
+      options: [], kind: 'reviewer', subject,
     }, 'daemon');
   });
 }
@@ -304,7 +309,7 @@ function askUnchecked(core: Core, ticket: Ticket, run: StageRun, stage: Stage, u
 export function answerReviewer(core: Core, ticket: Ticket, run: StageRun, ask: Ask): void {
   const { repo, clock } = core.deps;
   repo.atomically(() => {
-    if (ask.subject === UNCHECKED) {
+    if (ask.subject!.startsWith(UNCHECKED)) {
       const settled: Settled = JSON.parse(readKept(settledFile(ticket, run)) ?? '{"without":[],"dropped":{}}');
       const n = Object.values(settled.dropped).reduce((sum, d) => sum + d.blocking, 0);
       if (ask.answer === 'approve') repo.log({ ticket: ticket.key, actor: 'human', action: 'panel.unchecked', reason: `${run.stageId}: ${n} blocking finding(s) passed over` });

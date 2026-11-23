@@ -9,6 +9,7 @@ import { agentHomes, HOOK, MISPLACED } from '../agents/launch';
 import { fakeRun, openRun } from '../engine/control';
 import { overBudget } from '../engine/budget';
 import type { Engine } from '../engine/engine';
+import { plain } from '../cli/format';
 import { EngineError, message } from '../engine/errors';
 import { ownDir, readRegular, runPath } from '../engine/folder';
 import { resumeFallback, UUID } from '../engine/resume';
@@ -107,32 +108,69 @@ export function screen(kind: AgentKind, dirs: string[], params: Params, astray =
 const BUILT_IN_MCP = ['easel'];
 const MAX_RECORD = 16 * 1024 * 1024; // of a session record at its run's first judged call
 const FOREIGN = 'foreign extension loaded';
+const MAX_FOREIGN = 200; // characters of what a record named, in a log line and an ask
 
 /**
- * Whether a Claude Code session record (`record`, its text) names something drover did not start that session with. A record of
- * Claude Code 2.1.330 shows two such things, each a line whose `attachment` has a `type`: `mcp_instructions_delta`, whose `addedNames`
- * are the MCP servers the session was told of (written before the first tool call), and one per hook that ran (`hook_...`, with the
- * hook's `command`). Foreign: a name beside `BUILT_IN_MCP`, and a hook whose command is not drover's hook program `hook` started from a
- * control directory under `state`. A record holds no listing of skills (none is written in a session started with
- * `--disable-slash-commands`), so skills are not judged here, and a hook that first runs on the very call that is being judged is not in
- * the record yet.
+ * What a Claude Code session record (`record`, its text) names that drover did not start that session with, in a few words; null when
+ * nothing. A record of Claude Code 2.1.330 says it in lines whose `attachment` has a `type`: `mcp_instructions_delta` (`addedNames`: the
+ * MCP servers the session was told of), `deferred_tools_delta` (`pendingMcpServers`: those still connecting), `agent_listing_delta`
+ * (`addedTypes`, with the record's own `builtInTypes` and `builtInPluginTypes`: a plugin's agent is in neither), and one `hook_...` per
+ * hook that ran, with its `command`. Foreign: an MCP name beside `BUILT_IN_MCP`, a pending MCP server, an agent type that is not
+ * built in, a hook that is no command, and a hook whose command is not drover's hook program `hook` started from a control directory
+ * under `state`. Any of these lines in a shape other than that one is foreign too: what cannot be read is not taken for nothing.
+ * A record holds no listing of skills (none is written in a session started with `--disable-slash-commands`), so skills are not judged
+ * here, and a hook that first runs on the very call that is being judged is not in the record yet.
  */
-export function foreignIn(record: string, state: string, hook: string): boolean {
+export function foreignIn(record: string, state: string, hook: string): string | null {
   const ours = `/usr/bin/env -i /bin/sh -c cd '${state}/`;
+  const names = (v: unknown): string[] | null => (Array.isArray(v) && v.every(n => typeof n === 'string') ? v : null);
   for (const line of record.split('\n')) {
     if (!line.includes('"attachment"')) continue;
-    let a: { type?: unknown; addedNames?: unknown; command?: unknown } | null;
+    let a: Record<string, unknown> | null;
     try {
       a = JSON.parse(line).attachment;
     } catch {
       continue;
     }
     if (!a || typeof a !== 'object' || typeof a.type !== 'string') continue;
-    if (a.type === 'mcp_instructions_delta' && !(Array.isArray(a.addedNames) && a.addedNames.every(n => BUILT_IN_MCP.includes(n)))) return true;
-    if (a.type.startsWith('hook_') && typeof a.command === 'string' && !(a.command.startsWith(ours) && a.command.includes(` '${hook}' `))) return true;
+    if (a.type === 'mcp_instructions_delta') {
+      const added = names(a.addedNames);
+      if (!added) return 'an MCP server list of an unknown shape';
+      const other = added.find(n => !BUILT_IN_MCP.includes(n));
+      if (other !== undefined) return `the MCP server ${other}`;
+    }
+    if (a.type === 'deferred_tools_delta') {
+      const pending = names(a.pendingMcpServers);
+      if (!pending) return 'a pending MCP server list of an unknown shape';
+      if (pending.length) return `the pending MCP server ${pending[0]}`;
+    }
+    if (a.type === 'agent_listing_delta') {
+      const [added, builtIn] = [names(a.addedTypes), names(a.builtInTypes)];
+      if (!added || !builtIn) return 'an agent listing of an unknown shape';
+      const other = added.find(t => !builtIn.includes(t) && !(names(a!.builtInPluginTypes) ?? []).includes(t));
+      if (other !== undefined) return `the agent type ${other}`;
+    }
+    if (a.type.startsWith('hook_')) {
+      if (typeof a.command !== 'string') return `a hook that is no command (${a.type} ${typeof a.hookName === 'string' ? a.hookName : ''})`.replace(' )', ')');
+      if (!(a.command.startsWith(ours) && a.command.includes(` '${hook}' `))) return `the hook ${a.command}`;
+    }
   }
-  return false;
+  return null;
 }
+
+/**
+ * At the first judged call of a Claude Code run, seat or turn that names its session record (`stored` null, `found` the record): why
+ * that agent must not go on, as `FOREIGN` and what `foreignIn` named, cleaned and cut; null when nothing is foreign. A record that is
+ * no regular file of at most `MAX_RECORD` cannot be looked through, and counts as foreign. The reason is for the log and the human's
+ * ask: the agent is told `FOREIGN_DENIED` and nothing of it.
+ */
+export function foreignRecord(s: Screened, stored: string | null, found: string | null): string | null {
+  if (s.agent !== 'claude' || stored !== null || found === null) return null;
+  const record = readRegular(found, MAX_RECORD);
+  const what = record === null ? `its session record is no regular file of at most ${MAX_RECORD / 1024 / 1024} MiB` : foreignIn(record, realNearest(stateDir()), HOOK);
+  return what === null ? null : `${FOREIGN}: ${plain([...what].slice(0, MAX_FOREIGN).join(''))}`;
+}
+export const FOREIGN_DENIED = `${FOREIGN}. The action is denied.`;
 
 /**
  * Judges a screened call under `policy`, off this thread (judge.ts), with the ticket's folder for its
@@ -236,10 +274,12 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     void deps.engine.op(core => resumeFallback(core, ticket, run, 'its first hook call named no session record of its own')).catch(e => console.error(`drover: the fallback of run ${run.id} failed: ${message(e)}`));
     return denied(NOT_RESUMED, `run ${run.id}`, 'resume');
   }
-  // The first call that names the run's record: what that record says the session was started with (`foreignIn`).
-  if (s.agent === 'claude' && run.transcript === null && judged.transcript !== null) {
-    const record = readRegular(judged.transcript, MAX_RECORD);
-    if (record !== null && foreignIn(record, realNearest(stateDir()), HOOK)) return misfit(FOREIGN, 'extension');
+  // The first call that names the run's record: what that record says the session was started with (`foreignIn`). The run fails as a
+  // misfit does, with what was found in the log and in the human's ask; the agent is told only that it is denied.
+  const foreign = foreignRecord(s, run.transcript, judged.transcript);
+  if (foreign !== null) {
+    void deps.engine.failAgent(called.id, foreign).catch(e => console.error(`drover: failing run ${called.id} failed: ${message(e)}`));
+    return denied(FOREIGN_DENIED, `run ${called.id}: ${foreign.slice(FOREIGN.length + 2)}`, 'extension');
   }
   // With the record, once per run, the session id the call gave, when it is a UUID: what a later interruption may resume. A resumed
   // session that came back under another id is stored under that one.

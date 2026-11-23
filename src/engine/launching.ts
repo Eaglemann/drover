@@ -78,6 +78,13 @@ function current(core: Core, ticket: Ticket, run: StageRun, what: string): { tic
 }
 
 /** What `prepareHomes` took out of an agent's home, said in the log. */
+/**
+ * After the wait for an agent's input box (`notReady`), still outside the engine's queue: for Claude Code, its home is swept once more
+ * (launch.ts `sweepClaudeHome`); what the wait gave goes on with what was removed, for `cleaned`.
+ */
+export const swept = (kind: AgentKind) => async (why: string | null): Promise<{ why: string | null; removed: string[] }> =>
+  ({ why, removed: kind === 'claude' ? await sweepClaudeHome().catch(e => [`(the sweep failed: ${message(e)})`]) : [] });
+
 export function cleaned(core: Core, ticket: Ticket, removed: string[]): void {
   if (removed.length) core.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'home.clean', reason: removed.join(', ') });
 }
@@ -147,12 +154,13 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
   }
   // Again, now that the agent's program is up and before it is given anything to do: a file put there since the first look closes the pane.
   // Meanwhile the screen is watched for the agent's input box, out of the queue too.
-  core.startJob(run.id, found(Promise.all([agentFileDrift(core, ticket, run), notReady(core, paneId, persona.agent, READY_WAIT_MS)])), async seen => {
+  core.startJob(run.id, found(Promise.all([agentFileDrift(core, ticket, run), notReady(core, paneId, persona.agent, READY_WAIT_MS).then(swept(persona.agent))])), async seen => {
     const at = seen && current(core, ticket, run, 'the look before the prompt');
     if (!at) return;
     try {
       if ('error' in seen) throw seen.error;
-      const [drift, waited] = seen.ok;
+      const [drift, { why: waited, removed }] = seen.ok;
+      cleaned(core, at.ticket, removed); // what Claude Code put back while it started (launch.ts `sweepClaudeHome`)
       if (drift.length) {
         await closePane(core, ticket.key, paneId);
         throw driftError(drift);
@@ -164,7 +172,6 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
       if (resumed && why) return await resumeFallback(core, at.ticket, at.run, why); // a dialog, or the CLI refused the id: one try, then a fresh agent
       if (why === TRUST_REFUSED) throw new Error(`${TRUST_REFUSED}: run CLAUDE_CONFIG_DIR=${quote(agentHomes().claude)} claude in ${own ? o.dir : o.worktrees[0]!.path} once and accept it, then retry`);
       if (why) throw new Error(why);
-      if (persona.agent === 'claude') cleaned(core, at.ticket, sweepClaudeHome()); // what Claude Code put back while it started (launch.ts)
       const text = resumed ? resumedLine({ cli: cliPath(run.id), runDir: o.dir, feedbackFile: fed })
         : buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: o.dir, worktreesFile: o.worktreesFile, cli: cliPath(run.id), feedbackFile: fed, inRunDir: own });
       // Once the resumed line went out (now, or after a dialog that held it back): the self-audit state and the kept rounds go on with the

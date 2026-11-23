@@ -988,7 +988,7 @@ test.each([
   'cp .git/HEAD .git/refs/drover/x', 'git fetch . main:refs/drover', 'git symbolic-ref refs/drover refs/heads/main', "git fetch . 'refs/heads/*:refs/*'", 'git fetch . +refs/*:refs/*',
   'git fast-import', 'git push . HEAD:refs/drover', 'rm -rf .git/refs/drover', 'rm .git/packed-refs', 'mv .git/packed-refs .git/x', 'git push origin "refs/*:refs/*"', 'cat x | git fast-import --quiet', 'git symbolic-ref refs/drover/S-1/x refs/heads/main', "bash -c \"git push origin 'refs/drover/*'\"", 'git push origin "refs/drover/*:refs/drover/*"',
   // P-F9: a refspec that reaches refs/drover/ without naming it: its destination, cut at its `*`, is where refs/drover/ starts.
-  "git fetch --prune . 'refs/heads/zz*:refs/drove*'", "git fetch . 'refs/heads/*:refs/d*'", 'git push . "refs/heads/*:refs/dro*"', "git fetch . '+refs/heads/*:refs*'",
+  "git fetch --prune . 'refs/heads/zz*:refs/drove*'", "git fetch . 'refs/heads/*:refs/d*'", 'git push . "refs/heads/*:refs/dro*"', "git fetch . '+refs/heads/*:refs*'", "git fetch --prune . 'refs/heads/zz*:*'", // the last (PR-N5): a destination of `*` alone takes every ref in
 ])('%p is denied outright for a builder, whatever was granted', command => {
   const builder = { can: ['read_code', 'edit_code', 'run_tests', 'commit'] as const };
   const grants = [sk(command), `once:${sk(command)}`];

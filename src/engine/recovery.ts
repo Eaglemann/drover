@@ -444,6 +444,11 @@ async function nudge(core: Core, ticket: Ticket, run: StageRun, panes: PaneInfo[
  * restarted daemon found it so, or the reconcile after herdr's event connection came back, or a
  * running daemon saw the pane go (engine.ts `review`, or a check failure it could not prompt).
  */
+/** Marks the run as one whose pane was lost (stage-diff.ts `PANE_LOST`), once: the run that follows it is in the next round. */
+export function paneLost(core: Core, run: StageRun): void {
+  if (!run.lastOutput?.startsWith(PANE_LOST)) core.deps.repo.updateRun(run.id, { lastOutput: `${PANE_LOST}${run.lastOutput ?? ''}` });
+}
+
 export async function interrupt(
   core: Core, ticket: Ticket, run: StageRun, present: boolean, when: 'daemon_restarted' | 'herdr_restarted' | 'running', panes?: PaneInfo[],
 ): Promise<void> {
@@ -463,7 +468,8 @@ export async function interrupt(
     });
   }
   // The interruption uses this round: the run that follows is in the next one (stage-diff.ts `carried`). Marked once, also when a daemon died right here.
-  if (!run.lastOutput?.startsWith(PANE_LOST)) core.deps.repo.updateRun(run.id, { lastOutput: `${PANE_LOST}${run.lastOutput ?? ''}` });
+  // A run still `starting` never had its prompt: it worked on nothing, and uses no attempt.
+  if (run.state !== 'starting') paneLost(core, run);
   log(core, ticket.key, 'recover.interrupt', why);
   log(core, ticket.key, 'recover.restart', stage.id);
   const at = when === 'daemon_restarted' ? ' at daemon restart' : when === 'herdr_restarted' ? ' at herdr restart' : '';

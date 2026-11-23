@@ -266,7 +266,7 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     ping: () => ({ type: 'pong', protocol: PROTOCOL }),
     'project.add': async p => {
       const c = await engine.addProject(str(p, 'path'));
-      return { name: c.name, path: c.root, warnings: usageWarnings(c) };
+      return { name: c.name, path: c.root, warnings: [...usageWarnings(c), ...await engine.repoWarnings(c.root)] };
     },
     'project.list': () => repo.listProjects(),
     'ticket.add': async p => view(repo, await engine.addTicket({

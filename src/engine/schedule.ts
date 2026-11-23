@@ -4,7 +4,7 @@ import { ticketDir } from '../paths';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, StageRun, Ticket } from '../types';
 import { deliverAll, undeliveredAnswers } from './asks';
-import { restartStage } from './control';
+import { interrupt } from './recovery'; // a cycle (recovery.ts uses this file): each uses the other's functions only when called
 import type { Core } from './core';
 import { message } from './errors';
 import { readRegular } from './folder';
@@ -129,7 +129,12 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
   const panes = await core.snapshot();
   // Its pane was closed, or is meant to go, for its commit (stage-diff.ts): the next review goes on with it.
   const committing = run.state === 'checking' && (run.paneId === null || closeAwaited(core, run.id));
-  if (panes && !committing && !core.runPane(ticket, run, panes)) return restartStage(core, ticket, run, 'pane gone while waiting for a slot');
+  // Its pane went while it waited for a slot: the same event as a pane lost while active, so it costs the same (recovery.ts `interrupt`:
+  // the limit look, the attempt, the stop in its last round). The ticket has its slot here.
+  if (panes && !committing && !core.runPane(ticket, run, panes)) {
+    ticketTo(repo, ticket.key, 'active');
+    return interrupt(core, ticket, core.deps.repo.getRun(run.id)!, false, 'running', panes);
+  }
   ticketTo(repo, ticket.key, 'active');
   core.startTimer(run.id);
 }

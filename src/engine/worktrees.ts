@@ -8,6 +8,7 @@ import type { Core } from './core';
 import type { GitReader } from './git';
 import { branchName, ownDir, writeAtomic } from './folder';
 import { message } from './errors';
+import { unsafeConfig } from './repo-config';
 import { ours, panesOf, present, samePath } from './ownership';
 
 interface Deps { repo: Repo; herdr: HerdrDriver; git: GitReader }
@@ -42,8 +43,18 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
   const branch = branchName(config.branch, ticket.key, ticket.title);
   const existing = new Set(repo.worktreesFor(ticket.key).map(w => w.repo));
   const snapshot = () => herdr.snapshot().catch(() => null);
+  // Asked on every call, of the worktrees that were there too: a ticket that failed here and is tried again is asked again.
+  const safe = async (name: string, main: string): Promise<void> => {
+    const wt = repo.worktreesFor(ticket.key).find(w => w.repo === name)!;
+    const gitDir = await git.gitDir(main, wt.path);
+    const why = gitDir === null ? null : await unsafeConfig(git, name, { path: wt.path, gitDir }); // as the worktree sees it: a conditional include
+    if (why !== null) throw new Error(why);
+  };
   for (const [name, path] of Object.entries(config.repos)) {
-    if (existing.has(name)) continue;
+    if (existing.has(name)) {
+      await safe(name, path);
+      continue;
+    }
     const before = await snapshot();
     const wt = await makeWorktree({ herdr, git }, ticket, name, branch);
     repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false, kept: false });
@@ -51,6 +62,7 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
     const after = before && await snapshot();
     const opened = after?.find(p => p.workspacePath && samePath(p.workspacePath, path) && !before!.some(b => b.workspaceId === p.workspaceId));
     if (opened?.terminalId) repo.recordMainWorkspace(path, opened.workspaceId, opened.terminalId);
+    await safe(name, path);
   }
 }
 
@@ -206,7 +218,15 @@ export async function removeWorktree(
 ): Promise<Removal> {
   if (!panes) return 'unread';
   try {
-    if (!present(wt, panes)) {
+    if (wt.path === reviewTree(wt.ticket, wt.repo)) {
+      // A review's worktree, which drover made itself, holds a stranger's files: herdr's `git worktree remove` is a plain git there (a
+      // filter or a file-system monitor program of the config would run on them). drover's own git removes it, and herdr closes what it opened.
+      const main = repo.getTicket(wt.ticket)?.config?.repos[wt.repo];
+      const out = main === undefined ? 'failed' : await git.removeWorktree(main, wt.path);
+      if (out === 'dirty') throw new HerdrError('dirty', `${wt.path} contains modified or untracked files`);
+      if (out !== 'removed') throw new Error(`git could not remove the worktree at ${wt.path}`);
+      if (present(wt, panes)) await herdr.closeWorkspace(wt.workspaceId);
+    } else if (!present(wt, panes)) {
       const main = repo.getTicket(wt.ticket)?.config?.repos[wt.repo];
       if (main === undefined || !ownDir(wt.path) || await git.branch(wt.path, main) !== wt.branch) {
         repo.deleteWorktree(wt.ticket, wt.repo);
@@ -224,8 +244,8 @@ export async function removeWorktree(
       repo.log({ ticket: wt.ticket, actor: 'daemon', action: 'worktree.reopen', reason: `${wt.repo}: its workspace was gone from herdr and its folder is still on ${wt.branch}` });
       wt = { ...wt, ...await herdr.openWorktree(wt.path) };
       repo.upsertWorktree(wt);
-    }
-    await herdr.removeWorktree(wt.workspaceId);
+      await herdr.removeWorktree(wt.workspaceId);
+    } else await herdr.removeWorktree(wt.workspaceId);
   } catch (e) {
     const dirty = e instanceof HerdrError && e.code === 'dirty';
     const reason = `${wt.repo}: ${e instanceof Error ? e.message : String(e)}`;

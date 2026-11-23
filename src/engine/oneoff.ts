@@ -1,4 +1,5 @@
 import { ConfigError, goalOk, loadProject, SEAT_AGENTS } from '../config/project';
+import { requireSafeRepos } from './repo-config';
 import { READ_ONLY } from '../config/persona';
 import { widenProblem, writeApproved } from '../policy/scope';
 import type { Repo } from '../store/repo';
@@ -91,6 +92,7 @@ export async function startLoop(core: Core, i: LoopInput, vet?: (config: Project
   const { repo } = core.deps;
   const { project, config } = loopPlan(repo, i);
   await vet?.(config);
+  await requireSafeRepos(core.deps.git, config);
   const n = Number(repo.getMeta('loop_seq') ?? 0) + 1;
   const title = [...i.goal.split('\n').find(line => line.trim() !== '')!.trim()].slice(0, 80).join('');
   try {

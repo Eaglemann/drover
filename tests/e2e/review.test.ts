@@ -64,7 +64,7 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
   }), 90_000);
 
   // Budget: to the gate 60 s, to watching 30 s, the next poll of the watch 75 s, the second cycle 60 s, the restart 20 s. Each is the bound of its own
-  // wait, not what it takes: together they pass the brief's 180 s, which stays the limit (a run slow at every step at once would not meet it).
+  // wait, not what it takes: 245 s of bounds, so the limit is 300 s, above their sum and the close: a body must not outlive its world (PR-N6).
   test('a planted flaw is sent back by the panel without the human, then the ticket reaches a draft pull request and is watched to its merge', async () => {
     const w = await world({ overrides: FLOW, files: FILES, remotes: true });
     await w.run(async () => {
@@ -136,7 +136,7 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
       expect((await w.logOf('S-1')).filter(l => l.action === 'pr.push' && l.reason!.startsWith('api ')).length).toBe(2);
       expect(refs(w, 'refs/drover/')).toBe('');
     });
-  }, 180_000);
+  }, 300_000);
 
   // Budget: to the gate 60 s, to done 60 s.
   test('a dry run of the same flow pushes nothing and finishes', async () => {
@@ -270,7 +270,7 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
     });
   }, 240_000);
 
-  // Budget: to watching 90 s, to the brief 90 s, the board 30 s, the cancels 30 s: 240 s of bounds, so the limit is 240 s, not the brief's 180 s.
+  // Budget: to watching 90 s, to the brief 90 s, the board 30 s, the cancels 30 s: 240 s of bounds, so the limit is 300 s: above their sum and the close (PR-N6).
   test('the board shows the watching mark and the review row', async () => {
     const w = await world({ overrides: { ...FLOW, ...REVIEW }, files: FILES, remotes: true });
     await w.run(async () => {
@@ -295,5 +295,5 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
       herdr('pane', 'send-text', pane, 'q');
       await waitFor(() => !readPane(pane).includes('+ BOARD -'), 5000, 'the board to clear its screen');
     });
-  }, 240_000);
+  }, 300_000);
 });

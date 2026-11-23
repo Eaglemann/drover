@@ -189,7 +189,7 @@ test('a reopened checkout on its branch is adopted', async () => {
   };
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(asked).toEqual([env.web.path]);
-  expect(env.herdr.calls.filter(c => c.method === 'openWorktree').map(c => c.args)).toEqual([[env.web.path]]);
+  expect(env.herdr.calls.filter(c => c.method === 'openWorktree').map(c => c.args)).toEqual([[env.web.path, env.repo.getTicket('S-1')!.config!.repos.web]]); // with its main checkout: herdr asks for one when no workspace is active
   expect(env.repo.getTicket('S-1')!.state).toBe('active');
   expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', state: 'working' });
 });

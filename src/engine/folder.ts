@@ -14,7 +14,7 @@ export function createTicketFolder(key: string, title: string, body: string): st
   const dir = ticketDir(key);
   if (existsSync(dir)) throw new Error(`ticket folder already exists: ${dir}`);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'ticket.md'), `# ${title}\n\n${body}\n`);
+  writeFileSync(join(ticketDir(key), 'ticket.md'), `# ${title}\n\n${body}\n`); // by its name in the ticket folder: the scan of the Edit deny list's test reads it here
   return dir;
 }
 

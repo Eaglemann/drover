@@ -131,7 +131,7 @@ export interface Parsed {
 const reachesKept = (word: string): boolean => {
   const to = word.slice(word.lastIndexOf(':') + 1);
   const at = word.includes(':') ? to.indexOf('*') : -1;
-  return at > 0 && 'refs/drover/'.startsWith(to.slice(0, at));
+  return at >= 0 && 'refs/drover/'.startsWith(to.slice(0, at)); // a `*` alone too: it takes every ref in
 };
 
 /** What an agent is told of a command `keptRefs` finds, after the hook's `drover: `: denied outright, with no ask a human could approve. */

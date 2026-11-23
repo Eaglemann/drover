@@ -18,7 +18,7 @@ import { answerPr } from './pr';
 import { briefTask } from './prreview';
 import { answerDiff, finishStage, judged } from './stage-diff';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
-import { hasOpenAsk, interrupt, notReconciled } from './recovery';
+import { hasOpenAsk, interrupt, notReconciled, paneLost } from './recovery';
 import { deferAnswer, keepFeedback, pendingFeedback, slotFree } from './schedule';
 import { answerScript } from './scripts';
 import { restamp } from './seats';
@@ -561,6 +561,13 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
   // that is gone, so its agent never had its instructions. Nothing is typed into it.
   const lost = pane !== undefined && run.state === 'starting' && core.prompts.first(run.id)?.kind !== 'launch';
   if (!pane || lost) {
+    // A pane that went while its agent waited on its own ask is an interruption (recovery.ts): it uses the round, and in the last
+    // round the stage stops for the human, this answer kept for the run that follows. Not so the answer `more rounds` to a stop (the
+    // human starts the stage over), nor a run that never had its prompt.
+    if (!lost && !stopped && run.state !== 'starting') {
+      if (run.round >= core.stage(ticket, run.stageId).maxAttempts) return interrupt(core, ticket, run, false, 'running', panes);
+      paneLost(core, run);
+    }
     const feedback = answersAsFeedback(core, ticket, run); // this answer with any other one waiting
     if (lost) await closePane(core, ticket.key, run.paneId!, panes);
     return restartStage(core, ticket, run, lost ? 'its launch prompt was never sent' : 'pane gone when the answer came', feedback);

@@ -23,6 +23,8 @@ test('the world\'s rpc passes through that guard, and its close restores the var
   const world = await Bun.file(new URL('../e2e/world.ts', import.meta.url)).text();
   expect(world).toMatch(/const rpc = [^\n]*=> \{\n\s+stillOwn\(state\);/);
   expect(world).toContain('if (process.env.DROVER_STATE_DIR === state) {');
+  // PR-N6: the two files with a daemon of their own send their requests through the same guard.
+  for (const file of ['board.test.ts', 'dry-run.test.ts']) expect(await Bun.file(new URL(`../e2e/${file}`, import.meta.url)).text()).toMatch(/const rpc = async [^\n]*\n\s+stillOwn\(state\);/);
   const isolate = await Bun.file(new URL('../e2e/isolate.ts', import.meta.url)).text();
   expect(isolate).toContain("process.env.DROVER_STATE_DIR = join(ROOT, 'none');");
 });
