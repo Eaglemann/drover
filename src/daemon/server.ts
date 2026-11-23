@@ -268,7 +268,10 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     ping: () => ({ type: 'pong', protocol: PROTOCOL }),
     'project.add': async p => {
       const c = await engine.addProject(str(p, 'path'));
-      return { name: c.name, path: c.root, warnings: [...usageWarnings(c), ...await engine.repoWarnings(c.root)], offers: onboardOffers(c) };
+      let offers: string[] = [];
+      // The project is added by now: an offer that cannot be made is left out, never a failed `project add`.
+      try { offers = onboardOffers(c); } catch (e) { console.error('drover: the onboarding offers could not be made:', e); }
+      return { name: c.name, path: c.root, warnings: [...usageWarnings(c), ...await engine.repoWarnings(c.root)], offers };
     },
     // The onboarding ticket of one repo (onboard.ts): added as `ticket.add` adds one, in the project's default flow, and not started.
     'project.onboard': async p => {

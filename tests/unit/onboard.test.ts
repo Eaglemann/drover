@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadProject } from '../../src/config/project';
 import { ONBOARD_BODY, ONBOARD_TITLE, onboardOffers, onboardTicket } from '../../src/engine/onboard';
@@ -56,4 +56,25 @@ test('a repo that has ARCHITECTURE.md gets no onboarding ticket; one with a link
   const config = threeRepos();
   expect(() => onboardTicket(config, 'api')).toThrow(expect.objectContaining({ code: 'bad_state', message: 'repo api already has ARCHITECTURE.md' }));
   expect(onboardTicket(config, 'docs').key).toBe('ONBOARD-docs');
+});
+
+// Fix round 1: a repo path that cannot be looked into (it became a file, or a folder above it lost its search permission since the
+// config was read) is "no file" for the offer, never an error; the onboarding ticket of such a repo is refused with a fixed text.
+test('a repo path that is a file, or under a folder that cannot be searched, is offered and its onboarding ticket refused with a fixed text', () => {
+  const root = tempProject();
+  const config = loadProject(root);
+  rmSync(join(root, 'repos/web'), { recursive: true });
+  writeFileSync(join(root, 'repos/web'), ''); // ENOTDIR
+  expect(onboardOffers(config)).toEqual([OFFER('api'), OFFER('web')]);
+  expect(() => onboardTicket(config, 'web')).toThrow(expect.objectContaining({ code: 'bad_state', message: 'the folder of repo web cannot be read' }));
+  expect(onboardTicket(config, 'api').key).toBe('ONBOARD-api');
+  writeFileSync(join(root, 'repos/api/ARCHITECTURE.md'), '');
+  chmodSync(join(root, 'repos'), 0o000); // EACCES
+  try {
+    expect(onboardOffers(config)).toEqual([OFFER('api'), OFFER('web')]);
+    expect(() => onboardTicket(config, 'api')).toThrow(expect.objectContaining({ code: 'bad_state', message: 'the folder of repo api cannot be read' }));
+  } finally {
+    chmodSync(join(root, 'repos'), 0o755);
+  }
+  expect(onboardOffers(config)).toEqual([OFFER('web')]);
 });

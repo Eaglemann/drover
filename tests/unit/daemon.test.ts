@@ -1,6 +1,6 @@
 import { PROTOCOL } from '../../src/daemon/protocol';
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join, resolve } from 'node:path';
 import { call } from '../../src/daemon/client';
@@ -914,4 +914,26 @@ test('project.onboard refuses what it cannot onboard, and is for the human only'
   expect(await ask(socket, { id: '1', method: 'project.onboard', params: { project: 'shop', repo: 'web' } })).toEqual({ id: '1', ...FORBIDDEN });
   expect(repo.listTickets()).toEqual([]);
   expect(existsSync(join(stateDirOf(), 'tickets', 'ONBOARD-web'))).toBe(false);
+});
+
+// Fix round 1: on a volume that folds case two such keys are one ticket folder; refused everywhere, by the name of the ticket that exists.
+test('a ticket key that differs from an existing one only by case is refused with a fixed text, through ticket.add and project.onboard', async () => {
+  const { repo } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' }, noAuto);
+  await expect(call('ticket.add', { project: 'shop', key: 'shop-1', title: 'other', body: 'other' }, noAuto)).rejects.toMatchObject({ code: 'duplicate_ticket', message: 'a ticket whose key differs only by case exists: SHOP-1' });
+  await expect(call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto)).rejects.toMatchObject({ code: 'duplicate_ticket', message: 'ticket SHOP-1 already exists' });
+  await call('ticket.add', { project: 'shop', key: 'onboard-WEB', title: 'mine', body: '' }, noAuto);
+  await expect(call('project.onboard', { project: 'shop', repo: 'web' }, noAuto)).rejects.toMatchObject({ code: 'duplicate_ticket', message: 'a ticket whose key differs only by case exists: onboard-WEB' });
+  expect(repo.listTickets().map(t => t.key)).toEqual(['SHOP-1', 'onboard-WEB']);
+  expect(readFileSync(join(stateDirOf(), 'tickets', 'SHOP-1', 'ticket.md'), 'utf8')).toContain('B'); // the first ticket's folder is as it was
+  expect(readFileSync(join(stateDirOf(), 'tickets', 'SHOP-1', 'ticket.md'), 'utf8')).not.toContain('other');
+  expect(readdirSync(join(stateDirOf(), 'tickets')).sort()).toEqual(['SHOP-1', 'onboard-WEB']);
+});
+
+test('a repo path that stopped being a folder refuses project.add and project.onboard by name, never as an internal error', async () => {
+  const { projectRoot: path } = await serve();
+  rmSync(join(path, 'repos/web'), { recursive: true });
+  writeFileSync(join(path, 'repos/web'), '');
+  await expect(call('project.add', { path }, noAuto)).rejects.toMatchObject({ code: 'config_error', message: expect.stringContaining('repo web:') });
+  await expect(call('project.onboard', { project: 'shop', repo: 'web' }, noAuto)).rejects.toMatchObject({ code: 'config_error', message: expect.stringContaining('repo web:') });
 });

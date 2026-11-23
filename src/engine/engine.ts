@@ -154,6 +154,8 @@ export class Engine {
       if (!validKey(input.key)) throw new EngineError('invalid_key', `invalid ticket key: ${input.key}`);
       if (!repo.getProject(input.project)) throw new EngineError('unknown_project', `unknown project: ${input.project}`);
       if (repo.getTicket(input.key)) throw new EngineError('duplicate_ticket', `ticket ${input.key} already exists`);
+      const folded = repo.ticketRows().find(t => t.key.toLowerCase() === input.key.toLowerCase()); // one folder on a volume that folds case
+      if (folded) throw new EngineError('duplicate_ticket', `a ticket whose key differs only by case exists: ${folded.key}`);
       const flow = input.flow === undefined ? null : chosenFlow(loadProject(repo.getProject(input.project)!.path), input.flow); // refused before anything is made
       createTicketFolder(input.key, input.title, input.body);
       const ticket: Ticket = {
