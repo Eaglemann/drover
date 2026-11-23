@@ -885,7 +885,7 @@ test('a daemon from another version: the board says so on its status line, sends
   const polls = io.calls.length;
   await until(() => io.calls.length > polls + 2, 'more polls');
   expect(io.lines()).toEqual([line]);
-  old = false; // the human ran drover daemon stop; the next poll starts the new one
+  old = false; // the human ran drover daemon stop and started the new one; the next poll finds it
   await until(() => io.screen().includes('| Reviews'), 'the board');
   io.press('q');
   expect(await done).toBe(0);
@@ -893,7 +893,7 @@ test('a daemon from another version: the board says so on its status line, sends
 
 // ---- the board starts no daemon (Task 13 O1) ----
 
-test('the board\'s own requests never start a daemon: with none running it shows its line and keeps trying', async () => {
+test('the board\'s own requests go out with autoStart off, so none of them starts a daemon', async () => {
   const client = await import('../../src/daemon/client');
   const { realTerminal } = await import('../../src/board/app');
   const spy = spyOn(client, 'call').mockImplementation(async () => { throw new RpcError('daemon_unavailable', 'the drover daemon is not running'); });

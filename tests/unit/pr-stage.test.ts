@@ -649,7 +649,7 @@ test('a row already pushed at the shown commit does not let approved, uncommitte
 const UNCHANGED = (name: string) => `${name}: no commits ahead of the main checkout; nothing is pushed and no pull request is opened`;
 /** Two repos, each with an origin; `changed` are those whose branch is a commit ahead of its main checkout. */
 async function twoRepos(changed: string[], o: Parameters<typeof atPr>[0] = {}) {
-  const env = await atPr({ ...o, overrides: { repos: { api: 'repos/api', web: 'repos/web' } } });
+  const env = await atPr({ ...o, overrides: { ...o.overrides, repos: { api: 'repos/api', web: 'repos/web' } } });
   env.pr.remotes = { [env.mains.api!]: ORIGIN, [env.mains.web!]: '/r/acme/web.git' };
   const nameOf = (path: string) => env.repo.worktreesFor('S-1').find(w => w.path === path)!.repo;
   env.git.ahead = async co => (changed.includes(nameOf(co.path)) ? { commits: 1, files: 2, added: 3, deleted: 0 } : { commits: 0, files: 0, added: 0, deleted: 0 });
@@ -673,7 +673,13 @@ test('of two repos, the one with no commit ahead is neither pushed nor given a p
   expect(env.repo.getTicket('S-1')!.state).toBe('done');
 });
 
-test('a ticket in which no repo is ahead opens no empty pull request: the pr stage stops and asks', async () => {
+const NOTHING_ASK = {
+  kind: 'pr', type: 'choice', title: 'pr: nothing to propose', options: ['cancel'],
+  body: 'No repo of this ticket has anything to propose: no branch has a commit ahead of its main checkout and this stage changed no file. Nothing was pushed and no pull request was opened.\n'
+    + 'To have something changed first, run drover ticket move S-1 <stage>. cancel ends the ticket.',
+};
+
+test('a ticket in which no repo is ahead opens no empty pull request: the pr stage stops and asks, with cancel as its one answer', async () => {
   for (const repos of [1, 2, 3]) { // 3: two repos, a persona that does not commit (it passes on the approval itself)
     const env = repos === 1 ? await atPr() : await twoRepos([], { commits: repos === 2 });
     if (repos === 1) env.git.ahead = async () => ({ commits: 0, files: 0, added: 0, deleted: 0 });
@@ -683,23 +689,36 @@ test('a ticket in which no repo is ahead opens no empty pull request: the pr sta
     await env.engine.idle();
     expect(env.calls('push', 'find', 'createDraft')).toEqual([]);
     expect(env.repo.prsFor('S-1')).toEqual([]);
-    const ask = openAsk(env.repo, 'S-1');
-    expect(ask).toMatchObject({
-      kind: 'pr', type: 'choice', title: 'pr: nothing to propose', options: [...PR_OPTIONS], runId: env.run.id,
-      body: 'No repo of this ticket has a commit ahead of its main checkout: nothing was pushed and no pull request was opened.\n'
-        + 'cancel ends the ticket. To have something changed first, run drover ticket move S-1 <stage>. try again looks at nothing new.',
-    });
+    expect(openAsk(env.repo, 'S-1')).toMatchObject({ ...NOTHING_ASK, runId: env.run.id });
     expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
     expect(prRun(env.repo).state).not.toBe('passed');
-    // `try again` sends nothing either, and asks again.
-    await answer(env.engine, env.repo, 'S-1', 'try again');
-    await env.engine.idle();
-    expect(env.calls('push', 'find', 'createDraft')).toEqual([]);
-    expect(openAsk(env.repo, 'S-1').title).toBe('pr: nothing to propose');
+    await expect(env.engine.answerAsk(openAsk(env.repo, 'S-1').id, { answer: 'try again' })).rejects.toThrow(); // not one of its answers
     await answer(env.engine, env.repo, 'S-1', 'cancel');
     expect(env.repo.getTicket('S-1')!.state).toBe('cancelled');
     teardown();
   }
+});
+
+test('the nothing-to-propose ask is the human\'s: no supervisor turn starts for it, and ticket move is the way on', async () => {
+  const env = await twoRepos([], { overrides: { supervisor: 'dispatcher', stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }, PR] } });
+  expect(liveRun(env.repo).stageId).toBe('build');
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
+  await env.engine.idle();
+  const run = liveRun(env.repo);
+  writeFileSync(join(runDirOf(run), 'pr.md'), 'Adds X');
+  await env.engine.agentDone({ runId: run.id }, pass);
+  await env.engine.idle();
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  const ask = openAsk(env.repo, 'S-1');
+  expect(ask.title).toBe('pr: nothing to propose');
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(env.repo.turnsForAsk(ask.id)).toEqual([]);
+  await env.engine.moveTicket('S-1', 'build');
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(liveRun(env.repo)).toMatchObject({ stageId: 'build' });
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
 });
 
 test('a repo with no commit ahead whose pr stage changed it is pushed: its change is committed on top', async () => {
@@ -724,4 +743,91 @@ test('a dry ticket with nothing ahead goes on as any dry ticket', async () => {
   await env.engine.idle();
   expect(env.repo.getTicket('S-1')!.state).toBe('done');
   expect(env.repo.openAsks()).toEqual([]);
+});
+
+// ---- fix round 2: "this stage changed the repo" is read from the trees, whatever the persona holds ----
+
+const NOT_COMMITTED = (name: string) => `pr: ${name}: the branch does not hold what the gate approved: this stage\'s approved changes are not committed`;
+
+test('with no commit ahead, changes the gate approved that are not committed are still not passed off: the ask, not a skip', async () => { // the guard of fix round 1, at 0 ahead
+  const env = await atPr({ commits: false });
+  env.git.ahead = async () => ({ commits: 0, files: 0, added: 0, deleted: 0 });
+  env.git.edit(env.repo.worktreesFor('S-1')[0]!.path, [{ path: 'docs/notes.md', status: 'A' }]); // the planner may edit docs, and holds no commit here
+  await env.report();
+  for (let i = 0; i < 5 && openAsk(env.repo, 'S-1').kind !== 'gate'; i++) await answer(env.engine, env.repo, 'S-1', 'approve'); // any diff ask
+  expect(openAsk(env.repo, 'S-1').body).toContain(`api: push ${BRANCH} to ${ORIGIN} and open a draft pull request`);
+  expect(openAsk(env.repo, 'S-1').body).not.toContain('no commits ahead');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  expect(env.calls('push', 'createDraft')).toEqual([]);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', title: NOT_COMMITTED('api'), options: [...PR_OPTIONS] });
+  expect(prRun(env.repo).state).toBe('waiting_gate');
+});
+
+test('two repos, one ahead and one not ahead but changed by a persona without commit: the changed one is not skipped, and its ask comes', async () => {
+  const env = await twoRepos(['api'], { commits: false });
+  env.git.edit(env.repo.worktreesFor('S-1').find(w => w.repo === 'web')!.path, [{ path: 'docs/notes.md', status: 'A' }]);
+  await env.report();
+  for (let i = 0; i < 5 && openAsk(env.repo, 'S-1').kind !== 'gate'; i++) await answer(env.engine, env.repo, 'S-1', 'approve');
+  const body = openAsk(env.repo, 'S-1').body;
+  expect(body).toContain(`web: push ${BRANCH} to /r/acme/web.git and open a draft pull request`);
+  expect(body).not.toContain(UNCHANGED('web'));
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  expect(env.calls('push').map(c => c.args[0])).toEqual([env.api]); // api, in config order, went first
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', title: NOT_COMMITTED('web') });
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
+  expect(prRun(env.repo).state).not.toBe('passed');
+});
+
+// ---- fix round 2: an unchanged repo whose pull request from an earlier pass is open ----
+
+const STILL_OPEN = (name: string) => `${name}: no commits ahead of the main checkout; nothing is pushed; its pull request stays open and is still watched`;
+
+/** Two repos through pr once (both ahead: two pull requests), then moved back to pr with `changed` ahead; the second report made. */
+async function secondPass(changed: string[]) {
+  const env = await twoRepos(['api', 'web'], { overrides: { stages: [PR, { id: 'test', owner: 'human', instructions: 'prompts/manual-test.md' }] } });
+  env.pr.remotes = { [env.mains.api!]: ORIGIN, [env.mains.web!]: '/r/acme/web.git' };
+  const nameOf = (path: string) => env.repo.worktreesFor('S-1').find(w => w.path === path)!.repo;
+  let ahead = ['api', 'web'];
+  env.git.ahead = async co => ({ commits: ahead.includes(nameOf(co.path)) ? 1 : 0, files: 0, added: 0, deleted: 0 });
+  await env.report();
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  expect(env.repo.prsFor('S-1').map(r => [r.repo, r.state])).toEqual([['api', 'open'], ['web', 'open']]);
+  ahead = changed; // merged and pulled since, say: the main checkout holds the branch
+  await env.engine.moveTicket('S-1', 'pr');
+  const again = liveRun(env.repo);
+  writeFileSync(join(runDirOf(again), 'pr.md'), 'Other text');
+  await env.engine.agentDone({ runId: again.id }, pass);
+  await env.engine.idle();
+  return { ...env, again };
+}
+
+test('an unchanged repo with an open pull request says so in the gate, and is left alone', async () => {
+  const env = await secondPass(['api']);
+  const body = openAsk(env.repo, 'S-1').body;
+  expect(body).toContain(STILL_OPEN('web'));
+  expect(body).not.toContain(UNCHANGED('web'));
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  expect(env.calls('push').map(c => c.args[0])).toEqual([env.api, env.mains.web!]); // the first pass's: api's row is open at this very commit, web is left alone
+  expect(env.calls('createDraft')).toHaveLength(2);
+  expect(logged(env.repo, 'pr.skip').map(e => e.reason)).toEqual(['web: no commits ahead of the main checkout']);
+  expect(env.repo.prsFor('S-1').map(r => [r.repo, r.state])).toEqual([['api', 'open'], ['web', 'open']]);
+  expect(env.repo.getTicket('S-1')!.stageId).toBe('test');
+});
+
+test('every repo unchanged but one has an open pull request: the stage goes on, no nothing-to-propose ask', async () => {
+  const env = await secondPass([]);
+  const body = openAsk(env.repo, 'S-1').body;
+  expect(body).toContain(STILL_OPEN('api'));
+  expect(body).toContain(STILL_OPEN('web'));
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  expect(env.calls('push')).toHaveLength(2); // the first pass's only
+  expect(env.repo.getRun(env.again.id)!.state).toBe('passed');
+  expect(env.repo.getTicket('S-1')!.stageId).toBe('test');
+  expect(env.repo.openAsks().map(a => a.kind)).toEqual(['human_stage']);
+  expect(env.repo.prsFor('S-1').map(r => r.state)).toEqual(['open', 'open']);
 });

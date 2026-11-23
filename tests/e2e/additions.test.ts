@@ -164,9 +164,9 @@ describe.skipIf(Boolean(skip))('the addendum\'s five items', () => {
       expect(count(log, 'stage.start')).toBe(2); // build once, then test
       expect(await w.drover('limits')).toBe('no limit is in effect\n');
     });
-  }, 240_000);
+  }, 180_000);
 
-  // Budget: per project, to the waiting agent 60 s, the new pane 30 s, to done 60 s.
+  // Budget: per project, to the waiting agent 60 s, the new pane 30 s, to done 60 s: two projects in sequence, 300 s of bounds, so the limit is 240 s, not the brief's 180 s.
   test('A5: with nothing to resume, an interrupted stage starts a fresh agent as today', async () => {
     // The fake agent records no session, so there is nothing to resume, whether the project resumes (the default; here with the
     // test-mode switch that resumes the real kinds) or says `resume: false`.

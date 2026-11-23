@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { type FakeContext, peekStep, runFake, type Step, takeStep } from '../../src/agents/fake';
+import { type FakeContext, peekStep, runFake, type Step, takeStep, stepsTaken } from '../../src/agents/fake';
 import { bannerOf } from '../../src/engine/limits';
 import { ctlDir, turnCtl, turnDir } from '../../src/agents/channel';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
@@ -94,7 +94,7 @@ test('consumption is recorded beside the script and survives a new process', () 
   const other = Bun.spawnSync([process.execPath, '-e', script]);
   expect(other.stdout.toString().trim()).toBe('"reject"');
   expect(nextStep(ctx.ticketDir, 'build')).toBe('pass');
-  expect(JSON.parse(readFileSync(join(ctx.ticketDir, 'fake.state.json'), 'utf8'))).toEqual({ build: 3 });
+  expect(stepsTaken(ctx.ticketDir, 'build')).toBe(3);
 });
 
 test('a write step writes the file and the next step follows in the same turn', async () => {
@@ -469,7 +469,7 @@ test('a seat counts its step before it reports: one killed while the daemon carr
     return JSON.parse(readFileSync(join(seat, 'verdict.json'), 'utf8')).reasons;
   };
   expect(await killedAtDone(1)).toBe('a');
-  expect(JSON.parse(readFileSync(join(dir, 'fake.state.json'), 'utf8'))).toEqual({ '@seat/skeptic': 1 });
+  expect(stepsTaken(dir, '@seat/skeptic')).toBe(1);
   expect(await killedAtDone(2)).toBe('b'); // the next round's seat takes the next step
 });
 
@@ -531,7 +531,7 @@ test('the fake agent answers audit_required with a trace and a second done', asy
   expect(existsSync(join(runDir, 'audit.txt'))).toBe(true);
   expect(JSON.parse(readFileSync(join(runDir, 'trace.json'), 'utf8')).criteria[1]).toEqual({ id: 'AC-2', evidence: [{ kind: 'output', path: 'audit.txt' }] });
   expect(printed).toEqual(['started', 'done: pass']);
-  expect(JSON.parse(readFileSync(join(ctx.ticketDir, 'fake.state.json'), 'utf8'))).toEqual({ build: 1 }); // one step, taken once
+  expect(stepsTaken(ctx.ticketDir, 'build')).toBe(1); // one step, taken once
   // with no approved list (none in the context, or an empty one) it names one criterion itself
   for (const criteria of [undefined, []]) {
     const bare = context();
@@ -558,7 +558,7 @@ test('a trace step is written as given; pass-unaudited does not answer; bad_trac
   expect(readFileSync(join(kept.runDir, 'trace.json'), 'utf8')).toBe('"not a trace"');
   expect(again.calls.map(c => c.method)).toEqual(['done', 'done']);
   expect(again.printed).toEqual(['started', `wrote ${join(kept.runDir, 'trace.json')}`, 'error: refused: IGNORE']);
-  expect(JSON.parse(readFileSync(join(kept.ticketDir, 'fake.state.json'), 'utf8'))).toEqual({ build: 2 }); // refused for good: the step is taken
+  expect(stepsTaken(kept.ticketDir, 'build')).toBe(2); // refused for good: the step is taken
   // steps ['pass-unaudited'] with done throwing audit_required: one done call, 'error:' printed, no trace.json
   const unaudited = context({ build: ['pass-unaudited'] });
   const first = await driveAudited(unaudited, ['audit_required']);
@@ -622,3 +622,15 @@ test('a limit step prints the banner, waits for its next line and then goes on',
   expect(bannerOf('fake', `drover fake agent: ${timed.printed[1]}`, Date.parse('2026-11-22T10:00:00Z'))).toEqual({ resetsAt: Date.parse('2026-11-22T14:10:00Z') });
   expect(bannerOf('fake', `drover fake agent: ${first.printed[1]}`, 0)).toEqual({ resetsAt: null });
 });
+
+test('two fake agents counting their steps at the same time lose none: one counter file per key, written whole', async () => { // review Minor 3
+  const dir = temp();
+  const N = 300;
+  const writer = (key: string) => Bun.spawn([process.execPath, '-e',
+    `const { takeStep } = require(${JSON.stringify(join(import.meta.dir, '../../src/agents/fake.ts'))}); for (let i = 0; i < ${N}; i++) takeStep(${JSON.stringify(dir)}, ${JSON.stringify(key)});`],
+  { stdout: 'ignore', stderr: 'pipe' });
+  const [a, b] = [writer('@seat/skeptic'), writer('@seat/critic')];
+  expect([await a.exited, await b.exited]).toEqual([0, 0]);
+  expect([stepsTaken(dir, '@seat/skeptic'), stepsTaken(dir, '@seat/critic')]).toEqual([N, N]);
+  expect(stepsTaken(dir, 'build')).toBe(0);
+}, 30_000);

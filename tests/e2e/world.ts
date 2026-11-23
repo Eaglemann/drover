@@ -1,16 +1,15 @@
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { call } from '../../src/daemon/client';
 import { pidAlive, readLockPid } from '../../src/daemon/lock';
 import type { Ask, PrRow, Seat, StageRun, Ticket, TicketState, Worktree } from '../../src/types';
 import { writeTempProject } from '../unit/helpers-config';
 import { readState, type StandinState, writeState } from './gh-standin';
-import { isolated } from './isolate';
-import { ghWrapper, git, herdr, noneLeft, readPane, remotes, SESSION, waitFor } from './helpers';
+import { isolated, ROOT } from './isolate';
+import { ghSleepCreate, ghWrapper, git, herdr, noneLeft, readPane, remotes, SESSION, waitFor } from './helpers';
 
 /*
- * One test's own drover: a root under the OS temp directory holding the fixture project (`<root>/shop`), its local remotes and the
+ * One test's own drover: a root inside the suite's own (`/tmp/drv-e2e-*`, isolate.ts, which removes what a killed run left there) holding the fixture project (`<root>/shop`), its local remotes and the
  * stand-in gh's state; a state directory; and a daemon on them, in the suite's isolated `drover-test` herdr session (the test file
  * starts the herdr server). Every agent is the fake one. `end()` checks what every test of these files ends with (nothing the
  * stand-in refused, every remote under the root), stops the daemon and removes everything.
@@ -43,7 +42,7 @@ export interface WorldOptions {
   files?: Record<string, string>;
   /** Local bare remotes as `origin` of both repos (helpers.ts `remotes`). */
   remotes?: boolean;
-  /** `pr create` of the stand-in gh waits this long. */
+  /** `pr create` of the stand-in gh waits this long, until the test says otherwise (`gh.sleepCreate`). */
   sleepCreateMs?: number;
   /** Added to the daemon's environment. */
   env?: Record<string, string>;
@@ -54,8 +53,8 @@ export type World = Awaited<ReturnType<typeof world>>;
 let made = 0;
 
 export async function world(o: WorldOptions = {}) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'drover-e2e-')));
-  const state = mkdtempSync(join(tmpdir(), 'drv-')); // short: the socket path is limited
+  const root = realpathSync(mkdtempSync(join(ROOT, 'w-')));
+  const state = mkdtempSync(join(ROOT, 's-')); // short: the socket path is limited
   const project = join(root, 'shop');
   // herdr keeps every worktree of the suite under one folder, by repo name and branch: a branch of this test is no other test's.
   renameSync(writeTempProject({ branch: `feat/w${process.pid}-${++made}/{key}-{slug}`, ...o.overrides }), project);
@@ -71,7 +70,9 @@ export async function world(o: WorldOptions = {}) {
   const ghState = join(root, 'gh-state.json');
   const saved = Object.fromEntries(SAVED.map(k => [k, process.env[k]]));
   Object.assign(process.env, { DROVER_STATE_DIR: state, DROVER_HERDR_SESSION: SESSION });
-  const env = (extra: Record<string, string> = {}) => isolated({ DROVER_STATE_DIR: state, DROVER_HERDR_SESSION: SESSION, DROVER_GH: ghWrapper(root, o), ...o.env, ...extra });
+  const ghPath = ghWrapper(root); // once: every daemon and command of this world gets the same file
+  if (o.sleepCreateMs !== undefined) ghSleepCreate(root, o.sleepCreateMs);
+  const env = (extra: Record<string, string> = {}) => isolated({ DROVER_STATE_DIR: state, DROVER_HERDR_SESSION: SESSION, DROVER_GH: ghPath, ...o.env, ...extra });
 
   const rpc = <T = any>(method: string, params: object = {}, timeoutMs?: number) => call<T>(method, params, { autoStart: false, timeoutMs });
 
@@ -187,6 +188,8 @@ export async function world(o: WorldOptions = {}) {
       writeState(ghState, s);
     },
     /** Every call the stand-in got, as its arguments. */
+    /** From its next run on, the stand-in's `pr create` waits `ms` (null: not at all). */
+    sleepCreate: (ms: number | null): void => ghSleepCreate(root, ms),
     calls: (): string[][] => (existsSync(`${ghState}.log`) ? readFileSync(`${ghState}.log`, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)) : []),
   };
 
@@ -240,7 +243,7 @@ export async function world(o: WorldOptions = {}) {
   /** Stops the daemon and removes everything this world made. */
   async function close(): Promise<void> {
     try {
-      // A board goes first: one left running would start a daemon of its own on this state directory once this one has stopped.
+      // A board goes first: no pane of this world is left once its daemon has stopped (a board starts no daemon, it would only go on asking for one).
       for (const pane of boards) herdr('pane', 'close', pane);
       if (boards.length) await noneLeft('cli/main.ts board');
       await stopDaemon();

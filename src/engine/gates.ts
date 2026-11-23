@@ -111,7 +111,7 @@ export function gateBody(repo: Repo, ticket: Ticket, run: StageRun, stage: Stage
   if (stage.id === 'pr') parts.push(importantText((readApproved(ticket.key)?.important ?? []).filter(i => i.approved)));
   const touched = touchedText(ticket, run);
   if (touched !== null) parts.push(touched);
-  if (stage.id === 'pr') parts.push(...[raiseText(repo, ticket)].filter(Boolean), prText(ticket, run));
+  if (stage.id === 'pr') parts.push(...[raiseText(repo, ticket)].filter(Boolean), prText(ticket, run, repo.prsFor(ticket.key)));
   parts.push(`${SUMMARY_HEADING}\n${summary}`);
   return parts.join('\n\n');
 }

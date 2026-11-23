@@ -10,7 +10,7 @@
  * The script is `<ticket folder>/fake.json`, `Record<stageId, Step[]>`. Each turn (start, then each
  * line on stdin) performs the stage's next step; a missing file or an exhausted list means "pass". A
  * step counts as taken only once performed, so a step whose call to the daemon failed is tried again
- * on the next line. How many steps each stage has taken is kept in `fake.state.json` beside it, so a
+ * on the next line. How many steps each stage has taken is kept in the folder `fake.state` beside it, one file per stage, supervisor or seat persona, so a
  * later run of the same stage carries on where the last stopped. A `write` step is followed at once
  * by the next step; a write that is refused or fails is reported as a reject. Before a pass of stage
  * `spec` it writes the stage's `scope.json` (`writeScope`), before a pass of stage `pr` its `pr.md` (`writePrText`),
@@ -36,7 +36,7 @@
  * (into the seat's directory) is followed at once by the next step. With no step left a reviewer writes
  * no findings (`[]`) and a judge the dry run's verdict (`DRY_VERDICT`), and reports.
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
@@ -74,20 +74,29 @@ const CALL_TIMEOUT_MS = 30_000;
 const readJson = (file: string): Record<string, any> => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {});
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
-const taken = (state: Record<string, any>, stageId: string): number => (Object.hasOwn(state, stageId) ? state[stageId] : 0);
+/** Where the steps taken under `key` are counted: a file of its own per key, so two agents of a ticket (a panel's seats) never write the same one. */
+const counter = (ticketDir: string, key: string): string => join(ticketDir, 'fake.state', encodeURIComponent(key));
+
+/** How many steps were taken under `key` (a stage's id, `@supervisor`, `@seat/<persona>`). */
+export function stepsTaken(ticketDir: string, key: string): number {
+  const file = counter(ticketDir, key);
+  return existsSync(file) ? Number(readFileSync(file, 'utf8')) : 0;
+}
 
 /** The stage's next step, not yet taken. */
 export function peekStep(ticketDir: string, stageId: string): Step {
   const script = readJson(join(ticketDir, 'fake.json'));
   const steps: Step[] = Object.hasOwn(script, stageId) ? script[stageId] : [];
-  return steps[taken(readJson(join(ticketDir, 'fake.state.json')), stageId)] ?? 'pass';
+  return steps[stepsTaken(ticketDir, stageId)] ?? 'pass';
 }
 
-/** Records that the stage's next step has been performed. */
+/** Records that the stage's next step has been performed: the count is written whole to a new file and renamed into place, so no reader sees half of it. */
 export function takeStep(ticketDir: string, stageId: string): void {
-  const file = join(ticketDir, 'fake.state.json');
-  const state = readJson(file);
-  writeFileSync(file, JSON.stringify({ ...state, [stageId]: taken(state, stageId) + 1 }));
+  const file = counter(ticketDir, stageId);
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, String(stepsTaken(ticketDir, stageId) + 1));
+  renameSync(tmp, file);
 }
 
 /** `WORKTREE:<repo>/<path>` inside that repo's worktree, anything else inside the run directory, symlinks followed. */
@@ -183,7 +192,7 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
     for (;;) {
       const all = readJson(join(ticketDir, 'fake.json'));
       const mine: SeatStep[] = Object.hasOwn(all, SEAT) && Object.hasOwn(all[SEAT], persona) ? all[SEAT][persona] : [];
-      const step = mine[taken(readJson(join(ticketDir, 'fake.state.json')), key)];
+      const step = mine[stepsTaken(ticketDir, key)];
       if (step === 'hang') {
         print('hanging');
         takeStep(ticketDir, key);

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import './isolate';
-import { clearSession, exited, ghWrapper, git, herdr, noneLeft, pullHead, readPane, type Server, SERVER_PATTERN, SESSION, skip, startServer, stopServer, timed, waitFor, waitForPane } from './helpers';
+import { clearSession, exited, git, herdr, noneLeft, pullHead, readPane, type Server, SERVER_PATTERN, SESSION, skip, startServer, stopServer, timed, waitFor, waitForPane } from './helpers';
 import type { StandinPr } from './gh-standin';
 import { until, type World, world } from './world';
 
@@ -63,7 +63,8 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
     await noneLeft('cli/main.ts board');
   }), 90_000);
 
-  // Budget: to the gate 60 s, to watching 30 s, the next poll of the watch 75 s, the second cycle 60 s, the restart 20 s.
+  // Budget: to the gate 60 s, to watching 30 s, the next poll of the watch 75 s, the second cycle 60 s, the restart 20 s. Each is the bound of its own
+  // wait, not what it takes: together they pass the brief's 180 s, which stays the limit (a run slow at every step at once would not meet it).
   test('a planted flaw is sent back by the panel without the human, then the ticket reaches a draft pull request and is watched to its merge', async () => {
     const w = await world({ overrides: FLOW, files: FILES, remotes: true });
     await w.run(async () => {
@@ -235,7 +236,7 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
     });
   }, 60_000);
 
-  // Budget: to the gate 60 s, to the push 30 s, the restart 20 s, the ask 30 s, to done 60 s.
+  // Budget: to the gate 60 s, to the push 30 s, the restart 20 s, the ask 30 s, to done 60 s: 200 s of bounds, so the limit is 240 s, not the brief's 180 s.
   test('a daemon killed between the push and the pull request repeats nothing after its restart', async () => {
     const w = await world({ overrides: { stages: [BUILD, PR] }, files: FILES, remotes: true, sleepCreateMs: 20_000 });
     await w.run(async () => {
@@ -246,7 +247,7 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
       await until('the pull request of api to be asked for', () => (creates(w, 'api').length ? true : undefined), 30_000);
       const pushed = git('--git-dir', w.bares.api!, 'rev-parse', `refs/heads/${branch}`);
       const stale = await w.killDaemon();
-      ghWrapper(w.root); // the next daemon's gh does not sleep
+      w.gh.sleepCreate(null); // the next daemon's gh does not sleep
       expect(await w.drover('daemon', 'ensure')).toMatch(/^running \(pid \d+\)\n$/);
       await w.daemonUp(stale);
 
@@ -265,7 +266,7 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
     });
   }, 240_000);
 
-  // Budget: to watching 90 s, to the brief 90 s, the board 30 s, the cancels 30 s.
+  // Budget: to watching 90 s, to the brief 90 s, the board 30 s, the cancels 30 s: 240 s of bounds, so the limit is 240 s, not the brief's 180 s.
   test('the board shows the watching mark and the review row', async () => {
     const w = await world({ overrides: { ...FLOW, ...REVIEW }, files: FILES, remotes: true });
     await w.run(async () => {

@@ -32,7 +32,7 @@ import { parsePersona } from '../../src/config/persona';
 import type { Core } from '../../src/engine/core';
 import { notReady, READY_WAIT_MS } from '../../src/engine/launching';
 import { bannerOf } from '../../src/engine/limits';
-import { RESUMED_LINE } from '../../src/engine/resume';
+import { RESUME_KINDS, RESUMED_LINE } from '../../src/engine/resume';
 import { RealHerdr } from '../../src/herdr/real';
 import type { Seat, StageRun } from '../../src/types';
 import { SESSION, skip as herdrSkip } from '../e2e/helpers';
@@ -887,6 +887,8 @@ describe('R lines: real reviewers, a real judge, a self-audit and a resume', () 
   }), 12 * MINUTE);
 
   test('U2 codex reader: interrupted and resumed in its own session', line('U2', async l => {
+    // Not a line that is known to fail: it runs again only once Codex is among the kinds drover resumes.
+    if (!RESUME_KINDS.includes('codex')) l.skip('Codex resume is off: a resumed Codex replays the conversation and its input box leaves the 60-line window; see README');
     prompts(l, 'codex');
     // What is left of the cap: the launch prompt; then the line typed after the resume (the spare); then the answer to the probe's ask.
     const plan = Math.min(3, MAX_PROMPTS - guarded().typed);

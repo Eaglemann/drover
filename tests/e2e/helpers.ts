@@ -1,4 +1,4 @@
-import { chmodSync, writeFileSync } from 'node:fs';
+import { chmodSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 
 // End-to-end tests run against a headless herdr server for the named session `drover-test`, never the
 // default session. The e2e suite runs every herdr command through the wrapper isolate.ts names in
@@ -172,19 +172,31 @@ export function remotes(root: string): Record<string, string> {
   return bares;
 }
 
+/** Where a world keeps how long its stand-in's `pr create` waits, in milliseconds; no file: no wait. */
+const ghSleepFile = (root: string): string => `${root}/gh-sleep-create`;
+
 /**
  * The `sh` wrapper a test's daemon gets as `DROVER_GH`: the driver gives `gh` only its own short list of variables, so the wrapper
- * itself names the stand-in's state file, `<root>/gh-state.json`, and the delay of `pr create` when asked for. Returns its path.
+ * itself names the stand-in's state file, `<root>/gh-state.json`, and reads the delay of `pr create` from `ghSleepFile` each time it
+ * runs. Written once per world, whole (a new file renamed into place): no daemon ever executes a half-written one. Returns its path.
  */
-export function ghWrapper(root: string, o: { sleepCreateMs?: number } = {}): string {
+export function ghWrapper(root: string): string {
   const path = `${root}/gh`;
   const lines = [
     '#!/bin/sh',
     `export GH_STANDIN_STATE=${sq(`${root}/gh-state.json`)}`,
-    ...(o.sleepCreateMs === undefined ? [] : [`export GH_STANDIN_SLEEP_CREATE=${sq(String(o.sleepCreateMs))}`]),
+    `[ -f ${sq(ghSleepFile(root))} ] && export GH_STANDIN_SLEEP_CREATE="$(cat ${sq(ghSleepFile(root))})"`,
     `exec ${sq(process.execPath)} --no-env-file --config=/dev/null ${sq(`${import.meta.dir}/gh-standin.ts`)} "$@"`,
   ];
-  writeFileSync(path, `${lines.join('\n')}\n`, { mode: 0o755 });
-  chmodSync(path, 0o755);
+  writeFileSync(`${path}.tmp`, `${lines.join('\n')}\n`, { mode: 0o755 });
+  chmodSync(`${path}.tmp`, 0o755);
+  renameSync(`${path}.tmp`, path);
   return path;
+}
+
+/** From the stand-in's next run on, `pr create` waits `ms` (null: not at all). */
+export function ghSleepCreate(root: string, ms: number | null): void {
+  if (ms === null) return rmSync(ghSleepFile(root), { force: true });
+  writeFileSync(`${ghSleepFile(root)}.tmp`, String(ms));
+  renameSync(`${ghSleepFile(root)}.tmp`, ghSleepFile(root));
 }
