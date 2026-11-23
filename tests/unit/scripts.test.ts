@@ -3,6 +3,8 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterCommit } from '../../src/engine/after';
 import { runCheck as realRunCheck } from '../../src/engine/check';
+import type { Core } from '../../src/engine/core';
+import { startOwnerless } from '../../src/engine/ownerless';
 import { SCRIPT_OPTIONS, scriptStep } from '../../src/engine/scripts';
 import { ticketDir } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
@@ -331,4 +333,9 @@ test('a pass that throws after the script of a gated stage still marks the gate\
   await answer(engine, repo, 'S-1', 'approve');
   expect(runOf(repo, 'build').state).toBe('failed');
   expect(repo.getAsk(gate.id)!.appliedAt).not.toBeNull();
+});
+
+test('a remember stage has no run yet: it fails at its start with a fixed text', async () => {
+  const stage = { id: 'remember', keeper: 'keeper', maxAttempts: 1, timeoutMin: 20, selfAudit: false };
+  await expect(startOwnerless({} as Core, {} as never, {} as never, stage)).rejects.toThrow('remember arrives with Task 9');
 });

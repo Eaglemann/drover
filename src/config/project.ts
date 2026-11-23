@@ -3,7 +3,9 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { parse } from 'yaml';
 import type { ProjectConfig, ReviewConfig, Stage } from '../types';
+import { stateDir } from '../paths';
 import { ConfigError, parsePersona, READ_ONLY, SUPERVISOR_POWERS } from './persona';
+import { vaultPathProblem } from './vault';
 
 export { ConfigError, parsePersona };
 
@@ -13,6 +15,8 @@ const STAGE_KEYS = ['id', 'owner', 'owners', 'prompt', 'instructions', 'script',
   'gate', 'on_reject', 'max_attempts', 'timeout', 'self_audit'];
 /** The agents drover can hold to a directory of their own: a reviewer, a judge or a brief writer runs one of them. */
 export const SEAT_AGENTS = ['claude', 'codex', 'fake'];
+/** The agents that may keep the vault: no Codex agent that writes has run under drover yet (`CODEX_MAY_WRITE`). */
+const KEEPER_AGENTS = ['claude', 'fake'];
 
 /** The spec's defaults for `limits.max_active_tickets` and `limits.max_agents` (section 8). */
 export const DEFAULT_LIMITS = { maxActiveTickets: 5, maxAgents: 8 } as const;
@@ -124,10 +128,17 @@ export function loadProject(rootArg: string): ProjectConfig {
     else prompts[value] = readFileSync(p, 'utf8');
   };
   if (raw.setup !== undefined) snapshotFile('setup', raw.setup);
+  let vault: ProjectConfig['vault'];
   if (raw.vault !== undefined) {
     if (!isMap(raw.vault)) problems.push('vault must be a mapping');
     else {
       if (typeof raw.vault.path !== 'string' || !raw.vault.path) problems.push('vault.path must be a string');
+      else {
+        const path = expand(raw.vault.path, root);
+        vault = { ...raw.vault, path };
+        const problem = vaultPathProblem(path, { root, repos: Object.values(repos), state: stateDir() });
+        if (problem) problems.push(problem);
+      }
       if (raw.vault.mcp !== undefined && typeof raw.vault.mcp !== 'string') problems.push('vault.mcp must be a string');
     }
   }
@@ -141,6 +152,16 @@ export function loadProject(rootArg: string): ProjectConfig {
       problems.push(`${label}: persona ${p} runs ${personas[p as string]!.agent}, which drover cannot hold to its own directory; use claude, codex or fake`);
     }
   };
+  /** `write_vault` is held by the persona that keeps the vault and by no other: a stage's owner, a reviewer, a judge, the supervisor. */
+  const noVault = (label: string, p: unknown): void => {
+    if (has(personas, p) && personas[p as string]!.can.includes('write_vault')) problems.push(`${label}: persona ${p} holds write_vault, which only a remember stage's owner may hold`);
+  };
+  /** A keeper writes in the vault from a directory of its own: Claude Code or the fake agent. */
+  const keeperAgent = (label: string, p: unknown): void => {
+    if (has(personas, p) && !KEEPER_AGENTS.includes(personas[p as string]!.agent)) {
+      problems.push(`${label}: persona ${p} runs ${personas[p as string]!.agent}, which drover cannot hold to its own directory; use claude or fake`);
+    }
+  };
   let review: ReviewConfig | undefined;
   if (raw.review !== undefined) {
     const r = raw.review;
@@ -151,6 +172,7 @@ export function loadProject(rootArg: string): ProjectConfig {
       else for (const o of r.owners) {
         if (!has(personas, o)) problems.push(`review.owners: unknown persona ${o}`);
         seatAgent('review.owners', o);
+        noVault('review.owners', o);
       }
       for (const k of ['prompt', 'brief', 'brief_prompt', 'remember']) {
         if (r[k] !== undefined && typeof r[k] !== 'string') problems.push(`review.${k} must be a string`);
@@ -158,6 +180,12 @@ export function loadProject(rootArg: string): ProjectConfig {
       if (r.brief === undefined) problems.push('review.brief is required');
       else if (typeof r.brief === 'string' && !has(personas, r.brief)) problems.push(`review.brief: unknown persona ${r.brief}`);
       seatAgent('review.brief', r.brief);
+      noVault('review.brief', r.brief);
+      if (typeof r.remember === 'string') {
+        if (!has(personas, r.remember)) problems.push(`review.remember: unknown persona ${r.remember}`);
+        else if (!personas[r.remember]!.can.includes('write_vault')) problems.push(`review.remember: persona ${r.remember} must hold write_vault`);
+        keeperAgent('review.remember', r.remember);
+      }
       for (const k of ['prompt', 'brief_prompt']) if (typeof r[k] === 'string') snapshotFile(`review.${k}`, r[k]);
       review = { owners: r.owners, prompt: r.prompt, brief: r.brief, briefPrompt: r.brief_prompt, remember: r.remember };
     }
@@ -188,8 +216,16 @@ export function loadProject(rootArg: string): ProjectConfig {
         if (pr < 0 || pr > i) say(`${label}: needs a pr stage before it`);
         else if (s.on_reject !== undefined && ids.includes(s.on_reject) && !ids.slice(0, pr + 1).includes(s.on_reject)) say(`${label}: on_reject must name pr or a stage before it`);
       }
+      // `remember` is drover's own stage too: its owner keeps the vault from a seat (`Stage.keeper`), so the stage has no owner.
+      const remember = s.id === 'remember';
+      if (remember) {
+        if (Object.keys(s).some(k => !['id', 'owner', 'prompt', 'timeout'].includes(k))) say(`${label}: is drover's own: it takes owner, prompt and timeout and nothing else`);
+        if (!has(personas, s.owner) || !personas[s.owner]!.can.includes('write_vault')) say(`${label}: needs an owner that holds write_vault`);
+        if (ids[i - 1] !== 'pr') say(`${label}: must come right after pr`);
+        keeperAgent(`${prefix}${label}: owner`, s.owner);
+      } else noVault(`${prefix}${label}`, s.owner);
       if (s.owner !== undefined && s.owners !== undefined) say(`${label}: owner and owners are both set`);
-      else if (s.owner === undefined && s.owners === undefined && !s.script && !watch) {
+      else if (s.owner === undefined && s.owners === undefined && !s.script && !watch && !remember) {
         say(`${label}: needs owner, owners or script`);
       }
       if (s.owner !== undefined && s.owner !== 'human' && !has(personas, s.owner)) {
@@ -203,6 +239,7 @@ export function loadProject(rootArg: string): ProjectConfig {
             if (!has(personas, o)) say(`${label}: unknown persona ${o}`);
             readOnly(`${prefix}${label}: owners`, o);
             seatAgent(`${prefix}${label}: owners`, o);
+            noVault(`${prefix}${label}: owners`, o);
           }
           if (['check', 'goal', 'judge', 'script'].some(k => s[k] !== undefined)) say(`${label}: owners cannot be combined with check, goal, judge or script`);
         }
@@ -210,6 +247,7 @@ export function loadProject(rootArg: string): ProjectConfig {
       if (s.judge !== undefined && !has(personas, s.judge)) say(`${label}: unknown judge persona ${s.judge}`);
       readOnly(`${prefix}${label}: judge`, s.judge);
       seatAgent(`${prefix}${label}: judge`, s.judge);
+      noVault(`${prefix}${label}: judge`, s.judge);
       if ((s.goal === undefined) !== (s.judge === undefined)) say(`${label}: goal and judge are set together`);
       if (s.gate !== undefined && s.gate !== 'human') say(`${label}: gate must be human`);
       if (s.id === 'pr' && (s.gate !== 'human' || s.owner === undefined || s.owner === 'human')) {
@@ -243,6 +281,10 @@ export function loadProject(rootArg: string): ProjectConfig {
         else if (s.owner === undefined || s.owner === 'human') say(`${label}: self_audit cannot be set on an owners, human or script-only stage`);
       }
 
+      if (remember) {
+        stages.push({ id: s.id, keeper: s.owner, prompt: s.prompt, maxAttempts: 1, timeoutMin: s.timeout ?? 20, selfAudit: false });
+        continue;
+      }
       stages.push({
         id: s.id, owner: s.owner, owners: s.owners, prompt: s.prompt, instructions: s.instructions,
         script: s.script, check: s.check, goal: s.goal, judge: s.judge, gate: s.gate, onReject: s.on_reject,
@@ -285,6 +327,7 @@ export function loadProject(rootArg: string): ProjectConfig {
     // No sandbox and no hook hold an OpenCode or Cursor agent (launch.ts), and a turn has no diff check after it.
     problems.push(`supervisor: persona ${raw.supervisor} runs ${personas[raw.supervisor]!.agent}, which drover cannot hold to its own directory; use claude, codex or fake`);
   }
+  noVault('supervisor', raw.supervisor);
 
   if (problems.length) throw new ConfigError(`invalid project config:\n- ${problems.join('\n- ')}`, problems);
 
@@ -303,7 +346,7 @@ export function loadProject(rootArg: string): ProjectConfig {
     },
     setup: raw.setup, neverAuto: raw.never_auto ?? [], askFirst: raw.ask_first ?? DEFAULT_ASK_FIRST,
     supervisor: raw.supervisor, stages: flows[defaultFlow]!, review,
-    vault: raw.vault, flows, defaultFlow, resume: raw.resume ?? true, trustedGitPrograms: raw.trusted_git_programs ?? [],
+    vault, flows, defaultFlow, resume: raw.resume ?? true, trustedGitPrograms: raw.trusted_git_programs ?? [],
     personas: plain, prompts,
   };
 }

@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { parse } from 'yaml';
 import { ConfigError, flowConfig, loadProject, parsePersona } from '../../src/config/project';
 import { ensureFixtureRepos, FIXTURE, removeTempProjects, writeTempProject } from './helpers-config';
@@ -147,11 +147,11 @@ test('branch, setup, vault, script, goal and review are checked for shape', () =
   expect(one({ review: { owners: 'skeptic' } })).toMatch(/review.owners must be a list of personas/);
   expect(one({ review: { owners: ['ghost'] } })).toMatch(/review.owners: unknown persona ghost/);
   expect(one({ review: { prompt: 5, brief: [], brief_prompt: {}, remember: 1 } })).toMatch(/review.prompt must be a string[\s\S]*review.brief must be a string[\s\S]*review.brief_prompt must be a string[\s\S]*review.remember must be a string/);
-  const ok = loadProject(writeTempProject({
+  const ok = loadProject(kept({
     vault: { path: '~/v', mcp: 'tolaria' },
-    review: { owners: ['skeptic'], prompt: 'prompts/review.md', brief: 'planner', brief_prompt: 'prompts/review.md', remember: 'planner' },
+    review: { owners: ['skeptic'], prompt: 'prompts/review.md', brief: 'planner', brief_prompt: 'prompts/review.md', remember: 'keeper' },
   }));
-  expect(ok.vault).toEqual({ path: '~/v', mcp: 'tolaria' });
+  expect(ok.vault).toEqual({ path: join(process.env.HOME!, 'v'), mcp: 'tolaria' });
 });
 
 test('setup must be a regular file inside the project and its contents are snapshotted', () => {
@@ -319,7 +319,7 @@ test('the review block is parsed', () => {
   expect(c.review).toEqual({ owners: ['skeptic'], prompt: 'prompts/review.md', brief: 'planner', briefPrompt: 'prompts/review-brief.md', remember: undefined });
   expect(c.prompts['prompts/review-brief.md']).toBe('Write the brief.\n');
   expect(loadProject(FIXTURE).review).toBeUndefined();
-  expect(loadProject(project({ review: { owners: ['skeptic'], brief: 'planner', remember: 'planner' } })).review).toEqual({ owners: ['skeptic'], brief: 'planner', remember: 'planner' });
+  expect(loadProject(kept({ review: { owners: ['skeptic'], brief: 'planner', remember: 'keeper' } })).review).toEqual({ owners: ['skeptic'], brief: 'planner', remember: 'keeper' });
 });
 
 test('a panel, a judged stage and a watch stage load', () => {
@@ -378,3 +378,94 @@ test('resume and the limit keys take what the project gives', () => {
   expect(loadProject(project({ limits: { warn_at: 1 } })).limits.warnAt).toBe(1);
 });
 
+
+// ---- plan 5: the vault block, the remember stage, write_vault ----
+
+/** A temp project with a persona that holds `write_vault` (`keeper`) and the prompt of a remember stage. */
+function kept(overrides: Record<string, unknown>): string {
+  const root = project(overrides);
+  writeFileSync(join(root, 'personas/keeper.md'), '---\nagent: fake\ncan: [read_code, write_vault]\n---\nKeeps the vault.\n');
+  writeFileSync(join(root, 'prompts/remember.md'), 'Remember.\n');
+  return root;
+}
+/** A temp folder outside every project, removed after the test. */
+const outsideDir = (): string => {
+  const dir = mkdtempSync(join(tmpdir(), 'drover-vault-'));
+  dirs.push(dir);
+  return dir;
+};
+const REMEMBER = { id: 'remember', owner: 'keeper', prompt: 'prompts/remember.md' };
+const OUTSIDE = 'vault.path must lie outside the project folder, its repos and drover\'s state folder, and hold none of them';
+const HELD = 'holds write_vault, which only a remember stage\'s owner may hold';
+
+test('a remember stage is drover\'s own and keeps its persona as keeper', () => {
+  const vault = outsideDir();
+  const c = loadProject(kept({ vault: { path: vault }, stages: [...six(), REMEMBER] }));
+  expect(c.stages.at(-1)).toMatchObject({ id: 'remember', keeper: 'keeper', prompt: 'prompts/remember.md', maxAttempts: 1, timeoutMin: 20, selfAudit: false });
+  expect(c.stages.at(-1)!.owner).toBeUndefined(); expect(c.vault).toEqual({ path: vault });
+  expect(c.prompts['prompts/remember.md']).toBe('Remember.\n');
+  expect(loadProject(kept({ stages: [...six(), { ...REMEMBER, timeout: 5 }, WATCH] })).stages.at(-2)).toMatchObject({ id: 'remember', timeoutMin: 5 });
+});
+
+test.each([
+  [{ gate: 'human' }, 'stage remember: is drover\'s own: it takes owner, prompt and timeout and nothing else'],
+  [{ max_attempts: 2 }, 'stage remember: is drover\'s own: it takes owner, prompt and timeout and nothing else'],
+  [{ self_audit: false }, 'stage remember: is drover\'s own: it takes owner, prompt and timeout and nothing else'],
+  [{ owner: 'planner' }, 'stage remember: needs an owner that holds write_vault'],
+  [{ owner: 'human' }, 'stage remember: needs an owner that holds write_vault'],
+  [{ owner: undefined }, 'stage remember: needs an owner that holds write_vault'],
+])('remember with %j is refused', (over, problem) => {
+  expect(problemsOf(kept({ stages: [...six(), { ...REMEMBER, ...over }] }))).toContain(problem);
+});
+
+test('remember anywhere but right after pr is refused', () => {
+  const [intake, pr] = [stage('intake'), stage('pr')];
+  expect(problemsOf(kept({ stages: [intake, REMEMBER, pr] }))).toContain('stage remember: must come right after pr');
+  expect(problemsOf(kept({ stages: [REMEMBER, ...six()] }))).toContain('stage remember: must come right after pr');
+  expect(problemsOf(kept({ stages: [...six(), WATCH, REMEMBER] }))).toContain('stage remember: must come right after pr');
+  expect(problemsOf(kept(twoFlows([intake, REMEMBER, pr])))).toContain('flow bug: stage remember: must come right after pr');
+});
+
+test('write_vault is the remember owner\'s alone', () => {
+  expect(problemsOf(kept(build({ owner: 'keeper' })))).toContain(`stage build: persona keeper ${HELD}`);
+  expect(problemsOf(kept(twoFlows(build({ owner: 'keeper' }).stages)))).toContain(`flow bug: stage build: persona keeper ${HELD}`);
+  expect(problemsOf(kept(panel(['skeptic', 'keeper'])))).toContain(`stage review: owners: persona keeper ${HELD}`);
+  expect(problemsOf(kept(build({ goal: 'g', judge: 'keeper' })))).toContain(`stage build: judge: persona keeper ${HELD}`);
+  expect(problemsOf(kept({ supervisor: 'keeper' }))).toContain(`supervisor: persona keeper ${HELD}`);
+  expect(problemsOf(kept({ review: { owners: ['keeper'], brief: 'keeper' } }))).toEqual(expect.arrayContaining([`review.owners: persona keeper ${HELD}`, `review.brief: persona keeper ${HELD}`]));
+
+  const root = kept({});
+  writeFileSync(join(root, 'personas/k2.md'), '---\nagent: fake\ncan: [read_code, write_vault, edit_code]\n---\n');
+  expect(problemsOf(root)).toContain('persona k2: write_vault goes with read_code and comment only');
+  expect(() => parsePersona('k3', '---\nagent: claude\ncan: [write_vault, comment, read_code]\n---\n')).not.toThrow();
+  expect(() => parsePersona('k4', '---\nagent: claude\ncan: [write_vault, reject_stage]\n---\n')).toThrow('persona k4: write_vault goes with read_code and comment only');
+
+  expect(problemsOf(kept({ review: { owners: ['skeptic'], brief: 'planner', remember: 'planner' } }))).toContain('review.remember: persona planner must hold write_vault');
+  expect(problemsOf(kept({ review: { owners: ['skeptic'], brief: 'planner', remember: 'ghost' } }))).toEqual(['review.remember: unknown persona ghost']);
+  expect(loadProject(kept({ review: { owners: ['skeptic'], brief: 'planner', remember: 'keeper' } })).review!.remember).toBe('keeper');
+});
+
+test.each<[string, (root: string) => string]>([
+  ['relative (it resolves inside the project folder)', () => 'vault/x'],
+  ['the project folder', root => root],
+  ['a folder inside a repo', root => join(root, 'repos/api', 'notes')],
+  ['a folder that holds the project', root => dirname(root)],
+  ['drover\'s state folder', () => process.env.DROVER_STATE_DIR!],
+  ['a folder inside drover\'s state folder', () => join(process.env.DROVER_STATE_DIR!, 'tickets')],
+])('vault.path that is %s is refused', (_n, path) => {
+  const savedState = process.env.DROVER_STATE_DIR;
+  process.env.DROVER_STATE_DIR = join(outsideDir(), 'state');
+  try {
+    const root = project({});
+    writeFileSync(join(root, 'drover.yaml'), readFileSync(join(root, 'drover.yaml'), 'utf8') + `vault:\n  path: ${JSON.stringify(path(root))}\n`);
+    expect(() => loadProject(root)).toThrow(OUTSIDE);
+  } finally {
+    if (savedState === undefined) delete process.env.DROVER_STATE_DIR; else process.env.DROVER_STATE_DIR = savedState;
+  }
+});
+
+test('a vault path with an odd character is refused', () => expect(() => loadProject(project({ vault: { path: join(outsideDir(), 'my$vault') } }))).toThrow('vault.path holds a character other than'));
+test('a vault folder that does not exist still loads', () => {
+  const tmp = outsideDir();
+  expect(loadProject(project({ vault: { path: join(tmp, 'not-there') } })).vault!.path).toBe(join(tmp, 'not-there'));
+});

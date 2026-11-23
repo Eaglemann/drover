@@ -1,18 +1,18 @@
 export type AgentKind = 'claude' | 'codex' | 'opencode' | 'cursor' | 'fake';
 export type Power = 'read_code' | 'edit_code' | 'edit_docs' | 'write_vault' | 'run_tests'
   | 'commit' | 'comment' | 'reject_stage' | 'nudge_agent' | 'restart_agent' | 'pause_ticket';
-export type TicketKind = 'ticket' | 'loop' | 'review';
+export type TicketKind = 'ticket' | 'loop' | 'review' | 'drift';
 export type TicketState = 'new' | 'queued' | 'active' | 'waiting_human' | 'paused' | 'done' | 'cancelled' | 'failed' | 'watching' | 'limited';
 export type RunState = 'starting' | 'working' | 'checking' | 'waiting_gate' | 'passed' | 'rejected' | 'failed' | 'interrupted';
 export type AskType = 'approve' | 'question' | 'task' | 'choice';
 export type AskKind = 'agent' | 'gate' | 'human_stage' | 'stopped_stage' | 'missing_worktree'
-  | 'reject_limit' | 'failed' | 'grant' | 'diff' | 'budget' | 'block' | 'reviewer' | 'pr' | 'script' | 'note' | 'limit';
+  | 'reject_limit' | 'failed' | 'grant' | 'diff' | 'budget' | 'block' | 'reviewer' | 'pr' | 'script' | 'note' | 'limit' | 'vault';
 export type Proof = 'verified' | 'judged' | 'reported';
 export type Actor = 'human' | 'supervisor' | 'daemon' | `persona:${string}`;
 
 export interface Persona { name: string; agent: AgentKind; model?: string; effort?: string; can: Power[]; prompt: string }
 export interface Stage {
-  id: string; owner?: string; owners?: string[]; prompt?: string; instructions?: string; script?: string;
+  id: string; owner?: string; owners?: string[]; keeper?: string; prompt?: string; instructions?: string; script?: string;
   check?: Record<string, string>; goal?: string; judge?: string; gate?: 'human';
   onReject?: string; maxAttempts: number; timeoutMin: number; selfAudit: boolean;
 }
@@ -24,7 +24,7 @@ export interface ProjectConfig {
   limits: { maxActiveTickets: number; maxAgents: number; tokensPerTicket: number; supervisorTokens: number;
     billing: Record<LimitKind, Billing>; warnAt: number; limitProbeMin: number };
   setup?: string; neverAuto: string[]; askFirst: Record<string, string[]>; supervisor?: string;
-  stages: Stage[]; review?: ReviewConfig; vault?: { path: string; mcp?: string };
+  stages: Stage[]; review?: ReviewConfig; vault?: { path: string; mcp?: string };   // vault.path: absolute
   /** `trusted_git_programs`: the commands of the git config that git starts by itself and the human vouches for (engine/repo-config.ts); none in an older snapshot. */
   trustedGitPrograms?: string[];
   flows: Record<string, Stage[]>; defaultFlow: string; resume: boolean;   // stages: the default flow's, or the one flow of a ticket's snapshot
@@ -39,13 +39,13 @@ export interface StageRun { id: number; ticket: string; stageId: string; n: numb
   audit: { trees: string; trace: string } | null; lastTrees: string | null; session: string | null; limited: number; limitUntil: number | null }
 export interface Ask { id: number; ticket: string; runId: number | null; type: AskType; title: string; body: string;
   options: string[]; state: 'open' | 'answered'; answer: string | null; note: string | null; kind: AskKind; subject: string | null;
-  appliedAt: number | null; deliveredAt: number | null; deferredAt: number | null }
+  appliedAt: number | null; deliveredAt: number | null; deferredAt: number | null; why: string | null; answeredAt: number | null }
 export type TurnState = 'starting' | 'working' | 'ended';
 export type TurnOutcome = 'proposed' | 'declined' | 'timed_out' | 'interrupted' | 'superseded' | 'over_budget' | 'paused' | 'restarted' | 'failed' | 'limited';
 export interface SupervisorRun { id: number; project: string; ticket: string; askId: number; persona: string; paneId: string | null; terminalId: string | null;
   state: TurnState; outcome: TurnOutcome | null; transcript: string | null; tokens: number | null; cacheTokens: number | null; startedAt: number; endedAt: number | null }
 export interface Proposal { id: number; askId: number; turnId: number; answer: string; source: string; sourceOk: boolean; state: 'open' | 'applied' | 'superseded' }
-export type SeatRole = 'reviewer' | 'judge';
+export type SeatRole = 'reviewer' | 'judge' | 'keeper';
 export type SeatState = 'queued' | 'starting' | 'working' | 'ended';
 export type SeatOutcome = 'done' | 'timed_out' | 'interrupted' | 'failed' | 'cancelled' | 'waived' | 'limited';
 export interface Seat { id: number; ticket: string; runId: number; role: SeatRole; persona: string; try: number; round: number;

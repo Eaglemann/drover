@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const SUPERVISOR_TABLES = `
 CREATE TABLE supervisor_runs (
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS asks (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL, run_id INTEGER, type TEXT NOT NULL,
   title TEXT NOT NULL, body TEXT NOT NULL, options_json TEXT NOT NULL, state TEXT NOT NULL,
   answer TEXT, note TEXT, created_at INTEGER NOT NULL, answered_at INTEGER,
-  kind TEXT NOT NULL DEFAULT 'agent', subject TEXT, applied_at INTEGER, delivered_at INTEGER, deferred_at INTEGER
+  kind TEXT NOT NULL DEFAULT 'agent', subject TEXT, applied_at INTEGER, delivered_at INTEGER, deferred_at INTEGER, why TEXT
 );
 CREATE TABLE IF NOT EXISTS worktrees (
   ticket TEXT NOT NULL, repo TEXT NOT NULL, path TEXT NOT NULL, workspace_id TEXT NOT NULL,
@@ -187,7 +187,12 @@ ALTER TABLE stage_runs ADD COLUMN limit_until INTEGER;
 ${REVIEW_TABLES}`);
 }
 
-const MIGRATIONS: Record<number, (db: Database) => void> = { 1: toV2, 2: toV3, 3: toV4 };
+/** Version 5 adds the reason the human gave with an answer. */
+function toV5(db: Database): void {
+  db.exec('ALTER TABLE asks ADD COLUMN why TEXT');
+}
+
+const MIGRATIONS: Record<number, (db: Database) => void> = { 1: toV2, 2: toV3, 3: toV4, 4: toV5 };
 
 /**
  * Opens the store: a new one gets the current schema, an older one is migrated in one transaction,

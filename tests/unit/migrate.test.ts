@@ -64,12 +64,12 @@ function seedV1(file: string): void {
 const dump = (db: Database) =>
   ['tickets', 'stage_runs', 'asks', 'worktrees', 'log', 'grants'].map(t => db.query(`SELECT * FROM ${t} ORDER BY rowid`).all());
 
-test('a fresh store is version 4', () => expect(openDb(':memory:').query('PRAGMA user_version').get()).toEqual({ user_version: 4 }));
+test('a fresh store is version 5', () => expect(openDb(':memory:').query('PRAGMA user_version').get()).toEqual({ user_version: 5 }));
 
 test('a version 1 store goes through every migration and keeps its rows', () => {
   const file = tmpFile(); seedV1(file);
   const db = openDb(file);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
   const r = new Repo(db);
   expect(r.getTicket('S-1')).toMatchObject({ title: 't', state: 'waiting_human', queuedSeq: 7, budgetGrants: 0 });
   expect(r.getAsk(1)).toMatchObject({ kind: 'gate', subject: null, appliedAt: 1700000000500, answer: 'approve' });
@@ -156,7 +156,7 @@ test('migrating twice changes nothing', () => {
   const first = openDb(file); const before = dump(first); first.close();
   const again = openDb(file);
   expect(dump(again)).toEqual(before);
-  expect(again.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+  expect(again.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
 });
 
 test('a failed migration leaves version 1 untouched', () => {
@@ -170,10 +170,10 @@ test('a failed migration leaves version 1 untouched', () => {
   expect(after.query(`SELECT name FROM sqlite_master WHERE name = 'grants'`).get()).toBeNull();
 });
 
-test('a newer store is refused', () => {
-  const file = tmpFile(); const db = new Database(file); db.run('PRAGMA user_version = 5'); db.close();
-  expect(() => openDb(file)).toThrow('this drover state was written by a newer drover (schema 5); this one reads up to 4');
-  expect(new Database(file).query('PRAGMA user_version').get()).toEqual({ user_version: 5 }); // left as it was
+test('a newer store is refused and left as it was', () => {
+  const file = tmpFile(); const db = new Database(file); db.run('PRAGMA user_version = 6'); db.close();
+  expect(() => openDb(file)).toThrow('written by a newer drover (schema 6)');
+  expect(new Database(file).query('PRAGMA user_version').get()).toEqual({ user_version: 6 });
 });
 
 const v2 = (file: string): Database => {
@@ -199,7 +199,7 @@ function seedV2(file: string): void {
 test('a version 2 store is migrated and keeps its rows', () => {
   const file = tmpFile(); seedV2(file);
   const db = openDb(file);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
   const r = new Repo(db);
   expect(r.getProject('shop')).toEqual({ name: 'shop', path: '/p', auto: false, supervisorTokens: null, defaultFlow: null });
   expect(r.getTicket('S-1')).toMatchObject({ state: 'active', auto: null, takenOver: false, queuedSeq: 3, budgetGrants: 1 });
@@ -272,7 +272,7 @@ function seedV3(file: string): void {
 test('a version 3 store is migrated and keeps its rows', () => {
   const file = tmpFile(); seedV3(file);
   const db = openDb(file);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
   const r = new Repo(db);
   expect(r.getTicket('S-1')).toMatchObject({ state: 'active', kind: 'ticket', flow: 'default', stageId: 'build', queuedSeq: 3 });
   expect(r.getTicket('S-2')).toMatchObject({ state: 'new', kind: 'ticket', flow: null });
@@ -317,15 +317,68 @@ test('a failed version 3 migration leaves version 3 untouched', () => {
   expect((after.query('PRAGMA table_info(tickets)').all() as { name: string }[]).map(c => c.name)).not.toContain('kind');
 });
 
-test('a version 1 store goes through all three migrations', () => {
+test('a version 1 store goes through all four migrations', () => {
   const file = tmpFile();
   const seed = v1(file);
   seed.run(`INSERT INTO projects (name, path) VALUES ('shop', '/p')`);
   seed.run(`INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at) VALUES ('T-1', 'shop', 't', 'new', NULL, 0, NULL, 1)`);
   seed.close();
   const db = openDb(file);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
   const r = new Repo(db);
   expect(r.getTicket('T-1')).toMatchObject({ state: 'new', kind: 'ticket', flow: null, auto: null, takenOver: false });
   expect(r.liveTurns()).toEqual([]); expect(r.liveSeats()).toEqual([]);
+});
+
+const v4 = (file: string): Database => {
+  const db = new Database(file);
+  db.exec(readFileSync('tests/fixtures/schema-v4.sql', 'utf8'));
+  db.run('PRAGMA user_version = 4');
+  return db;
+};
+
+/** A plan 4 store: a project, S-1 active with a config snapshot, a run, a seat, a pr row, a limit hold, an answered gate ask and an open grant ask. */
+function seedV4(file: string): void {
+  const db = v4(file);
+  db.run(`INSERT INTO projects (name, path, auto, supervisor_tokens, default_flow) VALUES ('shop', '/p', 0, NULL, 'default')`);
+  db.run(`INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at, kind, flow) VALUES ('S-1', 'shop', 't', 'active', 'build', 0, ?, 1, 'ticket', 'default')`, [JSON.stringify(V3_CONFIG)]);
+  db.run(`INSERT INTO stage_runs (id, ticket, stage_id, n, round, persona, state, started_at) VALUES (1, 'S-1', 'build', 1, 1, 'minimalist', 'working', 1)`);
+  db.run(`INSERT INTO seats (id, ticket, run_id, role, persona, try, round, state, started_at) VALUES (1, 'S-1', 1, 'reviewer', 'skeptic', 1, 1, 'working', 1)`);
+  db.run(`INSERT INTO prs (ticket, repo, branch, remote, state, seen_json, updated_at) VALUES ('S-1', 'api', 'feat/S-1', 'origin', 'new', '{"comments":[],"failedHead":null}', 1)`);
+  db.run(`INSERT INTO limit_holds (kind, since) VALUES ('claude', 1)`);
+  const ask = `INSERT INTO asks (id, ticket, run_id, type, title, body, options_json, state, answer, note, created_at, answered_at, kind) VALUES (?, 'S-1', 1, 'approve', ?, '', '[]', ?, ?, ?, 1, ?, ?)`;
+  db.run(ask, [1, 'spec ready', 'answered', 'approve', 'ok', 1000, 'gate']);
+  db.run(ask, [2, 'may I change the schema?', 'open', null, null, null, 'grant']);
+  db.close();
+}
+
+test('a version 4 store is migrated and keeps its rows', () => {
+  const file = tmpFile(); seedV4(file);
+  const db = openDb(file);
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
+  const r = new Repo(db);
+  expect(r.getAsk(1)).toMatchObject({ state: 'answered', answer: 'approve', note: 'ok', why: null, answeredAt: 1000 });
+  expect(r.openAsks().map(a => [a.kind, a.why])).toEqual([['grant', null]]);
+  expect(r.liveSeats().length).toBe(1); expect(r.prsFor('S-1').length).toBe(1); expect(r.holds().length).toBe(1);
+  expect(r.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build', flow: 'default' });
+  expect(r.getRun(1)).toMatchObject({ persona: 'minimalist', state: 'working' });
+});
+
+test('a migrated version 4 store has the asks columns of a new one', () => {
+  const file = tmpFile(); seedV4(file);
+  const shape = (db: Database) => (db.query('PRAGMA table_info(asks)').all() as { name: string; type: string; notnull: number; dflt_value: unknown; pk: number }[])
+    .map(c => [c.name, c.type, c.notnull, c.dflt_value, c.pk]).sort();
+  expect(shape(openDb(file))).toEqual(shape(openDb(':memory:')));
+});
+
+test('the version 4 fixture is the schema as it was: it has no why', () => {
+  const db = v4(tmpFile());
+  expect((db.query('PRAGMA table_info(asks)').all() as { name: string }[]).map(c => c.name)).not.toContain('why');
+});
+
+test('a failed version 4 migration leaves version 4 untouched', () => {
+  const file = tmpFile(); seedV4(file);
+  const db = new Database(file); db.run('ALTER TABLE asks ADD COLUMN why TEXT'); db.close();
+  expect(() => openDb(file)).toThrow();
+  expect(new Database(file).query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
 });

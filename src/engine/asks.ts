@@ -96,7 +96,7 @@ function validAnswer(ask: Ask, answer: string): boolean {
 }
 
 /** Stores an open ask and logs who raised it. */
-export function insertAsk(core: Core, a: Omit<Ask, 'id' | 'state' | 'answer' | 'note' | 'appliedAt' | 'deliveredAt' | 'deferredAt'>, actor: Actor): Ask {
+export function insertAsk(core: Core, a: Omit<Ask, 'id' | 'state' | 'answer' | 'note' | 'appliedAt' | 'deliveredAt' | 'deferredAt' | 'why' | 'answeredAt'>, actor: Actor): Ask {
   const ask = core.deps.repo.insertAsk(a);
   core.deps.repo.log({ ticket: a.ticket, actor, action: 'ask.raise', reason: `${a.type}: ${a.title}` });
   try { core.deps.onAsk?.(ask); } catch { /* a notice never fails the engine */ }

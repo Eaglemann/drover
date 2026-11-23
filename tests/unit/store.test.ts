@@ -49,7 +49,7 @@ test('the tables on hot paths are indexed', () => {
   const db = openDb(':memory:');
   const names = (db.query(`SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name`).all() as { name: string }[]).map(r => r.name);
   expect(names).toEqual(['idx_asks_run', 'idx_asks_ticket_state', 'idx_grants_run', 'idx_log_ticket_action', 'idx_proposals_ask', 'idx_runs_ticket', 'idx_seats_run', 'idx_turns_ask', 'idx_turns_project']);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 });
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
 });
 
 test('ticket rows without their config snapshot, and daemon-level log entries', () => {
@@ -69,6 +69,17 @@ test('queueTicket numbers tickets in call order', () => {
   expect(b.queuedSeq).toBeLessThan(a.queuedSeq!);
   expect(a).toMatchObject({ stageId: 'build', state: 'new' });
   expect(b.stageId).toBeNull();
+});
+test('an answer keeps its reason and its time', () => {
+  const r = repo(); r.insertTicket(ticket);
+  const ask = r.insertAsk({ ticket: 'SHOP-1', runId: null, type: 'approve', title: 'x', body: '', options: [], kind: 'grant', subject: null });
+  expect(ask).toMatchObject({ why: null, answeredAt: null });
+  expect(r.getAsk(ask.id)).toEqual(ask);
+  r.answerAsk(ask.id, 'approve', null, 'the migration is additive');
+  expect(r.getAsk(ask.id)).toMatchObject({ why: 'the migration is additive', answeredAt: expect.any(Number) });
+  const plain = r.insertAsk({ ticket: 'SHOP-1', runId: null, type: 'approve', title: 'y', body: '', options: [], kind: 'gate', subject: null });
+  r.answerAsk(plain.id, 'approve', 'ok');
+  expect(r.getAsk(plain.id)).toMatchObject({ note: 'ok', why: null });
 });
 test('markAsk sets one column', () => {
   const r = repo(); r.insertTicket(ticket);

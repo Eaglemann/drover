@@ -324,7 +324,7 @@ test('ticket show prints a block ask whole: the screen\'s last line and the answ
   const body = `The agent's screen:\n${Array.from({ length: 40 }, (_, i) => `| s${i}`).join('\n')}\n\n${hint}`;
   const ask = {
     id: 7, ticket: 'S-1', runId: 1, type: 'question', title: 'skeptic is blocked in review', body, options: [], state: 'open', answer: null, note: null,
-    kind: 'block', subject: null, appliedAt: null, deliveredAt: null, deferredAt: null,
+    kind: 'block', subject: null, appliedAt: null, deliveredAt: null, deferredAt: null, why: null, answeredAt: null,
   } as const;
   const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'waiting_human', stageId: 'review', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null } as const;
   const lines = showText({ ticket, runs: [], asks: [{ ...ask, options: [] }], worktrees: [], tokens: null, cacheTokens: null, budget: null, prs: [], seats: [] }).split('\n');

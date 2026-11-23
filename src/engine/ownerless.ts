@@ -24,5 +24,6 @@ export const needsAgent = (stage: Stage): boolean => stage.owners !== undefined 
 export async function startOwnerless(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Promise<void> {
   if (stage.owners !== undefined) return startPanel(core, ticket, run, stage);
   if (stage.id === 'watch') return startWatch(core, ticket, run, stage);
+  if (stage.id === 'remember') throw new Error('remember arrives with Task 9');
   return startScript(core, ticket, run, stage);
 }

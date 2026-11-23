@@ -32,9 +32,9 @@ export function removeTempProjects(): void {
   for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true });
 }
 
-/** The stage list with `self_audit: false` on every stage a persona owns that does not set the key. */
+/** The stage list with `self_audit: false` on every stage a persona owns that does not set the key (a `remember` stage takes no such key). */
 const unaudited = (stages: unknown): unknown => (Array.isArray(stages)
-  ? stages.map(s => (s && typeof s === 'object' && typeof s.owner === 'string' && s.owner !== 'human' && s.self_audit === undefined ? { ...s, self_audit: false } : s))
+  ? stages.map(s => (s && typeof s === 'object' && typeof s.owner === 'string' && s.owner !== 'human' && s.id !== 'remember' && s.self_audit === undefined ? { ...s, self_audit: false } : s))
   : stages);
 
 /**
