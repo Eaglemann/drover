@@ -447,6 +447,32 @@ test('a seat\'s write, verdict, hang and done steps, each persona\'s own and car
   expect(judged.calls.map(c => c.method)).toEqual(['context', 'done']);
 });
 
+test('a seat counts its step before it reports: one killed while the daemon carries its done out still advances', async () => { // Task 13 D1
+  const dir = temp();
+  const [a, b] = [{ verdict: { met: false, reasons: 'a', evidence: [] } }, { verdict: { met: false, reasons: 'b', evidence: [] } }];
+  writeFileSync(join(dir, 'fake.json'), JSON.stringify({ '@seat': { skeptic: [a, b] } }));
+  /** One seat whose `done` is never answered: the daemon closes its pane while it carries the report out, which kills the agent there. */
+  const killedAtDone = async (id: number): Promise<string> => {
+    const seat = join(dir, `seat-${id}`);
+    mkdirSync(seat, { recursive: true });
+    let reported!: () => void;
+    const atDone = new Promise<void>(r => (reported = r));
+    void runFake({
+      call: (method, _params) => {
+        if (method === 'context') return Promise.resolve({ ticket: 'S-1', role: 'judge', persona: 'skeptic', seatDir: seat, ticketDir: dir, worktreesFile: join(dir, 'worktrees.txt') });
+        reported();
+        return new Promise(() => {}); // never answered
+      },
+      lines: [], print: () => {}, seat: true,
+    });
+    await atDone;
+    return JSON.parse(readFileSync(join(seat, 'verdict.json'), 'utf8')).reasons;
+  };
+  expect(await killedAtDone(1)).toBe('a');
+  expect(JSON.parse(readFileSync(join(dir, 'fake.state.json'), 'utf8'))).toEqual({ '@seat/skeptic': 1 });
+  expect(await killedAtDone(2)).toBe('b'); // the next round's seat takes the next step
+});
+
 test('the fake agent started in a seat\'s directory as the daemon starts it writes its findings and ends its seat', async () => {
   const env = await setup();
   const { engine, repo } = env;

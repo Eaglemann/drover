@@ -10,11 +10,12 @@ import { decideSeat } from '../../src/daemon/seats';
 import { Engine } from '../../src/engine/engine';
 import { noteUsage } from '../../src/engine/limits';
 import { resumable, RESUME_KINDS, RESUMED_LINE, resumedLine, resumeKinds, UUID } from '../../src/engine/resume';
+import { carried, LIMIT_OVER, NOT_RESUMED as NOT_RESUMED_MARK } from '../../src/engine/stage-diff';
 import { orderedWorktrees } from '../../src/engine/worktrees';
 import { seatDir, ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { ProjectConfig, StageRun } from '../../src/types';
-import { checks, feedbackPath, lastPrompt, liveRun, openAsk, realSeats, realSupervisor, runDirOf, setup, teardown } from './helpers';
+import { answer, checks, feedbackPath, lastPrompt, liveRun, openAsk, realSeats, realSupervisor, runDirOf, setup, teardown } from './helpers';
 
 // An interrupted stage resumes its agent's own session, under the launch of a fresh agent, when that is safe; else a fresh agent starts as before.
 
@@ -284,6 +285,126 @@ test('a run still starting whose pane the daemon closes is not resumed', async (
   expect(lastArgs(env)).not.toContain('--resume');
 });
 
+/** The build run recorded a session and lost its pane while its kind is held, so its restart is parked: the interrupted run stays the ticket's latest, its session in place. */
+async function parkedAfterInterrupt(overrides: Record<string, unknown> = {}) {
+  const env = await begun(overrides);
+  const first = liveRun(env.repo);
+  heard(env, first);
+  env.clock.t = 1000;
+  env.repo.setHold({ kind: 'claude', since: 1000, resetsAt: 3_600_000, probeAt: null, asked: false });
+  await lose(env, first);
+  expect(env.repo.getTicket('S-1')!.state).toBe('queued');
+  expect(env.repo.getRun(first.id)).toMatchObject({ state: 'interrupted', session: ID });
+  expect(starts(env)).toHaveLength(1);
+  /** The hold is over and the scheduler starts the stage. */
+  const released = async () => {
+    env.clock.t = 3_700_000;
+    await env.engine.tick();
+    await env.engine.idle();
+    await env.engine.tick();
+    await env.engine.idle();
+  };
+  return { ...env, first, released };
+}
+const fresh = (env: Env) => {
+  expect(starts(env)).toHaveLength(2);
+  expect(lastArgs(env)).not.toContain('--resume');
+  expect(lastPrompt(env.herdr)).not.toContain(RESUMED_LINE);
+  expect(logged(env, 'resume.ok')).toEqual([]);
+  expect(env.repo.runsFor('S-1').map(r => r.session)).toEqual([null, null]);
+};
+
+test('an interrupted run whose restart was parked is resumed when the stage starts by itself', async () => {
+  const env = await parkedAfterInterrupt();
+  await env.released();
+  expect(starts(env)).toHaveLength(2);
+  expect(lastArgs(env)).toEqual(expect.arrayContaining(['--resume', ID]));
+});
+
+test('interrupted, parked, then moved to the same stage by the human: a fresh agent', async () => { // D15, fix round 1
+  const env = await parkedAfterInterrupt();
+  await env.engine.moveTicket('S-1', 'build');
+  expect(env.repo.getRun(env.first.id)!.session).toBeNull();
+  await env.released();
+  fresh(env);
+});
+
+test('interrupted, parked, failed, then retried by the human: a fresh agent', async () => {
+  const env = await parkedAfterInterrupt();
+  await env.engine.op(core => core.failTicket(core.ticket('S-1'), 'something broke'));
+  await answer(env.engine, env.repo, 'S-1', 'retry');
+  await env.released();
+  fresh(env);
+});
+
+test('interrupted, parked, then paused and resumed by the human: a fresh agent', async () => {
+  const env = await parkedAfterInterrupt();
+  await env.engine.pauseTicket('S-1');
+  await env.engine.resumeTicket('S-1');
+  expect(env.repo.getRun(env.first.id)!.session).toBeNull();
+  await env.released();
+  fresh(env);
+});
+
+test('interrupted, parked for want of a slot, then moved to the same stage: a fresh agent', async () => {
+  const env = await begun({ limits: { max_active_tickets: 1 } });
+  const first = liveRun(env.repo);
+  heard(env, first);
+  await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
+  env.repo.setTicketState('S-2', 'active'); // another ticket holds the project's one slot
+  await lose(env, first);
+  expect(env.repo.getTicket('S-1')!.state).toBe('queued');
+  expect(env.repo.getRun(first.id)).toMatchObject({ state: 'interrupted', session: ID });
+  await env.engine.moveTicket('S-1', 'build');
+  env.repo.setTicketState('S-2', 'new');
+  await env.engine.tick();
+  await env.engine.idle();
+  fresh(env);
+});
+
+test('an answer delivered to a pane that is gone starts the stage over with a fresh agent', async () => { // D15: asks.ts, not an interruption the review found
+  const env = await begun();
+  const first = liveRun(env.repo);
+  heard(env, first);
+  await env.engine.raiseAsk({ runId: first.id }, { type: 'question', title: 'Which queue?' });
+  env.herdr.killPane(first.paneId!);
+  await answer(env.engine, env.repo, 'S-1', 'the jobs queue');
+  expect(logged(env, 'stage.restart').map(e => e.reason)).toEqual(['pane gone when the answer came']);
+  fresh(env);
+});
+
+test('more rounds on a stopped stage whose pane is gone starts a fresh agent', async () => { // D15
+  const env = await interrupted(undefined, { stages: [{ ...BUILD, max_attempts: 1 }] });
+  expect(env.repo.getRun(env.first.id)!.session).toBe(ID); // the stop keeps the run open, as it was
+  await answer(env.engine, env.repo, 'S-1', 'more rounds');
+  expect(logged(env, 'stage.restart')).toHaveLength(1);
+  fresh(env);
+});
+
+test('a resumed agent that is blocked when its line is typed: resume.ok and the carry-over wait until the line went out', async () => {
+  const env = await begun();
+  const first = liveRun(env.repo);
+  heard(env, first);
+  env.repo.updateRun(first.id, { audit: { trees: 'T', trace: 'h' }, lastTrees: 'T' });
+  const prompt = env.herdr.prompt.bind(env.herdr);
+  let pane = '';
+  env.herdr.prompt = async (id, text, opts) => {
+    if (text.startsWith(RESUMED_LINE) && pane === '') { pane = id; env.herdr.setStatus(id, 'blocked'); } // a dialog came up as the line was typed
+    return prompt(id, text, opts);
+  };
+  await lose(env, first);
+  const again = env.repo.runsFor('S-1').at(-1)!;
+  expect(again).toMatchObject({ state: 'starting', session: ID, audit: null, lastTrees: null });
+  expect(logged(env, 'resume.ok')).toEqual([]);
+  env.herdr.setStatus(pane, 'idle');
+  await env.engine.tick();
+  await env.engine.idle();
+  expect(env.repo.getRun(again.id)).toMatchObject({ state: 'working', audit: { trees: 'T', trace: 'h' }, lastTrees: 'T' });
+  expect(logged(env, 'resume.ok')).toHaveLength(1);
+  expect(env.herdr.prompts(pane)).toEqual([lastPrompt(env.herdr)]);
+  expect(lastPrompt(env.herdr)).toStartWith(RESUMED_LINE);
+});
+
 test('an older interrupted run of the stage is not resumed after other stages ran', async () => { // D15
   const env = await interrupted(s => { s.config.resume = false; }, {
     stages: [BUILD, { id: 'review', owner: 'skeptic', prompt: 'prompts/review.md', on_reject: 'build' }],
@@ -329,6 +450,8 @@ test('an agent that does not show its box is closed and a fresh one starts, once
   const runs = env.repo.runsFor('S-1');
   expect(runs.map(r => [r.state, r.session])).toEqual([['interrupted', null], ['interrupted', null], ['working', null]]);
   expect(logged(env, 'stage.restart').at(-1)!.reason).toBe('the session could not be resumed');
+  expect(runs[1]!.lastOutput).toBe(NOT_RESUMED_MARK); // the fallback's own carry mark, not a limit's
+  expect(runs[2]).toMatchObject({ round: 1, lastOutput: null, limited: 0 });
   expect(lastPrompt(env.herdr)).not.toContain(RESUMED_LINE);
   expect(lastPrompt(env.herdr)).toContain(feedbackPath(runs[2]!)); // the fresh agent is told what the resumed one was
   expect(readFileSync(feedbackPath(runs[2]!), 'utf8')).toBe(readFileSync(feedbackPath(runs[1]!), 'utf8'));
@@ -512,6 +635,16 @@ test('no pane is ever closed in order to resume', () => {
   expect(text.slice(fallback)).toContain('closePane(');
   expect(callersOf('resumable', 'src/engine/resume.ts')).toEqual(['src/engine/launching.ts']);
   expect(callersOf('resumeFallback', 'src/engine/resume.ts')).toEqual(['src/daemon/agents.ts', 'src/engine/launching.ts']);
+  // The launch module takes the id pattern from a leaf, not from the engine.
+  expect(readFileSync('src/agents/launch.ts', 'utf8')).not.toMatch(/from '\.\.\/engine\/resume'/);
   // Seats and supervisor turns pass no session to their launch.
   for (const f of ['src/engine/seat-launch.ts', 'src/engine/supervisor.ts']) expect(readFileSync(f, 'utf8')).not.toMatch(/\bsession\b\s*[:,}]/);
+});
+
+test('a fallback hands its round, last output and limit count to the fresh run under a mark of its own', async () => {
+  const env = await begun();
+  const run = liveRun(env.repo);
+  expect(NOT_RESUMED_MARK).not.toBe(LIMIT_OVER);
+  env.repo.setRunState(run.id, 'interrupted', { round: 2, limited: 1, lastOutput: `${NOT_RESUMED_MARK}api\nboom` });
+  expect(carried(env.repo, 'S-1', 'build')).toEqual({ round: 2, lastOutput: 'api\nboom', limited: 1 });
 });

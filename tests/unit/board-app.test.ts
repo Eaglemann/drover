@@ -1,8 +1,9 @@
-import { afterEach, expect, setSystemTime, test } from 'bun:test';
+import { afterEach, expect, setSystemTime, spyOn, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import { type BoardIO, boardOnTerminal, keyReader, PASTE_HELD, PASTE_IGNORED, PASTE_RESUMED, RESTORE, runBoard, type Terminal } from '../../src/board/app';
 import { type BoardView, press, type Ui } from '../../src/board/keys';
 import { RpcError, WRONG_VERSION } from '../../src/daemon/protocol';
+import { NO_DAEMON } from '../../src/board/render';
 import { project, reviewing, sketch, ui } from './helpers-board';
 
 afterEach(() => { setSystemTime(); });
@@ -888,4 +889,19 @@ test('a daemon from another version: the board says so on its status line, sends
   await until(() => io.screen().includes('| Reviews'), 'the board');
   io.press('q');
   expect(await done).toBe(0);
+});
+
+// ---- the board starts no daemon (Task 13 O1) ----
+
+test('the board\'s own requests never start a daemon: with none running it shows its line and keeps trying', async () => {
+  const client = await import('../../src/daemon/client');
+  const { realTerminal } = await import('../../src/board/app');
+  const spy = spyOn(client, 'call').mockImplementation(async () => { throw new RpcError('daemon_unavailable', 'the drover daemon is not running'); });
+  try {
+    await expect(realTerminal().call('board', { project: 'shop' })).rejects.toMatchObject({ code: 'daemon_unavailable' });
+    expect(spy.mock.calls).toEqual([['board', { project: 'shop' }, { autoStart: false }]]);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(NO_DAEMON).toBe('drover daemon is not running; retrying (start it: drover daemon ensure)');
 });

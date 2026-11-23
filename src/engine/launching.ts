@@ -166,13 +166,14 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
       if (why) throw new Error(why);
       const text = resumed ? resumedLine({ cli: cliPath(run.id), runDir: o.dir, feedbackFile: fed })
         : buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: o.dir, worktreesFile: o.worktreesFile, cli: cliPath(run.id), feedbackFile: fed, inRunDir: own });
-      if (await sendLaunch(core, at.ticket, at.run, text)) runTo(repo, run.id, 'working');
-      if (resumed) {
-        // The self-audit state and the kept rounds go on with the session, and so does the time of its last try after a limit (limits.ts).
+      // Once the resumed line went out (now, or after a dialog that held it back): the self-audit state and the kept rounds go on with the
+      // session, and so does the time of its last try after a limit (limits.ts).
+      const carry = resumed && (() => {
         const { audit, lastTrees, limitUntil } = resumed.from;
         repo.updateRun(run.id, { audit, lastTrees, limitUntil: repo.getRun(run.id)!.limitUntil ?? limitUntil });
         repo.log({ ticket: ticket.key, actor: 'daemon', action: 'resume.ok', reason: `run ${run.id}: the session of run ${resumed.from.id}` });
-      }
+      });
+      if (await sendLaunch(core, at.ticket, at.run, text, carry || undefined)) runTo(repo, run.id, 'working');
       core.startTimer(run.id);
     } catch (e) {
       core.failRun(at.ticket, at.run, e);

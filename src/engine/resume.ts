@@ -7,13 +7,15 @@
  * in drover's own home for the persona's agent kind. Nothing about permissions comes from the session:
  * the launch is a fresh agent's, with the resume argument added (agents/launch.ts). A run keeps its
  * `session` for the next one only when its pane went by itself (`interrupt`, a limited pane gone at its
- * reset): every other way a run ends clears it (control.ts `endRun`), so a stage the human started over,
+ * reset): every other way a run ends clears it (control.ts `endRun`), and so does a human's start-over of a stage whose restart was
+ * still waiting (`forgetSession`), so a stage the human started over,
  * or whose pane the daemon closed, gets a fresh agent, and no pane is ever closed in order to resume it.
  * One interrupted run is resumed at most once, and a resume that does not come up falls back to a fresh
  * agent once (`resumeFallback`). Seats and supervisor turns are never resumed: nothing here is asked for them.
  */
 import { lstatSync } from 'node:fs';
 import { agentHomes } from '../agents/launch';
+import { UUID } from '../paths';
 import { inRunDir } from '../policy/run-policy';
 import { LIVE_RUN_STATES } from '../store/repo';
 import type { AgentKind, StageRun, Ticket } from '../types';
@@ -21,9 +23,9 @@ import { closePane, restartStage } from './control';
 import type { Core } from './core';
 import { realInside } from './folder';
 import { feedbackAfter } from './recovery';
-import { LIMIT_OVER } from './stage-diff';
+import { NOT_RESUMED } from './stage-diff';
 
-export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export { UUID };
 
 /** The real agent kinds whose resume was proved with a real agent (plan V6 and V7): none yet; the smoke task adds each kind its lines proved. */
 export const RESUME_KINDS: AgentKind[] = [];
@@ -81,7 +83,7 @@ export async function resumeFallback(core: Core, ticket: Ticket, run: StageRun, 
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'resume.fallback', reason: `run ${run.id}: ${why}` });
   if (now.paneId) await closePane(core, ticket.key, now.paneId);
   // The next run takes this one's round, last output and limit count (stage-diff.ts `carried`), and the time of its last try.
-  repo.updateRun(run.id, { lastOutput: `${LIMIT_OVER}${now.lastOutput ?? ''}` });
+  repo.updateRun(run.id, { lastOutput: `${NOT_RESUMED}${now.lastOutput ?? ''}` });
   const feedback = feedbackAfter(core, ticket, now, '').filter(Boolean).join('\n\n') || undefined;
   await restartStage(core, ticket, now, 'the session could not be resumed', feedback);
   const next = repo.runsFor(ticket.key).at(-1)!;

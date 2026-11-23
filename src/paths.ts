@@ -32,3 +32,6 @@ export function seatIdOf(path: string): number | null {
   const n = /^seat-([1-9]\d*)$/.exec(basename(path))?.[1];
   return n === undefined ? null : Number(n);
 }
+
+/** An agent session's id as drover takes one: a lower-case UUID by pattern (engine/resume.ts, agents/launch.ts). */
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

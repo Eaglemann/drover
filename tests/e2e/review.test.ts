@@ -41,15 +41,6 @@ function theirs(w: World, number: number, head: string): void {
   });
 }
 
-/**
- * The fake seat counts a step only after its `done`, and the daemon closes its pane as it takes that `done`: a seat's step is not
- * counted, so each round would take the first step again. The next round's step is therefore put in both places once `seen` shows in the log.
- */
-async function nextSeatStep(w: World, key: string, seen: string, steps: object): Promise<void> {
-  await until(`${seen} in the log of ${key}`, async () => ((await w.actions(key)).includes(seen) ? true : undefined));
-  w.script(key, steps);
-}
-
 let server: Server | undefined;
 
 describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
@@ -78,7 +69,6 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
     await w.run(async () => {
       const before = refs(w);
       await w.add('S-1', { build: BUILDS, '@seat': { skeptic: [{ findings: [finding('blocking', 'cart.txt', 'the cart is wrong')] }, RAISE] } });
-      await nextSeatStep(w, 'S-1', 'stage.reject', { build: BUILDS, '@seat': { skeptic: [RAISE, RAISE] } });
 
       // The panel sent the build back by itself: the first thing the human is asked is the pr gate.
       const gate = await w.whenAsked('S-1', 'pr ready');
@@ -88,6 +78,7 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
       expect((await w.show('S-1')).runs.map(r => `${r.stageId} ${r.state}`)).toEqual(['build passed', 'review rejected', 'build passed', 'review passed', 'pr waiting_gate']);
       expect(gate.body).toContain('skeptic: api:cart.txt:1: name the cart');
       expect(gate.body).toContain(`to ${w.bares.api} and open a draft pull request`);
+      expect(gate.body).toContain('web: no commits ahead of the main checkout; nothing is pushed and no pull request is opened'); // the ticket changed api only
       expect(gate.body).toContain('Title: S-1:');
       // Nothing left the machine before the approval; the kept round is a ref of the main checkout only.
       expect(refs(w)).toBe(before);
@@ -100,6 +91,10 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
       const api = (await w.show('S-1')).worktrees.find(t => t.repo === 'api')!;
       expect(git('--git-dir', w.bares.api!, 'rev-parse', `refs/heads/${api.branch}`)).toBe(git('-C', api.path, 'rev-parse', 'HEAD'));
       expect(prsOf(w, 'api').map(p => [p.isDraft, p.state, p.headRefName, p.title])).toEqual([[true, 'OPEN', api.branch, 'S-1: E2E S-1']]);
+      // The repo the ticket did not change was neither pushed nor given a pull request.
+      expect(git('--git-dir', w.bares.web!, 'for-each-ref', 'refs/heads/feat/')).toBe('');
+      expect(prsOf(w, 'web')).toEqual([]);
+      expect((await w.logOf('S-1')).filter(l => l.action === 'pr.push' || l.action === 'pr.open').map(l => l.reason!.split(' ')[0])).toEqual(['api', 'api']);
       expect(await stateOf(w, 'S-1')).toBe('watching');
       expect(refs(w, 'refs/drover/')).toBe('');
 
@@ -186,10 +181,9 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
     const w = await world({});
     await w.run(async () => {
       const loop = ['pass', write('right.txt', 'second try\n'), 'pass']; // as above: the first step is the fake's default
-      const scripted = w.scriptOnceMade('LOOP-1', { loop, '@seat': { skeptic: [{ verdict: { met: false, reasons: 'a', evidence: [] } }] } });
+      const scripted = w.scriptOnceMade('LOOP-1', { loop, '@seat': { skeptic: [{ verdict: { met: false, reasons: 'a', evidence: [] } }, { verdict: { met: false, reasons: 'b', evidence: [] } }] } });
       await w.drover('loop', 'make it right', '--judge', 'skeptic', '--persona', 'minimalist', '--repo', 'api', '--rounds', '2', '--dry');
       await scripted;
-      await nextSeatStep(w, 'LOOP-1', 'judge.unmet', { loop, '@seat': { skeptic: Array(2).fill({ verdict: { met: false, reasons: 'b', evidence: [] } }) } });
       const stop = await w.whenAsked('LOOP-1', /^loop stopped/, 120_000);
       const inbox = await w.json<{ asks: { kind: string; title: string; options: string[] }[]; failed: unknown[] }>('inbox');
       expect(inbox.asks.map(a => ({ kind: a.kind, title: a.title, options: a.options }))).toEqual([{ kind: 'stopped_stage', title: 'loop stopped: rounds used up', options: ['more rounds', 'take over', 'cancel'] }]);

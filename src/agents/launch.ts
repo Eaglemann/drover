@@ -56,8 +56,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { readRegular, writeAtomic } from '../engine/folder';
 import type { GitReader } from '../engine/git';
-import { UUID } from '../engine/resume'; // a cycle (resume.ts reads `agentHomes`): each uses the other's only when called
-import { seatCtl, seatIdOf, stateDir, turnCtl, turnIdOf } from '../paths';
+import { seatCtl, seatIdOf, stateDir, turnCtl, turnIdOf, UUID } from '../paths';
 import { braces } from '../policy/glob';
 import { NOT_SECRET, SECRET_FILES } from '../policy/never';
 import { SECRET_NAME } from '../policy/shell';

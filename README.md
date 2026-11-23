@@ -255,7 +255,7 @@ The board shows every ticket on a board of its stages and every open ask in an i
 - `drover board --open` from a shell in any herdr pane, which opens that pane beside it;
 - `drover board` in any pane or terminal, which runs it right there (`--project <p>` shows one project).
 
-It is a client of the daemon like any other command: it polls every second, starts the daemon if it is not running, and when the daemon is down or restarting it shows `drover daemon is not running; retrying (start it: drover daemon ensure)` and keeps trying. Every action goes through the daemon; the board itself never talks to herdr.
+It is a client of the daemon like any other command: it polls every second, and when the daemon is not running, down or restarting it shows `drover daemon is not running; retrying (start it: drover daemon ensure)` and keeps trying. The board itself never starts a daemon: the plugin's startup command does when herdr starts, `drover board --open` does before it opens the pane, and so does any other command; for a board you run yourself with nothing else running, run `drover daemon ensure`. Every action goes through the daemon; the board itself never talks to herdr.
 
 ```
 + BOARD - shop ---------------------------------------------- 3/5 active, 2/8 agents +
@@ -333,8 +333,8 @@ What `v` does, exactly. The board sends the daemon the ticket's key and its own 
 | `drover limits clear <kind>` | Drop the hold on `claude`, `codex` or `fake` and try its limited runs now. |
 | `drover stats [--project <p>]` | Per persona and stage: runs, passes, rejects, attempts (rounds), tokens and time; then per project its supervisor's turns, proposals, applied proposals and tokens. A reviewer or a judge counts in the row of its persona and the stage it sat on: one run each time it was started, a pass when it finished, its tokens and its time. |
 | `drover plugin link` | Link drover's herdr plugin into herdr (see In herdr). |
-| `drover board [--project <p>]` | Run the board in this terminal (see The board); with `--project`, that project only. Starts the daemon if it is not running. |
-| `drover board --open` | Open drover's board pane beside the herdr pane you are in. Needs the plugin linked. |
+| `drover board [--project <p>]` | Run the board in this terminal (see The board); with `--project`, that project only. Does not start the daemon: without one it shows `drover daemon is not running; retrying (start it: drover daemon ensure)` and waits. |
+| `drover board --open` | Open drover's board pane beside the herdr pane you are in, starting the daemon first if it is not running. Needs the plugin linked. |
 | `<run's drover> done --status pass\|reject (--summary <text> \| --summary-file <file>) [--artifact <path>]` | Used by agents: finish the current stage. |
 | `<run's drover> ask --type approve\|question\|task\|choice --title <t> [--body-file <f>] [--option <o>]...` | Used by agents: raise an ask. |
 | `<seat's drover> done --status pass --summary <text>` | Used by reviewers and judges: say that the findings file or the verdict is written. The status is ignored; drover reads the file. |

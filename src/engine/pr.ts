@@ -42,6 +42,10 @@ const MAX_OUTPUT = 4096;
 const BAD_TEXT = `the pr stage must write pr.md, a regular file of at most ${MAX_PR_TEXT / 1024} KiB, in its run directory`;
 const NOT_KEPT = 'No pull request text was kept for this gate: approving it pushes nothing. Move the ticket back to pr to be shown what would be pushed.';
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const NOT_AHEAD = 'no commits ahead of the main checkout';
+const NOTHING = 'pr: nothing to propose';
+const NOTHING_BODY = (key: string): string => 'No repo of this ticket has a commit ahead of its main checkout: nothing was pushed and no pull request was opened.\n'
+  + `cancel ends the ticket. To have something changed first, run drover ticket move ${key} <stage>. try again looks at nothing new.`;
 
 /** `commit`: the branch's commit at the report, `tree` its tree, and `ahead`: what it has that the main checkout's HEAD has not; all null for a repo that is not pushed. */
 interface Target { repo: string; branch: string; remoteUrl: string | null; commit: string | null; tree: string | null; ahead: Ahead | null }
@@ -87,6 +91,19 @@ export async function holdPr(core: Core, ticket: Ticket, run: StageRun): Promise
 
 const commits = (ticket: Ticket, run: StageRun): boolean => run.persona !== null && ticket.config!.personas[run.persona]?.can.includes('commit') === true;
 
+/** Whether this stage changed the repo, for a persona that holds `commit`: its judged tree is not the shown commit's, so the daemon commits it on top first. */
+function onTop(ticket: Ticket, run: StageRun, r: Target): boolean {
+  const judgedTrees = new Map(JSON.parse(judged(ticket, run) ?? '[]') as [string, string][]);
+  return commits(ticket, run) && judgedTrees.get(r.repo) !== r.tree;
+}
+
+/**
+ * A repo with an origin and nothing to propose: its branch had no commit ahead of the main checkout at the report, and this stage commits
+ * nothing on top. It is neither pushed nor given a pull request (a hosting service refuses one with no commits). One whose count
+ * could not be read is not taken for unchanged.
+ */
+const unchanged = (ticket: Ticket, run: StageRun, r: Target): boolean => r.remoteUrl !== null && r.ahead?.commits === 0 && !onTop(ticket, run, r);
+
 /** What `holdPr` kept for the run; null when there is none. */
 export function keptPr(ticket: Ticket, run: StageRun): Kept | null {
   const text = readKept(prFile(ticket, run, 'json'));
@@ -95,19 +112,17 @@ export function keptPr(ticket: Ticket, run: StageRun): Kept | null {
 
 /**
  * What the pr gate shows: where each branch goes and the commit it is at with what that changes (as the
- * daemon read them at the report), the title, and the body, each of its lines marked (an agent wrote it).
+ * daemon read them at the report; a repo with nothing to propose says so: `unchanged`), the title, and the body, each of its lines marked (an agent wrote it).
  */
 export function prText(ticket: Ticket, run: StageRun): string {
   const kept = keptPr(ticket, run);
   if (!kept) return NOT_KEPT;
   const n = (count: number, what: string): string => `${count} ${what}${count === 1 ? '' : 's'}`;
-  // A repo whose judged tree is not the shown commit's is one this stage changed: a persona that holds `commit` has that committed first.
-  const judgedTrees = new Map(JSON.parse(judged(ticket, run) ?? '[]') as [string, string][]);
-  const onTop = (r: Target): boolean => commits(ticket, run) && judgedTrees.get(r.repo) !== r.tree;
-  const lines = kept.repos.flatMap(r => (r.remoteUrl === null ? [`${r.repo}: no remote named ${REMOTE}; nothing is pushed`] : [
+  const lines = kept.repos.flatMap(r => (r.remoteUrl === null ? [`${r.repo}: no remote named ${REMOTE}; nothing is pushed`]
+    : unchanged(ticket, run, r) ? [`${r.repo}: ${NOT_AHEAD}; nothing is pushed and no pull request is opened`] : [
     `${r.repo}: push ${r.branch} to ${r.remoteUrl} and open a draft pull request`,
     `${r.repo}: commit ${String(r.commit).slice(0, 12)}, ${r.ahead ? `${n(r.ahead.commits, 'commit')} ahead of the main checkout, ${n(r.ahead.files, 'file')} changed (+${r.ahead.added} -${r.ahead.deleted})`
-      : 'what it changes could not be read'}${onTop(r) ? '; what this stage changed is committed on top of it before the push' : ''}`,
+      : 'what it changes could not be read'}${onTop(ticket, run, r) ? '; what this stage changed is committed on top of it before the push' : ''}`,
   ]));
   return [...(ticket.dry ? ['Dry run: nothing is pushed and no pull request is opened.'] : []), ...lines, `Title: ${kept.title}`, marked(kept.body)].join('\n');
 }
@@ -119,7 +134,8 @@ export function prText(ticket: Ticket, run: StageRun): string {
  * it, or being carried out by this very call: a persona that does not commit passes with it), and the
  * approved ask showed this run's kept text. Otherwise nothing is pushed and the stage goes on
  * (`pr.skip`): so a ticket whose snapshot has no pr gate, or whose gate was raised before texts were
- * kept, pushes nothing. Entered again (an answered ask, a restart) it skips what its rows say is done.
+ * kept, pushes nothing. A repo with nothing to propose (`unchanged`) is passed over; when every repo that has an origin is one, the stage
+ * stops with an ask instead of passing. Entered again (an answered ask, a restart) it skips what its rows say is done.
  */
 export async function pushAndOpen(core: Core, ticket: Ticket, run: StageRun, stage: Stage, then: () => Promise<void>): Promise<void> {
   const { repo } = core.deps;
@@ -129,7 +145,13 @@ export async function pushAndOpen(core: Core, ticket: Ticket, run: StageRun, sta
   // What drover itself showed ends where the agent's summary starts: the summary is not taken for it.
   const skip = ticket.dry ? 'dry run' : !gate ? 'no approved gate for this run'
     : !kept || !gate.body.split(`\n\n${SUMMARY_HEADING}\n`)[0]!.endsWith(prText(ticket, run)) ? 'this gate showed no pull request text' : null;
-  if (skip === null) return nextRepo({ core, key: ticket.key, runId: run.id, stage, kept: kept!, then }, 0);
+  if (skip === null) {
+    const p: Pass = { core, key: ticket.key, runId: run.id, stage, kept: kept!, then };
+    // No repo has anything to propose: no empty pull request is opened, and the stage does not pass as if one were. The human decides.
+    const remotes = kept!.repos.filter(r => r.remoteUrl !== null);
+    if (remotes.length && remotes.every(r => unchanged(ticket, run, r))) return askPr(p, NOTHING, NOTHING_BODY(ticket.key), PR_OPTIONS, null);
+    return nextRepo(p, 0);
+  }
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'pr.skip', reason: skip });
   return then();
 }
@@ -180,6 +202,10 @@ async function nextRepo(p: Pass, i: number): Promise<void> {
   if (!t) return p.then();
   if (t.remoteUrl === null) {
     repo.log({ ticket: p.key, actor: 'daemon', action: 'pr.skip', reason: `${t.repo}: no remote named ${REMOTE}` });
+    return nextRepo(p, i + 1);
+  }
+  if (unchanged(p.core.ticket(p.key), repo.getRun(p.runId)!, t)) {
+    repo.log({ ticket: p.key, actor: 'daemon', action: 'pr.skip', reason: `${t.repo}: ${NOT_AHEAD}` });
     return nextRepo(p, i + 1);
   }
   const main = p.core.ticket(p.key).config!.repos[t.repo]!;

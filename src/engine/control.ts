@@ -267,6 +267,12 @@ function unparked(repo: Repo, ticket: Ticket, run: StageRun | undefined): void {
   if (ticket.state === 'limited' && run) repo.updateRun(run.id, { limitUntil: null });
 }
 
+/** A stage the human starts over gets a fresh agent: the ticket's latest run, ended with its session kept while its restart waited, keeps none (resume.ts). */
+function forgetSession(repo: Repo, key: string): void {
+  const last = repo.runsFor(key).at(-1);
+  if (last?.session) repo.updateRun(last.id, { session: null });
+}
+
 const noPane = (ticket: Ticket) => new EngineError('bad_state', `ticket ${ticket.key} has no agent pane to take over`);
 
 /**
@@ -340,6 +346,7 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   const panes = inPane ? await core.snapshot() : null;
   if (inPane && !panes) throw new HerdrError('failed', `cannot resume ${ticket.key}: herdr cannot be read; try again`);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.resume' });
+  if (!run) forgetSession(repo, ticket.key); // it waited for a slot with no run open: the stage it starts is the human's start-over
   if (!run && repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'reject_limit')) {
     ticketTo(repo, ticket.key, 'waiting_human');
     return;
@@ -506,6 +513,7 @@ export async function move(core: Core, ticket: Ticket, stageId: string, answered
   ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.move', reason: `${ticket.stageId} -> ${stageId}` });
   if (answered) logApplied(repo, answered);
+  forgetSession(repo, ticket.key);
   forgetCarried(repo, ticket.key); // the stage starts anew, in its first round, also when a run sent back from its commit waited for it
   await core.startStage(ticket, stage);
 }

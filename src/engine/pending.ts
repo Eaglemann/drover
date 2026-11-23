@@ -19,9 +19,9 @@ import { runTo } from './transitions';
 /**
  * A prompt that waits: the launch prompt (the run stays `starting` until it is sent), an answer
  * (`askId`: its `deliveredAt` is set just before each send and cleared when herdr refuses it), the
- * check failure of a new round, or a nudge.
+ * check failure of a new round, or a nudge. `sent`: a launch prompt's, called once it went out (launching.ts).
  */
-export interface Waiting { kind: 'launch' | 'answer' | 'check' | 'nudge'; text: string; askId?: number }
+export interface Waiting { kind: 'launch' | 'answer' | 'check' | 'nudge'; text: string; askId?: number; sent?: () => void }
 
 /**
  * Each run's waiting prompts, sent in the order they were refused or queued. A nudge says nothing
@@ -97,15 +97,16 @@ export async function sendPrompt(core: Core, ticket: Ticket, run: StageRun, w: W
  * The launch prompt, typed just after the agent started in its new pane. An agent that opened on a
  * dialog (herdr refuses as `agent_blocked`) has not failed: the prompt waits and the run stays
  * `starting`, so the block ask shows the dialog; the run becomes `working` when the prompt goes out
- * (`sendWaiting`). Returns whether it was sent now.
+ * (`sendWaiting`). Returns whether it was sent now. `sent` is called once it went out, now or later.
  */
-export async function sendLaunch(core: Core, ticket: Ticket, run: StageRun, text: string): Promise<boolean> {
+export async function sendLaunch(core: Core, ticket: Ticket, run: StageRun, text: string, sent?: () => void): Promise<boolean> {
   try {
     await core.deps.herdr.prompt(run.paneId!, text);
+    sent?.();
     return true;
   } catch (e) {
     if (!isBlockedRefusal(e)) throw e;
-    wait(core, ticket, run, { kind: 'launch', text });
+    wait(core, ticket, run, { kind: 'launch', text, sent });
     return false;
   }
 }
@@ -125,6 +126,7 @@ export async function sendWaiting(core: Core, ticket: Ticket, run: StageRun, pan
     if (!(await send(core, ticket, run, w, panes))) return;
     core.prompts.shift(run.id);
     if (w.kind === 'launch') runTo(repo, run.id, 'working');
+    w.sent?.();
     if (w.kind === 'nudge') repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.nudge', reason: 'sent once the agent was no longer blocked' });
   }
 }

@@ -173,9 +173,10 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
   const review = async () => {
     const { role, persona, seatDir, ticketDir } = await call('context', {}) as { role: 'reviewer' | 'judge'; persona: string; seatDir: string; ticketDir: string };
     const key = `${SEAT}/${persona}`;
-    /** Writes `value` as `name` in the seat's directory, when given, and reports. */
+    /** Writes `value` as `name` in the seat's directory, when given, counts the step, and reports: the daemon closes the seat's pane while it carries `done` out, so nothing after the call may be needed. */
     const report = async (name?: string, value?: unknown) => {
       if (name !== undefined) writeFileSync(join(seatDir, name), JSON.stringify(value));
+      takeStep(ticketDir, key);
       await call('done', { summary: 'fake done' });
       print('done');
     };
@@ -183,8 +184,10 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
       const all = readJson(join(ticketDir, 'fake.json'));
       const mine: SeatStep[] = Object.hasOwn(all, SEAT) && Object.hasOwn(all[SEAT], persona) ? all[SEAT][persona] : [];
       const step = mine[taken(readJson(join(ticketDir, 'fake.state.json')), key)];
-      if (step === 'hang') print('hanging');
-      else if (step === undefined) await (role === 'judge' ? report('verdict.json', DRY_VERDICT) : report(`findings.${persona}.json`, []));
+      if (step === 'hang') {
+        print('hanging');
+        takeStep(ticketDir, key);
+      } else if (step === undefined) await (role === 'judge' ? report('verdict.json', DRY_VERDICT) : report(`findings.${persona}.json`, []));
       else if (step === 'done') await report();
       else if (typeof step === 'object' && step && 'findings' in step) await report(`findings.${persona}.json`, step.findings);
       else if (typeof step === 'object' && step && 'verdict' in step) await report('verdict.json', step.verdict);
@@ -200,7 +203,6 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
         takeStep(ticketDir, key);
         continue;
       } else throw new Error(`unknown step in fake.json: ${JSON.stringify(step)}`);
-      takeStep(ticketDir, key);
       return;
     }
   };

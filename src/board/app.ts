@@ -326,8 +326,9 @@ export interface Terminal {
   pane?: string;
 }
 
-const realTerminal = (): Terminal => ({
-  stdin: process.stdin, stdout: process.stdout, process, call: (method, params) => call(method, params), pane: process.env.HERDR_PANE_ID || undefined,
+/** The board starts no daemon: with none running its requests fail, and it shows `NO_DAEMON` (render.ts) and tries again at its next poll. */
+export const realTerminal = (): Terminal => ({
+  stdin: process.stdin, stdout: process.stdout, process, call: (method, params) => call(method, params, { autoStart: false }), pane: process.env.HERDR_PANE_ID || undefined,
 });
 
 /**

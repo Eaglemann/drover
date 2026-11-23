@@ -122,7 +122,7 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     },
     checkoutRuns: async () => ({ hook: false, filters: [] }),
     merges: async () => 0,
-    ahead: async () => ({ commits: 0, files: 0, added: 0, deleted: 0 }),
+    ahead: async () => ({ commits: 1, files: 0, added: 0, deleted: 0 }), // a branch at its pr stage has something to propose (pr.ts `unchanged`); a test sets 0
     tops: async () => ['src', 'lib', 'docs', 'package.json', 'README.md', 'fixed.txt'],
     holds: async () => [],
     commit: async (co, message, tree, _branch, _index, _pgid, before) => {
