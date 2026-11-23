@@ -1,0 +1,40 @@
+# Filled in by tests/smoke/review.test.ts: the project's name and its throwaway repository. No flow has a pr or watch stage, and the
+# repository has no remote: nothing can be pushed. One flow per line of the suite (`--flow`).
+name: "@@NAME@@"
+repos:
+  app: "@@REPO@@"
+branch: "smoke/{key}"
+limits:
+  max_active_tickets: 1
+  max_agents: 2
+  tokens_per_ticket: 600000
+default_flow: claude
+flows:
+  # R1: the fake builder's change, then a panel of one real Claude Code reviewer that sends it back.
+  claude:
+    - id: build
+      owner: builder
+      prompt: prompts/build.md
+      self_audit: false
+    - id: review
+      owners: [skeptic-claude]
+      prompt: prompts/review.md
+      on_reject: build
+  # R2: the same with a real Codex reviewer.
+  codex:
+    - id: build
+      owner: builder
+      prompt: prompts/build.md
+      self_audit: false
+    - id: review
+      owners: [skeptic-codex]
+      prompt: prompts/review.md
+      on_reject: build
+  # J1: one stage, passed by a real judge alone.
+  judge:
+    - id: build
+      owner: builder
+      prompt: prompts/build.md
+      self_audit: false
+      goal: hello.txt in the repository holds the word hello
+      judge: judge-claude

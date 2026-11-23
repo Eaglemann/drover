@@ -27,12 +27,16 @@ import { NOT_RESUMED } from './stage-diff';
 
 export { UUID };
 
-/** The real agent kinds whose resume was proved with a real agent (plan V6 and V7): none yet; the smoke task adds each kind its lines proved. */
-export const RESUME_KINDS: AgentKind[] = [];
+/**
+ * The real agent kinds whose resume was proved with a real agent (plan V6 to V8; smoke line U1, tests/smoke/review.test.ts): Claude Code.
+ * Codex is not among them: `codex resume <id>` comes up, but with the earlier conversation printed over its session box, which is what
+ * `notReady` knows a Codex input box by (launching.ts), so its resume falls back to a fresh agent (smoke line U2).
+ */
+export const RESUME_KINDS: AgentKind[] = ['claude'];
 
 /** The kinds that are resumed: `RESUME_KINDS`, and in a test (`DROVER_TEST=1`) those of `DROVER_RESUME_KINDS`, comma separated. */
 export const resumeKinds = (): AgentKind[] =>
-  [...RESUME_KINDS, ...(process.env.DROVER_TEST === '1' ? (process.env.DROVER_RESUME_KINDS ?? '').split(',').filter(Boolean) as AgentKind[] : [])];
+  [...new Set([...RESUME_KINDS, ...(process.env.DROVER_TEST === '1' ? (process.env.DROVER_RESUME_KINDS ?? '').split(',').filter(Boolean) as AgentKind[] : [])])];
 
 export const RESUMED_LINE = 'You were interrupted; this is the same session, resumed. Continue the stage where you stopped, and end with the done command as before.';
 

@@ -15,7 +15,7 @@ import { orderedWorktrees } from '../../src/engine/worktrees';
 import { seatDir, ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { ProjectConfig, StageRun } from '../../src/types';
-import { answer, checks, feedbackPath, lastPrompt, liveRun, openAsk, realSeats, realSupervisor, runDirOf, setup, teardown } from './helpers';
+import { answer, checks, feedbackPath, lastPrompt, liveRun, openAsk, ownHome, realSeats, realSupervisor, runDirOf, setup, teardown } from './helpers';
 
 // An interrupted stage resumes its agent's own session, under the launch of a fresh agent, when that is safe; else a fresh agent starts as before.
 
@@ -117,12 +117,12 @@ async function hookCall(env: Env, run: StageRun, record: { transcript_path: stri
 test('the id pattern, the kinds and the fixed line', () => {
   expect(UUID.test(ID)).toBe(true);
   for (const s of ['x; rm -rf ~', '--dangerously-skip-permissions', '../../etc/passwd', 'A0000000-0000-0000-0000-000000000000', '', `${ID}\n`, ` ${ID}`]) expect(UUID.test(s)).toBe(false);
-  expect(RESUME_KINDS).toEqual([]); // no real kind until the smoke task has proved it
+  expect(RESUME_KINDS).toEqual(['claude']); // the one kind the smoke task proved with a real agent (its lines U1 and U2)
   expect(resumeKinds()).toEqual(['claude']);
   process.env.DROVER_RESUME_KINDS = 'claude,codex';
   expect(resumeKinds()).toEqual(['claude', 'codex']);
   delete process.env.DROVER_TEST; // the variable is honoured only in a test
-  expect(resumeKinds()).toEqual([]);
+  expect(resumeKinds()).toEqual(['claude']);
   expect(RESUMED_LINE).toBe('You were interrupted; this is the same session, resumed. Continue the stage where you stopped, and end with the done command as before.');
   expect(resumedLine({ cli: '/s/runs/2/drover', runDir: '/s/tickets/S-1/02-build' }))
     .toBe(`${RESUMED_LINE}\n\nYour run directory is now /s/tickets/S-1/02-build. The done command is now /s/runs/2/drover done.`);
@@ -194,10 +194,30 @@ test('the audit state, the kept trees and the time of its last try carry over', 
   expect(env.repo.getRun(env.again.id)).toMatchObject({ audit: { trees: 'T', trace: 'h' }, lastTrees: 'T', limitUntil: 5 });
 });
 
+/** The run that will be interrupted as a Codex persona's, its record under drover's Codex home: all a Codex resume would need but its kind in `resumeKinds`. */
+function asCodex(s: Setup): void {
+  ownHome();
+  s.config.personas.minimalist!.agent = 'codex';
+  const dir = join(agentHomes().codex, 'sessions');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `rollout-1-${ID}.jsonl`), '');
+  s.repo.updateRun(s.run.id, { transcript: realpathSync(join(dir, `rollout-1-${ID}.jsonl`)) });
+}
+
+test('Claude Code is resumed with no test variable set, and Codex only where a test names it', async () => {
+  delete process.env.DROVER_TEST;
+  delete process.env.DROVER_RESUME_KINDS;
+  expect((await interrupted()).args).toEqual(expect.arrayContaining(['--resume', ID]));
+  teardown();
+  process.env.DROVER_TEST = '1';
+  process.env.DROVER_RESUME_KINDS = 'codex';
+  expect((await interrupted(asCodex)).args.slice(0, 2)).toEqual(['resume', ID]);
+});
+
 test.each<[string, (s: Setup) => void]>([
   ['resume: false in the config', s => { s.config.resume = false; }],
-  ['a kind not in resumeKinds', () => { process.env.DROVER_RESUME_KINDS = 'codex'; }],
-  ['no test variable', () => { delete process.env.DROVER_TEST; }],
+  ['a kind not in resumeKinds', asCodex],
+  ['a kind only the test variable names, without the test switch', s => { asCodex(s); process.env.DROVER_RESUME_KINDS = 'codex'; delete process.env.DROVER_TEST; }],
   ['no session recorded', s => s.repo.updateRun(s.run.id, { session: null })],
   ['a session that is no UUID', s => s.repo.updateRun(s.run.id, { session: 'x; rm -rf ~' })],
   ['no record stored', s => s.repo.updateRun(s.run.id, { transcript: null })],
@@ -210,6 +230,7 @@ test.each<[string, (s: Setup) => void]>([
   const env = await interrupted(change);
   expect(env.again.id).not.toBe(env.first.id);
   expect(env.args).not.toContain('--resume');
+  expect(env.args).not.toContain('resume'); // Codex's spelling
   expect(lastPrompt(env.herdr)).not.toContain(RESUMED_LINE);
   expect(logged(env, 'resume.fallback')).toEqual([]); // nothing was tried
   expect(logged(env, 'resume.ok')).toEqual([]);

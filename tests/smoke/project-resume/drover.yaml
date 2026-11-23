@@ -1,0 +1,28 @@
+# Filled in by tests/smoke/review.test.ts: the project's name and its throwaway repository. No flow has a pr or watch stage, and the
+# repository has no remote: nothing can be pushed. `max_attempts` is 2: an interruption in a stage's last round is a stop, not a restart.
+name: "@@NAME@@"
+repos:
+  app: "@@REPO@@"
+branch: "smoke/{key}"
+limits:
+  max_active_tickets: 1
+  max_agents: 2
+  tokens_per_ticket: 600000
+default_flow: claude
+flows:
+  # U1: a real Claude Code builder, interrupted, resumed and audited. (Its persona holds run_tests, so the hook lets its probe commands
+  # through to the sandbox; without it each would be an ask, and its answer one more prompt.)
+  claude:
+    - id: build
+      owner: builder-claude
+      prompt: prompts/build.md
+      self_audit: true
+      max_attempts: 2
+      timeout: 5
+  # U2: a real Codex reader, interrupted and resumed.
+  codex:
+    - id: look
+      owner: reader-codex
+      prompt: prompts/look.md
+      max_attempts: 2
+      timeout: 5
