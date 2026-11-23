@@ -11,6 +11,7 @@ import { overBudget } from '../engine/budget';
 import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
 import { ownDir, runPath } from '../engine/folder';
+import { resumeFallback, UUID } from '../engine/resume';
 import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
 import { orderedWorktrees } from '../engine/worktrees';
 import { ticketDir } from '../paths';
@@ -52,6 +53,7 @@ const TOO_LONG = 'this needs a human\'s approval, and it is too long to show a h
 const BAD_NAME = 'this needs a human\'s approval, and drover cannot record an approval for a file name like this one (too long, a control character, or a space at either end). Use another name.';
 const TOO_MANY = 'too many important changes are waiting for an ask. Raise the ask for them first, as you were told, then stop and wait.';
 const SPENT = 'the approval for this action was used by another call. Try it again; it will be asked about.';
+const NOT_RESUMED = 'this resumed session named no record of its own; a fresh agent takes over. The action is denied.';
 const UNWIRED = 'no tool call of this stage run has reached drover\'s check yet, so nothing is taken from it. Run the same command again.';
 /** A Claude Code agent whose permission mode is not the one drover started it with. */
 export const REWRAPPED = 'the agent is not running with the flags drover started it with (its permission mode is not dontAsk): check for an alias, function or wrapper script named claude that changes its arguments';
@@ -193,7 +195,16 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   if (!now) return notLive();
   const { run, ticket } = now;
   if ('failed' in judged) return denied(UNJUDGED[judged.failed], tool, judged.failed);
-  keepTranscript(repo, { key: `r${run.id}`, label: `run ${run.id}`, ticket: ticket.key }, s, judged.transcript, run.transcript, path => repo.updateRun(run.id, { transcript: path })); // once per run
+  // A resumed run not heard from yet (a session, no record: resume.ts) whose first call names no regular record of its own under the home:
+  // nothing of it is allowed, and a fresh agent takes its place.
+  if (run.session !== null && run.transcript === null && judged.transcript === null) {
+    void deps.engine.op(core => resumeFallback(core, ticket, run, 'its first hook call named no session record of its own')).catch(e => console.error(`drover: the fallback of run ${run.id} failed: ${message(e)}`));
+    return denied(NOT_RESUMED, `run ${run.id}`, 'resume');
+  }
+  // With the record, once per run, the session id the call gave, when it is a UUID: what a later interruption may resume. A resumed
+  // session that came back under another id is stored under that one.
+  const session = typeof s.payload.session_id === 'string' && UUID.test(s.payload.session_id) ? s.payload.session_id : null;
+  keepTranscript(repo, { key: `r${run.id}`, label: `run ${run.id}`, ticket: ticket.key }, s, judged.transcript, run.transcript, path => repo.updateRun(run.id, { transcript: path, session }));
   const v = judged.verdict;
   if (v.decision === 'allow') {
     const granted = repo.grantsForRun(run.id).filter(g => g.state === 'granted');

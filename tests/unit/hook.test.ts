@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { codexHookCommand, codexHookFile, ctlDir, digestOf, HOOK_FAILED, hookArgv, hookRequestDir, hookScript, pendingHooks, prepareRun, requestDir, respond, responseFile } from '../../src/agents/channel';
-import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
+import { agentHandlers, decide, startAgentChannel } from '../../src/daemon/agents';
 import { startJudge } from '../../src/daemon/judge';
 import { stateDir } from '../../src/paths';
 import { liveRun, runDirOf, setup, teardown } from './helpers';
@@ -487,3 +487,33 @@ test('a real hook call is decided by the daemon: allowed, denied with an ask, an
   expect(await proc.exited).toBe(2);
   expect(await new Response(proc.stderr).text()).toContain(HOOK_FAILED);
 }, 20_000);
+
+// ---- the session id is stored with the record (Task A5) ----
+
+test('a judged hook call stores the session id with the record, and only a UUID', async () => {
+  const ID = '11111111-1111-4111-8111-111111111111';
+  const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, '---\nagent: claude\ncan: [read_code, edit_code, run_tests]\n---\nSmall.\n');
+  const judge = startJudge(env.git);
+  stops.push(() => judge.stop());
+  const records = join(stateDir(), 'claude-home/projects/p');
+  const call = async (key: string, session_id: unknown) => {
+    await env.engine.addTicket({ project: 'shop', key, title: 'T', body: 'B' });
+    await env.engine.startTicket(key);
+    const run = env.repo.runsFor(key).at(-1)!;
+    mkdirSync(records, { recursive: true });
+    const transcript_path = join(records, `${String(session_id)}.jsonl`);
+    writeFileSync(transcript_path, '');
+    const cwd = realpathSync(env.repo.worktreesFor(key)[0]!.path);
+    const d = await decide({ repo: env.repo, engine: env.engine, judge }, run, { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, cwd, transcript_path, session_id, permission_mode: 'dontAsk' } });
+    return { d, run: env.repo.getRun(run.id)!, transcript_path };
+  };
+  const one = await call('S-1', ID);
+  expect(one.d).toEqual({ decision: 'allow' });
+  expect(one.run).toMatchObject({ session: ID, transcript: realpathSync(one.transcript_path) });
+  expect(one.run.transcript).toContain('claude-home');
+  // An id that is no UUID is not kept as a session to resume; the record is stored as before.
+  const two = await call('S-2', 'A0000000-0000-0000-0000-00000000000Z');
+  expect(two.d).toEqual({ decision: 'allow' });
+  expect(two.run).toMatchObject({ session: null, transcript: realpathSync(two.transcript_path) });
+});

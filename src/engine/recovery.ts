@@ -418,12 +418,12 @@ export function feedbackAfter(core: Core, ticket: Ticket, run: StageRun, sentenc
  * the pending file as it records the new run; when the stage parks instead, it holds the joined text.
  */
 async function startWithFeedback(
-  core: Core, ticket: Ticket, stage: Stage, parts: (string | undefined)[], restart?: { run: StageRun; why: string },
+  core: Core, ticket: Ticket, stage: Stage, parts: (string | undefined)[], restart?: { run: StageRun; why: string; keepSession: boolean },
 ): Promise<void> {
   const { repo } = core.deps;
   const all = [...parts, pendingFeedback(core.deps.repo, ticket.key, stage.id)].filter((p): p is string => !!p);
   const feedback = all.length ? all.join('\n\n') : undefined;
-  if (restart) await restartStage(core, ticket, restart.run, restart.why, feedback);
+  if (restart) await restartStage(core, ticket, restart.run, restart.why, feedback, restart.keepSession);
   else await core.startStage(ticket, stage, feedback);
 }
 
@@ -465,7 +465,7 @@ export async function interrupt(
   log(core, ticket.key, 'recover.interrupt', why);
   log(core, ticket.key, 'recover.restart', stage.id);
   const at = when === 'daemon_restarted' ? ' at daemon restart' : when === 'herdr_restarted' ? ' at herdr restart' : '';
-  const restart = { run, why: `${why}${at}` };
+  const restart = { run, why: `${why}${at}`, keepSession: !present }; // its pane went by itself: its session may be resumed (resume.ts); one the daemon closed is not
   await startWithFeedback(core, ticket, stage, feedbackAfter(core, ticket, run, INTERRUPTED), restart);
 }
 

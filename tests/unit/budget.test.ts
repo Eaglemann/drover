@@ -806,3 +806,25 @@ test('a Claude Code limit banner on a quiet pane parks the run and holds claude;
   expect(liveRun(repo)).toMatchObject({ stageId: 'build', round: 1, limited: 1 });
   expect(repo.getTicket('S-1')!.state).toBe('active');
 });
+
+// ---- a resumed session's record (Task A5) ----
+
+test('a resumed record is counted in full for the new run: over, never under', async () => {
+  const env = await atBuild();
+  env.say(asst('m1', 100));
+  await env.tick();
+  expect(env.repo.getRun(env.run.id)!.tokens).toBe(100);
+  // The run is interrupted, and the run after it resumes the session: the same record file, which the agent goes on writing.
+  env.herdr.killPane(env.run.paneId!);
+  await env.engine.tick();
+  await env.engine.idle();
+  const again = liveRun(env.repo);
+  expect(again.id).not.toBe(env.run.id);
+  await env.tick(); // the ended run's record is read once more, then never again (a line the resumed agent wrote before that would count twice: over still)
+  env.repo.updateRun(again.id, { transcript: env.repo.getRun(env.run.id)!.transcript });
+  env.say(asst('m2', 60));
+  await env.tick();
+  expect(env.repo.getRun(again.id)!.tokens).toBe(160);
+  expect(env.repo.getRun(env.run.id)!.tokens).toBe(100); // the interrupted run keeps the count it had
+  expect(ticketUsage(env.repo, 'S-1')!.tokens).toBe(260);
+});

@@ -19,6 +19,7 @@ import { message } from './errors';
 import { feedbackFile } from './folder';
 import { sendLaunch } from './pending';
 import { buildPrompt } from './prompt';
+import { resumable, resumedLine, resumeFallback } from './resume';
 import { runTo } from './transitions';
 import { orderedWorktrees } from './worktrees';
 
@@ -127,7 +128,9 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
   const config = ticket.config!;
   const persona = config.personas[o.stage.owner!]!;
   const own = inRunDir(ticket);
-  const plan = await prepareLaunch({ persona, ctl: ctlDir(run.id), runDir: o.dir, ticketDir: ticketDir(ticket.key), worktrees: o.worktrees, mains: config.repos, others: otherWorktrees(repo, ticket.key), git, features: o.features, inRunDir: own });
+  // The session of the run interrupted just before, when it is safe to go on in (resume.ts): the same launch, with the resume argument.
+  const resumed = resumable(core, ticket, run);
+  const plan = await prepareLaunch({ persona, ctl: ctlDir(run.id), runDir: o.dir, ticketDir: ticketDir(ticket.key), worktrees: o.worktrees, mains: config.repos, others: otherWorktrees(repo, ticket.key), git, features: o.features, inRunDir: own, session: resumed?.session });
   cleaned(core, ticket, plan.removed);
   const unmarked = own && persona.agent === 'claude' ? trustTurnDir(o.dir) : null;
   if (unmarked) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'launch.trust', reason: `run ${run.id}: no trust mark: ${unmarked}` });
@@ -136,9 +139,12 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
   // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
   const split = await core.snapshot();
   if (split) core.runPane(ticket, { ...run, paneId }, split);
-  await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, plan.args).catch(e => {
+  try {
+    await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, plan.args);
+  } catch (e) {
+    if (resumed) return resumeFallback(core, ticket, run, 'its agent did not start');
     throw persona.agent === 'claude' ? new Error(`${message(e)}; if Claude Code is waiting on a dialog in the pane, answer it there and retry the ticket`) : e;
-  });
+  }
   // Again, now that the agent's program is up and before it is given anything to do: a file put there since the first look closes the pane.
   // Meanwhile the screen is watched for the agent's input box, out of the queue too.
   core.startJob(run.id, found(Promise.all([agentFileDrift(core, ticket, run), notReady(core, paneId, persona.agent, READY_WAIT_MS)])), async seen => {
@@ -155,10 +161,18 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
       const fed = o.feedback === undefined ? undefined : feedbackFile(ticket.key, run.n, o.stage.id); // written by `startStage`
       // Nothing is typed into a dialog, nor before the agent's input box is up: the prompt's Enter would answer a dialog. Looked at once more now.
       const why = waited ?? await notReady(core, paneId, persona.agent);
+      if (resumed && why) return await resumeFallback(core, at.ticket, at.run, why); // a dialog, or the CLI refused the id: one try, then a fresh agent
       if (why === TRUST_REFUSED) throw new Error(`${TRUST_REFUSED}: run CLAUDE_CONFIG_DIR=${quote(agentHomes().claude)} claude in ${own ? o.dir : o.worktrees[0]!.path} once and accept it, then retry`);
       if (why) throw new Error(why);
-      const text = buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: o.dir, worktreesFile: o.worktreesFile, cli: cliPath(run.id), feedbackFile: fed, inRunDir: own });
+      const text = resumed ? resumedLine({ cli: cliPath(run.id), runDir: o.dir, feedbackFile: fed })
+        : buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: o.dir, worktreesFile: o.worktreesFile, cli: cliPath(run.id), feedbackFile: fed, inRunDir: own });
       if (await sendLaunch(core, at.ticket, at.run, text)) runTo(repo, run.id, 'working');
+      if (resumed) {
+        // The self-audit state and the kept rounds go on with the session, and so does the time of its last try after a limit (limits.ts).
+        const { audit, lastTrees, limitUntil } = resumed.from;
+        repo.updateRun(run.id, { audit, lastTrees, limitUntil: repo.getRun(run.id)!.limitUntil ?? limitUntil });
+        repo.log({ ticket: ticket.key, actor: 'daemon', action: 'resume.ok', reason: `run ${run.id}: the session of run ${resumed.from.id}` });
+      }
       core.startTimer(run.id);
     } catch (e) {
       core.failRun(at.ticket, at.run, e);

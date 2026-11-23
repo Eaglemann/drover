@@ -313,7 +313,54 @@ test('the Codex command line stays well under the 1024 bytes herdr can type into
   // 942 here (817 before the empty-script guard of the hook command and `--cd`); run 3's was 3249. herdr's own quoting is lighter, and a
   // line it refuses while the shell starts is typed again once the shell is ready (real.ts).
   expect(Buffer.byteLength(line)).toBeLessThan(960);
+  // With a session to resume (`resume <uuid>`, 48 bytes more) it still fits the 1024.
+  const resumed = ['codex', ...launch({ ...base, runDir: `${S}/tickets/PLATFORM-12345/03-build`, ctl: `${S}/runs/12345`, stateDir: S, ticketDir: `${S}/tickets/PLATFORM-12345`, home, agentHome: `${S}/codex-home`,
+    bun: `${home}/.bun/bin/bun`, hook: `${home}/Documents/projects/drover/src/agents/hook.ts`, worktrees: [{ repo: 'api', path: tree('platform-backend') }, { repo: 'web', path: tree('platform-frontend') }],
+    persona: persona('codex', BUILDER, { model: 'gpt-5.4-codex', effort: 'medium' }), session: '11111111-1111-4111-8111-111111111111' }).args].map(a => `'${a.replaceAll("'", `'\\''`)}'`).join(' ');
+  expect(Buffer.byteLength(resumed)).toBe(Buffer.byteLength(line) + 48);
+  expect(Buffer.byteLength(resumed)).toBeLessThan(1024);
   expect(l.args.filter(a => a === '--disable')).toEqual([]);
+});
+
+// ---- a session to resume (Task A5) ----
+
+const SESSION = '11111111-1111-4111-8111-111111111111';
+const input = (kind: AgentKind): LaunchInput => ({ ...base, persona: persona(kind, BUILDER, { model: 'm', effort: 'high' }), agentHome: `/s/${kind}-home` });
+
+test('a session adds only the resume argument', () => {
+  const fresh = launch(input('claude'));
+  const again = launch({ ...input('claude'), session: SESSION });
+  expect(again.args.filter(a => !fresh.args.includes(a))).toEqual(['--resume', SESSION]);
+  expect(again.args.filter(a => a !== '--resume' && a !== SESSION)).toEqual(fresh.args); // every other argument, in its order
+  expect({ ...again, args: [] }).toEqual({ ...fresh, args: [] }); // cwd, env and every settings file are the same
+  const plain = launch(input('codex'));
+  const codex = launch({ ...input('codex'), session: SESSION });
+  expect(codex.args.filter(a => !plain.args.includes(a))).toEqual(['resume', SESSION]);
+  expect(codex.args.slice(0, 2)).toEqual(['resume', SESSION]); // `codex resume <id> [options]`: the subcommand comes first (codex resume --help, 0.145.0)
+  expect(codex.args.slice(2)).toEqual(plain.args);
+  expect({ ...codex, args: [] }).toEqual({ ...plain, args: [] });
+  // A kind drover starts with no arguments gets none for a session either.
+  expect(launch({ ...input('opencode'), session: SESSION }).args).toEqual([]);
+});
+
+// Review Focus 10
+test.each(['x; rm -rf ~', '--dangerously-skip-permissions', '../../etc/passwd', 'A0000000-0000-0000-0000-000000000000', '', `${SESSION}\n`, `${SESSION} --dangerously-skip-permissions`])('the session %p is refused before anything is written', async s => {
+  for (const kind of ['claude', 'codex', 'opencode'] as const) expect(() => launch({ ...input(kind), session: s })).toThrow('not a session id');
+  // `prepareLaunch` refuses it before it makes a home or writes a settings file.
+  const state = real(mkdtempSync(join(tmpdir(), 'drover-state-')));
+  temps.push(state);
+  const had = process.env.DROVER_STATE_DIR;
+  process.env.DROVER_STATE_DIR = state;
+  try {
+    await expect(prepareLaunch({
+      persona: persona('claude', BUILDER), ctl: join(state, 'runs/1'), runDir: join(state, 'tickets/S-1/01-build'), ticketDir: join(state, 'tickets/S-1'), worktrees: [], mains: {}, others: [],
+      git: realGit, features: [], session: s,
+    })).rejects.toThrow('not a session id');
+    expect(readdirSync(state)).toEqual([]);
+  } finally {
+    if (had === undefined) delete process.env.DROVER_STATE_DIR;
+    else process.env.DROVER_STATE_DIR = had;
+  }
 });
 
 // ---- every shape ----

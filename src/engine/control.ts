@@ -196,11 +196,14 @@ export function supersede(core: Core, ticketKey: string, which: (ask: Ask) => bo
   }
 }
 
-/** Ends a run that will not finish as `interrupted`; its open asks are superseded, since nobody can act on them. */
-export function endRun(core: Core, run: StageRun, why: string): void {
+/**
+ * Ends a run that will not finish as `interrupted`; its open asks are superseded, since nobody can act on them. Its `session` is
+ * cleared, so the stage's next run starts a fresh agent, unless `keepSession`: its pane went by itself (resume.ts).
+ */
+export function endRun(core: Core, run: StageRun, why: string, keepSession = false): void {
   const { repo, clock } = core.deps;
   core.dropTimers(run.id);
-  runTo(repo, run.id, 'interrupted', { endedAt: clock.now() });
+  runTo(repo, run.id, 'interrupted', { endedAt: clock.now(), ...(keepSession ? {} : { session: null }) });
   supersede(core, run.ticket, ask => ask.runId === run.id, why);
 }
 
@@ -225,10 +228,10 @@ export function failTicket(core: Core, ticket: Ticket, reason: string, run?: Sta
   }, 'daemon');
 }
 
-/** The run's pane is gone: the run ends and its stage starts again on a fresh run. */
-export async function restartStage(core: Core, ticket: Ticket, run: StageRun, why: string, feedback?: string): Promise<void> {
+/** The run's pane is gone: the run ends and its stage starts again on a fresh run. `keepSession`: as `endRun`'s. */
+export async function restartStage(core: Core, ticket: Ticket, run: StageRun, why: string, feedback?: string, keepSession = false): Promise<void> {
   const { repo } = core.deps;
-  endRun(core, run, why);
+  endRun(core, run, why, keepSession);
   ticketTo(repo, ticket.key, 'active');
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'stage.restart', reason: why });
   await core.startStage(ticket, core.stage(ticket, run.stageId), feedback);

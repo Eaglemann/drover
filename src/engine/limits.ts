@@ -339,7 +339,9 @@ async function retry(core: Core, w: ReturnType<typeof waiting>[number], probe = 
   // also when the stage parks first (the token budget, a reconcile still due) and starts later.
   repo.updateRun(run.id, { lastOutput: `${LIMIT_OVER}${run.lastOutput ?? ''}` });
   const feedback = feedbackAfter(core, ticket, run, LIMIT_SENTENCE).filter(Boolean).join('\n\n');
-  await restartStage(core, ticket, run, 'the limit is over and the pane could not be continued', feedback);
+  // A pane that went by itself (none, or gone as it was typed to) leaves its session to be resumed (resume.ts); one closed here does not:
+  // no pane is closed in order to resume it.
+  await restartStage(core, ticket, run, 'the limit is over and the pane could not be continued', feedback, ready || !pane);
   const next = openRun(repo, ticket.key);
   if (next && next.id !== run.id) repo.updateRun(next.id, { limitUntil: clock.now() }); // it is the try
   return true;

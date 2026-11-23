@@ -56,6 +56,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { readRegular, writeAtomic } from '../engine/folder';
 import type { GitReader } from '../engine/git';
+import { UUID } from '../engine/resume'; // a cycle (resume.ts reads `agentHomes`): each uses the other's only when called
 import { seatCtl, seatIdOf, stateDir, turnCtl, turnIdOf } from '../paths';
 import { braces } from '../policy/glob';
 import { NOT_SECRET, SECRET_FILES } from '../policy/never';
@@ -75,9 +76,10 @@ const HOOK = resolve(import.meta.dir, 'hook.ts');
  * the agent starts in its run directory, the one place its sandbox may write, not in the first
  * worktree (a supervisor turn, a reviewer's or a judge's seat: it may write no worktree, whatever its kind).
  * `seats`: the ticket's other seat directories, read-denied to a seat (each reviewer finds by itself).
+ * `session`: the agent's own earlier session to go on in (engine/resume.ts), a UUID: it adds the resume argument and changes nothing else.
  */
 export interface LaunchInput {
-  persona: Persona; runDir: string; ctl: string; stateDir: string; ticketDir: string; home: string; agentHome: string; inRunDir?: boolean; seats?: string[];
+  persona: Persona; runDir: string; ctl: string; stateDir: string; ticketDir: string; home: string; agentHome: string; inRunDir?: boolean; seats?: string[]; session?: string;
   worktrees: Pick<Worktree, 'repo' | 'path'>[]; gitDirs: string[]; mains: string[]; others: string[]; loaded: string[]; features: string[]; envNames: string[]; bun: string; hook: string;
 }
 /** `env`: set on the agent's pane before the agent starts. */
@@ -249,6 +251,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
     // Its sandbox writes its working directory: a turn's is its run directory, which `allowWrite` already holds.
     cwd: i.inRunDir ? i.runDir : worktrees[0]!, env: { CLAUDE_CONFIG_DIR: i.agentHome, DISABLE_AUTOUPDATER: '1' }, files: [{ path: file, text: `${JSON.stringify(settings, null, 2)}\n` }],
     args: [
+      ...(i.session === undefined ? [] : ['--resume', i.session]), // `-r, --resume [value]`: by session id (claude --help, 2.1.330)
       ...(i.persona.model === undefined ? [] : ['--model', i.persona.model]), ...(i.persona.effort === undefined ? [] : ['--effort', i.persona.effort]),
       '--permission-mode', 'dontAsk', '--settings', file, '--setting-sources', 'user', '--strict-mcp-config', '--disable-slash-commands',
     ],
@@ -275,6 +278,8 @@ function codex(i: LaunchInput, writable: boolean): Launch {
     cwd: first!, env: { CODEX_HOME: i.agentHome, ZDOTDIR: noStartFiles(i.stateDir), BASH_ENV: '', ENV: '', SHELLOPTS: '', PS4: '', ...Object.fromEntries(EXEC_SERVER_VARS.map(n => [n, ''])) },
     files: [{ path: codexHookFile(i.ctl), text: hookScript(i.runDir, i.ctl, { bun: i.bun, hook: i.hook }) }],
     args: [
+      // `codex resume [OPTIONS] [SESSION_ID]`, which takes every option below (codex resume --help, 0.145.0): the subcommand comes first.
+      ...(i.session === undefined ? [] : ['resume', i.session]),
       ...(i.persona.model === undefined ? [] : ['--model', i.persona.model]),
       ...(i.persona.effort === undefined ? [] : ['-c', `model_reasoning_effort=${JSON.stringify(i.persona.effort)}`]),
       // The workspace root, which the sandbox lets commands write, is the first worktree whatever directory the pane's shell ended up in;
@@ -288,8 +293,14 @@ function codex(i: LaunchInput, writable: boolean): Launch {
   };
 }
 
+/** A session to resume is a UUID by pattern or nothing: refused before it is an argument or anything is written. */
+function vetSession(session: string | undefined): void {
+  if (session !== undefined && !UUID.test(session)) throw new Error('not a session id: drover resumes only a session it recorded itself, a UUID');
+}
+
 /** The arguments, environment and files for one agent of `persona`, started in `cwd`, the first worktree. `opencode` and `cursor` get none (read-only personas only: persona.ts). */
 export function launch(input: LaunchInput): Launch {
+  vetSession(input.session);
   const writable = input.persona.can.some(p => WRITES.includes(p));
   if (input.persona.agent === 'claude') return claude(input, writable);
   if (input.persona.agent === 'codex') return codex(input, writable);
@@ -501,12 +512,14 @@ const NO_CODEX_LOGIN = (home: string): string => `codex is not logged in for dro
  * written into its control directory `ctl` (daemon-only: `ctlDir` of a run, `turnCtl` of a turn, `seatCtl` of a seat).
  * `features`: as `codex features list` gave them just before.
  * `removed`: what `prepareHomes` took out of the agent's home. `inRunDir`: a supervisor turn's or a seat's;
- * `seats`: the ticket's other seat directories, for a seat (`LaunchInput`).
+ * `seats`: the ticket's other seat directories, for a seat (`LaunchInput`). `session`: as `LaunchInput`'s; one that is no UUID is refused
+ * before a home is made or a file written.
  */
 export async function prepareLaunch(o: {
   persona: Persona; ctl: string; runDir: string; ticketDir: string; worktrees: Worktree[]; mains: Record<string, string>; others: string[]; git: GitReader; features: string[];
-  inRunDir?: boolean; seats?: string[];
+  inRunDir?: boolean; seats?: string[]; session?: string;
 }): Promise<Launch & { removed: string[] }> {
+  vetSession(o.session);
   const kind = o.persona.agent;
   const worktrees = o.worktrees.map(w => ({ repo: w.repo, path: realpathSync(w.path) }));
   // herdr names the worktrees: refused before they go into Codex's config or Claude Code's settings, by the rule the other paths meet.
@@ -528,7 +541,7 @@ export async function prepareLaunch(o: {
     for (const dir of [own, ...(common === null ? [] : [common])]) gitDirs.push(existsSync(dir) ? realpathSync(dir) : dir);
   }
   const made = launch({
-    persona: o.persona, inRunDir: o.inRunDir, runDir: realpathSync(o.runDir), ctl: realpathSync(o.ctl), stateDir: realpathSync(stateDir()), ticketDir: realpathSync(o.ticketDir),
+    persona: o.persona, inRunDir: o.inRunDir, session: o.session, runDir: realpathSync(o.runDir), ctl: realpathSync(o.ctl), stateDir: realpathSync(stateDir()), ticketDir: realpathSync(o.ticketDir),
     home: realpathSync(homedir()), agentHome: kind === 'codex' ? realpathSync(homes.codex) : kind === 'claude' ? realpathSync(homes.claude) : '',
     worktrees, gitDirs: [...new Set(gitDirs)], loaded: loadedPaths(worktrees.map(w => w.path)),
     mains: Object.values(o.mains).map(m => realpathSync(m)), others: o.others.flatMap(p => (existsSync(p) ? [realpathSync(p)] : [])),
