@@ -8,6 +8,7 @@ import { restartStage } from './control';
 import type { Core } from './core';
 import { message } from './errors';
 import { readRegular } from './folder';
+import { prunePass } from './kept';
 import { isOwnerless, needsAgent, startOwnerless } from './ownerless';
 import { agentsLive, panelsOwed, seatsPass } from './seats';
 import { closeAwaited } from './stage-diff';
@@ -137,7 +138,8 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
  * that is full stops taking tickets, the others go on; a review, which needs no ticket slot, is neither held back by a full project nor
  * makes one full. One that cannot be continued fails alone,
  * unless it has ended meanwhile, which keeps its state. Then the passes that start work outside the
- * queue, each on its own (`runPass`): the watch's poll (watch.ts), and the seats' (seats.ts).
+ * queue, each on its own (`runPass`): the watch's poll (watch.ts), and the seats' (seats.ts). Last, the kept refs of tickets that
+ * ended are dropped (kept.ts `prunePass`).
  */
 export async function schedule(core: Core): Promise<void> {
   const { repo } = core.deps;
@@ -161,6 +163,7 @@ export async function schedule(core: Core): Promise<void> {
   }
   await runPass(core, 'watchPass', watchPass);
   await runPass(core, 'seatsPass', seatsPass);
+  await runPass(core, 'prunePass', prunePass);
 }
 
 const passErrors = new WeakMap<Core, Set<string>>(); // the passes that threw the last time they ran, per engine

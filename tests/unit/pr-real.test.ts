@@ -54,6 +54,18 @@ test('push sends the branch and nothing else, without force', async () => {
   expect(sh(['git', '--git-dir', bare, 'for-each-ref', '--format=%(refname)'])).toBe('refs/heads/feat/S-1-x\nrefs/heads/main');
 });
 
+test('push never sends a kept round: refs/drover/ stays on this machine, whatever the pushed commit and the repository\'s config', async () => { // Task A3
+  // two kept rounds, one of them the very commit that is pushed, and a push config of the human's that names every ref
+  sh(['git', '-C', work, 'update-ref', 'refs/drover/S-1/03-build/1', head]);
+  sh(['git', '-C', work, 'update-ref', 'refs/drover/S-1/03-build/2', mainBefore]);
+  sh(['git', '-C', work, 'config', 'remote.origin.push', 'refs/*:refs/*']);
+  sh(['git', '-C', work, 'config', 'push.default', 'matching']);
+  await pr.push(work, 'origin', 'feat/S-1-x', bare, head);
+  expect(sh(['git', '--git-dir', bare, 'for-each-ref', '--format=%(refname)'])).toBe('refs/heads/feat/S-1-x\nrefs/heads/main');
+  expect(sh(['git', '--git-dir', bare, 'for-each-ref', 'refs/drover/'])).toBe('');
+  expect(sh(['git', '-C', work, 'for-each-ref', '--format=%(refname)', 'refs/drover/'])).toBe('refs/drover/S-1/03-build/1\nrefs/drover/S-1/03-build/2'); // and they are left alone here
+});
+
 test('push runs exactly git push --no-recurse-submodules --no-follow-tags <remote> <sha>:refs/heads/<b>', async () => {
   record();
   await pr.push(work, 'origin', 'feat/S-1-x', bare, head);

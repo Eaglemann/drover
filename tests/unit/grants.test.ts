@@ -1020,3 +1020,19 @@ test('an ask that fails to be raised leaves its run at work with its timers', as
   await env.engine.idle();
   expect(prompts(env).some(p => p.startsWith('You have been working for'))).toBe(true);
 });
+
+// V12, the policy half (Task A3): no ask a human could approve, and no grant, for a command on drover's kept refs.
+test.each(['git update-ref refs/drover/S-1/03-build/1 HEAD', 'git -C /wt/api update-ref -d refs/drover/S-1/03-build/1', 'git push origin refs/drover/S-1/03-build/1',
+  'git fetch . refs/heads/main:refs/drover/S-1/x', 'git update-ref refs/heads/main HEAD', "sh -c 'git update-ref -d refs/drover/S-1/03-build/1'",
+  'echo HEAD | xargs git update-ref refs/heads/main'])('%p is denied outright for a builder and raises nothing', async command => {
+  const env = await atBuild('read_code, edit_code, run_tests, commit');
+  // the ticket holds a grant for the command, as an approved ask would have left one
+  const key = `shell:${command}\nin ${JSON.stringify(env.api)}`;
+  env.repo.insertGrant({ ticket: 'S-1', runId: liveRun(env.repo).id, kind: 'once', key, detail: command, askId: null, state: 'granted' });
+  const d = await env.bash(command);
+  expect(d).toEqual({ decision: 'deny', message: "drover: refs/drover/ is drover's own record; the action is denied." });
+  expect(env.repo.grantsForRun(liveRun(env.repo).id).filter(g => g.state === 'pending')).toEqual([]);
+  expect(env.repo.grantsForRun(liveRun(env.repo).id).map(g => g.state)).toEqual(['granted']); // not used either
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(env.repo.getTicket('S-1')!.state).toBe('active');
+});

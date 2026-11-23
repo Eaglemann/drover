@@ -170,8 +170,8 @@ function keyHint(ui: Ui): string {
   if (typeof ui.mode === 'object') return 'input' in ui.mode ? '  enter send   esc drop' : '  y yes   any other key no';
   if (ui.mode === 'detail') return ui.focus === 'inbox' ? '  j/k scroll  esc back  enter accept  a answer  e edit proposal  r reject/fail  q quit' : '  j/k scroll  esc back  g go to its pane  q quit';
   return ui.focus === 'board'
-    ? '  j/k move  tab inbox  [ ] project  o open  g go to  t take over/hand back  p pause/resume  x cancel  m move  d diff  v pull request  A auto project  T auto ticket  q quit'
-    : '  j/k move  tab board  enter accept  a answer  e edit proposal  r reject/fail  o open  g go to  q quit';
+    ? '  j/k move  tab inbox  [ ] project  o open  g go to  t take over/hand back  p pause/resume  x cancel  m move  D kept rounds  d diff  v pull request  A auto project  T auto ticket  q quit'
+    : '  j/k move  tab board  enter accept  a answer  e edit proposal  r reject/fail  n notes  o open  g go to  q quit';
 }
 
 function statusLine(view: BoardView, ui: Ui, cols: number): string {

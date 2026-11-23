@@ -14,6 +14,7 @@ import type { Core } from './core';
 import { message } from './errors';
 import { feedbackFile, readKept, readTicketRepos } from './folder';
 import { scopeKept } from './gates';
+import { pruneLeft } from './kept';
 import { applyGrant, raiseUnraised } from './grants';
 import { isOwnerless, startOwnerless } from './ownerless';
 import { present } from './ownership';
@@ -86,6 +87,7 @@ const log = (core: Core, key: string, action: string, reason: string): void =>
 
 export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'start'): Promise<void> {
   const { repo } = core.deps;
+  if (cause === 'start') pruneLeft(core); // kept refs an earlier daemon could not drop are dropped by the next pass (kept.ts)
   if (cause === 'start') recoverPrs(core); // a push or a pull request nobody saw end is asked about before anything is sent (pr.ts)
   const snapshot = await core.snapshot();
   if (!snapshot) {

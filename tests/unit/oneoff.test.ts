@@ -11,7 +11,7 @@ import { ticketDir } from '../../src/paths';
 import { evaluate } from '../../src/policy/evaluate';
 import { policyFor } from '../../src/policy/run-policy';
 import { readApproved } from '../../src/policy/scope';
-import { answer, checks, lastPrompt, liveRun, openAsk, passAudited, setup, teardown, tempProject } from './helpers';
+import { answer, checks, edited, lastPrompt, liveRun, openAsk, passAudited, setup, teardown, tempProject } from './helpers';
 
 afterEach(teardown);
 
@@ -209,6 +209,7 @@ test('check output that differs only in timestamps ends the loop for no progress
 test('--rounds 2 stops after two failing rounds', async () => {
   const env = await looping(['fail:a', 'fail:b'], { rounds: 2 });
   await passAudited(env);
+  edited(env, 'LOOP-1');
   await passAudited(env);
   expect(openAsk(env.repo, 'LOOP-1')).toMatchObject({ kind: 'stopped_stage', title: 'loop stopped: rounds used up' });
   expect(env.repo.runsFor('LOOP-1')[0]!.round).toBe(2);

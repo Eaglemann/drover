@@ -12,7 +12,7 @@ import { runTo } from '../../src/engine/transitions';
 import { seatCtl, seatDir, ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { Seat, StageRun } from '../../src/types';
-import { answer, atStage, checks, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, checks, edited, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 
 // A stage with `goal` and `judge` (spec section 10, "Loops"): the judge is a read-only seat, its verdict is agent text.
 
@@ -195,6 +195,7 @@ test('three unmet verdicts with different reasons stop for rounds used up', asyn
   const env = await judged();
   const { repo } = env;
   for (const reasons of ['a', 'b', 'c']) {
+    edited(env, 'S-1');
     await pass(env);
     await verdict(env, unmet(reasons));
   }

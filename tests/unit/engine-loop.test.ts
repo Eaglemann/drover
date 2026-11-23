@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
 import type { CheckRunner } from '../../src/engine/check';
@@ -9,7 +9,7 @@ import { pruneWorktrees } from '../../src/engine/worktrees';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import { ticketDir } from '../../src/paths';
-import { answer, atStage, checks, fakeGit, liveRun, resultPath, runDirOf, setup, started, teardown, writeDefaultScope } from './helpers';
+import { answer, atStage, checks, edited, fakeGit, liveRun, resultPath, runDirOf, setup, started, teardown, writeDefaultScope } from './helpers';
 
 afterEach(teardown);
 
@@ -337,9 +337,11 @@ test('same failure twice stops for no progress on round 2', async () => {
 
 test('the same output from another repo is progress', async () => {
   const runner = checks(['fail:same', 'pass', 'fail:same']);
-  const { engine, herdr, repo } = await atStage('SHOP-1', 'build', runner);
+  const env = await atStage('SHOP-1', 'build', runner);
+  const { engine, herdr, repo } = env;
   const run = liveRun(repo);
   await done(engine, run.id);
+  edited(env, 'SHOP-1');
   await done(engine, run.id);
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
   expect(repo.getRun(run.id)).toMatchObject({ state: 'working', round: 3, lastOutput: 'web\nsame' });
@@ -349,9 +351,13 @@ test('the same output from another repo is progress', async () => {
 
 test('three different failures stop for rounds', async () => {
   const runner = checks(['fail:x', 'fail:y', 'fail:z']);
-  const { engine, herdr, repo } = await atStage('SHOP-1', 'build', runner);
+  const env = await atStage('SHOP-1', 'build', runner);
+  const { engine, herdr, repo } = env;
   const run = liveRun(repo);
-  for (let i = 0; i < 3; i++) await done(engine, run.id);
+  for (let i = 0; i < 3; i++) {
+    edited(env, 'SHOP-1');
+    await done(engine, run.id);
+  }
   expect(repo.getRun(run.id)).toMatchObject({ state: 'working', round: 3, lastOutput: 'api\nz' });
   expect(repo.getTicket('SHOP-1')!.state).toBe('waiting_human');
   const [ask] = repo.openAsks();
@@ -774,4 +780,39 @@ test('an intake prune rewrites the worktree list', async () => {
   expect(readFileSync(list, 'utf8')).toBe(repo.worktreesFor('SHOP-1').map(w => `${w.repo}: ${w.path}\n`).join('')); // written at launch
   await pruneWorktrees({ repo, herdr, git }, repo.getTicket('SHOP-1')!, ['api'], await herdr.snapshot());
   expect(readFileSync(list, 'utf8')).toBe(`api: ${worktree(repo, 'api').path}\n`);
+});
+
+test('a reject from the board with no notes param uses the ask\'s notes file when the editor left one', async () => {
+  const { engine, repo } = await atStage('SHOP-1', 'spec');
+  writeFileSync(join(worktree(repo, 'api').path, 'a.txt'), 'one\n');
+  const human = join(ticketDir('SHOP-1'), 'reject.human.json');
+  const draft = (id: number) => join(ticketDir('SHOP-1'), 'asks', `${id}.notes.txt`);
+  await done(engine, liveRun(repo).id);
+  const first = repo.openAsks()[0]!;
+  mkdirSync(join(ticketDir('SHOP-1'), 'asks'), { recursive: true });
+  writeFileSync(draft(first.id), 'api:a.txt:1 fix\n');
+  await engine.answerAsk(first.id, { answer: 'reject' });
+  await engine.idle();
+  expect(JSON.parse(readFileSync(human, 'utf8'))).toEqual({ findings: [{ severity: 'blocking', repo: 'api', file: 'a.txt', line: 1, text: 'fix' }], notes: [] });
+  expect(repo.logFor('SHOP-1').filter(e => e.action === 'reject.notes').map(e => e.reason)).toEqual(['1 anchored, 0 general, 0 anchors not found']);
+  // the same file as a symlink, or over 64 KiB: it is not read; the reject goes through with its note alone, and the older notes go
+  for (const plant of [(file: string) => symlinkSync(draft(first.id), file), (file: string) => writeFileSync(file, 'x'.repeat(64 * 1024 + 1))]) {
+    writeDefaultScope(liveRun(repo));
+    await done(engine, liveRun(repo).id);
+    const next = repo.openAsks()[0]!;
+    plant(draft(next.id));
+    await engine.answerAsk(next.id, { answer: 'reject', note: 'again' });
+    await engine.idle();
+    expect(lstatSync(human, { throwIfNoEntry: false })).toBeUndefined();
+    expect(repo.getAsk(next.id)).toMatchObject({ state: 'answered', answer: 'reject', note: 'again' });
+    expect(repo.runsFor('SHOP-1').at(-1)).toMatchObject({ stageId: 'spec', state: 'working' });
+  }
+  // notes given with the answer win over the file
+  writeDefaultScope(liveRun(repo));
+  await done(engine, liveRun(repo).id);
+  const last = repo.openAsks()[0]!;
+  writeFileSync(draft(last.id), 'from the editor\n');
+  await engine.answerAsk(last.id, { answer: 'reject', notes: 'from the command line' });
+  await engine.idle();
+  expect(JSON.parse(readFileSync(human, 'utf8')).notes).toEqual(['from the command line']);
 });

@@ -778,3 +778,100 @@ test('a response that is not JSON is a bad_response', async () => {
     odd.close();
   }
 });
+
+// ---- kept rounds and reject notes over the socket (Task A3) ----
+
+/** SHOP-1 on one gated editing stage; `fail` has its agent report a pass on the tree `now` and the human reject it at the gate: a kept round. */
+async function twoRounds() {
+  let tree = BASE;
+  const env = await serve({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', gate: 'human' }], repos: { api: 'repos/api' } });
+  const snapshot = env.git.snapshot;
+  env.git.snapshot = async (co, ...rest) => ({ ...(await snapshot(co, ...rest))!, tree });
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1', dry: true }, noAuto);
+  const fail = async (now: string) => {
+    tree = now;
+    await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'built' });
+    await env.engine.idle();
+    await call('ask.answer', { id: env.repo.openAsks()[0]!.id, answer: 'reject' }, noAuto);
+    await env.engine.idle();
+  };
+  const since = (n: number, method: string) => env.herdr.calls.slice(n).filter(c => c.method === method).map(c => c.args);
+  return { ...env, fail, since };
+}
+
+test('ticket.diff with rounds types the diff of the last two kept rounds, and ticket.rounds gives it as text', async () => {
+  const env = await twoRounds();
+  await env.fail(BASE);
+  await expect(call('ticket.diff', { key: 'SHOP-1', rounds: true }, noAuto)).rejects.toMatchObject({ code: 'no_rounds', message: 'ticket SHOP-1 has fewer than two kept rounds' });
+  await expect(call('ticket.rounds', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'no_rounds' });
+  await env.fail(END);
+  const [api] = env.repo.worktreesFor('SHOP-1');
+  env.herdr.addPlugin('herdr-reviewr', ['review']); // a diff plugin shows the stage's diff, not two rounds: it is not asked
+  const before = env.herdr.calls.length;
+  const { paneId } = await call<{ paneId: string }>('ticket.diff', { key: 'SHOP-1', rounds: true }, noAuto);
+  expect(env.since(before, 'splitPane')).toEqual([[api!.rootPaneId, { cwd: api!.path }]]);
+  expect(env.since(before, 'runInPane')).toEqual([[paneId, `git --no-pager diff --no-color --no-ext-diff --no-textconv ${BASE} ${END} | cat -v`]]);
+  expect(env.since(before, 'openPluginPane')).toEqual([]);
+  await expect(call('ticket.diff', { key: 'SHOP-1', rounds: 'yes' }, noAuto)).rejects.toMatchObject({ code: 'bad_params' });
+
+  env.git.diffTrees = async () => ({ text: '+a\n', cut: false });
+  expect(await call('ticket.rounds', { key: 'SHOP-1' }, noAuto)).toEqual([{ repo: 'api', from: BASE, to: END, text: '+a\n', cut: false, fromRound: '01-build round 1', toRound: '02-build round 1' }]);
+  expect(await call<unknown[]>('ticket.rounds', { key: 'SHOP-1', stage: 'build', rounds: [2, 1] }, noAuto)).toMatchObject([{ from: END, to: BASE }]);
+  await expect(call('ticket.rounds', { key: 'SHOP-1', rounds: [1, 3] }, noAuto)).rejects.toMatchObject({ code: 'bad_rounds' });
+  for (const rounds of [[1], [1, 2, 3], ['1', '2'], '1..2', [1.5, 2]]) await expect(call('ticket.rounds', { key: 'SHOP-1', rounds }, noAuto)).rejects.toMatchObject({ code: 'bad_params' });
+  await expect(call('ticket.rounds', { key: 'NOPE-1' }, noAuto)).rejects.toMatchObject({ code: 'unknown_ticket' });
+});
+
+test('ticket.diff with rounds refuses kept trees that are no object ids, and types nothing', async () => {
+  const env = await twoRounds();
+  await env.fail('t1; rm -rf ~');
+  await env.fail(END);
+  const before = env.herdr.calls.length;
+  await expect(call('ticket.diff', { key: 'SHOP-1', rounds: true }, noAuto)).rejects.toMatchObject({ code: 'bad_state' });
+  expect(env.herdr.calls.slice(before).filter(c => c.method === 'splitPane' || c.method === 'runInPane')).toEqual([]);
+});
+
+test('ask.notes opens an editor on the ask\'s notes file beside the board, and a reject then takes what was saved', async () => {
+  const env = await serve({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', gate: 'human' }], repos: { api: 'repos/api' } });
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1', dry: true }, noAuto);
+  const run = liveRun(env.repo);
+  const question = await env.engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which?' });
+  await expect(call('ask.notes', { id: question.id }, noAuto)).rejects.toMatchObject({ code: 'bad_ask', message: 'notes go with a reject of a gate or of a human stage' });
+  await call('ask.answer', { id: question.id, answer: 'this one' }, noAuto);
+  await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'built' });
+  await env.engine.idle();
+  const gate = env.repo.openAsks()[0]!;
+  expect(gate.kind).toBe('gate');
+  const file = join(stateDirOf(), 'tickets', 'SHOP-1', 'asks', `${gate.id}.notes.txt`);
+  const [api] = env.repo.worktreesFor('SHOP-1');
+  const board = (await env.herdr.snapshot())[0]!.paneId; // any pane herdr shows stands for the board's own
+  const before = env.herdr.calls.length;
+  const since = (method: string) => env.herdr.calls.slice(before).filter(c => c.method === method).map(c => c.args);
+  const { paneId } = await call<{ paneId: string }>('ask.notes', { id: gate.id, pane: board }, noAuto);
+  expect(readFileSync(file, 'utf8')).toBe('');
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  expect(since('splitPane')).toEqual([[board, { cwd: process.env.HOME }]]); // the human's home, never a worktree an agent wrote
+  expect(since('runInPane')).toEqual([[paneId, `"\${EDITOR:-vi}" '${file}'`]]);
+  // what the human saved is kept when the editor is opened again; a pane herdr does not show falls back to the ticket's root pane
+  writeFileSync(file, 'api:a.txt:1 fix this\nand the naming\n');
+  writeFileSync(join(api!.path, 'a.txt'), 'one\n');
+  await call('ask.notes', { id: gate.id, pane: 'gone-pane' }, noAuto);
+  expect(readFileSync(file, 'utf8')).toBe('api:a.txt:1 fix this\nand the naming\n');
+  expect(since('splitPane').at(-1)).toEqual([api!.rootPaneId, { cwd: process.env.HOME }]);
+  await expect(call('ask.notes', { id: 999 }, noAuto)).rejects.toMatchObject({ code: 'unknown_ask' });
+  await expect(call('ask.notes', { id: 'x' }, noAuto)).rejects.toMatchObject({ code: 'bad_params' });
+  // notes over the socket: with the answer, or from the file the editor left
+  await expect(call('ask.answer', { id: gate.id, answer: 'approve', notes: 'x' }, noAuto)).rejects.toMatchObject({ code: 'bad_answer' });
+  await expect(call('ask.answer', { id: gate.id, answer: 'reject', notes: 7 }, noAuto)).rejects.toMatchObject({ code: 'bad_params' });
+  await call('ask.answer', { id: gate.id, answer: 'reject' }, noAuto);
+  await env.engine.idle();
+  expect(JSON.parse(readFileSync(join(stateDirOf(), 'tickets', 'SHOP-1', 'reject.human.json'), 'utf8'))).toEqual({
+    findings: [{ severity: 'blocking', repo: 'api', file: 'a.txt', line: 1, text: 'fix this' }], notes: ['and the naming'] });
+  await expect(call('ask.notes', { id: gate.id }, noAuto)).rejects.toMatchObject({ code: 'already_answered' });
+});
+
+test('the socket protocol is at the version that knows kept rounds and reject notes', () => {
+  expect(PROTOCOL).toBe(4);
+});

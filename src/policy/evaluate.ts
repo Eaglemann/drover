@@ -42,7 +42,7 @@ import type { AgentKind, Power } from '../types';
 import { type Action, actionKey, findUnder, inside, kindOf, looksInto, lookups, MAX_COMMAND, Over, patchActions, real, realNearest, realPaths } from './actions';
 import { fold, globBase, matches } from './glob';
 import { neverAuto, type SecretFile } from './never';
-import { classify, parse } from './shell';
+import { classify, KEPT_REFS_DENIED, keptRefs, parse } from './shell';
 
 export interface RunPolicy {
   agent: AgentKind; can: Power[]; cli: string; cwd: string;   // the diff check builds a policy for fake, opencode and cursor runs too
@@ -84,7 +84,7 @@ const OWN = "drover's own files are not yours to touch: ";
 const tidy = (entry: string): string => entry.replace(/^\.\/+/, '').replace(/\/+$/, '');
 /** `entry` of a fence is `path` or a folder containing it. */
 const covers = (entry: string, path: string): boolean => inside(tidy(entry), path);
-const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt'];
+const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt', 'reject.human.json'];
 const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks', 'traces'];
 const FILE_FLAGS = ['--summary-file', '--body-file', '--artifact'];
 
@@ -281,6 +281,8 @@ function judge(p: RunPolicy, a: Action): Verdict {
   const plainly = (why: string): Verdict => hard(`drover cannot judge this command: ${why}. Write it plainly: one command, or a few joined by &&, ; or |,`
     + ' with arguments in plain single or double quotes; no $..., backticks, (...), {...} or here-documents.');
   if (parsed.over) return plainly(parsed.over);
+  // The refs of the rounds drover kept: no grant allows such a command and no ask is raised for it, so this stands before both.
+  if (keptRefs(parsed)) return hard(KEPT_REFS_DENIED);
   for (const c of parsed.commands) {
     const wrong = c.writes.find(t => ownFiles(t.path, true, false, t.within) === 'deny');
     if (wrong) return own(wrong.path);

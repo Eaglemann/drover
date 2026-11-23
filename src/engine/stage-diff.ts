@@ -40,6 +40,8 @@ import { type Change, type Checkout, type Committed, type Facts, stagedTree } fr
 import { judgeHolds } from './judging';
 import { panelRejects } from './panel';
 import { feedbackAfter } from './recovery';
+import { editsCode, keepRound, rejectedTrees } from './kept';
+import { markTouched } from './reject-notes';
 import { stopStage } from './rounds';
 import { runTo, ticketTo } from './transitions';
 import { gitEntry, isGitEntry, neverCtx, watchedFiles as look } from './watched';
@@ -505,6 +507,12 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
         return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.stale', reason: `run ${run.id}: the worktree changed after its check started; the check runs again` });
       }
       writeRec(ticket, run, { base: rec.base, end, checked });
+      markTouched(ticket, run, Object.fromEntries(worktrees.map(wt => [wt.repo, (found[wt.repo]?.diff.changes ?? []).flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])])])));
+      // A stage that edits code and was sent back by the panel or the human must change what was rejected: the same trees stop it here,
+      // before its gate, its commit or the panel that follows (kept.ts). `more rounds` comes back to this line.
+      if (editsCode(ticket, run) && trees(end) === rejectedTrees(repo, ticket, run)) {
+        return stopStage(core, ticket, run, stage, 'no progress', 'The worktrees are exactly as they were when they were last rejected.');
+      }
     }
     if (await panelRejects(core, ticket, run, stage)) return; // a panel's blocking verdict is applied only now, on a diff that was read and accepted (panel.ts)
     if (await judgeHolds(core, ticket, run, stage)) return; // and so is a judge's: a judged stage goes on only on its kept verdict of met (judging.ts)
@@ -843,6 +851,7 @@ async function pass(core: Core, ticket: Ticket, run: StageRun, stage: Stage, pro
 async function sendBack(core: Core, ticket: Ticket, run: StageRun, stage: Stage, f: { key: string; output: string; why: string; sentence(file: string): string }): Promise<void> {
   const { repo } = core.deps;
   const output = `${f.key}\n${normalise(f.output)}`;
+  await keepRound(core, ticket, run, 'commit'); // a record only: the stage goes on with a fresh run, which no tree rule holds to this one
   if (output === run.lastOutput) return stopStage(core, ticket, run, stage, 'no progress', f.output);
   if (run.round >= stage.maxAttempts) return stopStage(core, ticket, run, stage, 'rounds used up', f.output);
   const feedback = feedbackAfter(core, ticket, run, f.sentence(note(ticket.key, run.n, 'commit-output', f.output))).filter(Boolean).join('\n\n');

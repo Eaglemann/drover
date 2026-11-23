@@ -865,3 +865,100 @@ test('diffTrees shows a file the repository marks -diff as text', async () => {
   expect(text).toContain('+two');
   expect(text).not.toContain('Binary files');
 });
+
+// ---- kept rounds: refs/drover/ (Task A3) ----
+
+/** A repository with one commit C on main, a second tree that is on no branch, and the main checkout as the daemon runs git there. */
+function kept() {
+  const dir = repository({ 'a.txt': 'first line\n' });
+  const C = sh(dir, 'rev-parse', 'HEAD').trim();
+  const treeA = sh(dir, 'rev-parse', 'HEAD^{tree}').trim();
+  const blob = Bun.spawnSync(['git', 'hash-object', '-w', '--stdin'], { cwd: dir, stdin: Buffer.from('first line\nsecond line\n') }).stdout.toString().trim();
+  const otherTree = Bun.spawnSync(['git', 'mktree'], { cwd: dir, stdin: Buffer.from(`100644 blob ${blob}\ta.txt\n`) }).stdout.toString().trim();
+  return { dir, C, treeA, otherTree, co: { path: dir, gitDir: '' } };
+}
+
+test('V10: every kind of ticket key is a ref segment, a linked worktree shares refs/drover/, and no plain push sends it', async () => {
+  const { dir, C, co } = kept();
+  for (const key of ['S-1', 'a.b_c-9', 'LOOP-12', 'shop-api-pr-17-r2', 'k'.repeat(64)]) {
+    expect(Bun.spawnSync(['git', 'check-ref-format', `refs/drover/${key}/03-build/1`], { cwd: dir }).exitCode).toBe(0);
+  }
+  expect(await realGit.keepRef(co, 'refs/drover/S-1/03-build/1', { commit: C })).toBe(C);
+  const wt = worktree(dir);
+  expect(sh(wt, 'for-each-ref', '--format=%(refname)', 'refs/drover/').trim()).toBe('refs/drover/S-1/03-build/1');
+  const bare = tmp('drover-git-bare-');
+  sh(bare, 'init', '-q', '--bare');
+  sh(dir, 'remote', 'add', 'origin', bare);
+  sh(dir, 'push', '-q', 'origin', 'main');
+  sh(dir, 'push', '-q', '--all', 'origin');
+  expect(sh(bare, 'for-each-ref', '--format=%(refname)').trim().split('\n').sort()).toEqual(['refs/heads/feat/S-1-x', 'refs/heads/main']);
+  expect(sh(bare, 'for-each-ref', 'refs/drover/')).toBe('');
+});
+
+test('keepRef makes a commit of a tree on no branch and names it', async () => {
+  const { dir, C, otherTree, co } = kept();
+  const sha = await realGit.keepRef(co, 'refs/drover/S-1/03-build/1', { tree: otherTree, parent: C });
+  expect(sh(dir, 'rev-parse', 'refs/drover/S-1/03-build/1').trim()).toBe(sha!);
+  expect(sh(dir, 'rev-parse', `${sha}^{tree}`).trim()).toBe(otherTree);
+  expect(sh(dir, 'rev-parse', `${sha}^`).trim()).toBe(C);
+  expect(sh(dir, 'rev-parse', 'refs/heads/main').trim()).toBe(C); // no branch moved
+  expect(sh(dir, 'status', '--porcelain').trim()).toBe('');
+  expect(sh(dir, 'log', '-1', '--format=%an <%ae> %cn <%ce> %s', sha!).trim()).toBe('drover <drover@localhost> drover <drover@localhost> drover: kept round');
+  // with no parent: a root commit
+  const root = await realGit.keepRef(co, 'refs/drover/S-1/03-build/9', { tree: otherTree, parent: null });
+  expect(sh(dir, 'log', '-1', '--format=%P', root!).trim()).toBe('');
+});
+
+test('keepRef names an existing commit as it is, and refuses a ref outside refs/drover/', async () => {
+  const { dir, C, otherTree, co } = kept();
+  expect(await realGit.keepRef(co, 'refs/drover/S-1/03-build/2', { commit: C })).toBe(C);
+  expect(await realGit.keepRef(co, 'refs/heads/main', { commit: C })).toBeNull();
+  expect(await realGit.keepRef(co, 'refs/drover/S-1/../x', { commit: C })).toBeNull();
+  expect(await realGit.keepRef(co, 'refs/drover/S-1/x.lock/1', { commit: C })).toBeNull();
+  // what is no object id is given to no git command
+  expect(await realGit.keepRef(co, 'refs/drover/S-1/03-build/3', { commit: '--stdin' })).toBeNull();
+  expect(await realGit.keepRef(co, 'refs/drover/S-1/03-build/3', { tree: '-F/etc/passwd', parent: C })).toBeNull();
+  expect(await realGit.keepRef(co, 'refs/drover/S-1/03-build/3', { tree: otherTree, parent: '--help' })).toBeNull();
+  expect(sh(dir, 'for-each-ref', '--format=%(refname)', 'refs/drover/').trim()).toBe('refs/drover/S-1/03-build/2');
+  expect(sh(dir, 'rev-parse', 'refs/heads/main').trim()).toBe(C);
+});
+
+test('keepRef keeps a round in a repository with no git user and signing on', async () => { // n4
+  const { dir, C, otherTree, co } = kept();
+  sh(dir, 'config', '--unset', 'user.name');
+  sh(dir, 'config', '--unset', 'user.email');
+  sh(dir, 'config', 'commit.gpgSign', 'true');
+  sh(dir, 'config', 'gpg.program', '/usr/bin/false');
+  expect(await realGit.keepRef(co, 'refs/drover/S-1/03-build/4', { tree: otherTree, parent: C })).toMatch(/^[0-9a-f]{40}$/);
+});
+
+test('keepRef and dropRefs run no hook', async () => {
+  const { dir, C, otherTree, co } = kept();
+  for (const hook of ['post-commit', 'pre-commit', 'reference-transaction']) {
+    writeFileSync(join(dir, '.git', 'hooks', hook), `#!/bin/sh\ntouch '${join(dir, 'hooked')}'\n`);
+    chmodSync(join(dir, '.git', 'hooks', hook), 0o755);
+  }
+  expect(await realGit.keepRef(co, 'refs/drover/S-1/03-build/3', { tree: otherTree, parent: C })).not.toBeNull();
+  expect(await realGit.dropRefs(co, 'refs/drover/S-1/')).toBe(1);
+  expect(existsSync(join(dir, 'hooked'))).toBe(false);
+  sh(dir, 'update-ref', 'refs/drover/S-2/03-build/1', C); // the hooks do run for a person's own git: the test would see one that fired
+  expect(existsSync(join(dir, 'hooked'))).toBe(true);
+});
+
+test('dropRefs deletes a ticket\'s refs and no others', async () => {
+  const { dir, C, co } = kept();
+  for (const ref of ['refs/drover/S-1/03-build/1', 'refs/drover/S-1/04-review/1', 'refs/drover/S-10/03-build/1']) expect(await realGit.keepRef(co, ref, { commit: C })).toBe(C);
+  expect(await realGit.dropRefs(co, 'refs/drover/S-1/')).toBe(2);
+  expect(sh(dir, 'for-each-ref', '--format=%(refname)', 'refs/drover/').trim()).toBe('refs/drover/S-10/03-build/1');
+  expect(await realGit.dropRefs(co, 'refs/drover/S-1/')).toBe(0);
+  expect(await realGit.dropRefs(co, 'refs/heads/')).toBeNull();
+  expect(await realGit.dropRefs(co, 'refs/drover/S-10')).toBeNull(); // a prefix ends with a slash: S-10 is not S-100's
+  expect(sh(dir, 'rev-parse', 'refs/heads/main').trim()).toBe(C);
+  expect(sh(dir, 'for-each-ref', '--format=%(refname)', 'refs/drover/').trim()).toBe('refs/drover/S-10/03-build/1');
+});
+
+test('diffTrees gives the diff and cuts it', async () => {
+  const { treeA, otherTree, co } = kept();
+  expect((await realGit.diffTrees(co, treeA, otherTree, 1024 * 1024))!.text).toContain('+second line');
+  expect(await realGit.diffTrees(co, treeA, otherTree, 10)).toMatchObject({ cut: true });
+});

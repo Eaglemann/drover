@@ -59,6 +59,21 @@ function readRunFile(flag: string, file: string): string {
   return text;
 }
 
+const MAX_NOTES_FILE = 64 * 1024; // what the daemon takes as reject notes (engine/reject-notes.ts `MAX_NOTES_BYTES`)
+
+/** The human's reject notes, from a file they name: a regular file (no link is followed) with text in it, of at most 64 KiB. */
+function readNotes(file: string): string {
+  const text = readRegular(file, MAX_NOTES_FILE);
+  if (text === null || text.trim() === '') throw new Usage('--notes-file must name a regular file with text in it, of at most 64 KiB');
+  return text;
+}
+
+interface RoundDiff { repo: string; text: string; cut: boolean; fromRound: string; toRound: string }
+
+/** The diff between two kept rounds, repo by repo, as `ticket diff` prints it: every control character but a line feed and a tab is shown as `?`. */
+const roundsText = (rows: RoundDiff[]): string => rows.map(r =>
+  `${plain(`${r.repo}: ${r.fromRound} -> ${r.toRound}`)}\n${r.text.replace(/[^\n\t]+/g, plain)}${r.text === '' || r.text.endsWith('\n') ? '' : '\n'}${r.cut ? '(cut at 256 KiB)\n' : ''}`).join('').replace(/\n$/, '');
+
 const AGENT_TIMEOUT_MS = 120_000;
 
 /**
@@ -191,6 +206,15 @@ const commands: Record<string, Cmd> = {
     usage: 'ticket move <key> <stage>', args: 2,
     run: async ([key, stage]) => (await call('ticket.move', { key, stage }), { data: { ok: true }, text: `${key} moved to ${stage}` }),
   },
+  'ticket diff': {
+    usage: 'ticket diff <key> [--stage <id>] [--rounds <a>..<b>]', args: 1, options: { stage: { type: 'string' }, rounds: { type: 'string' } },
+    run: async ([key], v) => {
+      const places = v.rounds === undefined ? undefined : /^(\d+)\.\.(\d+)$/.exec(v.rounds);
+      if (places === null) throw new Usage('--rounds must be <a>..<b>, two kept rounds by their place, counted from 1\nusage: drover ticket diff <key> [--stage <id>] [--rounds <a>..<b>]');
+      const rows = await call<RoundDiff[]>('ticket.rounds', { key, stage: v.stage, rounds: places && [Number(places[1]), Number(places[2])] });
+      return { data: rows, text: roundsText(rows) };
+    },
+  },
   'ticket close': {
     usage: 'ticket close <key>', args: 1,
     run: async ([key]) => {
@@ -236,9 +260,10 @@ const commands: Record<string, Cmd> = {
     },
   },
   answer: {
-    usage: 'answer <ask-id> <answer> [--note <text>]', args: 2, options: { note: { type: 'string' } },
+    usage: 'answer <ask-id> <answer> [--note <text>] [--notes-file <f>]', args: 2, options: { note: { type: 'string' }, 'notes-file': { type: 'string' } },
     run: async ([id, answer], v) => {
-      await call('ask.answer', { id: num(id!, 'ask-id'), answer, note: v.note });
+      const notes = v['notes-file'] === undefined ? undefined : readNotes(v['notes-file']);
+      await call('ask.answer', { id: num(id!, 'ask-id'), answer, note: v.note, notes });
       return { data: { ok: true }, text: `ask ${id} answered` };
     },
   },

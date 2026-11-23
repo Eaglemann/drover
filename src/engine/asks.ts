@@ -9,6 +9,8 @@ import { EngineError } from './errors';
 import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
 import { applyGrant, marked, requestLine, unasked } from './grants';
+import { DIFF_SENTENCE, keepRound, roundDiff } from './kept';
+import { MAX_NOTES_BYTES, NOTES_SENTENCE, notesKept, takeNotes } from './reject-notes';
 import { answerReviewer } from './panel';
 import { sendPrompt, sendWaiting } from './pending';
 import { answerPr } from './pr';
@@ -272,8 +274,11 @@ const RUN_BOUND: AskKind[] = ['agent', 'block', 'grant', 'diff', 'gate', 'human_
  * or applied by `actor` `supervisor` in autonomous mode), marked `applied` with the answer and logged
  * as its source; any other answer marks an open proposal `superseded`. Both in one step with the
  * answer: what `deliveryText` types depends on it.
+ *
+ * `notes`: a human's reject notes, with a reject of a gate or of a human stage only; kept as a file before the answer is recorded and
+ * never typed (reject-notes.ts). Such a reject without them takes the notes the board's editor left for the ask, when there are any.
  */
-export async function answer(core: Core, askId: number, a: { answer: string; note?: string }, proposal?: Proposal, actor: Actor = 'human'): Promise<void> {
+export async function answer(core: Core, askId: number, a: { answer: string; note?: string; notes?: string }, proposal?: Proposal, actor: Actor = 'human'): Promise<void> {
   const { repo } = core.deps;
   const ask = repo.getAsk(askId);
   if (!ask) throw new EngineError('unknown_ask', `unknown ask: ${askId}`);
@@ -284,6 +289,10 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   const ticket = core.ticket(ask.ticket);
   const run = ask.runId === null ? null : repo.getRun(ask.runId)!;
   const { kind } = ask;
+  // A human's reject of a gate (`reject`) or of a human stage (`fail`) is what notes go with (reject-notes.ts).
+  const rejects = (kind === 'gate' && a.answer === 'reject') || (kind === 'human_stage' && a.answer === 'fail');
+  if (a.notes !== undefined && !rejects) throw new EngineError('bad_answer', 'notes go with a reject of a gate or of a human stage');
+  if (a.notes !== undefined && Buffer.byteLength(a.notes) > MAX_NOTES_BYTES) throw new EngineError('bad_answer', `notes are at most ${MAX_NOTES_BYTES / 1024} KiB`);
   // A missing-worktree ask must never become unanswerable: any state but the ended ones will do.
   const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed']
     : kind === 'failed' ? ['failed'] : kind === 'grant' ? ['waiting_human', 'paused']
@@ -304,6 +313,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   if (kind === 'stopped_stage' && a.answer === 'take over') await paneToTake(core, ticket); // a refused take over records nothing
   const note = a.note ?? null;
   const open = repo.proposalFor(ask.id);
+  if (rejects) takeNotes(core, ticket, ask.id, a.notes); // before the answer is recorded: a daemon that stops in between has lost no note
   repo.atomically(() => {
     repo.answerAsk(ask.id, a.answer, note);
     if (open?.state === 'open') repo.updateProposal(open.id, { state: open.id === proposal?.id ? 'applied' : 'superseded' });
@@ -352,7 +362,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
 
 /**
  * The answered ask of a gate (`approve`) or of a human-owned stage (`task`) on its `waiting_gate`
- * run: the ticket is active again and the run passes, or is rejected with the note as feedback.
+ * run: the ticket is active again and the run passes, or is rejected with the note as feedback (`rejected`).
  * `ask.apply` is logged with the run's new state (see `logApplied`).
  */
 export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun, stage: Stage, ask: Ask): Promise<void> {
@@ -360,13 +370,24 @@ export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun,
   const reason = ask.note ?? ask.answer!;
   if (ask.type === 'task') {
     if (ask.answer === 'pass') return finishStage(core, ticket, run, stage, 'verified', reason, 'human', ask);
-    return core.rejectRun(ticket, run, stage, reason, 'human', ask);
+    return core.rejectRun(ticket, run, stage, await rejected(core, ticket, run, reason), 'human', ask);
   }
   if (ask.answer === 'approve' && stage.id === 'spec' && !scopeKept(ticket, run)) return restartLostScope(core, ticket, run, ask);
   // The stage's commit, for a persona that holds `commit`, is made before the pass (stage-diff.ts).
   if (ask.answer === 'approve') return finishStage(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '', 'human', ask);
   if (run.paneId) await closePane(core, ticket.key, run.paneId);
-  return core.rejectRun(ticket, run, stage, reason, 'human', ask);
+  return core.rejectRun(ticket, run, stage, await rejected(core, ticket, run, reason), 'human', ask);
+}
+
+/**
+ * A human's reject of `run`, before it is recorded: the round is kept (kept.ts), and the feedback is the human's `reason`, then where
+ * their notes are when the reject came with some (reject-notes.ts), then where the diff since the round kept before is.
+ */
+async function rejected(core: Core, ticket: Ticket, run: StageRun, reason: string): Promise<string> {
+  await keepRound(core, ticket, run, 'human');
+  const diff = await roundDiff(core, ticket, run);
+  const notes = notesKept(ticket.key);
+  return `${reason}${notes === null ? '' : ` ${NOTES_SENTENCE(notes)}`}${diff === null ? '' : DIFF_SENTENCE(diff)}`;
 }
 
 /** What the spec stage is told when it runs again because its kept scope was lost. */
@@ -543,7 +564,7 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
   // A budget answer starts no round of its own: a `more rounds` round keeps its stop's output (it has no other: `lastOutput` is cleared).
   const kept = ask.kind === 'budget' && run.lastOutput === null ? repo.asksFor(run.id).filter(a => isStopAsk(a) && a.answer === 'more rounds').at(-1)?.body : undefined;
   if (stopped) restamp(repo, run); // round numbers are used again: its seats go with it (seats.ts)
-  if (stopped) repo.updateRun(run.id, { round: 1, lastOutput: null });
+  if (stopped) repo.updateRun(run.id, { round: 1, lastOutput: null, lastTrees: null }); // no tree from before the human's answer stops the first new round
   // An agent past its report that is given an answer goes on working: an approval of its gate was for what it had reported (stage-diff.ts).
   if (run.state === 'checking' && run.gateAt !== null) repo.updateRun(run.id, { gateAt: null });
   ticketTo(repo, ticket.key, 'active');

@@ -234,7 +234,7 @@ export class Engine {
     return this.enqueue(() => raiseBudget(this.core, key));
   }
 
-  answerAsk(askId: number, a: { answer: string; note?: string }): Promise<void> {
+  answerAsk(askId: number, a: { answer: string; note?: string; notes?: string }): Promise<void> {
     return this.enqueue(() => answer(this.core, askId, a));
   }
 
@@ -520,7 +520,7 @@ export class Engine {
     if (!failure) return conditionMet(this.core, ticket, run, stage, 'verified', run.summary ?? '', outcome.trees);
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.fail', reason: failure.repo });
     return failedRound(this.core, ticket, run, stage, {
-      key: failure.repo, output: failure.output, name: 'check-output',
+      key: failure.repo, output: failure.output, name: 'check-output', cause: 'check',
       text: file => `The check failed in ${failure.repo}. Its output is in ${file}. Fix it, then run ${cliPath(run.id)} done again.`,
     });
   }

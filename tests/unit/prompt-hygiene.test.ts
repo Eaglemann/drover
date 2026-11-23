@@ -13,7 +13,7 @@ import type { StageRun } from '../../src/types';
 import { seatHandlers } from '../../src/daemon/seats';
 import { reviewerPrompt } from '../../src/engine/seat-launch';
 import { seatDir } from '../../src/paths';
-import { settleLaunches, answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, realSeats, runDirOf, SEAT_GOAL, setup, teardown, withSupervisor, writeDefaultScope } from './helpers';
+import { answer, atStage, checks, edited, fakeGit, feedbackPath, liveRun, openAsk, realSeats, runDirOf, SEAT_GOAL, settleLaunches, setup, teardown, withSupervisor, writeDefaultScope } from './helpers';
 
 /** MockHerdr with each checkout where real herdr puts it, `<dir>/<repo>/<branch>` (real.ts), so the branch's slug of the title is in its path. */
 class BranchPaths extends MockHerdr {
@@ -54,9 +54,10 @@ async function flow() {
   const base = await setup({}, runner);
   const herdr = new BranchPaths();
   branchHerdrs.push(herdr);
-  const engine = new Engine({ repo: base.repo, herdr, clock: base.clock, runCheck: runner, fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: fakeGit(base.repo) });
+  const git = fakeGit(base.repo);
+  const engine = new Engine({ repo: base.repo, herdr, clock: base.clock, runCheck: runner, fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git });
   settleLaunches(engine, base.repo);
-  const env = { ...base, engine, herdr };
+  const env = { ...base, engine, herdr, git };
   const { repo, clock, projectRoot } = env;
   for (const [name, can] of [['planner', 'read_code, edit_docs, comment, reject_stage'], ['minimalist', 'read_code, edit_code, run_tests, commit'],
     ['skeptic', 'read_code, comment, reject_stage']]) {
@@ -67,6 +68,7 @@ async function flow() {
   const done = async (status: 'pass' | 'reject', summary = 'ok') => {
     const run = liveRun(repo);
     if (run.stageId === 'spec') writeDefaultScope(run);
+    if (run.stageId === 'build') edited(env, 'SHOP-1'); // the builder changed something since its last report
     await engine.agentDone({ runId: run.id }, { status, summary });
     await engine.idle();
   };
@@ -196,6 +198,7 @@ test('a seat prompt holds no ticket, pull request or agent text', async () => {
   await env.built(SAID);
   await report('judge', 'verdict.json', met);
   await report('reviewer', 'findings.skeptic.json', [{ severity: 'blocking', repo: 'api', file: 'a.txt', line: 1, text: SAID }]); // sent back to build
+  edited(env, 'S-1');
   await env.built(SAID);
   await report('judge', 'verdict.json', { met: false, reasons: SAID, evidence: [] }); // a round more for the builder (the fake agent: nothing is typed to it)
   await env.built(SAID);

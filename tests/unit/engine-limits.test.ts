@@ -7,7 +7,7 @@ import { ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
-import { atStage, checks, fakeGit, feedbackPath, openAsk, runDirOf, setup, teardown, tempProject, writeDefaultScope, writePrText } from './helpers';
+import { atStage, checks, edited, fakeGit, feedbackPath, openAsk, runDirOf, setup, teardown, tempProject, writeDefaultScope, writePrText } from './helpers';
 
 afterEach(teardown);
 
@@ -112,7 +112,10 @@ test('more rounds while the project is full waits for a slot', async () => {
   const env = await atStage('A', 'build', checks(['fail:x', 'fail:y', 'fail:z']), limits(2));
   const { herdr, repo } = env;
   const run = liveOf(repo, 'A')!;
-  for (let i = 0; i < 3; i++) await done(env, 'A');
+  for (let i = 0; i < 3; i++) {
+    edited(env, 'A');
+    await done(env, 'A');
+  }
   expect(openAsk(repo, 'A').title).toBe('build stopped: rounds used up');
   const prompts = herdr.prompts(run.paneId!).length;
   await start(env, 'B');
@@ -330,7 +333,10 @@ async function deferredAtBuild(text = 'jobs') {
 async function deferredMoreRounds() {
   const env = await atStage('A', 'build', checks(['fail:x', 'fail:y', 'fail:z']), limits(2));
   const run = liveOf(env.repo, 'A')!;
-  for (let i = 0; i < 3; i++) await done(env, 'A');
+  for (let i = 0; i < 3; i++) {
+    edited(env, 'A');
+    await done(env, 'A');
+  }
   await start(env, 'B');
   await start(env, 'C');
   await reply(env, 'A', 'more rounds');

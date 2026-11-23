@@ -8,7 +8,7 @@ import type { MockHerdr } from '../../src/herdr/mock';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun } from '../../src/types';
-import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, checks, edited, fakeGit, feedbackPath, liveRun, openAsk, resultPath, runDirOf, setup, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -39,7 +39,10 @@ async function until(cond: () => boolean) {
 async function stoppedAtBuild(fails = ['x', 'y', 'z']) {
   const env = await atStage('SHOP-1', 'build', checks(fails.map(f => `fail:${f}`)));
   const run = liveRun(env.repo);
-  for (let i = 0; i < 3; i++) await done(env.engine, run.id);
+  for (let i = 0; i < 3; i++) {
+    edited(env, 'SHOP-1');
+    await done(env.engine, run.id);
+  }
   expect(openAsk(env.repo, 'SHOP-1').title).toBe('build stopped: rounds used up');
   return { ...env, run };
 }
@@ -320,15 +323,18 @@ test('a gate on a human-owned stage is ignored', async () => {
 // ---- stopped stages ----
 
 test('more rounds resets the round budget', async () => {
-  const { engine, herdr, repo, run } = await stoppedAtBuild(['x', 'y', 'z', 'u', 'v', 'w']);
+  const env = await stoppedAtBuild(['x', 'y', 'z', 'u', 'v', 'w']);
+  const { engine, herdr, repo, run } = env;
   await answer(engine, repo, 'SHOP-1', 'more rounds');
   expect(repo.getRun(run.id)).toMatchObject({ state: 'working', round: 1, lastOutput: null });
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
   expect(herdr.prompts(run.paneId!).at(-1)).toContain('z');
   await done(engine, run.id);
+  edited(env, 'SHOP-1');
   await done(engine, run.id);
   expect(repo.getRun(run.id)).toMatchObject({ state: 'working', round: 3 });
   expect(repo.getTicket('SHOP-1')!.state).toBe('active');
+  edited(env, 'SHOP-1');
   await done(engine, run.id);
   expect(repo.getTicket('SHOP-1')!.state).toBe('waiting_human');
   expect(openAsk(repo, 'SHOP-1')).toMatchObject({ title: 'build stopped: rounds used up', body: 'w' });

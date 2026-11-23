@@ -219,9 +219,10 @@ test('check runs before the diff check, the gate after', async () => {
   env.git.edit(env.api, OUTSIDE);
   const snapshots = env.git.calls.length;
   await done(env);
-  // The check failed: nothing was read of the diff. (The check took each worktree's tree once, right before its commands.)
+  // The check failed: nothing was read of the diff. (The check took each worktree's tree once, right before its commands, and the failed
+  // round took each once more to keep it: kept.ts.)
   expect(liveRun(env.repo)).toMatchObject({ state: 'working', round: 2 });
-  expect(env.git.calls.slice(snapshots)).toEqual([`snapshot ${env.api}`, `snapshot ${env.web}`]);
+  expect(env.git.calls.slice(snapshots)).toEqual([`snapshot ${env.api}`, `snapshot ${env.web}`, `snapshot ${env.api}`, `snapshot ${env.web}`]);
   await done(env);
   expect(openAsk(env.repo, 'S-1').kind).toBe('diff');
   expect(actions(env.repo).filter(a => ['check.pass', 'diff.hold', 'gate.wait'].includes(a)).slice(-3)).toEqual(['check.pass', 'check.pass', 'diff.hold']);

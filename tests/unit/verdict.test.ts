@@ -125,3 +125,17 @@ test('not met needs no evidence, and what it cites is not looked for', () => {
   expect(checkEvidence(t, wts, { met: false, reasons: 'no', evidence: [] })).toBeNull();
   expect(checkEvidence(t, wts, { met: false, reasons: 'no', evidence: [{ file: 'nope.txt' }] })).toBeNull();
 });
+
+test('one verdict reads each cited file once and at most 32 MiB in all, across its entries', () => { // Task A2's review, carried: one line counter per verdict
+  const big = (n: number): string => `big-${n}.txt`;
+  for (let n = 1; n <= 5; n++) writeFileSync(join(wts[0]!.path, big(n)), 'x\n'.repeat(7 * 1024 * 1024 / 2)); // 7 MiB each
+  try {
+    // the same file cited by every entry is one read: well within the bound
+    expect(checkEvidence(t, wts, { met: true, reasons: 'ok', evidence: Array.from({ length: 20 }, () => ({ file: big(1), repo: 'api', line: 2 })) })).toBeNull();
+    // five files of 7 MiB are 35 MiB: the fifth is not read, and so is no evidence
+    expect(checkEvidence(t, wts, { met: true, reasons: 'ok', evidence: [1, 2, 3, 4, 5].map(n => ({ file: big(n), repo: 'api' })) })).toBe(NO_FILE(5));
+    expect(checkEvidence(t, wts, { met: true, reasons: 'ok', evidence: [1, 2, 3, 4].map(n => ({ file: big(n) })) })).toBeNull(); // looked for in every worktree and the notes, still one read each
+  } finally {
+    for (let n = 1; n <= 5; n++) rmSync(join(wts[0]!.path, big(n)));
+  }
+});

@@ -445,3 +445,36 @@ test('no key of the board chooses or changes a flow', () => {
   }
   expect([...sent].filter(m => m === 'ticket.add' || m === 'ticket.start')).toEqual([]);
 });
+
+// Kept rounds and reject notes (Task A3): `D` shows the last two kept rounds of a ticket, `n` opens an editor on the notes for a gate or a human stage.
+/** `prWorld` with a gate (ask 9) and a diff ask (ask 10) on SHOP-120. */
+const notesWorld = (): BoardView => {
+  const v = prWorld();
+  v.projects[0]!.inbox.push(ask(9, 'SHOP-120', 'approve', 'pr ready', { kind: 'gate' }), ask(10, 'SHOP-120', 'approve', 'build: 1 change(s) need your approval', { kind: 'diff' }));
+  return v;
+};
+const notesOn = (row: number, pane: string | null = 'p7'): [Ui, BoardView] => [ui({ focus: 'inbox', row, ...(pane === null ? {} : { pane }) }), notesWorld()];
+
+test.each([
+  ['D', prOn('SHOP-120 with a PR'), { method: 'ticket.diff', params: { key: 'SHOP-120', rounds: true } }],
+  ['D', notesOn(2), { method: 'ticket.diff', params: { key: 'SHOP-120', rounds: true } }], // from the inbox: the ask's ticket
+  ['n', notesOn(0), { method: 'ask.notes', params: { id: 7, pane: 'p7' } }], // a human stage's task
+  ['n', notesOn(2), { method: 'ask.notes', params: { id: 9, pane: 'p7' } }], // a gate
+  ['n', notesOn(2, null), { method: 'ask.notes', params: { id: 9 } }], // outside herdr: no pane to name
+  ['n', notesOn(1), undefined], // an agent's question
+  ['n', notesOn(3), undefined], // an approve ask that is no gate: a diff ask takes no notes
+  ['n', prOn('SHOP-120 with a PR'), undefined], // on the board: no ask is selected
+] as const)('%s sends %j', (key, [u, view], want) => expect(press(u, key, view).send).toStrictEqual(want));
+
+test('D and n say where the pane opens, and are not acted on for a selection that just moved', () => {
+  expect(on(prOn('SHOP-120 with a PR'), 'D').ui.status).toBe('the last two kept rounds of SHOP-120 open as a diff in a new pane of its workspace in herdr');
+  expect(on(notesOn(2), 'n').ui.status).toBe('an editor opens on the notes for ask 9 in a new pane in herdr; save, then reject with r');
+  expect(on(notesOn(1), 'n').ui.status).toBeNull();
+  for (const [key, at] of [['D', prOn('SHOP-120 with a PR')], ['n', notesOn(2)]] as const) {
+    const r = press({ ...at[0], moved: 'the selection moved to x' }, key, at[1]);
+    expect(r.send).toBeUndefined();
+    expect(r.ui.status).toBe('the selection moved to x; press the key again');
+  }
+  // typed into a line input they are letters
+  expect(keys(notesOn(2)[0], notesWorld(), 'a', 'D', 'n').ui.mode).toEqual({ input: 'answer', text: 'Dn' });
+});

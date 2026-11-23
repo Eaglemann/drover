@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { takeOver } from '../../src/engine/control';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, checks, liveRun, openAsk, teardown, writeDefaultScope } from './helpers';
+import { answer, atStage, checks, edited, liveRun, openAsk, teardown, writeDefaultScope } from './helpers';
 
 afterEach(teardown);
 
@@ -14,6 +14,7 @@ async function stoppedAtBuild() {
   const env = await atStage('S-1', 'build', checks(['fail:x', 'fail:y', 'fail:z']));
   const run = liveRun(env.repo);
   for (let i = 0; i < 3; i++) {
+    edited(env, 'S-1');
     await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'built' });
     await env.engine.idle();
   }
@@ -119,6 +120,7 @@ test('hand back with an answer waiting is a fresh round count too: the next fail
   const { engine, repo, herdr } = env;
   const run = liveRun(repo);
   for (let i = 0; i < 3; i++) {
+    edited(env, 'S-1');
     await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'built' });
     await engine.idle();
   }

@@ -964,3 +964,47 @@ test('a run may read <ticketDir>/traces/ and no tool may write it', () => { // T
   expect(call('claude', 'Read', { file_path: join(ticketDir, 'kept', 'index.json') }, reader)).toMatchObject({ decision: 'deny' });   // kept/ stays unreadable
   expect(call('claude', 'Read', { file_path: join(stateDir, 'tickets', 'OTHER', 'traces', '03-build.json') }, reader)).toMatchObject({ decision: 'deny' }); // another ticket's
 });
+
+// V12, the policy half (Task A3): refs/drover/ is the daemon's record of the rounds it kept.
+const KEPT = "refs/drover/ is drover's own record; the action is denied."; // the hook says it after `drover: `
+test.each([
+  'git update-ref refs/drover/S-1/03-build/1 HEAD', 'git -C /wt/api update-ref -d refs/drover/S-1/03-build/1', 'git push origin refs/drover/S-1/03-build/1',
+  'git fetch . refs/heads/main:refs/drover/S-1/x', 'git update-ref refs/heads/main HEAD', "sh -c 'git update-ref -d refs/drover/S-1/03-build/1'",
+  'echo HEAD | xargs git update-ref refs/heads/main', 'git --no-pager update-ref --stdin', 'git for-each-ref refs/drover/', 'git branch keep refs/drover/S-1/03-build/1',
+  'git push . HEAD:refs/drover/S-1/03-build/1', 'ls && git update-ref -d refs/drover/S-1/03-build/1', 'env git update-ref refs/drover/x HEAD', 'echo refs/drover/x | git update-ref --stdin',
+  'cp .git/HEAD .git/refs/drover/x', 'git symbolic-ref refs/drover/S-1/x refs/heads/main', "bash -c \"git push origin 'refs/drover/*'\"", 'git push origin "refs/drover/*:refs/drover/*"',
+])('%p is denied outright for a builder, whatever was granted', command => {
+  const builder = { can: ['read_code', 'edit_code', 'run_tests', 'commit'] as const };
+  const grants = [sk(command), `once:${sk(command)}`];
+  for (const p of [policy({ can: [...builder.can] }), policy({ can: [...builder.can], grants }), policy({ can: ['read_code'] })]) {
+    expect(evaluate(p, shell(command))).toEqual({ decision: 'deny', reason: 'hard', message: KEPT });
+  }
+});
+
+test('git commands that neither write a ref nor name refs/drover/ are judged as before', () => {
+  const p = policy({ can: ['read_code', 'edit_code', 'run_tests'] });
+  for (const c of ['git status', 'git log --oneline', 'git diff HEAD', 'git show-ref', 'ls refs', 'cat docs/drover.md']) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'allow' });
+  // a push stays the never-auto ask a human may approve, and so does a git call whose sub-command cannot be told (n7)
+  for (const c of ['git push origin HEAD', 'git $SUB refs/heads/main HEAD']) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'deny', reason: 'never_auto', title: expect.stringMatching(/^push: /) });
+});
+
+test('a run may read reject.human.json and no tool may write it', () => { // Task A3, D3: a reject's feedback names that one path
+  const path = join(ticketDir, 'reject.human.json');
+  l.file(path, '{"findings":[],"notes":[]}');
+  const reader = policy({ can: ['read_code'] });
+  for (const at of [path, unreal(path)]) {
+    expect(call('claude', 'Read', { file_path: at }, reader)).toMatchObject({ decision: 'allow' });
+    expect(evaluate(reader, shell(`cat ${at}`))).toMatchObject({ decision: 'allow' });
+    for (const p of [reader, policy()]) {
+      expect(call('claude', 'Edit', { file_path: at }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      expect(call('claude', 'Write', { file_path: at, content: '' }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      expect(call('codex', 'apply_patch', { command: `*** Begin Patch\n*** Update File: ${at}\n*** End Patch` }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      for (const c of [`echo x > ${at}`, `rm ${at}`, `cp src/a.ts ${at}`]) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'deny', reason: 'hard' });
+    }
+  }
+  // the ticket folder's other files stay refused: the kept list, and another ticket's notes
+  l.file(join(ticketDir, 'kept', 'index.json'), '[]');
+  expect(call('claude', 'Read', { file_path: join(ticketDir, 'kept', 'index.json') }, reader)).toMatchObject({ decision: 'deny' });
+  expect(call('claude', 'Read', { file_path: join(ticketDir, 'reject.other.json') }, reader)).toMatchObject({ decision: 'deny' });
+  expect(call('claude', 'Read', { file_path: join(stateDir, 'tickets', 'OTHER', 'reject.human.json') }, reader)).toMatchObject({ decision: 'deny' });
+});

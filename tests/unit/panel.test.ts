@@ -13,7 +13,7 @@ import { seatCtl, seatDir, ticketDir } from '../../src/paths';
 import { policyFor } from '../../src/policy/run-policy';
 import { FakePr } from '../../src/pr/fake';
 import type { Finding, Seat, StageRun } from '../../src/types';
-import { answer, checks, fakeGit, feedbackPath, lastPrompt, openAsk, setup, teardown, writePrText } from './helpers';
+import { answer, checks, edited, fakeGit, feedbackPath, lastPrompt, openAsk, setup, teardown, writePrText } from './helpers';
 
 afterEach(teardown);
 
@@ -224,6 +224,7 @@ test('the second blocking verdict in a row stops at max_attempts with the reject
     await report(env, 'planner2');
     if (round === 1) {
       expect(repo.getTicket('S-1')).toMatchObject({ state: 'active', stageId: 'build' });
+      edited(env, 'S-1');
       await build(env);
     }
   }

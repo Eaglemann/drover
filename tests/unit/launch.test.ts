@@ -115,7 +115,7 @@ test('claude, builder: every flag, the environment and every settings key', () =
     'Edit(//s/human.key)', 'Edit(//s/drover.db*)', 'Edit(//s/runs/**)', 'Edit(//s/supervisor/**)', 'Edit(//s/seats/**)',
     'Edit(//s/tickets/*/scope.json)', 'Edit(//s/tickets/*/repos.json)', 'Edit(//s/tickets/*/worktrees.txt)', 'Edit(//s/tickets/*/setup.sh)', 'Edit(//s/tickets/*/notes/**)',
     'Edit(//s/tickets/*/scopes/**)', 'Edit(//s/tickets/*/results/**)', 'Edit(//s/tickets/*/feedback/**)', 'Edit(//s/tickets/*/diffs/**)', 'Edit(//s/tickets/*/asks/**)', 'Edit(//s/tickets/*/scripts/**)',
-    'Edit(//s/tickets/*/briefs/**)', 'Edit(//s/tickets/*/brief.md)', 'Edit(//s/tickets/*/traces/**)',
+    'Edit(//s/tickets/*/briefs/**)', 'Edit(//s/tickets/*/brief.md)', 'Edit(//s/tickets/*/traces/**)', 'Edit(//s/tickets/*/reject.human.json)',
   ]);
   // No Read rule covers the run's own control directory: its `drover` command lies there.
   expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(//s/runs'))).toEqual([]);
@@ -1701,5 +1701,12 @@ test('a claude launch denies Edit on the traces folder', () => { // Task A2, D3:
     expect(deny).toContain('Edit(//s/tickets/*/traces/**)');
     expect(deny).toContain('Edit(//s/tickets/*/scope.json)');
     expect(deny.filter(r => r.includes('traces'))).toEqual(['Edit(//s/tickets/*/traces/**)']); // readable: no Read rule
+  }
+});
+
+test('a claude launch denies Edit on reject.human.json', () => { // Task A3, D3: the human's reject notes, readable by the next agent and written by the daemon alone
+  for (const can of [BUILDER, READER]) {
+    const deny: string[] = settingsOf({ ...base, persona: persona('claude', can) }).permissions.deny;
+    expect(deny.filter(r => r.includes('reject.human.json'))).toEqual(['Edit(//s/tickets/*/reject.human.json)']); // readable: no Read rule
   }
 });

@@ -43,7 +43,7 @@ export interface Ui {
   stale?: string;
   /** A dropped paste's rest is being thrown away (app.ts): the status line says so, whatever the mode, until esc. */
   held?: true;
-  /** The herdr pane this board runs in (app.ts sets it once at start; none outside herdr): `v` opens a pull request beside it. */
+  /** The herdr pane this board runs in (app.ts sets it once at start; none outside herdr): `v` opens a pull request beside it, `n` an editor. */
   pane?: string;
   /**
    * The selected item went away and the selection now rests on the one that took its row (`follow`),
@@ -200,6 +200,10 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
     if (key === 'a') return input('answer');
     if (key === 'e' && ask.proposal) return input('edit', ask.proposal.answer);
     if (key === 'r' && (ask.type === 'approve' || ask.type === 'task')) return input('note');
+    // The daemon opens an editor on the notes file of a gate or a human stage; a reject of that ask then takes what was saved there.
+    if (key === 'n' && (ask.kind === 'gate' || ask.kind === 'human_stage')) {
+      return { ui: { ...ui, status: `an editor opens on the notes for ask ${ask.id} in a new pane in herdr; save, then reject with r` }, send: req('ask.notes', ui.pane === undefined ? { id: ask.id } : { id: ask.id, pane: ui.pane }) };
+    }
   }
   if (ask && key === 'o') return { ui: { ...ui, mode: 'detail', scroll: 0, shown: ask.proposal?.id ?? null } };
   if (ui.focus === 'board' && ticket && key === 'o') return { ui: { ...ui, mode: 'detail', scroll: 0 } };
@@ -212,6 +216,7 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
     case 'x': return { ui: { ...ui, mode: { confirm: 'cancel' } } };
     case 'm': return input('move');
     case 'd': return { ui: { ...ui, status: `the diff of ${ticket.key} opens in a new pane of its workspace in herdr` }, send: req('ticket.diff', k) };
+    case 'D': return { ui: { ...ui, status: `the last two kept rounds of ${ticket.key} open as a diff in a new pane of its workspace in herdr` }, send: req('ticket.diff', { ...k, rounds: true }) };
     // The daemon opens the first link it stored for the ticket, checked there; the key only says which ticket and beside which pane.
     case 'v': return ticket.prs.length === 0 ? { ui }
       : { ui: { ...ui, status: `the pull request of ${ticket.key} opens in a new pane in herdr` }, send: req('ticket.pr', ui.pane === undefined ? k : { ...k, pane: ui.pane }) };

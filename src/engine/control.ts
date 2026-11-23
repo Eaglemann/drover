@@ -8,6 +8,7 @@ import { answersAsFeedback, applyGateAnswer, FAILED_OPTIONS, insertAsk, logAppli
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { branchName, realInside, resultFile, runPath, writeResult } from './folder';
+import { markPrune } from './kept';
 import { isOwnerless, startOwnerless } from './ownerless';
 import { ours } from './ownership';
 import { keepBrief } from './prreview'; // a cycle (prreview.ts reaches this file through commands.ts): used only when called
@@ -215,6 +216,7 @@ export function failTicket(core: Core, ticket: Ticket, reason: string, run?: Sta
   const now = repo.getTicket(ticket.key)!.state;
   const ended = now === 'done' || now === 'cancelled';
   if (!ended) ticketTo(repo, ticket.key, 'failed');
+  if (!ended) markPrune(ticket.key); // its kept refs go, unless it is retried first (kept.ts)
   repo.log({ ticket: ticket.key, actor: 'daemon', action, reason });
   if (ended || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'failed')) return;
   insertAsk(core, {
@@ -358,7 +360,7 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
   // (A pane gone by then restarts the stage on a fresh run as the answer is delivered.)
   if (!committing) {
     restamp(repo, run); // round numbers are used again: its seats go with it (seats.ts)
-    repo.updateRun(run.id, { round: 1, lastOutput: null });
+    repo.updateRun(run.id, { round: 1, lastOutput: null, lastTrees: null });
   }
   if (slotFree(repo, ticket)) await proceed(core, ticket);
   else park(repo, ticket.key);
@@ -379,6 +381,7 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   supersede(core, ticket.key, () => true, 'ticket cancelled');
   discardPendingFeedback(ticket.key);
   ticketTo(repo, ticket.key, 'cancelled');
+  markPrune(ticket.key);
   cancelSeats(core, ticket.key, 'ticket cancelled');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
   if (answered) logApplied(repo, answered);
@@ -404,6 +407,7 @@ export const cleansAtEnd = (repo: Repo, ticket: Ticket): boolean => ticket.kind 
 export async function finishTicket(core: Core, key: string): Promise<void> {
   const { repo } = core.deps;
   const ticket = core.ticket(key);
+  markPrune(key); // the refs of its kept rounds go with the pass that follows (kept.ts)
   // A one-off loop leaves a note for the inbox, raised in the step that ended it, before anything is waited for: it never ends silently.
   if (ticket.kind === 'loop') {
     const { owner } = ticket.config!.stages[0]!;

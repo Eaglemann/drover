@@ -43,6 +43,10 @@ export function checks(script: string[] = []): ScriptedChecks {
 /** What a test makes `fakeGit` show for one worktree, by its path. */
 export interface FakeGit extends GitReader {
   calls: string[]; // `<method> <worktree path> ...`, in order
+  /** Each `keepRef`, `dropRefs` and `diffTrees` call, in order, with its arguments. */
+  refCalls: { method: string; args: unknown[] }[];
+  /** The refs it holds under `refs/drover/`, per main checkout: `<main path> <ref>` to the commit named. */
+  refs: Map<string, string>;
   /** The agent changed the worktree: its tree is a new one, and these are the changes and added lines since the one before. */
   edit(path: string, changes: Change[], added?: string[]): void;
   /** The agent took its last edit back. */
@@ -65,6 +69,8 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
   const presentSkip = new Map<string, string[]>();
   const made = new Map<string, { parents: string[]; subject: string; tree: string }>();
   const calls: string[] = [];
+  const refCalls: FakeGit['refCalls'] = [];
+  const refs = new Map<string, string>();
   let n = 0;
   const branchOf = (path: string) => repo.listTickets().flatMap(t => repo.worktreesFor(t.key)).find(w => w.path === path)?.branch ?? null;
   const of = (path: string) => trees.get(path) ?? trees.set(path, [{ id: 't0', changes: [], added: [] }]).get(path)!;
@@ -75,6 +81,8 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
   };
   const git: FakeGit = {
     calls,
+    refCalls,
+    refs,
     edit: (path, changes, added = []) => {
       of(path).push({ id: `t${++n}`, changes, added });
       // The files are there, as after a real edit: the policy looks at the worktree too (a folder that does not exist is a new one).
@@ -97,7 +105,21 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     // `from` may be a head, as at a launch (agent-files.ts): the tree it committed, the first tree for the head a worktree starts with.
     changes: async (co, from, to) => between(co.path, from === 'h0' ? 't0' : from === head(co.path).sha ? head(co.path).tree : from, to).flatMap(t => t.changes),
     addedLines: async (co, from, to) => between(co.path, from, to).flatMap(t => t.added),
-    diffTrees: async (co, from, to) => ({ text: between(co.path, from, to).flatMap(t => [...t.changes.map(c => `+++ b/${c.path}`), ...t.added.map(l => `+${l}`)]).join('\n'), cut: false }),
+    diffTrees: async (co, from, to, max) => (refCalls.push({ method: 'diffTrees', args: [co, from, to, max] }), { text: between(co.path, from, to).flatMap(t => [...t.changes.map(c => `+++ b/${c.path}`), ...t.added.map(l => `+${l}`)]).join('\n'), cut: false }),
+    // A tree is kept as a commit made here (`k<n>`), a commit as it is; a ref outside `refs/drover/` is refused as the real one refuses it.
+    keepRef: async (co, ref, at) => {
+      refCalls.push({ method: 'keepRef', args: [co, ref, at] });
+      if (!ref.startsWith('refs/drover/')) return null;
+      const sha = 'commit' in at ? at.commit : `k${++n}`;
+      refs.set(`${co.path} ${ref}`, sha);
+      return sha;
+    },
+    dropRefs: async (co, prefix) => {
+      refCalls.push({ method: 'dropRefs', args: [co, prefix] });
+      const under = [...refs.keys()].filter(k => k.startsWith(`${co.path} ${prefix}`));
+      for (const k of under) refs.delete(k);
+      return under.length;
+    },
     checkoutRuns: async () => ({ hook: false, filters: [] }),
     merges: async () => 0,
     ahead: async () => ({ commits: 0, files: 0, added: 0, deleted: 0 }),
@@ -409,6 +431,16 @@ export async function passAudited(env: { engine: Engine; repo: Repo }, summary =
     return report();
   });
   await env.engine.idle();
+}
+
+let edits = 0;
+/**
+ * The ticket's agent changes a file of its first worktree, so that worktree's tree is a new one: what an agent does between two rounds.
+ * A test that fails a stage's rounds one after another, or passes a stage again after a reject, calls it before each report: a stage
+ * that edits code and comes back with the same trees is stopped for no progress (Task A3).
+ */
+export function edited(env: { repo: Repo; git: FakeGit }, key: string): void {
+  env.git.edit(env.repo.worktreesFor(key)[0]!.path, [{ path: 'src/edited.ts', status: 'M', sha: `e${++edits}` }]);
 }
 
 export function liveRun(repo: Repo): StageRun {

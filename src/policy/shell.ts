@@ -127,6 +127,17 @@ export interface Parsed {
   loose: string[];
 }
 
+/** What an agent is told of a command `keptRefs` finds, after the hook's `drover: `: denied outright, with no ask a human could approve. */
+export const KEPT_REFS_DENIED = "refs/drover/ is drover's own record; the action is denied.";
+
+/**
+ * Whether a command of the line writes a ref with git's own plumbing (`update-ref`, wherever it runs: behind a `-C`, in `sh -c`, behind
+ * `xargs`), or holds `refs/drover/` in any word: the refs of the rounds drover kept are the daemon's to write, and no agent has a use
+ * for either. A git call whose sub-command cannot be told is not found here: it stays the never-auto `push` ask (never.ts `gitRule`).
+ */
+export const keptRefs = (parsed: Parsed): boolean => parsed.commands.some(c => [c.text, ...c.args].some(w => w.includes('refs/drover/'))
+  || (c.name === 'git' && !c.unknown ? gitCall(c.args).sub === 'update-ref' : c.heads.includes('git') && c.args.includes('update-ref')));
+
 export const MAX_WORDS = 256;
 /** The parts of all the paths one command names, added up. */
 const MAX_PARTS = 4000;

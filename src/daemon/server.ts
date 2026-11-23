@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import { chmodSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -12,10 +12,12 @@ import { takeOver } from '../engine/control';
 import type { Core } from '../engine/core';
 import { EngineError } from '../engine/errors';
 import { readKept, resultFile } from '../engine/folder';
+import { keptRounds, roundsDiff } from '../engine/kept';
 import { present } from '../engine/ownership';
 import { type LoopInput, LOOP_ROUNDS, loopPlan, startLoop } from '../engine/oneoff';
 import { openReview, prepareReview } from '../engine/prreview';
 import { accept, setAuto } from '../engine/proposals';
+import { notesDraft } from '../engine/reject-notes';
 import type { Engine } from '../engine/engine';
 import { runTrees, treeNow } from '../engine/stage-diff';
 import { boardView, inboxRows, otherFlow, stats } from '../engine/views';
@@ -149,8 +151,10 @@ async function focusAgent(core: Core, key: string): Promise<void> {
  * the pane's `cwd`, never typed) that runs `diffCommand` from the run's recorded base tree to its
  * judged end tree, or with none recorded to the worktree's tree now; both checked before anything is
  * split, and so are the files that shell reads (`agentFileDrift`). Returns the new pane's id.
+ * `rounds`: the same shell and command, from the tree of the round kept before the last to the tree of the last one kept (kept.ts), in
+ * the first worktree's repo; a diff plugin shows the stage's diff, so none is asked.
  */
-async function diffPane(core: Core, key: string): Promise<string> {
+async function diffPane(core: Core, key: string, rounds = false): Promise<string> {
   const { repo, herdr } = core.deps;
   const ticket = core.ticket(key);
   const wt = ticket.config === null ? undefined : orderedWorktrees(repo, ticket)[0];
@@ -158,16 +162,18 @@ async function diffPane(core: Core, key: string): Promise<string> {
   const panes = await core.snapshot() ?? herdrDown();
   if (!present(wt, panes)) throw new EngineError('bad_state', `the worktree for ${wt.repo} of ticket ${key} is not open in herdr`);
   // A plugin's pane runs the plugin's own command, not a shell of yours: no start file of the worktree is read for it.
-  const plugin = (await herdr.plugins()).find(p => (DIFF_PLUGINS.includes(p.pluginId) || DIFF_PLUGINS.includes(p.name)) && p.panes.length > 0);
+  const plugin = rounds ? undefined : (await herdr.plugins()).find(p => (DIFF_PLUGINS.includes(p.pluginId) || DIFF_PLUGINS.includes(p.name)) && p.panes.length > 0);
   if (plugin) return herdr.openPluginPane(plugin.pluginId, plugin.panes[0]!, { targetPaneId: rootPane(core, ticket, panes), cwd: wt.path, placement: 'split' });
   const run = repo.runsFor(key).at(-1);
+  const kept = rounds ? keptRounds(ticket).slice(-2).map(r => new Map<string, string | null>(JSON.parse(r.trees)).get(wt.repo) ?? '') : null;
+  if (kept && (!run || kept.length < 2)) throw new EngineError('no_rounds', `ticket ${key} has fewer than two kept rounds`);
   const trees = run === undefined ? null : runTrees(ticket, run, wt.repo);
-  if (!run || trees?.base == null || !TREE_ID.test(trees.base)) throw new EngineError('bad_state', `ticket ${key} has no recorded base to diff against`);
+  if (!run || (!kept && (trees?.base == null || !TREE_ID.test(trees.base)))) throw new EngineError('bad_state', `ticket ${key} has no recorded base to diff against`);
   // The shell is yours, unsandboxed, in a worktree an agent may just have written: the files a new pane's shell reads must be as committed, as for an agent's launch.
   const drift = await agentFileDrift(core, ticket, run, process.platform, 'diff'); // its own index: a launch's look of the run may be running
   if (drift.length) throw new EngineError('bad_state', driftError(drift, false).message);
-  const end = trees.end ?? await treeNow(core, ticket, run, wt);
-  const command = end === null ? null : diffCommand(trees.base, end);
+  const end = kept ? kept[1]! : trees!.end ?? await treeNow(core, ticket, run, wt);
+  const command = end === null ? null : diffCommand(kept ? kept[0]! : trees!.base!, end);
   if (command === null) throw new EngineError('bad_state', `ticket ${key}: the worktree's tree to diff against could not be read`);
   const paneId = await herdr.splitPane(rootPane(core, ticket, panes), { cwd: wt.path });
   await herdr.runInPane(paneId, command);
@@ -196,6 +202,43 @@ async function prPane(core: Core, key: string, beside: string | undefined, viewe
   const paneId = await herdr.splitPane(target, { cwd: homedir() });
   await herdr.runInPane(paneId, viewer ? `gzg ${url} --tab files` : `gh pr view ${url}`);
   return paneId;
+}
+
+/**
+ * A pane with the human's editor on the notes file of a gate's or a human stage's open ask (reject-notes.ts `notesDraft`), made empty
+ * when it is not there; a reject of that ask then takes what was saved. Split off `beside` or the ticket's root pane, in the human's
+ * home, as a pull request's pane is. What is typed is fixed but for that path, which is drover's own (the state directory, the ticket's
+ * key, the ask's number) and is refused when it holds a quote. Returns the new pane's id.
+ */
+async function notesPane(core: Core, askId: number, beside: string | undefined): Promise<string> {
+  const { repo, herdr } = core.deps;
+  const ask = repo.getAsk(askId);
+  if (!ask) throw new EngineError('unknown_ask', `unknown ask: ${askId}`);
+  if (ask.state === 'answered') throw new EngineError('already_answered', `ask ${askId} is already answered`);
+  if (ask.kind !== 'gate' && ask.kind !== 'human_stage') throw new EngineError('bad_ask', 'notes go with a reject of a gate or of a human stage');
+  const ticket = core.ticket(ask.ticket);
+  const file = notesDraft(ticket.key, ask.id);
+  if (file.includes("'")) throw new EngineError('bad_state', 'the notes file cannot be opened from here: the path of drover\'s state directory holds a quote');
+  const panes = await core.snapshot() ?? herdrDown();
+  const wt = ticket.config === null ? undefined : orderedWorktrees(repo, ticket)[0];
+  const target = beside !== undefined && panes.some(p => p.paneId === beside) ? beside : wt && present(wt, panes) ? rootPane(core, ticket, panes) : undefined;
+  if (target === undefined) throw new EngineError('bad_state', `ticket ${ticket.key} has no pane in herdr to open its notes beside`);
+  mkdirSync(dirname(file), { recursive: true });
+  try {
+    writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; // what the human saved there before stays
+  }
+  const paneId = await herdr.splitPane(target, { cwd: homedir() });
+  await herdr.runInPane(paneId, `"\${EDITOR:-vi}" '${file}'`);
+  return paneId;
+}
+
+/** The two places `ticket.rounds` was sent, as `[a, b]`, each an integer; undefined when it sent none. */
+function roundsOf(p: Params): [number, number] | undefined {
+  const r = p.rounds;
+  if (r === undefined) return undefined;
+  return Array.isArray(r) && r.length === 2 && r.every(Number.isInteger) ? [r[0], r[1]] : bad('rounds', 'two integers');
 }
 
 export function startServer(deps: ServerDeps, socket: string): Promise<{ close(): Promise<void> }> {
@@ -285,9 +328,15 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       const key = str(p, 'key');
       return engine.op(core => focusAgent(core, key)).then(() => ok);
     },
+    // `rounds`: the last two kept rounds instead of the latest run's diff (the board's `D`).
     'ticket.diff': p => {
-      const key = str(p, 'key');
-      return engine.op(core => diffPane(core, key)).then(paneId => ({ paneId }));
+      const key = str(p, 'key'), rounds = p.rounds === undefined || typeof p.rounds === 'boolean' ? p.rounds === true : bad('rounds', 'true or false');
+      return engine.op(core => diffPane(core, key, rounds)).then(paneId => ({ paneId }));
+    },
+    // The diff between two kept rounds as text (`drover ticket diff`): the last two, of `stage` when given, or the two `rounds` names.
+    'ticket.rounds': p => {
+      const key = str(p, 'key'), stage = optStr(p, 'stage'), rounds = roundsOf(p);
+      return engine.op(core => roundsDiff(core, key, { stage, rounds }));
     },
     // `pane`: the board's own pane, as its `v` key sends it; the daemon keeps none.
     'ticket.pr': p => {
@@ -303,7 +352,13 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       key: t.key, stageId: repo.getTicket(t.key)!.stageId,
       reason: repo.logFor(t.key).filter(e => e.action === 'stage.fail' || e.action === 'ticket.fail').at(-1)?.reason ?? '',
     })),
-    'ask.answer': async p => (await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note') }), ok),
+    // `notes`: a human's reject notes, kept as a file for the next agent and never typed (reject-notes.ts).
+    'ask.answer': async p => (await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note'), notes: optStr(p, 'notes') }), ok),
+    // `pane`: the board's own pane, as its `n` key sends it.
+    'ask.notes': p => {
+      const id = int(p, 'id'), beside = optStr(p, 'pane');
+      return engine.op(core => notesPane(core, id, beside)).then(paneId => ({ paneId }));
+    },
     // `proposal`: the id of the proposal the human was shown, needed for a question or choice; another one open is refused (proposals.ts `accept`).
     'ask.accept': async p => {
       const id = int(p, 'id');

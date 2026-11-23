@@ -80,6 +80,14 @@ export interface GitReader {
   checkoutRuns(main: string): Promise<{ hook: boolean; filters: string[] } | null>;
   /** A commit's parents, subject and tree; null when git fails. */
   commitInfo(co: Checkout, sha: string): Promise<{ parents: string[]; subject: string; tree: string } | null>;
+  /**
+   * Makes `ref`, which must be a well-formed name under `refs/drover/` (else null, and nothing runs), name a commit: the one given, or one
+   * made here of `tree` with `parent`, on no branch, by `commit-tree` (no hook, no signing, drover's own fixed identity: a repository with
+   * no git user, or with signing on, keeps rounds all the same). Run in the main checkout. The commit the ref names now; null when git failed.
+   */
+  keepRef(co: Checkout, ref: string, at: { commit: string } | { tree: string; parent: string | null }): Promise<string | null>;
+  /** Deletes every ref under `prefix`, which must start with `refs/drover/` and end with `/` (else null, and nothing runs); how many, null when git failed. */
+  dropRefs(co: Checkout, prefix: string): Promise<number | null>;
 }
 
 const TIMEOUT_MS = 30_000;
@@ -158,7 +166,8 @@ function withConfig(env: Record<string, string>, pairs: [string, string][]): Rec
 
 /** `magic`: the command does not take `--literal-pathspecs` (`check-ignore`); a name it reads as pathspec magic makes it fail. */
 /** `cut`: with `max`, more output than that is no failure: its first `max` bytes are returned, marked `cut`. */
-interface Opts { index?: string; filters?: string[]; stdin?: string | Buffer; plain?: boolean; max?: number; magic?: boolean; cut?: boolean }
+/** `env`: variables added to the stripped environment. */
+interface Opts { index?: string; filters?: string[]; stdin?: string | Buffer; plain?: boolean; max?: number; magic?: boolean; cut?: boolean; env?: Record<string, string> }
 
 const base = (co: Checkout, magic = false): string[] => ['git', '--no-pager', ...(magic ? [] : ['--literal-pathspecs']), ...(co.gitDir ? [`--git-dir=${co.gitDir}`, `--work-tree=${co.path}`] : [])];
 
@@ -170,6 +179,7 @@ async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: 
   if (timeout <= 0 || co.signal?.aborted) return failed;
   if (co.gitDir && !ownDir(co.path)) return failed; // a worktree that became a link, a file or nothing: git is not run there
   const env = gitEnv();
+  Object.assign(env, o.env);
   env.GIT_NO_LAZY_FETCH = '1';
   if (o.index) env.GIT_INDEX_FILE = o.index;
   if (!o.plain) {
@@ -223,6 +233,12 @@ async function driverKeys(co: Checkout): Promise<string[] | null> {
 /** The filter drivers among `keys` that have one of `vars`, by name. */
 const filterNames = (keys: string[], vars = OFF): string[] =>
   [...new Set(keys.filter(k => k.startsWith('filter.') && vars.includes(k.slice(k.lastIndexOf('.') + 1))).map(k => k.slice('filter.'.length, k.lastIndexOf('.'))))];
+
+/** Where drover keeps the rounds that did not hold (kept.ts): written by `keepRef` and `dropRefs` alone, never pushed. */
+export const KEPT_REFS = 'refs/drover/';
+/** Who made a kept round's commit: drover, whatever git user the repository has or lacks. */
+const KEEPER = { GIT_AUTHOR_NAME: 'drover', GIT_AUTHOR_EMAIL: 'drover@localhost', GIT_COMMITTER_NAME: 'drover', GIT_COMMITTER_EMAIL: 'drover@localhost' };
+const OBJECT_ID = /^[0-9a-f]{40,64}$/;
 
 /** Where the pull request driver fetches into (src/pr/real.ts): one ref per fetch, removed once read. Not under `refs/drover/`. */
 export const FETCH_REFS = 'refs/drover-fetch/';
@@ -651,6 +667,23 @@ export const realGit: GitReader = {
     const out = await text(co, ['log', '-1', '--no-show-signature', '--format=%P%x00%s%x00%T', ...revs(sha)]);
     const [parents, subject, tree] = out?.replace(/\n$/, '').split('\0') ?? [];
     return tree ? { parents: parents!.split(' ').filter(Boolean), subject: subject!, tree } : null;
+  },
+
+  // The ids are object ids and nothing else, so none is read as an option; the safe settings switch every hook off (`reference-transaction` too).
+  async keepRef(co, ref, at) {
+    if (!ref.startsWith(KEPT_REFS) || (await run(co, ['check-ref-format', ref])).code !== 0) return null;
+    const ids = 'commit' in at ? [at.commit] : [at.tree, ...(at.parent === null ? [] : [at.parent])];
+    if (!ids.every(id => OBJECT_ID.test(id))) return null;
+    const sha = 'commit' in at ? at.commit
+      : (await text(co, ['commit-tree', '--no-gpg-sign', ...(at.parent === null ? [] : ['-p', at.parent]), '-m', 'drover: kept round', at.tree], { env: KEEPER }))?.trim();
+    return sha && OBJECT_ID.test(sha) && (await run(co, ['update-ref', ref, sha])).code === 0 ? sha : null;
+  },
+
+  async dropRefs(co, prefix) {
+    if (!prefix.startsWith(KEPT_REFS) || !prefix.endsWith('/')) return null;
+    const refs = (await text(co, ['for-each-ref', '--format=%(refname)', prefix]))?.split('\n').filter(r => r.startsWith(prefix));
+    if (!refs) return null;
+    return !refs.length || (await run(co, ['update-ref', '--stdin'], { stdin: refs.map(r => `delete ${r}\n`).join('') })).code === 0 ? refs.length : null;
   },
 };
 

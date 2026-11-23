@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { classify, parse, read, type ShellClass, split } from '../../src/policy/shell';
+import { classify, keptRefs, parse, read, type ShellClass, split } from '../../src/policy/shell';
 
 const CLI = '/s/runs/9/drover';
 
@@ -166,3 +166,14 @@ test('what cannot be judged is said so: too many words, too many cds, a word tha
   expect(parse('cd a; cd b; cd c; cd d; cd e; cd f; ls', CLI, '/w').over).toBe('it changes folder too many times');
   expect(parse(`ls ${Array.from({ length: 200 }, (_, i) => `-abcdefghij${i}`).join(' ')}`, CLI, '/w').over).toBe('it names too many things');
 });
+
+// V12, the policy half (Task A3): what `keptRefs` finds is denied outright by `evaluate` (policy-evaluate.test.ts) and raises nothing (grants.test.ts).
+test.each([
+  ['git update-ref refs/drover/S-1/03-build/1 HEAD', true], ['git -C /wt/api update-ref -d refs/drover/S-1/03-build/1', true], ['git push origin refs/drover/S-1/03-build/1', true],
+  ['git fetch . refs/heads/main:refs/drover/S-1/x', true], ['git update-ref refs/heads/main HEAD', true], ["sh -c 'git update-ref -d refs/drover/S-1/03-build/1'", true],
+  ['echo HEAD | xargs git update-ref refs/heads/main', true], ['git -c core.editor=true --no-pager update-ref --stdin', true], ['/usr/bin/git update-ref -d refs/heads/x', true],
+  ['nice git update-ref refs/heads/x HEAD', true], ['cat .git/refs/drover/S-1/03-build/1', true], ['git log "refs/dro"ver/S-1/03-build/1', true], ['git show \'refs/drover/S-1/03-build/1\'', true],
+  ['find . -name x -exec git update-ref refs/heads/x HEAD ;', true],
+  ['git status', false], ['git push origin HEAD', false], ['git log refs/heads/main', false], ['echo update-ref', false], ['git commit -m update-ref', false], ['ls refs/drover', false],
+  ['git show-ref', false], ['git for-each-ref refs/heads/', false],
+] as [string, boolean][])('%j: on drover\'s kept refs, %p', (cmd, want) => expect(keptRefs(parse(cmd, CLI, '/tmp'))).toBe(want));

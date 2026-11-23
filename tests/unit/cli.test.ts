@@ -931,3 +931,66 @@ test('ticket list and ticket show name a flow other than the project\'s default,
   expect(ticketLine({ ...row, otherFlow: false })).toBe('B?2  active  build');
   expect(ticketLine(row)).toBe('B?2  active  build'); // an answer that does not say
 });
+
+// ---- kept rounds and reject notes (Task A3) ----
+
+/** S-1 on one gated editing stage, its agent's pass rejected at the gate once per tree of `trees`: that many kept rounds. Ends at the open gate of the next run. */
+async function rejectedAtGate(trees: number) {
+  const env = await serve({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', gate: 'human' }], repos: { api: 'repos/api' } });
+  expect((await run('ticket', 'add', 'S-1', '--project', 'shop', '--title', 'Fix')).code).toBe(0);
+  expect((await run('ticket', 'start', 'S-1', '--dry')).code).toBe(0);
+  const api = env.repo.worktreesFor('S-1')[0]!;
+  writeFileSync(join(api.path, 'a.txt'), 'one\n');
+  const report = async () => {
+    env.git.edit(api.path, [{ path: 'a.txt', status: 'M', sha: `s${env.git.calls.length}` }]);
+    await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'built' });
+    await env.engine.idle();
+  };
+  for (let i = 0; i < trees; i++) {
+    await report();
+    expect((await run('answer', String(openAsk(env.repo, 'S-1').id), 'reject')).code).toBe(0);
+    await env.engine.idle();
+  }
+  await report();
+  return { ...env, api };
+}
+
+test('answer --notes-file sends the file\'s text; a symlink or a file over 64 KiB is a usage error', async () => {
+  const env = await rejectedAtGate(0);
+  const dir = mkdtempSync('/tmp/drv-notes-');
+  try {
+    const [notesPath, linkPath, bigPath, emptyPath] = ['notes.txt', 'link.txt', 'big.txt', 'empty.txt'].map(f => join(dir, f));
+    writeFileSync(notesPath!, 'api:a.txt:1 x\nthe naming is off\n');
+    Bun.spawnSync(['ln', '-s', notesPath!, linkPath!]);
+    writeFileSync(bigPath!, 'x'.repeat(64 * 1024 + 1));
+    writeFileSync(emptyPath!, ' \n');
+    const id = String(openAsk(env.repo, 'S-1').id);
+    const refused = { code: 2, out: '', err: 'error: --notes-file must name a regular file with text in it, of at most 64 KiB\n' };
+    for (const bad of [linkPath!, bigPath!, emptyPath!, join(dir, 'none.txt'), dir]) expect(await run('answer', id, 'reject', '--notes-file', bad)).toEqual(refused);
+    expect(env.repo.getAsk(Number(id))!.state).toBe('open');
+    expect(await run('answer', id, 'approve', '--notes-file', notesPath!)).toMatchObject({ code: 1, err: 'error: notes go with a reject of a gate or of a human stage\n' });
+    expect(await run('answer', id, 'reject', '--note', 'again', '--notes-file', notesPath!)).toEqual({ code: 0, out: `ask ${id} answered\n`, err: '' });
+    await env.engine.idle();
+    expect(env.repo.getAsk(Number(id))).toMatchObject({ state: 'answered', answer: 'reject', note: 'again' });
+    expect(JSON.parse(readFileSync(join(ticketDir('S-1'), 'reject.human.json'), 'utf8'))).toEqual({
+      findings: [{ severity: 'blocking', repo: 'api', file: 'a.txt', line: 1, text: 'x' }], notes: ['the naming is off'] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ticket diff prints each repo\'s rounds and the diff with control characters made visible', async () => {
+  const env = await rejectedAtGate(3);
+  env.git.diffTrees = async () => ({ text: '+a\u001b[31m\tb\u009b‮\n', cut: false });
+  const last = await run('ticket', 'diff', 'S-1');
+  expect(last).toEqual({ code: 0, out: 'api: 02-build round 1 -> 03-build round 1\n+a?[31m\tb??\n', err: '' });
+  env.git.diffTrees = async () => ({ text: '+a\n', cut: true });
+  expect((await run('ticket', 'diff', 'S-1', '--stage', 'build', '--rounds', '1..3')).out).toBe('api: 01-build round 1 -> 03-build round 1\n+a\n(cut at 256 KiB)\n');
+  expect(JSON.parse((await run('ticket', 'diff', 'S-1', '--json')).out)).toMatchObject([{ repo: 'api', text: '+a\n', cut: true, fromRound: '02-build round 1' }]);
+  for (const rounds of ['2', '1..', '..2', '1-2', '1..2..3', 'a..b', '1.5..2']) {
+    expect(await run('ticket', 'diff', 'S-1', '--rounds', rounds)).toMatchObject({ code: 2, out: '', err: expect.stringContaining('--rounds must be <a>..<b>') }); // a..b is required
+  }
+  expect(await run('ticket', 'diff', 'S-1', '--rounds', '1..9')).toMatchObject({ code: 1, err: 'error: ticket S-1 has kept rounds 1 to 3\n' });
+  expect(await run('ticket', 'diff', 'S-1', '--stage', 'review')).toMatchObject({ code: 1, err: 'error: ticket S-1 has fewer than two kept rounds\n' });
+  expect((await run('ticket', 'diff')).code).toBe(2);
+});
