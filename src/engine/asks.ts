@@ -10,6 +10,7 @@ import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
 import { applyGrant, marked, requestLine, unasked } from './grants';
 import { DIFF_SENTENCE, keepRound, roundDiff } from './kept';
+import { answerLimit } from './limits';
 import { MAX_NOTES_BYTES, NOTES_SENTENCE, notesKept, takeNotes } from './reject-notes';
 import { answerReviewer } from './panel';
 import { sendPrompt, sendWaiting } from './pending';
@@ -353,6 +354,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
       return answerPr(core, ticket, run, answered);
     case 'reviewer':
       return answerReviewer(core, ticket, run, answered);
+    case 'limit':
+      return answerLimit(core, ticket, answered);
     case 'budget':
       applyBudget(core, answered); // a reject pauses the ticket
       // An approval is told when a paused ticket is resumed, or a queued one has its slot (the scheduler delivers it).

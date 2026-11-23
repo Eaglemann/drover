@@ -1,0 +1,20 @@
+# Fixtures of Task A4 (plan 4), shape only: field names, value types and Claude Code's own fixed phrases were read once, read-only,
+# from real Claude Code session records that hold a usage-limit stop. Every value is an invented placeholder (ids, times, paths, model
+# names, numbers, and all text but the fixed phrases). Nothing of a conversation is in here.
+#
+# claude-limit.jsonl: VERIFIED (its shape was read from real records). Line 1 is an ordinary assistant message; line 2 is the record of
+# a usage-limit stop: type assistant, isApiErrorMessage true, error "rate_limit", apiErrorStatus 429, a synthetic message with zero usage,
+# the reset time as epoch seconds in quotaLimits.resetsAt and apiErrorParams.rate_limit_info.resetsAt (rateLimitType was seen as
+# five_hour, seven_day and seven_day_overage_included). A rate limit that is no usage limit has the same error and none of apiError,
+# apiErrorParams and quotaLimits. No record holds a window figure (a used share): windowOf returns null for Claude Code.
+#
+# claude-banner.txt (this file): UNVERIFIED AS A SCREEN. The phrase below is the text of the limit record's synthetic message, not a
+# pane read. The phrases seen in records:
+#   You've hit your session limit · resets <time> (<zone>)
+#   You've hit your weekly limit · resets <date> at <time> (<zone>)
+#   You've hit your <model> limit · resets <date and time> (<zone>). /model to switch models.
+#   You've reached your <model> limit. Run /usage-credits to continue or switch models with /model.
+#
+# Codex: no sample of a real Codex limit stop exists; its detection is off.
+placeholder line of earlier output
+You've hit your session limit · resets 3pm (Placeholder/Zone)

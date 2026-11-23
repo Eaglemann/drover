@@ -13,6 +13,7 @@ import type { Core } from '../engine/core';
 import { EngineError } from '../engine/errors';
 import { ownDir, readKept, resultFile } from '../engine/folder';
 import { keptRounds, roundsDiff } from '../engine/kept';
+import { clearHold, limitsView } from '../engine/limits';
 import { present } from '../engine/ownership';
 import { type LoopInput, LOOP_ROUNDS, loopPlan, startLoop } from '../engine/oneoff';
 import { openReview, prepareReview } from '../engine/prreview';
@@ -346,6 +347,12 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     board: p => boardView(repo, optStr(p, 'project')),
     inbox: p => inboxRows(repo, optStr(p, 'project')),
     stats: p => stats(repo, optStr(p, 'project')),
+    // The holds on agent kinds, the limited runs and the near-limit warnings; `limits.clear` drops a kind's hold and has its waiting runs tried now (engine/limits.ts).
+    limits: () => limitsView(repo, Date.now()),
+    'limits.clear': async p => {
+      const kind = p.kind === 'claude' || p.kind === 'codex' || p.kind === 'fake' ? p.kind : bad('kind', 'claude, codex or fake');
+      return (await engine.op(core => clearHold(core, kind)), ok);
+    },
     // Failed tickets with why they failed (their last `stage.fail` or `ticket.fail`), but those whose `failed` ask is open: the inbox shows that one.
     failed: () => repo.ticketRows().filter(t => t.state === 'failed' && !repo.openAsks().some(a => a.ticket === t.key && a.kind === 'failed')).map(t => ({
       key: t.key, stageId: repo.getTicket(t.key)!.stageId,

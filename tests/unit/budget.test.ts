@@ -773,3 +773,36 @@ test('the budget reader stores a seat\'s tokens, reads it once more after it end
   await env.tick();
   expect(env.repo.getSeat(seat.id)!.tokens).toBe(1200); // and not again
 });
+
+test('a limited ticket\'s hook calls are judged as an active ticket\'s, and no ask is raised for it', async () => { // Task A4, D9
+  const env = await atBuild();
+  env.repo.setTicketState('S-1', 'limited'); // parked, by mistake say: its agent works on
+  expect(await bash(env, 'ls')).toEqual({ decision: 'allow' });
+  const pushed = await bash(env, 'git push origin main');
+  expect(message(pushed)).toBe('drover: this needs a human\'s approval, and none is asked for while this ticket waits for its agent\'s usage limit to reset. The action is denied.');
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(env.repo.grantsForRun(env.run.id)).toEqual([]);
+  expect(env.repo.getTicket('S-1')!.state).toBe('limited');
+});
+
+test('a Claude Code limit banner on a quiet pane parks the run and holds claude; at the probe a pane not at its input box gets a fresh agent', async () => { // Task A4
+  const env = await atBuild();
+  const { repo, herdr, clock, run } = env;
+  herdr.setStatus(run.paneId!, 'idle');
+  herdr.redraw(run.paneId!, readFileSync('tests/fixtures/limits/claude-banner.txt', 'utf8'));
+  await env.engine.tick();
+  clock.t += 61_000;
+  await env.engine.tick();
+  expect(repo.getTicket('S-1')!.state).toBe('limited');
+  expect(repo.getHold('claude')).toMatchObject({ resetsAt: null, probeAt: clock.t + 30 * 60_000 }); // a Claude Code screen gives no reset time
+  expect(promptsTo(env, run)).toEqual([]); // no nudge was typed into the banner
+  clock.t += 30 * 60_000;
+  await env.engine.tick();
+  await env.engine.idle();
+  // Its input box is not on the screen: nothing is typed there; the pane is closed and the stage starts again in the same round.
+  expect(promptsTo(env, run)).toEqual([]);
+  expect((await herdr.snapshot()).some(p => p.paneId === run.paneId)).toBe(false);
+  expect(repo.getRun(run.id)!.state).toBe('interrupted');
+  expect(liveRun(repo)).toMatchObject({ stageId: 'build', round: 1, limited: 1 });
+  expect(repo.getTicket('S-1')!.state).toBe('active');
+});

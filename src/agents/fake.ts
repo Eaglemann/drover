@@ -21,6 +21,10 @@
  * `trace.json` with exactly what it holds and is taken like a `write`; `pass-unaudited` reports a pass and does not answer the refusal.
  * `bad_trace` is refused for good, like `not_permitted`: printed, not tried again.
  *
+ * A `limit` step (or `{limit: {resets: <ISO time>}}`) prints `usage limit reached` (or `usage limit reached, resets at <ISO time>`): with
+ * the prefix every line of it has, that is the fake kind's limit banner (engine/limits.ts `LIMIT_BANNERS`). It then waits for its next
+ * line, as an agent stopped on its plan's limit does, and goes on with its next step.
+ *
  * Started in a supervisor turn's directory (`sup-<n>`, `supervisor`), it takes its steps from
  * `fake.json["@supervisor"]` instead, one per turn, counted across turns as a stage's are: `propose`
  * sends exactly what it holds, `none` proposes nothing, `hang` does nothing; an exhausted list means
@@ -41,7 +45,7 @@ import { seatIdOf, turnIdOf } from '../paths';
 import { realNearest } from '../policy/actions';
 import type { AskType } from '../types';
 
-export type Step = 'pass' | 'reject' | 'pass-unaudited'
+export type Step = 'pass' | 'reject' | 'pass-unaudited' | 'limit' | { limit: { resets: string } }
   | { trace: unknown }
   | { ask: { type: AskType; title: string; options?: string[] } }
   | { write: { file: string; text: string } };
@@ -232,6 +236,8 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
         print(`wrote ${writeGiven(ctx, step.trace)}`);
         takeStep(ticketDir, stageId);
         continue;
+      } else if (step === 'limit' || (typeof step === 'object' && step && 'limit' in step)) {
+        print(step === 'limit' ? 'usage limit reached' : `usage limit reached, resets at ${step.limit.resets}`); // the banner; its next line means the limit is over
       } else if (typeof step === 'object' && step && 'ask' in step) {
         await call('ask', step.ask);
         print(`asked: ${step.ask.title}`);

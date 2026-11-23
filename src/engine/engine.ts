@@ -31,12 +31,14 @@ import { carried, checkedTrees, closeAwaited, closeWaitOver, forgetClose, forget
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
+import { held, limited, limitMarked } from './limits';
 import { keptRepos, orderedWorktrees, pruneWorktrees, rootPane, writeWorktreeList } from './worktrees';
 
 export interface Clock { now(): number }
 export interface EngineDeps {
   repo: Repo; herdr: HerdrDriver; clock: Clock; runCheck: CheckRunner; fakeAgentCommand: (runDir: string, ctl: string) => string; git: GitReader; pr: PrDriver;
   onAsk?: (ask: Ask) => void; // called by insertAsk once the row is stored (the Telegram ping)
+  onNotice?: (title: string) => void; // a hold on an agent kind was set, or a plan window is near its limit (limits.ts): one ping each
   codexFeatures?: (home: string) => Promise<string[] | null>; // the Codex features that are on (launch.ts); the installed codex is asked when left out
 }
 
@@ -359,7 +361,7 @@ export class Engine {
     try {
       if (stage.owner !== 'human' && missingWorktreeOpen(repo, ticket.key)) return holdForWorktree(repo, ticket.key);
       if (holdForBudget(this.core, ticket, stage, feedback)) return; // a real agent's stage does not start at the cap
-      if (needsAgent(stage) && (reconcilePending(this.core) || !slotFree(repo, ticket))) return parkAtStage(repo, ticket, stage.id, feedback);
+      if (needsAgent(stage) && (reconcilePending(this.core) || !slotFree(repo, ticket) || held(this.core, ticket, stage))) return parkAtStage(repo, ticket, stage.id, feedback);
       const n = repo.runsFor(ticket.key).length + 1;
       const dir = runDir(ticket.key, n, stage.id);
       if (feedback !== undefined) keepFile(feedbackFile(ticket.key, n, stage.id), `${feedback}\n`);
@@ -450,7 +452,7 @@ export class Engine {
     const { repo, clock } = this.deps;
     forgetClose(this.core, run.id); // a pane meant to go for an earlier pass's commit is not meant to go for this one
     forgetStale(ticket, run); // nor is a stale re-check of an earlier pass counted towards this one's stop
-    runTo(repo, run.id, 'checking', { summary, proof: null });
+    runTo(repo, run.id, 'checking', { summary, proof: null, limited: 0 });
     if (!stage.check) return conditionMet(this.core, ticket, run, stage, 'reported', summary);
     this.checkWaits.set(run.id, clock.now());
     const panes = await this.snapshot();
@@ -562,6 +564,7 @@ export class Engine {
           if (this.timers.blocked(run.id, pane!.status, clock.now()) && await raiseBlock(this.core, ticket, run, stage)) continue;
           if (pane!.status !== 'blocked') await sendWaiting(this.core, ticket, run, panes);
           const verdict = this.timers.observe(run.id, pane!.status, clock.now(), stage.timeoutMin * 60_000);
+          if ((verdict || limitMarked(this.core, run)) && await limited(this.core, ticket, run, pane)) continue; // its agent's plan limit: no nudge is typed and no stop counted (limits.ts)
           if (verdict === 'nudge') await nudge(this.core, ticket, run, this.timers.minutes(run.id, clock.now()), panes);
           if (verdict === 'stop') stopStage(this.core, ticket, run, stage, this.unwired.has(run.id) ? 'the agent\'s hook is not wired' : 'timed out', this.timers.feedback(run.id) ?? run.lastOutput ?? '');
         }

@@ -32,6 +32,7 @@ import { keepFeedback, park, pendingFeedback, slotFree } from './schedule';
 import type { Core } from './core';
 import type { Engine } from './engine';
 import { message } from './errors';
+import { noteUsage } from './limits';
 import { hasOpenAsk } from './recovery';
 import { ticketTo } from './transitions';
 
@@ -80,14 +81,17 @@ export function budgetView(repo: Repo, ticket: Ticket): { tokens: number | null;
  * at a time), and stores what they say on the run or the turn (never less than what is stored: see
  * above); then has the engine look at every such ticket that is over its cap with no open ask
  * (`checkBudget`). A turn's tokens count for its project's supervisor (`supervisorUsage`), never for its
- * ticket; ending a turn over that cap is `supervise`'s. A seat's count for its ticket. Called on every daemon tick. It does not throw:
+ * ticket; ending a turn over that cap is `supervise`'s. A seat's count for its ticket. A record's limit line and window figures are handed to the
+ * engine (`noteUsage`, limits.ts). Called on every daemon tick. It does not throw:
  * a failure is logged once while it lasts, and the next tick tries again.
  */
-export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget'>, reader = new UsageReader()): { refresh(): Promise<void> } {
+export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget' | 'op'>, reader = new UsageReader()): { refresh(): Promise<void> } {
   let last: string[] = []; // `r<id>` of a run, `t<id>` of a turn, `s<id>` of a seat
   const behind = new Set<string>(); // records last read only in part
   let failing = false;
+  let notes: Promise<void>[] = []; // this refresh's readings on their way to the engine
   const unread = new Set<string>(); // records whose read failed, said once
+  const noted = new Set<string>(); // records whose last reading held a limit line: the next reading is handed on too, so one without takes the mark off
   const fail = (what: string, e: unknown) => console.error(`drover: ${what} failed: ${message(e)}`);
   /** Reads one record of `agent` and stores its numbers with `store` when they grew. */
   const take = (key: string, agent: string | undefined, had: { transcript: string | null; tokens: number | null; cacheTokens: number | null },
@@ -98,6 +102,13 @@ export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget'>, re
     if (usage?.behind) behind.add(key);
     else behind.delete(key);
     if (!usage) return;
+    // A limit line or window figures go to the engine, which only marks the run and warns (limits.ts `noteUsage`); never read while behind: the line may be an old one.
+    if (!usage.behind && (usage.limit || usage.window || noted.has(key))) {
+      const id = Number(key.slice(1));
+      notes.push(engine.op(core => noteUsage(core, key.startsWith('t') ? { turnId: id } : key.startsWith('s') ? { seatId: id } : { runId: id }, agent, usage)).catch(e => fail(`noting the limit of ${key}`, e)));
+      if (usage.limit) noted.add(key);
+      else noted.delete(key);
+    }
     // Behind, the number counts a first part of the file only; caught up, a smaller one (a file shrunk or replaced) is not stored either.
     const tokens = Math.max(usage.tokens, had.tokens ?? 0);
     const cacheTokens = Math.max(usage.cache, had.cacheTokens ?? 0);
@@ -133,7 +144,8 @@ export function budgetReader(repo: Repo, engine: Pick<Engine, 'checkBudget'>, re
           }
         }
         last = [...new Set([...live, ...behind])];
-        const checks: Promise<void>[] = [];
+        const checks: Promise<void>[] = notes;
+        notes = [];
         for (const key of tickets) {
           const ticket = repo.getTicket(key);
           if (ticket && (ticket.state === 'active' || ticket.state === 'paused') && !hasOpenAsk(repo, key) && overBudget(repo, ticket)) {

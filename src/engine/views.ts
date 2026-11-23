@@ -7,13 +7,14 @@ import { DEFAULT_LIMITS } from '../config/project';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, Proof, Proposal, ProjectConfig, Ticket, TicketState } from '../types';
 import { supervisorCap, supervisorOver, supervisorUsage } from './budget';
+import { heldReason, limitsView } from './limits';
 import { agentsLive } from './seats';
 
-/** `*` agent working, `^` waiting on you, `~` watching its pull requests, `=` paused, `!` failed (spec section 11's legend). */
-export type Mark = '*' | '^' | '~' | '=' | '!' | ' ';
+/** `*` agent working, `^` waiting on you, `~` watching its pull requests, `=` paused, `!` failed (spec section 11's legend); `z` limited: its agent's plan limit is hit (limits.ts). */
+export type Mark = '*' | '^' | '~' | '=' | '!' | 'z' | ' ';
 export interface InboxRow extends Ask { mark: '^' | '!'; stageId: string | null; proposal: Pick<Proposal, 'id' | 'answer' | 'source' | 'sourceOk'> | null }
-/** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended. */
-export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number }
+/** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended; `held`: the hold a queued ticket's next agent waits for (limits.ts), else null. */
+export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number; held: string | null }
 export interface ProjectView {
   name: string; active: number; maxActive: number; agents: number; maxAgents: number; auto: boolean;
   supervisor: { persona: string | null; working: boolean; over: boolean; tokens: number | null; cap: number };
@@ -25,6 +26,8 @@ export interface ProjectView {
   /** Reviews of someone else's pull request (tickets of kind `review`): a row of their own, not in the columns. `url`: the pull request's link, '' when none is stored. */
   reviews: { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; url: string }[];
   inbox: InboxRow[];
+  /** The holds on the agent kinds the project bills by subscription, then the near-limit warnings, as texts (limits.ts). */
+  limits: string[];
 }
 export interface BoardView { projects: ProjectView[] }
 export interface StatRow { persona: string; stage: string; runs: number; passes: number; rejects: number; attempts: number; tokens: number | null; ms: number; proof: Record<Proof, number> }
@@ -37,6 +40,7 @@ export function ticketMark(repo: Repo, ticket: Ticket): Mark {
   if (ticket.state === 'paused') return '=';
   if (ticket.state === 'waiting_human') return '^';
   if (ticket.state === 'watching') return '~';
+  if (ticket.state === 'limited') return 'z';
   return repo.runsFor(ticket.key).some(r => LIVE_RUN_STATES.includes(r.state)) ? '*' : ' ';
 }
 
@@ -66,7 +70,7 @@ function byStart(repo: Repo, tickets: Ticket[]): (Ticket & { config: ProjectConf
  */
 export const otherFlow = (t: Ticket, defaultFlow: string | null): boolean => t.kind === 'ticket' && t.flow !== null && defaultFlow !== null && t.flow !== defaultFlow;
 
-function projectView(repo: Repo, project: { name: string; auto: boolean; defaultFlow: string | null }): ProjectView {
+function projectView(repo: Repo, project: { name: string; auto: boolean; defaultFlow: string | null }, now: number): ProjectView {
   const all = repo.listTickets(project.name);
   const other = (t: Ticket): boolean => otherFlow(t, project.defaultFlow);
   const started = byStart(repo, all);
@@ -74,10 +78,18 @@ function projectView(repo: Repo, project: { name: string; auto: boolean; default
   const limits = latest?.limits ?? DEFAULT_LIMITS; // until a ticket of the project has started
   const onBoard = all.filter(t => !OFF_BOARD.includes(t.state)).sort((a, b) => (a.queuedSeq ?? Infinity) - (b.queuedSeq ?? Infinity));
   const seats = repo.liveSeats();
+  /** The hold a queued ticket waits for: the one on the kind of its next stage's agent. */
+  const held = (t: Ticket): string | null => {
+    const waits = t.state === 'queued' && !repo.runsFor(t.key).some(r => LIVE_RUN_STATES.includes(r.state)); // as `schedule` holds it: one with a live run only waits for a slot
+    const owner = waits ? (t.config?.stages.find(s => s.id === t.stageId) ?? t.config?.stages[0])?.owner : undefined;
+    const persona = owner === undefined ? undefined : t.config!.personas[owner];
+    return persona ? heldReason(repo, t.config!, t.dry ? 'fake' : persona.agent, now) : null;
+  };
   const row = (t: Ticket): BoardTicket => ({
     key: t.key, title: t.title, stageId: t.stageId ?? '', mark: ticketMark(repo, t), takenOver: t.takenOver, auto: t.auto,
-    prs: repo.prsFor(t.key).flatMap(p => (p.state === 'open' && p.url !== null ? [p.url] : [])), seats: seats.filter(s => s.ticket === t.key).length,
+    prs: repo.prsFor(t.key).flatMap(p => (p.state === 'open' && p.url !== null ? [p.url] : [])), seats: seats.filter(s => s.ticket === t.key).length, held: held(t),
   });
+  const hit = limitsView(repo, now);
   return {
     name: project.name,
     active: all.filter(t => t.state === 'active' && t.kind !== 'review').length, // as `max_active_tickets` is enforced: a review takes no ticket slot (schedule.ts `slotFree`)
@@ -99,11 +111,12 @@ function projectView(repo: Repo, project: { name: string; auto: boolean; default
       key: t.key, title: t.title, stageId: t.stageId ?? '', mark: ticketMark(repo, t), takenOver: t.takenOver, auto: t.auto, url: repo.prsFor(t.key)[0]?.url ?? '',
     })),
     inbox: inboxRows(repo, project.name),
+    limits: [...hit.holds.filter(h => !latest || latest.limits.billing[h.kind] === 'subscription').map(h => h.text), ...hit.warnings],
   };
 }
 
-export function boardView(repo: Repo, project?: string): BoardView {
-  return { projects: repo.listProjects().filter(p => project === undefined || p.name === project).map(p => projectView(repo, p)) };
+export function boardView(repo: Repo, project?: string, now = Date.now()): BoardView {
+  return { projects: repo.listProjects().filter(p => project === undefined || p.name === project).map(p => projectView(repo, p, now)) };
 }
 
 /**

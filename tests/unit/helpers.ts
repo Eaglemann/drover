@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import type { CheckRunner } from '../../src/engine/check';
-import { Engine } from '../../src/engine/engine';
+import { Engine, type EngineDeps } from '../../src/engine/engine';
 import { openRun } from '../../src/engine/control';
 import { feedbackFile, resultFile, runDir } from '../../src/engine/folder';
 import type { Change, Committed, GitReader } from '../../src/engine/git';
@@ -145,8 +145,8 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
   return git;
 }
 
-/** Engine on a temp copy of the fixture (top-level drover.yaml keys replaced by `overrides`), project added. */
-export async function setup(overrides: Record<string, unknown> = {}, runCheck: CheckRunner = checks()) {
+/** Engine on a temp copy of the fixture (top-level drover.yaml keys replaced by `overrides`), project added; `deps`: more of the engine's own (`onNotice`). */
+export async function setup(overrides: Record<string, unknown> = {}, runCheck: CheckRunner = checks(), deps: Pick<EngineDeps, 'onNotice'> = {}) {
   const projectRoot = writeTempProject(overrides);
   const stateDir = mkdtempSync(join(tmpdir(), 'drover-state-'));
   dirs.push(projectRoot, stateDir);
@@ -165,7 +165,7 @@ export async function setup(overrides: Record<string, unknown> = {}, runCheck: C
     return found && typeof at === 'string' ? { ...found, head: at } : found;
   };
   // `codexFeatures`: what the installed codex would list; no unit test starts it.
-  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr, git, codexFeatures: async () => ['hooks', 'shell_tool', 'apps'] });
+  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr, git, codexFeatures: async () => ['hooks', 'shell_tool', 'apps'], ...deps });
   settleReports(engine, repo);
   settleLaunches(engine, repo);
   await engine.addProject(projectRoot);

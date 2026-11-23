@@ -12,7 +12,7 @@ import { InitRefused, initProject } from '../init/init';
 import { stateDir } from '../paths';
 import type { Ask } from '../types';
 import {
-  type CloseRow, closeText, type FailedRow, failedLine, type InboxLineRow, inboxLine, logLine, plain, projectLine, showText, type StatsData, statsText,
+  type CloseRow, closeText, type FailedRow, failedLine, type InboxLineRow, inboxLine, type LimitsData, limitsText, limitTexts, logLine, plain, projectLine, showText, type StatsData, statsText,
   type TicketRow, ticketLine,
 } from './format';
 
@@ -100,7 +100,9 @@ async function status(): Promise<Result> {
   }
   const pid = readLockPid(stateDir());
   if (Number.isNaN(pid)) return { data: { running: false }, text: 'not running', code: 1 };
-  return { data: { running: true, pid }, text: `running (pid ${pid})` };
+  // The limit holds and near-limit warnings, as the board's header has them; a daemon that does not answer that (another version) is running all the same.
+  const limits = await call<LimitsData>('limits', {}, { autoStart: false }).then(limitTexts, () => []);
+  return { data: { running: true, pid, limits }, text: [`running (pid ${pid})`, ...limits].join('; ') };
 }
 
 const LOOP_USAGE = 'loop "<goal>" [--until <command>] [--judge <persona>] --persona <p> --repo <r> [--project <p>] [--paths <a,b>] [--rounds <n>] [--dry]';
@@ -250,6 +252,21 @@ const commands: Record<string, Cmd> = {
       const asks = await call<InboxLineRow[]>('inbox', {});
       const failed = await call<FailedRow[]>('failed', {});
       return { data: { asks, failed }, text: [...asks.map(inboxLine), ...failed.map(failedLine)].join('\n') };
+    },
+  },
+  limits: {
+    usage: 'limits', args: 0,
+    run: async () => {
+      const l = await call<LimitsData>('limits', {});
+      return { data: l, text: limitsText(l) };
+    },
+  },
+  'limits clear': {
+    usage: 'limits clear <kind>', args: 1,
+    run: async ([kind]) => {
+      if (kind !== 'claude' && kind !== 'codex' && kind !== 'fake') throw new Usage('the kind is claude, codex or fake\nusage: drover limits clear <kind>');
+      await call('limits.clear', { kind });
+      return { data: { ok: true }, text: `${kind} limit cleared` };
     },
   },
   stats: {

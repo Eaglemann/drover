@@ -53,11 +53,11 @@ test('marks follow the spec\'s legend', async () => {
   const queued = ticket('S-5', 'queued');
   expect([working, waiting, takenOver, failed, queued].map(t => ticketMark(repo, t))).toEqual(['*', '^', '=', '!', ' ']);
   expect(boardView(repo).projects[0]!.tickets).toEqual([
-    { key: 'S-1', title: 'Title S-1', stageId: 'build', mark: '*', takenOver: false, auto: null, prs: [], seats: 0 },
-    { key: 'S-2', title: 'Title S-2', stageId: 'build', mark: '^', takenOver: false, auto: null, prs: [], seats: 0 },
-    { key: 'S-3', title: 'Title S-3', stageId: 'build', mark: '=', takenOver: true, auto: null, prs: [], seats: 0 },
-    { key: 'S-4', title: 'Title S-4', stageId: 'build', mark: '!', takenOver: false, auto: null, prs: [], seats: 0 },
-    { key: 'S-5', title: 'Title S-5', stageId: 'build', mark: ' ', takenOver: false, auto: null, prs: [], seats: 0 },
+    { key: 'S-1', title: 'Title S-1', stageId: 'build', mark: '*', takenOver: false, auto: null, prs: [], seats: 0, held: null },
+    { key: 'S-2', title: 'Title S-2', stageId: 'build', mark: '^', takenOver: false, auto: null, prs: [], seats: 0, held: null },
+    { key: 'S-3', title: 'Title S-3', stageId: 'build', mark: '=', takenOver: true, auto: null, prs: [], seats: 0, held: null },
+    { key: 'S-4', title: 'Title S-4', stageId: 'build', mark: '!', takenOver: false, auto: null, prs: [], seats: 0, held: null },
+    { key: 'S-5', title: 'Title S-5', stageId: 'build', mark: ' ', takenOver: false, auto: null, prs: [], seats: 0, held: null },
   ]);
 });
 
@@ -125,7 +125,7 @@ test('a project with no ticket started has the default limits, no supervisor and
   const { repo } = await store();
   expect(boardView(repo)).toEqual({ projects: [{
     name: 'shop', active: 0, maxActive: 5, agents: 0, maxAgents: 8, auto: false,
-    supervisor: { persona: null, working: false, over: false, tokens: null, cap: 2_000_000 }, columns: [], tickets: [], flows: [], reviews: [], inbox: [],
+    supervisor: { persona: null, working: false, over: false, tokens: null, cap: 2_000_000 }, columns: [], tickets: [], flows: [], reviews: [], inbox: [], limits: [],
   }] });
   expect(boardView(repo, 'other')).toEqual({ projects: [] });
 });
@@ -210,7 +210,7 @@ test('a ticket of another flow is in its flow row, not in the columns', async ()
   const view = boardView(repo).projects[0]!;
   expect(view.tickets.map(t => t.key)).toEqual(['F-1', 'F-2', 'LOOP-1']);
   expect(view.flows.map(f => [f.name, f.tickets.map(t => t.key)])).toEqual([['alpha', ['A-1']], ['bug', ['B-1']], ['zeta', ['Z-1', 'Z-2']]]); // by flow name, whatever the queue's order
-  expect(view.flows[1]).toEqual({ name: 'bug', tickets: [{ key: 'B-1', title: 'Title B-1', stageId: 'review', mark: '*', takenOver: false, auto: null, prs: [], seats: 0 }] });
+  expect(view.flows[1]).toEqual({ name: 'bug', tickets: [{ key: 'B-1', title: 'Title B-1', stageId: 'review', mark: '*', takenOver: false, auto: null, prs: [], seats: 0, held: null }] });
   expect(view.columns).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr', 'loop']); // `ship`, a stage of the bug flow alone, is no column
   expect(view.active).toBe(6); // a ticket in a flow row takes a slot as any other
   // The default flow is the one stored for the project (at `project add`, and at each ticket start): the project's file is not read here.
@@ -247,4 +247,33 @@ test('the CLI\'s own row types take the views\' shapes', () => {
   const rows = (r: InboxRow[]): InboxLineRow[] => r;
   const data = (d: ReturnType<typeof stats>): StatsData => d;
   expect([rows([]), data({ personas: [], supervisors: [] })]).toEqual([[], { personas: [], supervisors: [] }]);
+});
+
+test('a limited ticket is marked z, a queued one says the hold it waits for, and the project shows its holds', async () => {
+  const { repo, ticket, run } = await store();
+  const at = new Date(2026, 10, 22, 10, 0).getTime();
+  const limited = ticket('S-1', 'limited');
+  run('S-1', 'working');
+  ticket('S-2', 'queued');
+  ticket('S-3', 'queued', { stageId: 'test' }); // a human's stage: no agent of a held kind
+  expect(ticketMark(repo, limited)).toBe('z');
+  expect(boardView(repo, undefined, at).projects[0]).toMatchObject({ limits: [], tickets: [{ key: 'S-1', mark: 'z', held: null }, { key: 'S-2', held: null }, { key: 'S-3', held: null }] });
+  repo.setHold({ kind: 'fake', since: at, resetsAt: new Date(2026, 10, 22, 14, 10).getTime(), probeAt: null, asked: false });
+  repo.setHold({ kind: 'codex', since: at, resetsAt: null, probeAt: at + 60_000, asked: false });
+  const view = boardView(repo, undefined, at).projects[0]!;
+  expect(view.limits).toEqual(['codex limit, reset unknown', 'fake limit, resets 14:10']);
+  expect(view.tickets.map(t => t.held)).toEqual([null, 'fake limit, resets 14:10', null]); // the minimalist is a fake agent
+  expect(boardView(repo, undefined, new Date(2026, 10, 22, 14, 11).getTime()).projects[0]!.tickets[1]!.held).toBeNull(); // its reset has passed
+});
+
+test('limits and limits.clear over the socket; ping needs no key', async () => {
+  const env = await serve();
+  const at = Date.now() + 3600_000;
+  env.repo.setHold({ kind: 'claude', since: Date.now(), resetsAt: at, probeAt: null, asked: false });
+  const view = await call<{ holds: { kind: string; text: string }[]; limited: unknown[]; warnings: string[] }>('limits', {});
+  expect(view).toMatchObject({ holds: [{ kind: 'claude', resetsAt: at, text: expect.stringMatching(/^claude limit, resets \d\d:\d\d$/) }], limited: [], warnings: [] });
+  await expect(call('limits.clear', { kind: 'gpt' })).rejects.toMatchObject({ code: 'bad_params' });
+  await call('limits.clear', { kind: 'claude' });
+  expect(env.repo.getHold('claude')).toBeNull();
+  expect((await call<{ projects: { limits: string[] }[] }>('board', {})).projects[0]!.limits).toEqual([]);
 });

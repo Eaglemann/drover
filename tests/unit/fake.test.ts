@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { type FakeContext, peekStep, runFake, type Step, takeStep } from '../../src/agents/fake';
+import { bannerOf } from '../../src/engine/limits';
 import { ctlDir, turnCtl, turnDir } from '../../src/agents/channel';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { seatHandlers } from '../../src/daemon/seats';
@@ -579,3 +580,19 @@ test('the fake agent as the daemon starts it passes an audited stage with two do
   expect(JSON.parse(readFileSync(join(ticketDir('SHOP-1'), 'traces', '01-build.json'), 'utf8'))).toEqual({ criteria: [{ id: 'AC-1', evidence: [{ kind: 'output', path: 'audit.txt' }] }] });
   expect(await new Response(agent.stdout).text()).toBe('drover fake agent: started\ndrover fake agent: done: pass\n');
 }, 20_000);
+
+test('a limit step prints the banner, waits for its next line and then goes on', async () => {
+  const ctx = context({ build: ['limit', 'pass'] });
+  const first = await drive(ctx, []);
+  expect(first.printed).toEqual(['started', 'usage limit reached']);
+  expect(first.calls).toEqual([]); // no done: it waits
+  const ctx2 = context({ build: ['limit', 'pass'] });
+  const both = await drive(ctx2, ['The usage limit that stopped you is over.']);
+  expect(both.printed).toEqual(['started', 'usage limit reached', 'done: pass']);
+  expect(both.calls.map(c => c.method)).toEqual(['done']);
+  const timed = await drive(context({ build: [{ limit: { resets: '2026-11-22T14:10:00Z' } }] }), []);
+  expect(timed.printed).toEqual(['started', 'usage limit reached, resets at 2026-11-22T14:10:00Z']);
+  // What the daemon reads of it in the pane is the banner, with its reset time.
+  expect(bannerOf('fake', `drover fake agent: ${timed.printed[1]}`, Date.parse('2026-11-22T10:00:00Z'))).toEqual({ resetsAt: Date.parse('2026-11-22T14:10:00Z') });
+  expect(bannerOf('fake', `drover fake agent: ${first.printed[1]}`, 0)).toEqual({ resetsAt: null });
+});

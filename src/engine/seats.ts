@@ -23,6 +23,7 @@ import { closePane, fakeRun, openRun } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { keepFile, readKept } from './folder';
+import { heldFor, seatLimited } from './limits'; // a cycle: used only when called
 import { ours, present } from './ownership';
 import { settlers, vetters } from './seat-roles';
 import { hasOpenAsk } from './recovery';
@@ -269,10 +270,11 @@ export async function seatDone(core: Core, seatId: number, summary: string): Pro
  * - the panes ended seats still name are closed;
  * - a seat that has not ended ends `cancelled` when its ticket is cancelled, done or failed or its run
  *   is no longer open; one that started ends `timed_out` after its time (a reviewer the stage's
- *   `timeout`, a judge `JUDGE_TIMEOUT_MS`), or `interrupted` when its pane is gone or its agent exited;
+ *   `timeout`, a judge `JUDGE_TIMEOUT_MS`), or `interrupted` when its pane is gone or its agent exited, or, when its agent
+ *   stopped on its plan's limit, `limited` (`seatLimited`, limits.ts: no retry is used, and its ticket waits);
  * - queued seats start, lowest id first, each while its ticket is active and under its token budget and
  *   its project has an agent slot (`agentsLive`; a judge does not count the run it judges, which is
- *   `checking` while its judge is wanted: it takes that run's slot). A ticket at its budget with no
+ *   `checking` while its judge is wanted: it takes that run's slot), and its agent's kind is not held for a plan limit (limits.ts). A ticket at its budget with no
  *   open ask raises the budget ask (`raiseBudget`): its approval lets the next pass start them. A
  *   successor queued by a failed start waits for the next pass;
  * - each live run without proof, of an active ticket, whose seats of its present round have all ended
@@ -297,7 +299,8 @@ export async function seatsPass(core: Core): Promise<void> {
     await each(live, async seat => {
       const why = endsWhy(core, seat, panes) ?? (await agentGone(core, seat, panes));
       if (!why) return;
-      await endSeat(core, seat, ...why, panes);
+      // A seat about to end for its time or its pane may be one whose agent stopped on its plan's limit: that ends it `limited` instead (limits.ts).
+      if ((why[0] !== 'timed_out' && why[0] !== 'interrupted') || !(await seatLimited(core, seat))) await endSeat(core, seat, ...why, panes);
       if (seat.paneId !== null) panes = await core.snapshot(); // what is left decides whether the next one is a workspace's last pane
     });
     await each(repo.liveSeats().filter(s => s.state === 'queued'), async seat => {
@@ -307,7 +310,7 @@ export async function seatsPass(core: Core): Promise<void> {
         if (!hasOpenAsk(repo, ticket.key)) await raiseBudget(core, ticket.key);
         return;
       }
-      if (!panes || agentsLive(repo, ticket.project, seat.role === 'judge' ? seat.runId : undefined) >= ticket.config!.limits.maxAgents) return;
+      if (!panes || heldFor(core, ticket, seat.persona) !== null || agentsLive(repo, ticket.project, seat.role === 'judge' ? seat.runId : undefined) >= ticket.config!.limits.maxAgents) return;
       await startSeat(core, ticket, seat, panes);
     });
   }

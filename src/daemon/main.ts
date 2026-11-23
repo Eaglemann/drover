@@ -110,6 +110,7 @@ async function main(): Promise<void> {
     const engine = new Engine({
       repo, herdr, clock: { now: Date.now }, runCheck, fakeAgentCommand: (runDir, ctl) => fakeAgentCommand(runDir, ctl), git: realGit, pr: prDriver(),
       onAsk: a => pinger?.ping(a.ticket, a.title),
+      onNotice: t => pinger?.ping('drover', t), // a limit hold, or a plan window near its limit: a fixed text of drover's own (engine/limits.ts)
     });
     let stopping = false;
     let channel: ReturnType<typeof startAgentChannel> | undefined;

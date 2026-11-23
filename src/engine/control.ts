@@ -237,13 +237,14 @@ export async function restartStage(core: Core, ticket: Ticket, run: StageRun, wh
  * Stops the ticket's timers; panes and open asks stay as they are. `answered` is the ask whose
  * answer this carries out (a reject-limit `take over`, a budget reject; see `logApplied`). `reason`
  * is logged: the supervisor's, when it paused the ticket (proposals.ts). A ticket watching its pull
- * requests is not paused: nothing of it runs (watch.ts); it is cancelled or moved. Its seats end
+ * requests is not paused: nothing of it runs (watch.ts); it is cancelled or moved. A limited one (limits.ts) is paused as any other: resumed, it is
+ * active, and the next look parks it again if its limit still shows. Its seats end
  * `cancelled` (their panes are closed by the pass that follows): `resume` seats the unfinished again.
  */
 export function pause(core: Core, ticket: Ticket, answered?: Ask, actor: Actor = 'human', reason?: string): void {
   const { repo } = core.deps;
   if (ticket.state === 'watching') throw new EngineError('bad_state', `ticket ${ticket.key} is watching its pull requests: nothing runs; cancel or move it instead`);
-  requireState(ticket, ['queued', 'active', 'waiting_human'], 'pause');
+  requireState(ticket, ['queued', 'active', 'waiting_human', 'limited'], 'pause');
   const run = openRun(repo, ticket.key);
   if (run) core.dropTimers(run.id);
   ticketTo(repo, ticket.key, 'paused');
@@ -255,13 +256,13 @@ export function pause(core: Core, ticket: Ticket, answered?: Ask, actor: Actor =
 const noPane = (ticket: Ticket) => new EngineError('bad_state', `ticket ${ticket.key} has no agent pane to take over`);
 
 /**
- * The open run a human can take over, as the store has it: the ticket is active or waiting on the
- * human, and its open run has a pane and is not waiting at its gate (its agent is done: the gate's
+ * The open run a human can take over, as the store has it: the ticket is active, waiting on the
+ * human or limited (limits.ts), and its open run has a pane and is not waiting at its gate (its agent is done: the gate's
  * answer is what it waits for).
  */
 function runToTake(repo: Repo, ticket: Ticket): StageRun {
   const run = openRun(repo, ticket.key);
-  if ((ticket.state !== 'active' && ticket.state !== 'waiting_human') || !run?.paneId) throw noPane(ticket);
+  if ((ticket.state !== 'active' && ticket.state !== 'waiting_human' && ticket.state !== 'limited') || !run?.paneId) throw noPane(ticket);
   if (run.state === 'waiting_gate') throw new EngineError('bad_state', `cannot take over ticket ${ticket.key}: its ${run.stageId} stage waits at its gate; answer the gate ask instead`);
   return run;
 }
@@ -374,7 +375,7 @@ export async function resume(core: Core, ticket: Ticket): Promise<void> {
  */
 export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promise<void> {
   const { repo } = core.deps;
-  requireState(ticket, ['new', 'queued', 'active', 'waiting_human', 'paused', 'failed', 'watching'], 'cancel');
+  requireState(ticket, ['new', 'queued', 'active', 'waiting_human', 'paused', 'failed', 'watching', 'limited'], 'cancel');
   const run = openRun(repo, ticket.key);
   if (run) endRun(core, run, 'ticket cancelled');
   supersede(core, ticket.key, () => true, 'ticket cancelled');

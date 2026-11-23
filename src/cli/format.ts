@@ -126,3 +126,13 @@ export function showText(s: {
   if (s.worktrees.length) lines.push('worktrees:', ...s.worktrees.map(w => plain(`  ${w.repo}  ${w.path}`)));
   return lines.join('\n');
 }
+
+/** What `drover limits` and `drover daemon status` show (engine/limits.ts `limitsView`): texts of drover's own, shown cleaned all the same. */
+export interface LimitsData { holds: { kind: string; text: string }[]; limited: { ticket: string; runId: number; kind: string }[]; warnings: string[] }
+
+/** The holds and the near-limit warnings, as the board's header says them. */
+export const limitTexts = (l: LimitsData): string[] => [...l.holds.map(h => h.text), ...l.warnings].map(plain);
+
+/** `drover limits`: each hold and warning, then each limited run. */
+export const limitsText = (l: LimitsData): string =>
+  [...limitTexts(l), ...l.limited.map(r => plain(`limited: ${r.ticket} (run ${r.runId}, ${r.kind})`))].join('\n') || 'no limit is in effect';

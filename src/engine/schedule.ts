@@ -9,6 +9,7 @@ import type { Core } from './core';
 import { message } from './errors';
 import { readRegular } from './folder';
 import { prunePass } from './kept';
+import { held, limitsPass } from './limits';
 import { isOwnerless, needsAgent, startOwnerless } from './ownerless';
 import { agentsLive, panelsOwed, seatsPass } from './seats';
 import { closeAwaited } from './stage-diff';
@@ -138,8 +139,8 @@ export async function proceed(core: Core, ticket: Ticket): Promise<void> {
  * that is full stops taking tickets, the others go on; a review, which needs no ticket slot, is neither held back by a full project nor
  * makes one full. One that cannot be continued fails alone,
  * unless it has ended meanwhile, which keeps its state. Then the passes that start work outside the
- * queue, each on its own (`runPass`): the watch's poll (watch.ts), and the seats' (seats.ts). Last, the kept refs of tickets that
- * ended are dropped (kept.ts `prunePass`).
+ * queue, each on its own (`runPass`): the watch's poll (watch.ts), and the seats' (seats.ts). Then the kept refs of tickets that
+ * ended are dropped (kept.ts `prunePass`). Last, the holds on agent kinds and the limited tickets are looked at (limits.ts `limitsPass`).
  */
 export async function schedule(core: Core): Promise<void> {
   const { repo } = core.deps;
@@ -156,6 +157,8 @@ export async function schedule(core: Core): Promise<void> {
         if (t.kind !== 'review') full.add(ticket.project);
         continue;
       }
+      // Its stage's agent is of a kind whose plan limit is hit (limits.ts): it stays queued, and takes no place from the tickets behind it.
+      if (held(core, ticket, stage) && !repo.runsFor(t.key).some(r => LIVE_RUN_STATES.includes(r.state))) continue;
       await proceed(core, ticket);
     } catch (e) {
       core.failTicket(ticket, message(e));
@@ -164,6 +167,7 @@ export async function schedule(core: Core): Promise<void> {
   await runPass(core, 'watchPass', watchPass);
   await runPass(core, 'seatsPass', seatsPass);
   await runPass(core, 'prunePass', prunePass);
+  await runPass(core, 'limitsPass', limitsPass);
 }
 
 const passErrors = new WeakMap<Core, Set<string>>(); // the passes that threw the last time they ran, per engine

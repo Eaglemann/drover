@@ -11,9 +11,10 @@ export const MAX_LINE = 1024 * 1024;
  * (the board view's `flows`; `flow` in the params of `ticket.add` and `ticket.start`). 3: a project's stored default flow (`defaultFlow` in
  * `project.list`; `otherFlow` on the ticket of `ticket.add`, `ticket.list` and `ticket.show`). 4: kept rounds and reject notes (`notes` in
  * the params of `ask.answer`; `rounds` in those of `ticket.diff`; the methods `ticket.rounds` and `ask.notes`). 5: `warning` in the
- * answer of `ask.answer`, when a reject could not take its ask's notes file.
+ * answer of `ask.answer`, when a reject could not take its ask's notes file. 6: plan limits (the board view's `limits` and each ticket's
+ * `held`, the mark `z`; the methods `limits` and `limits.clear`).
  */
-export const PROTOCOL = 5;
+export const PROTOCOL = 6;
 /** What a client says of a daemon whose `ping` gives another `PROTOCOL`, or none. */
 export const WRONG_VERSION = 'the running daemon is from another version of drover: run drover daemon stop, then try again';
 

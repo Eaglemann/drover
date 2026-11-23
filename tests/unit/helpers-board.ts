@@ -3,7 +3,7 @@ import type { BoardAsk, BoardProject, BoardReview, BoardTicket, BoardView, Ui } 
 export const ui = (extra: Partial<Ui> = {}): Ui => ({ project: 0, focus: 'board', row: 0, mode: 'list', status: null, ...extra });
 
 export const ticket = (key: string, stageId: string, mark: BoardTicket['mark'], extra: Partial<BoardTicket> = {}): BoardTicket =>
-  ({ key, title: `Title ${key}`, stageId, mark, takenOver: false, auto: null, prs: [], seats: 0, ...extra });
+  ({ key, title: `Title ${key}`, stageId, mark, takenOver: false, auto: null, prs: [], seats: 0, held: null, ...extra });
 
 export const review = (key: string, stageId: string, mark: BoardReview['mark'], url = `https://github.com/acme/api/pull/${key.split('-').at(-1)}`): BoardReview =>
   ({ key, title: `Title ${key}`, stageId, mark, url, takenOver: false, auto: null });
@@ -14,7 +14,7 @@ export const ask = (id: number, key: string, type: BoardAsk['type'], title: stri
 export const project = (extra: Partial<BoardProject> = {}): BoardProject => ({
   name: 'shop', active: 3, maxActive: 5, agents: 2, maxAgents: 8, auto: false,
   supervisor: { persona: 'dispatcher', working: false, over: false, tokens: null, cap: 2_000_000 },
-  columns: ['intake', 'spec', 'build', 'review', 'test', 'pr', 'watch'], tickets: [], flows: [], reviews: [], inbox: [], ...extra,
+  columns: ['intake', 'spec', 'build', 'review', 'test', 'pr', 'watch'], tickets: [], flows: [], reviews: [], inbox: [], limits: [], ...extra,
 });
 
 /** The spec's sketch: shop at 3/5 active, SHOP-150 ^ in spec, SHOP-142 * in build, three asks, one with a proposal. */

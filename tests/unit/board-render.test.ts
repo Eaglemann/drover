@@ -1,12 +1,12 @@
 import { expect, test } from 'bun:test';
-import type { BoardView } from '../../src/board/keys';
+import { type BoardView, boardOrder } from '../../src/board/keys';
 import type * as Board from '../../src/board/keys';
 import { detailMax, fit, proposalFits, render, type TicketDetail } from '../../src/board/render';
 import type * as Views from '../../src/engine/views';
 import { ask, project, review, reviewing, sketch, ticket, ui } from './helpers-board';
 
 const width = (l: string) => Bun.stringWidth(l.replace(/\x1b\[[0-9;]*m/g, ''));
-const LEGEND = '  * agent working   ^ waiting on you   ~ watching   = paused   ! failed';
+const LEGEND = '  * agent working  ^ waiting on you  ~ watching  = paused  ! failed  z limited';
 
 /** Agent-written text that tries to drive the terminal, or to break the layout. */
 const NASTY = [
@@ -378,4 +378,28 @@ test('a long flow name is cut so that the row\'s tickets, the selected one inclu
     for (const l of lines) expect(width(l)).toBe(cols);
   }
   expect(render(manyFlows(1, () => 'bug'), ui(), 40, 24).some(l => l.startsWith('| bug  T-1 * (build)'))).toBe(true); // a short name is whole
+});
+
+test('the header shows a hold and a warning; a limited ticket is marked z', () => {
+  const v = sketch();
+  v.projects[0]!.limits = ['claude limit, resets 14:10', 'codex 5h 83% resets 14:10'];
+  v.projects[0]!.tickets.push(ticket('S-1', 'build', 'z'), ticket('S-2', 'build', ' ', { held: 'claude limit, resets 14:10' }));
+  const lines = render(v, ui(), 100, 24);
+  expect(lines[0]).toContain('claude limit, resets 14:10');
+  expect(lines[0]).toContain('codex 5h 83% resets 14:10');
+  expect(lines[0]).toEndWith(' claude limit, resets 14:10, codex 5h 83% resets 14:10, 3/5 active, 2/8 agents +');
+  expect(lines.some(l => l.includes('S-1 z'))).toBe(true);
+  expect(lines.every(l => width(l) === 100)).toBe(true);
+  expect(lines).toContain(fit(LEGEND, 100));
+  // A header too narrow for it all is cut as one line, and what a text holds is shown cleaned.
+  v.projects[0]!.limits = ['claude limit\x1b[31m, resets 14:10'];
+  for (const cols of [40, 100]) {
+    const narrow = render(v, ui(), cols, 24);
+    expect(narrow.every(l => width(l) === cols)).toBe(true);
+    clean(narrow);
+  }
+  // The detail of a ticket that waits for a hold says so.
+  const row = boardOrder(v.projects[0]!).findIndex(t => t.key === 'S-2');
+  const order = render(v, ui({ row, mode: 'detail' }), 100, 24, { show: { ticket: { key: 'S-2', title: 'T', state: 'queued', stageId: 'build', kind: 'ticket' }, runs: [], tokens: null, cacheTokens: null, budget: null, prs: [], seats: [] }, log: [] });
+  expect(order.some(l => l.includes('waits: claude limit, resets 14:10'))).toBe(true);
 });

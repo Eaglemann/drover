@@ -15,6 +15,7 @@ import { message } from './errors';
 import { feedbackFile, readKept, readTicketRepos } from './folder';
 import { scopeKept } from './gates';
 import { pruneLeft } from './kept';
+import { answerLimit, limited } from './limits';
 import { applyGrant, raiseUnraised } from './grants';
 import { isOwnerless, startOwnerless } from './ownerless';
 import { present } from './ownership';
@@ -148,7 +149,7 @@ async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<voi
  * the ask is only marked applied (`logApplied`). The same goes for a worktree `approve` whose
  * worktree is there and for a gate's or human stage's answer whose run has ended; while those two
  * are still due they are `handleMissing`'s and `settleGate`'s.
- * A reject-limit, failed ticket's, diff, script, pr or reviewer ask's answer is carried out by the function `answer` uses,
+ * A reject-limit, failed ticket's, diff, script, pr, reviewer or limit ask's answer is carried out by the function `answer` uses,
  * which marks it applied with its first state write; on an ended ticket it is only marked applied.
  * Returns whether the ticket was cancelled, or a stage started, here: nothing else is left to settle.
  */
@@ -188,7 +189,7 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
     else applyBudget(core, ask);
   }
   for (const ask of repo.asksForTicket(key)) {
-    if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed' && ask.kind !== 'diff' && ask.kind !== 'script' && ask.kind !== 'pr' && ask.kind !== 'reviewer') || !unapplied(ask)) continue;
+    if ((ask.kind !== 'reject_limit' && ask.kind !== 'failed' && ask.kind !== 'diff' && ask.kind !== 'script' && ask.kind !== 'pr' && ask.kind !== 'reviewer' && ask.kind !== 'limit') || !unapplied(ask)) continue;
     const ticket = core.ticket(key);
     const of = ask.runId === null ? null : repo.getRun(ask.runId);
     // A diff, script, pr or reviewer ask's answer is for its run as the ask left it: on one that has ended, or on a ticket no longer waiting, it is over.
@@ -210,6 +211,11 @@ async function carryOutWord(core: Core, key: string, missing: Worktree[]): Promi
     }
     if (ask.kind === 'reviewer') {
       answerReviewer(core, ticket, of!, ask); // the pass that follows settles the panel, or starts the seat
+      continue;
+    }
+    if (ask.kind === 'limit') {
+      await answerLimit(core, ticket, ask); // `keep waiting`: limited again, and the scheduler's; `cancel`: cancelled
+      if (ask.answer === 'cancel') return true;
       continue;
     }
     await (ask.kind === 'failed' ? applyFailed : applyRejectLimit)(core, ticket, ask);
@@ -441,6 +447,7 @@ async function nudge(core: Core, ticket: Ticket, run: StageRun, panes: PaneInfo[
 export async function interrupt(
   core: Core, ticket: Ticket, run: StageRun, present: boolean, when: 'daemon_restarted' | 'herdr_restarted' | 'running', panes?: PaneInfo[],
 ): Promise<void> {
+  if (await limited(core, ticket, run)) return; // its record says its agent stopped on a limit: parked, not interrupted (limits.ts)
   const stage = core.stage(ticket, run.stageId);
   const why = run.paneId === null ? `run ${run.id} was starting and has no pane`
     : present ? `run ${run.id} was still starting` : `the pane of run ${run.id} is gone`;

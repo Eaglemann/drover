@@ -18,7 +18,7 @@ export interface TicketDetail {
 /** The status line while a dropped paste's rest is thrown away (Ui.held). */
 export const PASTE_HELD = 'paste dropped: press esc to go on';
 export const NO_DAEMON = 'drover daemon is not running; retrying (start it: drover daemon ensure)';
-const LEGEND = '  * agent working   ^ waiting on you   ~ watching   = paused   ! failed';
+const LEGEND = '  * agent working  ^ waiting on you  ~ watching  = paused  ! failed  z limited';
 const REVERSE = '\x1b[7m';
 const RESET = '\x1b[0m';
 const LOG_LINES = 20;
@@ -90,7 +90,7 @@ const scroll = (row: number, shown: number) => Math.max(0, row - shown + 1);
 
 function header(p: BoardProject, cols: number): string {
   const counts = `${p.active}/${p.maxActive} active, ${p.agents}/${p.maxAgents} agents${p.auto ? ', auto' : ''}${p.supervisor.over ? ', supervisor over budget' : ''}`;
-  return rule(`+ BOARD - ${p.name} `, ` ${counts} +`, cols);
+  return rule(`+ BOARD - ${p.name} `, ` ${[...p.limits, counts].join(', ')} +`, cols); // a limit hold or a near-limit warning comes first (engine/limits.ts)
 }
 
 /** Whether the ask's inbox line shows its proposal whole at this width; `enter` on a row that does not opens its detail instead. */
@@ -223,6 +223,7 @@ function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { 
     lines: [
       `${t.key}  ${t.title}`,
       `${t.state}  ${t.stageId ?? '-'}${t.takenOver ? '  taken over' : ''}${t.kind === 'ticket' ? '' : `  ${t.kind}`}`,
+      ...(ticket?.held ? [`waits: ${ticket.held}`] : []),
       tokensLine(d.show),
       ...(d.show.prs.length ? ['pull requests:', ...d.show.prs.map(prLine)] : []),
       'runs:',

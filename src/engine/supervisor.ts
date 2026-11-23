@@ -31,6 +31,7 @@ import { agentFileDrift, driftError } from './agent-files';
 import { message } from './errors';
 import { askFile, writeAskFile } from './folder';
 import { cleaned, notReady, READY_WAIT_MS } from './launching';
+import { freeTurn, heldFor, MAX_LIMITED, turnLimited } from './limits'; // a cycle: used only when called
 import { ours, present } from './ownership';
 import { turnTo } from './transitions';
 import { orderedWorktrees, rootPane } from './worktrees';
@@ -48,14 +49,17 @@ const marks = <T>(map: WeakMap<Core, Set<T>>, core: Core): Set<T> => map.get(cor
 /**
  * Whether the ask gets a turn now: an open question or choice of a supervised kind, on a ticket whose
  * config names a supervisor and that is not taken over, of a project whose supervisor is not at its
- * token cap, with no proposal yet, and no turn yet or one that was interrupted (at most `MAX_TURNS_PER_ASK`).
+ * token cap, with no proposal yet, and no turn yet or one that was interrupted (at most `MAX_TURNS_PER_ASK`; a turn that ended
+ * `limited` is not counted while its kind is one that is held).
  */
 export function eligible(repo: Repo, ask: Ask): boolean {
   if (ask.state !== 'open' || (ask.type !== 'question' && ask.type !== 'choice') || !SUPERVISED_KINDS.includes(ask.kind)) return false;
   const ticket = repo.getTicket(ask.ticket);
   if (!ticket?.config?.supervisor || ticket.takenOver || repo.proposalFor(ask.id) || supervisorOver(repo, ticket.project)) return false;
-  const turns = repo.turnsForAsk(ask.id);
-  return turns.length < MAX_TURNS_PER_ASK && turns.every(t => t.outcome === 'interrupted');
+  // A turn that ended `limited` while its kind is one that is held cost its ask no turn (limits.ts); an ask gets at most `MAX_LIMITED` of those.
+  const all = repo.turnsForAsk(ask.id);
+  const turns = all.filter(t => !freeTurn(ticket, t));
+  return all.length - turns.length < MAX_LIMITED && turns.length < MAX_TURNS_PER_ASK && turns.every(t => t.outcome === 'interrupted');
 }
 
 /** `<project>: <tokens> of <cap> tokens`, as the over-budget log line and a turn's end say it. */
@@ -131,12 +135,14 @@ export async function supervise(core: Core): Promise<void> {
   for (const project of new Set([...live!.map(t => t.project), ...repo.openAsks().map(a => repo.getTicket(a.ticket)!.project)])) sayOver(core, project);
   for (const turn of live!) {
     const why = endsWhy(core, turn, panes) ?? (await agentGone(core, turn, panes));
-    if (why && (await endTurn(core, turn, ...why, panes))) panes = await core.snapshot();
+    // A turn about to end for its time or its pane may be one whose agent stopped on its plan's limit: that ends it `limited` instead (limits.ts).
+    const limited = why !== null && (why[0] === 'timed_out' || why[0] === 'interrupted') && (await turnLimited(core, turn));
+    if (limited || (why && (await endTurn(core, turn, ...why, panes)))) panes = await core.snapshot();
   }
   const busy = new Set(repo.liveTurns().map(t => t.project));
   for (const ask of repo.openAsks()) {
     const ticket = repo.getTicket(ask.ticket)!;
-    if (busy.has(ticket.project) || !eligible(repo, ask)) continue;
+    if (busy.has(ticket.project) || !eligible(repo, ask) || heldFor(core, ticket, ticket.config!.supervisor) !== null) continue; // no turn of a kind whose plan limit is hit
     busy.add(ticket.project);
     await startTurn(core, ticket, ask);
   }

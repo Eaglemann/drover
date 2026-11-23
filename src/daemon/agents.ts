@@ -12,6 +12,7 @@ import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
 import { ownDir, runPath } from '../engine/folder';
 import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
+import { agentReported } from '../engine/limits';
 import { orderedWorktrees } from '../engine/worktrees';
 import { ticketDir } from '../paths';
 import { realNearest } from '../policy/actions';
@@ -42,6 +43,7 @@ export interface HookDeps { repo: Repo; engine: Pick<Engine, 'raiseGrantAsk' | '
 const WAIT = 'wait for the answer to the ask already raised for this run. Do nothing else until you are told.';
 const PAUSED = 'this ticket is paused by a human; the action is denied. Do nothing until you are told.';
 const NOT_LIVE = 'this stage run is not at work; the action is denied. Do nothing until you are told.';
+const LIMITED = 'this needs a human\'s approval, and none is asked for while this ticket waits for its agent\'s usage limit to reset. The action is denied.';
 export const UNREADABLE = 'the tool call could not be read; the action is denied.';
 const NOT_JUDGED = 'the request could not be judged in time; write the command plainly. The action is denied.';
 const STUCK = 'the daemon could not judge this call: an earlier policy check of this run is still stuck. The action is denied.';
@@ -141,7 +143,7 @@ function shown(tool: string, key: string): string | null {
  * spend one grant. Only `allow` lets the action run, and only the policy or a human's grant for
  * exactly that action gives it. A call that cannot be decided is denied: no such run at work, a
  * ticket that is neither active nor waiting on its human (paused included, unless a human has taken
- * it over: then the calls are judged as on an active ticket, the human driving the agent), an
+ * it over: then the calls are judged as on an active ticket, the human driving the agent; a limited ticket's are judged so too), an
  * unreadable request, a judge that is late, failed, busy or stuck. A ticket at its token budget
  * (budget.ts) is denied everything but its run's own drover command, from the stored total alone.
  *
@@ -160,7 +162,8 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     const run = repo.getRun(called.id);
     const ticket = run && repo.getTicket(run.ticket);
     const persona = ticket?.config?.personas[run!.persona ?? ''];
-    const atWork = ticket?.state === 'active' || ticket?.state === 'waiting_human' || (ticket?.state === 'paused' && ticket.takenOver);
+    // A limited ticket's run is judged as an active one's: an agent parked by mistake (limits.ts) works on, and its `done` or `ask` makes its ticket active again.
+    const atWork = ticket?.state === 'active' || ticket?.state === 'limited' || ticket?.state === 'waiting_human' || (ticket?.state === 'paused' && ticket.takenOver);
     return run && ticket && persona && LIVE_RUN_STATES.includes(run.state) && atWork ? { run, ticket, persona } : null;
   };
   const denied = (text: string, reason: string, source: string): Decision => {
@@ -201,7 +204,7 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     return { decision: 'allow' };
   }
   if (v.reason === 'hard') return denied(v.message, tool, 'hard');
-  if ((ticket.state !== 'active' && !ticket.takenOver) || repo.openAsks().some(a => a.ticket === ticket.key) || unraised(repo, run.id).length) return denied(WAIT, v.key, v.reason);
+  if ((ticket.state !== 'active' && ticket.state !== 'limited' && !ticket.takenOver) || repo.openAsks().some(a => a.ticket === ticket.key) || unraised(repo, run.id).length) return denied(WAIT, v.key, v.reason);
   const insert = (kind: 'once' | 'file', detail: GrantDetail) =>
     repo.insertGrant({ ticket: ticket.key, runId: run.id, kind, key: v.key, detail: JSON.stringify(detail), state: 'pending', askId: null });
 
@@ -215,6 +218,7 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     return denied(`${v.repo}:${v.path} is an important change (${v.category}) that the approved spec did not declare. Raise the ask yourself and say why: `
       + `${base.cli} ask --type approve --title "${v.category}: ${v.path}" --body-file <a file holding your reason>. Then stop and wait.`, v.key, v.reason);
   }
+  if (ticket.state === 'limited') return denied(LIMITED, v.key, v.reason); // no ask is raised on a limited ticket; an important change is asked for by the agent itself, above
   // An important change while a human has taken over: the agent's own ask is refused (control.ts), so the daemon raises it, as for a fence.
   const important = v.reason === 'ask_first' ? v.category : undefined;
   const file = (v.reason === 'fence' || v.reason === 'ask_first') && v.repo !== null ? { repo: v.repo, path: v.path } : null;
@@ -289,13 +293,15 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
     ...(judge ? { hook } : {}), // without a judge no hook call is decided: each gets an error, which the hook prints as a denial
     done: async (run, p) => {
       wired(run);
+      await engine.op(core => agentReported(core, run.id)); // a limited ticket's agent that reports is not limited (engine/limits.ts)
       await engine.agentDone({ runId: run.id }, {
         status: oneOf(p, 'status', ['pass', 'reject']), summary: str(p, 'summary'), artifact: optStr(p, 'artifact'),
       });
       return { ok: true };
     },
-    ask: (run, p) => {
+    ask: async (run, p) => {
       wired(run);
+      await engine.op(core => agentReported(core, run.id));
       return engine.raiseAsk({ runId: run.id }, {
         type: oneOf(p, 'type', ['approve', 'question', 'task', 'choice']), title: str(p, 'title'),
         body: optStr(p, 'body'), options: optStrings(p, 'options'),

@@ -994,3 +994,28 @@ test('ticket diff prints each repo\'s rounds and the diff with control character
   expect(await run('ticket', 'diff', 'S-1', '--stage', 'review')).toMatchObject({ code: 1, err: 'error: ticket S-1 has fewer than two kept rounds\n' });
   expect((await run('ticket', 'diff')).code).toBe(2);
 });
+
+test('drover limits lists holds; limits clear names a kind; daemon status shows them', async () => {
+  const { repo, dir } = await serve();
+  const lock = acquireLock(dir);
+  expect(await run('limits')).toEqual({ code: 0, out: 'no limit is in effect\n', err: '' });
+  expect(await run('daemon', 'status')).toEqual({ code: 0, out: `running (pid ${process.pid})\n`, err: '' });
+  const now = new Date();
+  const at = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 14, 10).getTime(); // 14:10 tomorrow, local
+  repo.setHold({ kind: 'claude', since: Date.now(), resetsAt: at, probeAt: null, asked: false });
+  repo.setMeta('limit_warned_codex', JSON.stringify({ used: 83, minutes: 300, resetsAt: at }));
+  expect((await run('ticket', 'add', 'S-1', '--project', 'shop', '--title', 'T')).code).toBe(0);
+  expect((await run('ticket', 'start', 'S-1', '--dry')).code).toBe(0);
+  repo.setTicketState('S-1', 'limited');
+  const listed = await run('limits');
+  expect(listed.code).toBe(0);
+  expect(listed.out).toBe(`claude limit, resets 14:10\ncodex 5h 83% resets 14:10\nlimited: S-1 (run ${liveRun(repo).id}, fake)\n`);
+  expect(JSON.parse((await run('limits', '--json')).out)).toMatchObject({ holds: [{ kind: 'claude', text: 'claude limit, resets 14:10' }], limited: [{ ticket: 'S-1', kind: 'fake' }], warnings: ['codex 5h 83% resets 14:10'] });
+  expect(await run('daemon', 'status')).toEqual({ code: 0, out: `running (pid ${process.pid}); claude limit, resets 14:10; codex 5h 83% resets 14:10\n`, err: '' });
+  expect(await run('limits', 'clear', 'gpt')).toMatchObject({ code: 2, err: expect.stringContaining('claude, codex or fake') });
+  expect(repo.getHold('claude')).not.toBeNull();
+  expect(await run('limits', 'clear', 'claude')).toEqual({ code: 0, out: 'claude limit cleared\n', err: '' });
+  expect(repo.getHold('claude')).toBeNull();
+  expect(repo.logFor(null).some(e => e.action === 'limit.clear' && e.actor === 'human' && e.reason === 'claude')).toBe(true);
+  lock.release();
+});

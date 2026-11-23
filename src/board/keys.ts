@@ -8,9 +8,9 @@
  */
 import { plain } from '../cli/format';
 
-export type Mark = '*' | '^' | '~' | '=' | '!' | ' ';
-/** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended. */
-export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number }
+export type Mark = '*' | '^' | '~' | '=' | '!' | 'z' | ' ';
+/** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended; `held`: the limit hold a queued ticket waits for, else null. */
+export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number; held: string | null }
 /** A review of someone else's pull request, in the row under the columns; `url`: the pull request's link, '' when none is stored. */
 export interface BoardReview { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; url: string }
 export interface BoardAsk {
@@ -22,6 +22,8 @@ export interface BoardProject {
   supervisor: { persona: string | null; working: boolean; over: boolean; tokens: number | null; cap: number };
   /** `flows`: the tickets of every flow but the project's default one, a row each under the columns. */
   columns: string[]; tickets: BoardTicket[]; flows: { name: string; tickets: BoardTicket[] }[]; reviews: BoardReview[]; inbox: BoardAsk[];
+  /** The limit holds and near-limit warnings the header shows, as texts. */
+  limits: string[];
 }
 export interface BoardView { projects: BoardProject[] }
 
@@ -67,7 +69,7 @@ export function columnsOf(p: BoardProject): { id: string; tickets: BoardTicket[]
 }
 
 /** A review as the keys take it: a ticket whose one pull request is the one it reviews. */
-const reviewTicket = ({ url, ...r }: BoardReview): BoardTicket => ({ ...r, prs: url ? [url] : [], seats: 0 });
+const reviewTicket = ({ url, ...r }: BoardReview): BoardTicket => ({ ...r, prs: url ? [url] : [], seats: 0, held: null });
 
 /** The order the board's rows run in: column by column, each top to bottom, then the row of each other flow, then the reviews. */
 export const boardOrder = (p: BoardProject): BoardTicket[] => [...columnsOf(p).flatMap(c => c.tickets), ...p.flows.flatMap(f => f.tickets), ...p.reviews.map(reviewTicket)];
@@ -211,7 +213,7 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
   const k = { key: ticket.key };
   switch (key) {
     case 'g': return ticket.mark === ' ' || ticket.mark === '!' || ticket.mark === '~' ? { ui } : send('ticket.focus', k); // no agent pane to go to
-    case 't': return ticket.takenOver ? send('ticket.handback', k) : ticket.mark === '*' || ticket.mark === '^' ? send('ticket.takeover', k) : { ui };
+    case 't': return ticket.takenOver ? send('ticket.handback', k) : ticket.mark === '*' || ticket.mark === '^' || ticket.mark === 'z' ? send('ticket.takeover', k) : { ui };
     case 'p': return send(ticket.mark === '=' ? 'ticket.resume' : 'ticket.pause', k);
     case 'x': return { ui: { ...ui, mode: { confirm: 'cancel' } } };
     case 'm': return input('move');

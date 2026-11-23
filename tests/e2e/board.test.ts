@@ -322,7 +322,7 @@ describe.skipIf(Boolean(skip))('board, supervisor and plugin', () => {
       server = await startServer(serverEnv()); // herdr runs drover's startup command, `daemon ensure`, in the plugin root (H2)
       await waitFor(async () => rpc('ping', {}, 1000).then(() => true, () => false), 20_000, 'the daemon the startup command started');
       const status = Bun.spawnSync([process.execPath, '--no-env-file', '--config=/dev/null', CLI, 'daemon', 'status', '--json'], { env: isolated(serverEnv()), timeout: 10_000 });
-      expect(JSON.parse(status.stdout.toString())).toEqual({ running: true, pid: readLockPid(state) });
+      expect(JSON.parse(status.stdout.toString())).toEqual({ running: true, pid: readLockPid(state), limits: [] }); // no limit hold and no warning (Task A4)
       expect(readLockPid(state)).not.toBe(daemon!.pid);
       const { workspace, root_pane: root } = JSON.parse(herdr('workspace', 'create', '--cwd', ROOT, '--no-focus')).result;
       const { paneId } = await rpc<{ paneId: string }>('board.open', { pane: root.pane_id });

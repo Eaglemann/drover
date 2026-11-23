@@ -159,3 +159,13 @@ test('a reader says it is behind until it has read to the end', () => {
   appendFileSync(f, asst('cut', 1, 0, 0, 0).slice(0, 20)); // a line cut short is not being behind
   expect(reader.read('claude', f)).toEqual({ tokens: lines.length, cache: 0, behind: false });
 });
+
+test('a record with no limit line gives no limit and no window', () => {
+  const f = place();
+  write(f, [asst('m1', 10, 0, 0, 5)]);
+  const read = new UsageReader().read('claude', f)!;
+  expect(read).toMatchObject({ tokens: 15, limit: undefined, window: undefined });
+  expect('limit' in read && 'window' in read).toBe(true); // the fields are there, and empty
+  write(f, [tc(100, 40, 7)]);
+  expect(new UsageReader().read('codex', f)).toMatchObject({ tokens: 67, limit: undefined, window: undefined });
+});

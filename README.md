@@ -266,10 +266,10 @@ It is a client of the daemon like any other command: it polls every second, star
 | ^ SHOP-150 approve  Spec ready, 2 open questions                                   |
 | ^ SHOP-139 choice   Cache in Redis or in-process?  proposed: in-process            |
 +------------------------------------------------------------------------------------+
-  * agent working   ^ waiting on you   ~ watching   = paused   ! failed
+  * agent working  ^ waiting on you  ~ watching  = paused  ! failed  z limited
 ```
 
-The header counts the project's active tickets and running agents against its limits, and says `auto` when autonomous mode is on for the project and `supervisor over budget` when its supervisor has spent its tokens. A ticket shows as `<key> <mark>` in the column of its stage; one that watches its pull requests is marked `~`, and a one-off loop is a ticket in a column of its own, `loop`. Reviews of someone else's pull request (`drover review`) are not in the columns: when there are any, they are in one row under them, `Reviews`, each as `<key> <mark> (<stage>)`; when the row is too long for the pane it is cut, and starts at the selected review. The agents in the header include the reviewers and judges at work, and the active tickets do not include reviews, which take no ticket slot. An inbox line is `<mark> <key> <type> <title>`, with the supervisor's proposal after it (`proposed (no source):` when its source was not found). The selected ticket or ask is in reverse video; the inbox scrolls to it. Under the legend are the keys that apply now and a status line, which shows a refused request's error for five seconds, or the line you are typing. Text from tickets and agents is shown with its control and invisible characters replaced by `?` and cut to fit.
+The header counts the project's active tickets and running agents against its limits, and says `auto` when autonomous mode is on for the project and `supervisor over budget` when its supervisor has spent its tokens; before the counts it shows each limit hold and near-limit warning (see When a plan's limit is hit). A ticket shows as `<key> <mark>` in the column of its stage; one that watches its pull requests is marked `~`, one whose agent's plan limit is hit `z` (the detail of a queued ticket that waits for a hold says `waits: ...`), and a one-off loop is a ticket in a column of its own, `loop`. Reviews of someone else's pull request (`drover review`) are not in the columns: when there are any, they are in one row under them, `Reviews`, each as `<key> <mark> (<stage>)`; when the row is too long for the pane it is cut, and starts at the selected review. The agents in the header include the reviewers and judges at work, and the active tickets do not include reviews, which take no ticket slot. An inbox line is `<mark> <key> <type> <title>`, with the supervisor's proposal after it (`proposed (no source):` when its source was not found). The selected ticket or ask is in reverse video; the inbox scrolls to it. Under the legend are the keys that apply now and a status line, which shows a refused request's error for five seconds, or the line you are typing. Text from tickets and agents is shown with its control and invisible characters replaced by `?` and cut to fit.
 
 | Key | What it does |
 |---|---|
@@ -283,7 +283,7 @@ The header counts the project's active tickets and running agents against its li
 | `n` | On a gate or a human stage's task: open your editor (`$EDITOR`, else `vi`) on a notes file for that ask, in a new pane beside the board. Save it, then reject with `r`: the reject takes the notes from that file (see Rounds that did not hold, "Reject notes"). |
 | `o`, `esc` | Open the selection, and back: an ask's whole body, options and proposal with its source; a ticket's pull requests, its runs with their proof and artifact, its reviewers and judges, its last 20 log lines and its tokens. |
 | `g` | Go to the ticket's agent pane in herdr. |
-| `t` | Take over the ticket, or hand it back when it is taken over. |
+| `t` | Take over the ticket (one marked `*`, `^` or `z`), or hand it back when it is taken over. |
 | `p` | Pause the ticket, or resume it when it is paused. |
 | `x` then `y` | Cancel the ticket; any other key after `x` keeps it. |
 | `m` | Move the ticket to the stage you type. |
@@ -306,7 +306,7 @@ What `v` does, exactly. The board sends the daemon the ticket's key and its own 
 | `drover project add <path>` | Register a project folder. |
 | `drover project list` | List registered projects. |
 | `drover daemon ensure` | Start the daemon if it is not running; print its status. |
-| `drover daemon status` | Print `running (pid N)` or `not running` (exit 1). |
+| `drover daemon status` | Print `running (pid N)` or `not running` (exit 1); after the pid, each limit hold and near-limit warning (see When a plan's limit is hit). |
 | `drover daemon stop` | Stop the daemon. |
 | `drover ticket add <key> --project <p> --title <t> [--body-file <f>] [--flow <name>]` | Add a ticket. `--body-file -` reads the body from stdin. `--flow` names the flow it will run (see Flows). |
 | `drover ticket start <key> [--dry] [--flow <name>]` | Start a ticket. `--flow` names its flow, over the one given at `ticket add`; with neither, the project's `default_flow`. `--dry` runs the fake agent in every stage. Without it, a flow with real agents starts only when the preflight finds nothing (see Real agents). |
@@ -327,6 +327,8 @@ What `v` does, exactly. The board sends the daemon the ticket's key and its own 
 | `drover accept <ask-id> [<proposal-id>]` | Answer `approve` on an approve ask, `pass` on a task ask, or on a question or choice the supervisor's proposal whose id `drover inbox` shows (`proposed #<id>`); refused when that proposal is not the ask's open one. |
 | `drover auto on\|off (--project <p> \| --ticket <k>)` | Turn autonomous mode on or off for a project, or for one ticket over its project. |
 | `drover log <ticket>` | Show the ticket's event log. |
+| `drover limits` | List the holds on agent kinds, the near-limit warnings and the limited runs (see When a plan's limit is hit). |
+| `drover limits clear <kind>` | Drop the hold on `claude`, `codex` or `fake` and try its limited runs now. |
 | `drover stats [--project <p>]` | Per persona and stage: runs, passes, rejects, attempts (rounds), tokens and time; then per project its supervisor's turns, proposals, applied proposals and tokens. A reviewer or a judge counts in the row of its persona and the stage it sat on: one run each time it was started, a pass when it finished, its tokens and its time. |
 | `drover plugin link` | Link drover's herdr plugin into herdr (see In herdr). |
 | `drover board [--project <p>]` | Run the board in this terminal (see The board); with `--project`, that project only. Starts the daemon if it is not running. |
@@ -487,6 +489,30 @@ $ drover answer 7 reject --note "see my notes" --notes-file notes.txt
 - If the notes file the board's editor left cannot be taken (over 64 KiB, or no regular file), the reject still goes through, without notes: the answer says so (`warning: ...` from `drover answer`, the board's status line), and the log has `reject.notes` with `the notes file could not be read`.
 - The next gate of the ticket says which of your anchored notes are on files changed since, as `Your reject notes on files this diff touched: api:src/cart.ts:12` and `Not touched: ...`. That is by file, not by line, and says nothing about whether the note was answered.
 - From the board: `n` on the gate or task opens your editor on a notes file for that ask; save it and reject with `r`.
+
+## When a plan's limit is hit
+
+An agent that stops because its plan's usage limit or a rate limit is reached has not failed, and has not used a round. drover treats that stop as a cause of its own.
+
+```yaml
+limits:
+  billing: {claude: subscription, codex: api}   # per agent kind; default: subscription for each
+  warn_at: 80                                    # percent of a plan window, 1 to 99; default 80
+  limit_probe_min: 30                            # minutes between probes when the reset time is unknown; default 30
+```
+
+- **`limited`.** The ticket goes to the state `limited`, marked `z` on the board. It holds no slot. The run keeps its round and its state, no stop and no timeout is counted for it, and its pane stays open. Nothing is typed into it and you are not asked anything. You may pause it, cancel it or take it over (`t`); resumed, it is active again, and drover parks it again when it next looks and the limit still shows.
+- **A kind billed by `subscription`** is held: while the hold lasts no agent of that kind starts (a stage's agent, a reviewer, a judge, a supervisor turn) in any project that bills it by subscription. Tickets whose next agent is of that kind stay queued. Other kinds, and projects that bill the kind as `api`, go on.
+- **A kind billed as `api`** holds nothing: only the limited run waits, 5 minutes, then 15, then 60 when it is limited again with no round completed in between. `limits.tokens_per_ticket` is the only money control for such a kind.
+- **Where you see it.** The board's header and `drover daemon status` say `claude limit, resets 14:10`, or `claude limit, reset unknown` (local time). `drover limits` lists the holds and the limited runs. One Telegram ping is sent per hold when pings are on, and each limited run has one `limit.hit` line in its ticket's log.
+- **At the reset** drover types one fixed line into the same pane, when its agent is at its input box, and the run goes on in its round. When the pane is gone or not at its input box, that pane is closed and a fresh agent starts the stage in the same round. With no reset time known, one limited run of the kind is tried every `limit_probe_min` minutes as a probe and the others wait; when the probed run is not limited again two minutes later, the hold is dropped and the others are tried. `drover limits clear <kind>` drops a hold and tries now.
+- **A reviewer or judge** that is limited ends, is seated again without using its one retry, and its ticket waits as above. A supervisor turn that is limited ends and is not counted against its ask while its kind is held; an ask gets at most three such turns.
+- **You are asked in two cases**, with one `choice` ask (`keep waiting`, `cancel`): a run was limited three times with no round completed in between, or a kind has been held for 5 hours with no reset time known. The supervisor does not propose on that ask and autonomous mode does not answer it.
+- **Near the limit.** Where an agent's own files give a reliable figure for its plan window, the header shows `codex 5h 83% resets 14:10` from `warn_at` percent on, with one ping per window. It only warns: nothing is held before a limit is hit. Neither Claude Code's nor Codex's session record was found to hold such a figure, so today no warning is shown for either.
+
+How drover knows: it reads only the agent's own session record and its screen, and takes what it finds as a match, never as text. It does not call a provider's usage endpoint and reads no login file to learn your plan. A pane shown as working is never read. Limit detection is for Claude Code: its session record says a limit stopped it and, for a usage limit, when the limit resets (believed up to 8 days ahead), and its limit messages are matched on the screen as whole lines. For Codex it is off until a sample of a real Codex limit stop exists: a Codex agent stopped by its limit is nudged and stopped like any quiet agent. The Claude Code messages were taken from its session records and have not been checked against a real screen.
+
+What is on a screen can be printed by the agent itself, so drover trusts it little. A limit message on the screen parks only that agent's own run, which gains waiting and nothing else. It holds its kind only where you bill it by subscription, and each hold is said in the header and by one ping. A reset time read from a screen counts only within the next 5 hours, and only the first time in a row for one run (drover's fake agent is the only kind whose screen gives one; for Claude Code a screen alone always means `reset unknown` and a probe). The third limit stop in a row asks you. So between two rounds an agent completes, a line it prints can hold its kind for at most 5 hours and one probe interval before you are asked; the rounds themselves are bounded by `max_attempts`.
 
 ## Self-audit
 

@@ -478,3 +478,10 @@ test('D and n say where the pane opens, and are not acted on for a selection tha
   // typed into a line input they are letters
   expect(keys(notesOn(2)[0], notesWorld(), 'a', 'D', 'n').ui.mode).toEqual({ input: 'answer', text: 'Dn' });
 });
+
+test('t takes over a ticket marked z, p pauses it and g goes to its pane', () => { // n14
+  const view: BoardView = { projects: [project({ tickets: [ticket('S-1', 'build', 'z')] })] };
+  expect(press(ui(), 't', view).send).toEqual({ method: 'ticket.takeover', params: { key: 'S-1' } });
+  expect(press(ui(), 'p', view).send).toEqual({ method: 'ticket.pause', params: { key: 'S-1' } });
+  expect(press(ui(), 'g', view).send).toEqual({ method: 'ticket.focus', params: { key: 'S-1' } });
+});
