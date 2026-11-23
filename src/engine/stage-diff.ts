@@ -870,19 +870,23 @@ const SENT_BACK = 'sent back from its commit\n';
 /**
  * The round a new run of the stage starts in and the output it goes on from: those of the ticket's
  * latest run when `sendBack` ended that run (or, in the same round and with its limit count, when a limit's end did, `LIMIT_OVER`, or the
- * fallback of a resumed run that did not come up, `NOT_RESUMED`), else a first round. Read where the run is recorded
+ * fallback of a resumed run that did not come up, `NOT_RESUMED`), or, one round on and from the same output, when an interruption did
+ * (`PANE_LOST`); else a first round. Read where the run is recorded
  * (engine.ts `startStage`). Only the restart the daemon made goes on so: a stage the human starts
  * (`move`) has the mark taken off first (`forgetCarried`).
  */
-export function carried(repo: Repo, key: string, stageId: string): { round: number; lastOutput: string | null; limited: number } {
+export function carried(repo: Repo, key: string, stageId: string, now: number): { round: number; lastOutput: string | null; limited: number; limitUntil: number | null } {
   const last = repo.runsFor(key).at(-1);
   const of = last?.stageId === stageId && last.state === 'interrupted' ? last.lastOutput : null;
   // A run ended because its limit was over and its pane could not be continued (limits.ts), or a resumed run that did not come up
   // (resume.ts): the same round goes on, with its limit count.
   const same = [LIMIT_OVER, NOT_RESUMED].find(m => of?.startsWith(m));
-  if (same) return { round: last!.round, lastOutput: of!.slice(same.length) || null, limited: last!.limited };
-  if (!of?.startsWith(SENT_BACK)) return { round: 1, lastOutput: null, limited: 0 };
-  return { round: last!.round + 1, lastOutput: of.slice(SENT_BACK.length), limited: 0 };
+  // After a limit this run is the try the hold waits for (limits.ts), whenever it is recorded: `now` is the time of that try.
+  if (same) return { round: last!.round, lastOutput: of!.slice(same.length) || null, limited: last!.limited, limitUntil: same === LIMIT_OVER ? now : null };
+  // An interruption (recovery.ts `interrupt`) used an attempt: the next round, from the same output, with its limit count.
+  if (of?.startsWith(PANE_LOST)) return { round: last!.round + 1, lastOutput: of.slice(PANE_LOST.length) || null, limited: last!.limited, limitUntil: null };
+  if (!of?.startsWith(SENT_BACK)) return { round: 1, lastOutput: null, limited: 0, limitUntil: null };
+  return { round: last!.round + 1, lastOutput: of.slice(SENT_BACK.length), limited: 0, limitUntil: null };
 }
 
 /** The first line of the last output of a run ended to start its stage again after a limit (limits.ts `retry`); as `SENT_BACK`, no other output starts so. */
@@ -891,10 +895,16 @@ export const LIMIT_OVER = 'its limit is over\n';
 /** The first line of the last output of a resumed run that did not come up and was ended for a fresh agent (resume.ts `resumeFallback`); as `LIMIT_OVER`. */
 export const NOT_RESUMED = 'its session could not be resumed\n';
 
+/**
+ * The first line of the last output of a run whose pane was lost, or whose launch never completed (recovery.ts `interrupt`); as
+ * `LIMIT_OVER`. The run that follows is in the next round, resumed or not: an interruption hands no round back.
+ */
+export const PANE_LOST = 'its pane was lost\n';
+
 /** The ticket's latest run hands no round on (`carried`): its last output is kept without the mark. */
 export function forgetCarried(repo: Repo, key: string): void {
   const last = repo.runsFor(key).at(-1);
-  const mark = [SENT_BACK, LIMIT_OVER, NOT_RESUMED].find(m => last?.lastOutput?.startsWith(m));
+  const mark = [SENT_BACK, LIMIT_OVER, NOT_RESUMED, PANE_LOST].find(m => last?.lastOutput?.startsWith(m));
   if (mark) repo.updateRun(last!.id, { lastOutput: last!.lastOutput!.slice(mark.length) || null });
 }
 

@@ -23,7 +23,7 @@ import { closePane, fakeRun, openRun } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { keepFile, readKept } from './folder';
-import { heldFor, seatLimited } from './limits'; // a cycle: used only when called
+import { heldFor, seatLimited, seatMarked } from './limits'; // a cycle: used only when called
 import { ours, present } from './ownership';
 import { settlers, vetters } from './seat-roles';
 import { hasOpenAsk } from './recovery';
@@ -298,6 +298,8 @@ export async function seatsPass(core: Core): Promise<void> {
     });
     await each(live, async seat => {
       const why = endsWhy(core, seat, panes) ?? (await agentGone(core, seat, panes));
+      // Its record says its agent stopped on a limit: it ends `limited` now, not when its time is up (an agent stays at its box after a limit).
+      if (!why && seat.state === 'working' && seatMarked(core, seat) && (await seatLimited(core, seat)) && seat.paneId !== null) panes = await core.snapshot();
       if (!why) return;
       // A seat about to end for its time or its pane may be one whose agent stopped on its plan's limit: that ends it `limited` instead (limits.ts).
       if ((why[0] !== 'timed_out' && why[0] !== 'interrupted') || !(await seatLimited(core, seat))) await endSeat(core, seat, ...why, panes);

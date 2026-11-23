@@ -136,6 +136,7 @@ export function stats(repo: Repo, project?: string): { personas: StatRow[]; supe
         const row = rowOf(s.persona, r.stageId);
         row.runs++;
         if (s.outcome === 'done') row.passes++;
+        if (s.outcome === 'done' && r.persona === null && r.state === 'passed' && r.proof !== null) row.proof[r.proof]++; // a panel's pass is its finished reviewers'
         if (s.tokens !== null) row.tokens = (row.tokens ?? 0) + s.tokens;
         if (s.endedAt !== null) row.ms += s.endedAt - s.startedAt;
       }

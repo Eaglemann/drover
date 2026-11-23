@@ -69,8 +69,8 @@ export class MockHerdr implements HerdrDriver {
     return { path, workspaceId, rootPaneId: this.addPane(workspaceId) };
   }
 
-  async openWorktree(path: string) {
-    this.record('openWorktree', [path]);
+  async openWorktree(path: string, repoPath?: string) {
+    this.record('openWorktree', repoPath === undefined ? [path] : [path, repoPath]);
     if (!existsSync(path)) throw new HerdrError('failed', 'worktree path not found');
     for (const [workspaceId, p] of this.paths) {
       const pane = [...this.panes.values()].find(x => x.workspaceId === workspaceId);

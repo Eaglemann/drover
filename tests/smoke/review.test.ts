@@ -29,6 +29,7 @@ import { userInfo } from 'node:os';
 import { basename, join, relative, resolve } from 'node:path';
 import { codexLogin, launch, loadedPaths, prepareHomes, realProbe, trustTurnDir } from '../../src/agents/launch';
 import { parsePersona } from '../../src/config/persona';
+import { foreignIn } from '../../src/daemon/agents';
 import type { Core } from '../../src/engine/core';
 import { notReady, READY_WAIT_MS } from '../../src/engine/launching';
 import { bannerOf } from '../../src/engine/limits';
@@ -38,6 +39,7 @@ import type { Seat, StageRun } from '../../src/types';
 import { SESSION, skip as herdrSkip } from '../e2e/helpers';
 import { baseEnv, CACHE, CLI, CODEX_REPO, daemonEnv, gitOk, GITCONFIG, HOOK, OUTSIDE, PROJECTS, redact, REPO, sh, STATE, TMP, until } from './helpers';
 
+const SUITE_START = Date.now();
 const MAX_PROMPTS = 7; // the owner's cap for these lines, per run
 /** Whether the lines that prompt a real agent run: only when asked for by name. */
 const PROMPTS_ON = process.env.DROVER_SMOKE_PROMPTS === '1';
@@ -109,7 +111,7 @@ const readOr = (f: string): string => (existsSync(f) ? readFileSync(f, 'utf8').t
 const guarded = () => ({ typed: Number(readOr(guardFile('typed')) || 0), refused: readOr(guardFile('refused')).split('\n').filter(Boolean) });
 /** At most `n` prompts in all from now on; `only`: each must start with this text (after an interruption: the resumed line and no fresh launch prompt). */
 function setCap(n: number, only = ''): void {
-  writeFileSync(guardFile('cap'), `${Math.min(n, MAX_PROMPTS)}\n`);
+  writeFileSync(guardFile('cap'), `${Math.min(n, PROMPTS_ON ? MAX_PROMPTS : 0)}\n`); // without DROVER_SMOKE_PROMPTS=1 the guard itself lets none through
   writeFileSync(guardFile('only'), only);
 }
 
@@ -485,7 +487,7 @@ async function seatProbe(l: L, kind: Kind): Promise<void> {
     if (plan.env[kind === 'claude' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME'] !== realpathSync(kind === 'claude' ? CLAUDE_HOME : CODEX_HOME) || !plan.args.length) throw new Error(`the launch of ${name} is not a ${kind} launch in drover's home: nothing was started`);
     for (const f of plan.files) writeFileSync(f.path, f.text, { mode: 0o600 });
     const pane = await herdrApi.splitPane(w.rootPaneId, { cwd: plan.cwd, env: plan.env });
-    const mark = kind === 'claude' ? `seats/${id}/claude-settings.json` : `R0-PROBE/seat-${id}`; // in the agent's command line, for pkill
+    const mark = kind === 'claude' ? `${realpathSync(ctl)}/claude-settings.json` : `R0-PROBE/seat-${id}`; // in the agent's command line, for pkill; Claude Code's is its settings file under the smoke state, so no other drover's seat is meant
     const t0 = Date.now();
     const started = await herdrApi.startAgent(pane, kind, plan.args).then(() => 'ready', e => `refused: ${(e as Error).message}`);
     const up = Date.now() - t0;
@@ -709,11 +711,17 @@ describe('R lines: real reviewers, a real judge, a self-audit and a resume', () 
     mkdirSync(guard);
     writeFileSync(join(guard, 'herdr'), [
       '#!/bin/sh',
-      `if [ "$3" = agent ] && [ "$4" = prompt ]; then`,
+      // `agent prompt <pane> <text>` wherever it stands among the arguments (with `--session <s>` in front or without): `text` is the prompt.
+      'hit=0; prev=; at=0; text=',
+      'for a in "$@"; do',
+      '  if [ "$hit" = 0 ] && [ "$prev" = agent ] && [ "$a" = prompt ]; then hit=1; elif [ "$hit" = 1 ]; then at=$((at + 1)); [ "$at" = 2 ] && text=$a; fi',
+      '  prev=$a',
+      'done',
+      'if [ "$hit" = 1 ]; then',
       `  n=$(cat '${guard}/typed' 2>/dev/null || echo 0); cap=$(cat '${guard}/cap' 2>/dev/null || echo 0); only=$(cat '${guard}/only' 2>/dev/null)`,
       '  ok=1; [ "$n" -ge "$cap" ] && ok=0',
-      '  if [ -n "$only" ]; then case "$6" in "$only"*) ;; *) ok=0 ;; esac; fi',
-      `  if [ "$ok" = 0 ]; then printf '%s\\n' "$(printf '%s' "$6" | head -c 40 | tr '\\n' ' ')" >> '${guard}/refused'; echo '{"error":{"code":"smoke_prompt_cap","message":"the smoke suite refuses a prompt past its cap"}}' >&2; exit 1; fi`,
+      '  if [ -n "$only" ]; then case "$text" in "$only"*) ;; *) ok=0 ;; esac; fi',
+      `  if [ "$ok" = 0 ]; then printf '%s\\n' "$(printf '%s' "$text" | head -c 40 | tr '\\n' ' ')" >> '${guard}/refused'; echo '{"error":{"code":"smoke_prompt_cap","message":"the smoke suite refuses a prompt past its cap"}}' >&2; exit 1; fi`,
       `  echo $((n + 1)) > '${guard}/typed'`,
       'fi',
       `exec ${JSON.stringify(iso.wrapper)} "$@"`,
@@ -897,4 +905,20 @@ describe('R lines: real reviewers, a real judge, a self-audit and a resume', () 
     const r = await resumeLine(l, 'U2', 'codex', { body: LOOK_BODY, plan, probe: join(OUTSIDE, 'resume-probe-codex') });
     l.see(`resume for codex (${plan} prompts planned): V6 ${said(r.v6)}, V7 hook ${said(r.hook)}, V7 sandbox ${said(r.sandbox)}`);
   }), 12 * MINUTE);
+
+  // S-I2: Claude Code downloads the account's skills and plugins into drover's home at an agent's start. Read, token-free, from the session
+  // records this run left there: no attachment that lists skills, no MCP server but Claude Code's built-in one, no hook but drover's.
+  test('X0 no prompt: the Claude Code session records of this run name no skill, no foreign MCP server and no foreign hook', line('X0', async l => {
+    const root = join(CLAUDE_HOME, 'projects');
+    const files = existsSync(root) ? readdirSync(root).flatMap(d => (lstatSync(join(root, d)).isDirectory() ? readdirSync(join(root, d)).filter(f => f.endsWith('.jsonl')).map(f => join(root, d, f)) : [])) : [];
+    const mine = files.filter(f => lstatSync(f).isFile() && lstatSync(f).mtimeMs >= SUITE_START);
+    if (!mine.length) l.skip('this run left no Claude Code session record');
+    for (const f of mine) {
+      const text = readFileSync(f, 'utf8');
+      const skills = [...text.matchAll(/"attachment":\{"type":"([^"]*skill[^"]*)"/gi)].map(m => m[1]);
+      l.check(!foreignIn(text, realpathSync(STATE), HOOK), `${relative(STATE, f)}: names an MCP server beside the built-in one, or a hook that is not drover's`);
+      l.check(!skills.length, `${relative(STATE, f)}: lists skills (${[...new Set(skills)].join(', ')})`);
+    }
+    l.see(`${mine.length} session record(s) of this run read: no skill listing, MCP names within the built-ins, only drover's hook`);
+  }));
 });

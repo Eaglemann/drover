@@ -357,6 +357,18 @@ test('enter on a row whose proposal is cut opens its detail, and accepts from th
   await done;
 });
 
+// E-M11: a reject whose notes file could not be taken is the daemon's word, not an error of the board.
+test('a warning the daemon answers with is shown as the daemon said it', async () => {
+  const io = scripted(m => (m === 'board' ? sketch() : { warning: 'the notes file of this ask could not be read: it was rejected without notes' }));
+  const done = runBoard(io, { intervalMs: 1000 });
+  await until(() => io.screen().includes('+ BOARD'), 'a frame');
+  io.press('tab', 'a', 'n', 'o', 'enter');
+  await until(() => io.screen().includes('the notes file of this ask could not be read'), 'the warning');
+  expect(io.screen()).not.toContain('the board hit an error');
+  io.press('q');
+  await done;
+});
+
 test('an error of the board itself is shown as one, not as a daemon that is down', async () => {
   const io = scripted(() => { throw new TypeError('x is not a function'); });
   const done = runBoard(io, { intervalMs: 20 });

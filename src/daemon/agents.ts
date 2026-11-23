@@ -5,16 +5,16 @@ import {
   turnsDir,
 } from '../agents/channel';
 import { HOOK_LIMIT_MS } from '../agents/hook';
-import { agentHomes, MISPLACED } from '../agents/launch';
+import { agentHomes, HOOK, MISPLACED } from '../agents/launch';
 import { fakeRun, openRun } from '../engine/control';
 import { overBudget } from '../engine/budget';
 import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
-import { ownDir, runPath } from '../engine/folder';
+import { ownDir, readRegular, runPath } from '../engine/folder';
 import { resumeFallback, UUID } from '../engine/resume';
 import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
 import { orderedWorktrees } from '../engine/worktrees';
-import { ticketDir } from '../paths';
+import { stateDir, ticketDir } from '../paths';
 import { realNearest } from '../policy/actions';
 import type { RunPolicy } from '../policy/evaluate';
 import { inRunDir, policyFor } from '../policy/run-policy';
@@ -103,6 +103,37 @@ export function screen(kind: AgentKind, dirs: string[], params: Params, astray =
   return { agent, payload, tool, records };
 }
 
+/** The MCP servers Claude Code itself brings into every session (2.1.330: its built-in `cc-plugin-easel`), as the smoke run's records name them. */
+const BUILT_IN_MCP = ['easel'];
+const MAX_RECORD = 16 * 1024 * 1024; // of a session record at its run's first judged call
+const FOREIGN = 'foreign extension loaded';
+
+/**
+ * Whether a Claude Code session record (`record`, its text) names something drover did not start that session with. A record of
+ * Claude Code 2.1.330 shows two such things, each a line whose `attachment` has a `type`: `mcp_instructions_delta`, whose `addedNames`
+ * are the MCP servers the session was told of (written before the first tool call), and one per hook that ran (`hook_...`, with the
+ * hook's `command`). Foreign: a name beside `BUILT_IN_MCP`, and a hook whose command is not drover's hook program `hook` started from a
+ * control directory under `state`. A record holds no listing of skills (none is written in a session started with
+ * `--disable-slash-commands`), so skills are not judged here, and a hook that first runs on the very call that is being judged is not in
+ * the record yet.
+ */
+export function foreignIn(record: string, state: string, hook: string): boolean {
+  const ours = `/usr/bin/env -i /bin/sh -c cd '${state}/`;
+  for (const line of record.split('\n')) {
+    if (!line.includes('"attachment"')) continue;
+    let a: { type?: unknown; addedNames?: unknown; command?: unknown } | null;
+    try {
+      a = JSON.parse(line).attachment;
+    } catch {
+      continue;
+    }
+    if (!a || typeof a !== 'object' || typeof a.type !== 'string') continue;
+    if (a.type === 'mcp_instructions_delta' && !(Array.isArray(a.addedNames) && a.addedNames.every(n => BUILT_IN_MCP.includes(n)))) return true;
+    if (a.type.startsWith('hook_') && typeof a.command === 'string' && !(a.command.startsWith(ours) && a.command.includes(` '${hook}' `))) return true;
+  }
+  return false;
+}
+
 /**
  * Judges a screened call under `policy`, off this thread (judge.ts), with the ticket's folder for its
  * secret files and its main checkouts; the session record is looked for only while none is stored.
@@ -187,7 +218,11 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   const { tool } = s;
   // The stored token total (budget.ts), and an over-budget ask still open: only a human's answer lifts it.
   const over = overBudget(repo, at.ticket) || repo.openAsks().some(a => a.ticket === at.ticket.key && a.kind === 'budget');
-  const base = policyFor(deps, at.ticket, at.run, over);
+  // A seat of the run that has not ended, while the run is `checking`: its judge is queued or reads the worktrees now. What it reads is
+  // not to be swapped under it (the trees are compared only where its seat starts and where its verdict is applied), so the run's own
+  // agent gets nothing but its drover command until the verdict is in. Read from the store at each call: no state of its own.
+  const reviewed = at.run.state === 'checking' && repo.seatsForRun(at.run.id).some(seat => seat.state !== 'ended');
+  const base = { ...policyFor(deps, at.ticket, at.run, over), reviewed };
   const judged = await judgeCall(deps, at.run.id, s, base, at.ticket, at.run.transcript);
 
   // The store may have changed while the call was judged: everything below reads it again and writes in one step.
@@ -200,6 +235,11 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   if (run.session !== null && run.transcript === null && judged.transcript === null) {
     void deps.engine.op(core => resumeFallback(core, ticket, run, 'its first hook call named no session record of its own')).catch(e => console.error(`drover: the fallback of run ${run.id} failed: ${message(e)}`));
     return denied(NOT_RESUMED, `run ${run.id}`, 'resume');
+  }
+  // The first call that names the run's record: what that record says the session was started with (`foreignIn`).
+  if (s.agent === 'claude' && run.transcript === null && judged.transcript !== null) {
+    const record = readRegular(judged.transcript, MAX_RECORD);
+    if (record !== null && foreignIn(record, realNearest(stateDir()), HOOK)) return misfit(FOREIGN, 'extension');
   }
   // With the record, once per run, the session id the call gave, when it is a UUID: what a later interruption may resume. A resumed
   // session that came back under another id is stored under that one.

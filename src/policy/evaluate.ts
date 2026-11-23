@@ -55,6 +55,8 @@ export interface RunPolicy {
   neverAutoExtra: string[];
   grants: string[];                                // action keys with a grant in state 'granted' for this run
   overBudget: boolean;
+  /** A judge is seated on what this run reported (daemon/agents.ts `decide`): until its verdict is in, the run's agent is denied everything but its own drover command. */
+  reviewed?: boolean;
   /**
    * The files in the worktrees that match the secrets list (`.env`, keys, logins), by real path, as
    * the daemon found them when the run started, each with whether git ignores it; null, or left
@@ -84,6 +86,7 @@ const OWN = "drover's own files are not yours to touch: ";
 const tidy = (entry: string): string => entry.replace(/^\.\/+/, '').replace(/\/+$/, '');
 /** `entry` of a fence is `path` or a folder containing it. */
 const covers = (entry: string, path: string): boolean => inside(tidy(entry), path);
+const REVIEWED = 'Your work is being reviewed: nothing may be read, changed or run until its verdict is in. Stop and wait; you will be told.';
 const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt', 'reject.human.json'];
 const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks', 'traces'];
 const FILE_FLAGS = ['--summary-file', '--body-file', '--artifact'];
@@ -137,6 +140,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
     return hard('drover does not judge a command of this size or shape.');
   }
   if (p.overBudget && !(a.kind === 'shell' && classify(a.command, p.cli) === 'drover')) return hard('This ticket is over its token budget. Stop and wait.');
+  if (p.reviewed && !(a.kind === 'shell' && classify(a.command, p.cli) === 'drover')) return hard(REVIEWED);
 
   const state = real(p.stateDir);
   const ticket = real(p.ticketDir);

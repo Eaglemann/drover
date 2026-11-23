@@ -35,3 +35,9 @@ export function seatIdOf(path: string): number | null {
 
 /** An agent session's id as drover takes one: a lower-case UUID by pattern (engine/resume.ts, agents/launch.ts). */
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Where drover itself makes the worktree of a review (engine/worktrees.ts `makeWorktree`): beside the state directory, not in it (no
+ * agent may read the state directory), one folder per ticket.
+ */
+export const reviewTree = (ticketKey: string, repo: string): string => join(`${stateDir()}-worktrees`, ticketKey, repo);

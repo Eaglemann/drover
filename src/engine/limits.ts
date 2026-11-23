@@ -128,6 +128,9 @@ export function noteUsage(core: Core, who: { runId: number } | { seatId: number 
  */
 const fresh = (mark: LimitSignal | undefined, since: number | null): mark is LimitSignal => mark !== undefined && mark.at !== null && mark.at > (since ?? -Infinity);
 
+/** As `limitMarked`, for a seat: its record holds a limit line newer than its start (seats.ts asks `seatLimited` then, whatever its time says). */
+export const seatMarked = (core: Core, seat: Seat): boolean => fresh(marksOf(core).get(`s${seat.id}`), seat.startedAt);
+
 /** Whether the run's session record holds a limit line newer than its last try: `review` then asks `limited` whatever its timers say. */
 export const limitMarked = (core: Core, run: StageRun): boolean => fresh(marksOf(core).get(`r${run.id}`), run.limitUntil);
 
@@ -272,7 +275,8 @@ export function heldFor(core: Core, ticket: Ticket, persona: string | undefined)
 }
 
 /** Whether `stage`'s agent may not start now (`startStage`'s park condition, and `schedule`'s). */
-export const held = (core: Core, ticket: Ticket, stage: Stage): boolean => heldFor(core, ticket, stage.owner) !== null;
+export const held = (core: Core, ticket: Ticket, stage: Stage): boolean =>
+  (stage.owners?.length ? stage.owners.every(owner => heldFor(core, ticket, owner) !== null) : heldFor(core, ticket, stage.owner) !== null); // a panel: only when no reviewer of it could start
 
 /** What a limited ticket waits on: its open run, the kind that is limited (its queued seat's, else its run's own), and whether the run has an agent of its own to try. */
 function waitsOn(repo: Repo, ticket: Ticket): { run: StageRun; kind: LimitKind; own: boolean } | null {
@@ -294,12 +298,14 @@ function waiting(core: Core): ({ ticket: Ticket } & NonNullable<ReturnType<typeo
 }
 
 /** When the runs of the hold's kind that were tried during it, and are not parked again, were tried: read from their `limitUntil` (a run that was interrupted or failed since is not one that went on). */
-function triedSince(core: Core, hold: LimitHold): number[] {
+export function triedSince(core: Core, hold: LimitHold): number[] {
   const { repo, clock } = core.deps;
-  return repo.ticketRows().filter(t => t.state !== 'limited').flatMap(t => {
-    const runs = repo.runsFor(t.key).filter(r => r.persona !== null && r.state !== 'interrupted' && r.state !== 'failed' && r.limitUntil !== null && r.limitUntil > hold.since && r.limitUntil <= clock.now());
+  // A paused ticket did not go on. A panel's run has no persona: its kind is that of its latest seat, the one that was tried.
+  return repo.ticketRows().filter(t => t.state !== 'limited' && t.state !== 'paused').flatMap(t => {
+    const runs = repo.runsFor(t.key).filter(r => r.state !== 'interrupted' && r.state !== 'failed' && r.limitUntil !== null && r.limitUntil > hold.since && r.limitUntil <= clock.now())
+      .map(r => ({ r, persona: r.persona ?? repo.seatsForRun(r.id).at(-1)?.persona })).filter(x => x.persona !== undefined);
     const ticket = runs.length ? core.ticket(t.key) : null;
-    return runs.filter(r => limitKind(ticket!, r.persona!) === hold.kind && billed(ticket!.config!, hold.kind)).map(r => r.limitUntil!);
+    return runs.filter(x => limitKind(ticket!, x.persona!) === hold.kind && billed(ticket!.config!, hold.kind)).map(x => x.r.limitUntil!);
   });
 }
 
@@ -341,9 +347,7 @@ async function retry(core: Core, w: ReturnType<typeof waiting>[number], probe = 
   const feedback = feedbackAfter(core, ticket, run, LIMIT_SENTENCE).filter(Boolean).join('\n\n');
   // A pane that went by itself (none, or gone as it was typed to) leaves its session to be resumed (resume.ts); one closed here does not:
   // no pane is closed in order to resume it.
-  await restartStage(core, ticket, run, 'the limit is over and the pane could not be continued', feedback, ready || !pane);
-  const next = openRun(repo, ticket.key);
-  if (next && next.id !== run.id) repo.updateRun(next.id, { limitUntil: clock.now() }); // it is the try
+  await restartStage(core, ticket, run, 'the limit is over and the pane could not be continued', feedback, ready || !pane); // the run it starts, now or once it is no longer parked, is the try (`carried`)
   return true;
 }
 

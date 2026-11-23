@@ -34,7 +34,7 @@ export class HerdrError extends Error {
 export interface HerdrDriver {
   ensureReady(): Promise<void>; // throws HerdrError('not_running' | 'protocol_mismatch')
   createWorktree(repoPath: string, branch: string): Promise<WorktreeInfo>;
-  openWorktree(path: string): Promise<WorktreeInfo>; // a workspace for a checkout that exists; the one already open for it, if any
+  openWorktree(path: string, repoPath?: string): Promise<WorktreeInfo>; // a workspace for a checkout that exists; the one already open for it, if any. `repoPath`: its repository's main checkout
   removeWorktree(workspaceId: string): Promise<void>; // throws HerdrError('dirty') when git refuses
   splitPane(paneId: string, opts?: { cwd?: string; env?: Record<string, string> }): Promise<string>; // returns the new pane id; `cwd`: where its shell starts; `env`: variables set for it
   closePane(paneId: string): Promise<void>; // no error if already gone

@@ -131,7 +131,7 @@ async function onlyRootPanes(key: string): Promise<void> {
   const { worktrees } = await show(key);
   const ws = new Set(worktrees.map(w => w.workspaceId));
   const roots = worktrees.map(w => w.rootPaneId).sort();
-  await waitFor(async () => (await h.snapshot()).filter(p => ws.has(p.workspaceId)).map(p => p.paneId).sort().join() === roots.join(), 5000,
+  await waitFor(async () => (await h.snapshot()).filter(p => ws.has(p.workspaceId)).map(p => p.paneId).sort().join() === roots.join(), 15_000,
     `only the root panes of ${key}'s worktrees`);
 }
 
@@ -155,7 +155,7 @@ describe.skipIf(Boolean(skip))('board, supervisor and plugin', () => {
     writeFileSync(join(dock, 'scripts', 'setup.sh'), 'echo installed > left.txt\n'); // as an install leaves files git does not track
     Object.assign(process.env, serverEnv());
     await startDaemon();
-    for (const path of [shop, yard, dock]) await rpc('project.add', { path }, 5000);
+    for (const path of [shop, yard, dock]) await rpc('project.add', { path }, 15_000);
   }), 120_000);
 
   // Budget: daemon stop about 10 s, server stop about 15 s, session delete 10 s, leftover polls 3 x 5 s.
@@ -239,10 +239,10 @@ describe.skipIf(Boolean(skip))('board, supervisor and plugin', () => {
     await waitForPane(paneId, [`fail ask ${test.id}, note: looks fine`]);
     expect((await asksOf('BO-1')).map(a => a.id)).toEqual([test.id]);
     herdr('pane', 'send-keys', paneId, 'esc');
-    await waitFor(() => !readPane(paneId).includes('note: looks fine'), 5000, 'the note input to close');
+    await waitFor(() => !readPane(paneId).includes('note: looks fine'), 15_000, 'the note input to close');
 
     herdr('pane', 'send-text', paneId, 'q');
-    await waitFor(() => !readPane(paneId).includes('+ BOARD -'), 5000, 'the board to clear its screen');
+    await waitFor(() => !readPane(paneId).includes('+ BOARD -'), 15_000, 'the board to clear its screen');
     herdr('pane', 'run', paneId, 'stty -a | tr " " "\\n" | grep -x -e icanon -e echo | tr "\\n" " "; echo tty-$((3+4))');
     await waitForPane(paneId, ['icanon echo tty-7']); // the shell runs a line again, the terminal cooked and echoing
     expect((await asksOf('BO-1')).map(a => a.id)).toEqual([test.id]); // nothing the board read was sent

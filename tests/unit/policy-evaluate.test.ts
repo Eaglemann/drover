@@ -1,8 +1,9 @@
 import { afterAll, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, relative } from 'node:path';
 import { type Action, actionKey, actionsOf, MAX_COMMAND, realNearest } from '../../src/policy/actions';
+import { TICKET_FILES } from '../../src/agents/launch';
 import { evaluate, evaluateAll, type Verdict } from '../../src/policy/evaluate';
 import { layout } from './helpers-policy';
 
@@ -200,7 +201,7 @@ test('of the ticket folder a run reads its text, notes and runs so far, writes i
   // not on the list: the frozen copies of the scope, a later run, the fake's script, anything new, the folder as a whole
   symlinkSync(join(ticketDir, 'scopes/01-spec.json'), join(runDir, 'frozen'));
   symlinkSync(join(ticketDir, 'scopes'), join(runDir, 'all'));
-  const denied = ['scopes/01-spec.json', 'scopes', 'scopes/', '02-review/a.md', '02-review', 'fake.json', 'fake.state.json', 'other.txt', 'notes.md', 'ticket.md.bak', 'scope.json/x',
+  const denied = ['scopes/01-spec.json', 'scopes', 'scopes/', '02-review/a.md', '02-review', 'fake.json', 'fake.state.json', 'fake.state', 'fake.state/skeptic', 'other.txt', 'notes.md', 'ticket.md.bak', 'scope.json/x',
     '', '01-build/frozen', '01-build/all/01-spec.json', '01-build/../scopes/01-spec.json', 'notes/../scopes/01-spec.json'];
   for (const rel of denied) {
     const path = join(ticketDir, rel);
@@ -351,6 +352,18 @@ test('over budget denies all but the drover command', () => {
   }
   expect(evaluate(p, shell(`${cli} done --status pass --summary "out of budget"`))).toEqual({ decision: 'allow' });
   expect(evaluate(p, shell(`${cli} ask --type approve --title "more budget?"`))).toEqual({ decision: 'allow' });
+});
+
+// S-M4: while a judge reads the worktree, the run's agent changes and runs nothing in it.
+test('a run whose work is being reviewed is denied all but the drover command', () => {
+  const p = policy({ reviewed: true, grants: [sk('ls'), `write:${wt}/src/a.ts`, `read:${wt}/src/a.ts`] });
+  const stop: Verdict = { decision: 'deny', reason: 'hard', message: 'Your work is being reviewed: nothing may be read, changed or run until its verdict is in. Stop and wait; you will be told.' };
+  for (const a of [write('src/a.ts'), { kind: 'read', path: `${wt}/src/a.ts` }, { kind: 'write', path: `${runDir}/x` }, shell('ls'), shell('npm test'), shell(`${cli} done --status pass --summary x; ls`),
+    shell(`sleep 30 && cp /tmp/a ${wt}/src/a.ts &`), { kind: 'tool', name: 'TodoWrite' }] as Action[]) {
+    expect(evaluate(p, a)).toEqual(stop);
+  }
+  expect(evaluate(p, shell(`${cli} ask --type question --title "how long?"`))).toEqual({ decision: 'allow' });
+  expect(evaluate(policy(), write('src/a.ts'))).toEqual({ decision: 'allow' }); // and not otherwise
 });
 
 test('the drover command needs no power and is not read for never-auto words', () => {
@@ -974,6 +987,8 @@ test.each([
   'git push . HEAD:refs/drover/S-1/03-build/1', 'ls && git update-ref -d refs/drover/S-1/03-build/1', 'env git update-ref refs/drover/x HEAD', 'echo refs/drover/x | git update-ref --stdin',
   'cp .git/HEAD .git/refs/drover/x', 'git fetch . main:refs/drover', 'git symbolic-ref refs/drover refs/heads/main', "git fetch . 'refs/heads/*:refs/*'", 'git fetch . +refs/*:refs/*',
   'git fast-import', 'git push . HEAD:refs/drover', 'rm -rf .git/refs/drover', 'rm .git/packed-refs', 'mv .git/packed-refs .git/x', 'git push origin "refs/*:refs/*"', 'cat x | git fast-import --quiet', 'git symbolic-ref refs/drover/S-1/x refs/heads/main', "bash -c \"git push origin 'refs/drover/*'\"", 'git push origin "refs/drover/*:refs/drover/*"',
+  // P-F9: a refspec that reaches refs/drover/ without naming it: its destination, cut at its `*`, is where refs/drover/ starts.
+  "git fetch --prune . 'refs/heads/zz*:refs/drove*'", "git fetch . 'refs/heads/*:refs/d*'", 'git push . "refs/heads/*:refs/dro*"', "git fetch . '+refs/heads/*:refs*'",
 ])('%p is denied outright for a builder, whatever was granted', command => {
   const builder = { can: ['read_code', 'edit_code', 'run_tests', 'commit'] as const };
   const grants = [sk(command), `once:${sk(command)}`];
@@ -985,6 +1000,8 @@ test.each([
 test('git commands that neither write a ref nor name refs/drover/ are judged as before', () => {
   const p = policy({ can: ['read_code', 'edit_code', 'run_tests'] });
   for (const c of ['git status', 'git log --oneline', 'git diff HEAD', 'git show-ref', 'ls refs', 'cat docs/drover.md']) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'allow' });
+  // a refspec whose destination only looks alike is no kept ref: it is judged as any fetch
+  for (const c of ["git fetch origin 'refs/heads/*:refs/remotes/origin/*'", "git fetch . 'refs/heads/*:refs/drafts/*'", "git fetch . 'refs/heads/a:refs/heads/dr*'"]) expect(evaluate(p, shell(c))).not.toMatchObject({ message: KEPT });
   // a push stays the never-auto ask a human may approve, and so does a git call whose sub-command cannot be told (n7)
   for (const c of ['git push origin HEAD', 'git $SUB refs/heads/main HEAD']) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'deny', reason: 'never_auto', title: expect.stringMatching(/^push: /) });
 });
@@ -1008,4 +1025,25 @@ test('a run may read reject.human.json and no tool may write it', () => { // Tas
   expect(call('claude', 'Read', { file_path: join(ticketDir, 'kept', 'index.json') }, reader)).toMatchObject({ decision: 'deny' });
   expect(call('claude', 'Read', { file_path: join(ticketDir, 'reject.other.json') }, reader)).toMatchObject({ decision: 'deny' });
   expect(call('claude', 'Read', { file_path: join(stateDir, 'tickets', 'OTHER', 'reject.human.json') }, reader)).toMatchObject({ decision: 'deny' });
+});
+
+// P-F3, S-M2: two lists say what the daemon keeps in a ticket folder: the hook's policy (everything but the run directories is refused to
+// a write) and Claude Code's Edit deny list (`TICKET_FILES`, launch.ts), the second layer. Read from the source, so that a new name in
+// one cannot be missed in the other: every `join(ticketDir(...), '<name>'` of src/.
+test('every name the daemon keeps in a ticket folder is on the Edit deny list, and the hook policy refuses a write to each', () => {
+  const names = new Set<string>();
+  for (const file of new Bun.Glob('**/*.ts').scanSync(join(import.meta.dir, '../../src'))) {
+    for (const m of readFileSync(join(import.meta.dir, '../../src', file), 'utf8').matchAll(/ticketDir\([^()]*\), '([^'/]+)'/g)) names.add(m[1]!);
+  }
+  expect([...names].sort()).toContain('pending-feedback.md'); // the scan finds them
+  for (const dir of ['pr', 'kept', 'panels']) expect(TICKET_FILES).toContain(`${dir}/**`);
+  expect(TICKET_FILES.map(f => f.replace(/\/\*\*$/, '')).sort()).toEqual([...names].sort());
+  for (const entry of TICKET_FILES) {
+    const at = join(ticketDir, entry.replace('**', 'x.json'));
+    for (const p of [policy(), policy({ can: ['read_code'] })]) {
+      expect(call('claude', 'Write', { file_path: at, content: '' }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      expect(call('claude', 'Edit', { file_path: at }, p)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      expect(evaluate(p, shell(`echo x > ${at}`))).toMatchObject({ decision: 'deny', reason: 'hard' });
+    }
+  }
 });

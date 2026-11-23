@@ -31,7 +31,7 @@ import { agentFileDrift, driftError } from './agent-files';
 import { message } from './errors';
 import { askFile, writeAskFile } from './folder';
 import { cleaned, notReady, READY_WAIT_MS } from './launching';
-import { freeTurn, heldFor, MAX_LIMITED, turnLimited } from './limits'; // a cycle: used only when called
+import { freeTurn, heldReason, limitKind, MAX_LIMITED, turnLimited } from './limits'; // a cycle: used only when called
 import { ours, present } from './ownership';
 import { turnTo } from './transitions';
 import { orderedWorktrees, rootPane } from './worktrees';
@@ -118,6 +118,12 @@ async function agentGone(core: Core, turn: SupervisorRun, panes: PaneInfo[] | nu
   }
 }
 
+/** Whether the ticket's supervisor is of a kind that is held. The exemption of a run that was tried during the hold (`heldFor`) is for that run's own stage or seat: a turn has none. */
+function supervisorHeld(core: Core, ticket: Ticket): boolean {
+  const kind = ticket.config!.supervisor === undefined ? null : limitKind(ticket, ticket.config!.supervisor);
+  return kind !== null && heldReason(core.deps.repo, ticket.config!, kind, core.deps.clock.now()) !== null;
+}
+
 /**
  * After every queued operation (engine.ts): closes what ended turns left open, ends the live turns that
  * must end, then starts, in each project without a live turn and under its supervisor's cap, the turn of
@@ -142,7 +148,7 @@ export async function supervise(core: Core): Promise<void> {
   const busy = new Set(repo.liveTurns().map(t => t.project));
   for (const ask of repo.openAsks()) {
     const ticket = repo.getTicket(ask.ticket)!;
-    if (busy.has(ticket.project) || !eligible(repo, ask) || heldFor(core, ticket, ticket.config!.supervisor) !== null) continue; // no turn of a kind whose plan limit is hit
+    if (busy.has(ticket.project) || !eligible(repo, ask) || supervisorHeld(core, ticket)) continue; // no turn of a kind whose plan limit is hit
     busy.add(ticket.project);
     await startTurn(core, ticket, ask);
   }

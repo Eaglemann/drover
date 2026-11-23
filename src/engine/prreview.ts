@@ -17,7 +17,7 @@
  * the shell of a pane opened in the worktree. A pull request that changes such a file is refused before
  * anything is made (`unsafeFiles`).
  */
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { LOADED } from '../agents/launch';
 import { plain } from '../cli/format';
 import { ConfigError, loadProject } from '../config/project';
@@ -58,6 +58,7 @@ const NO_BRIEF = '(no brief was written)';
 const SHELL_ADDONS = ['.venv', '.autoenv', '.autoenv.zsh', '.autoenv_leave.zsh', '.env.leave', '.env.zsh', '.shadowenv.d'];
 const MAX_FILTERS = 5;
 const NOT_YET = 'on the pull request\'s files, outside any sandbox: drover review cannot be used with this repository yet';
+const RELATIVE_HOOKS = 'would read its git hooks from the pull request\'s own files (core.hooksPath is not an absolute path): drover review cannot be used with this repository yet';
 const DEPENDENCY_FILES = ['package.json', 'package-lock.json', 'bun.lock', 'bun.lockb', 'yarn.lock', 'pnpm-lock.yaml', 'Cargo.toml', 'Cargo.lock', 'go.mod', 'go.sum',
   'pyproject.toml', 'poetry.lock', 'uv.lock', 'requirements.txt', 'Gemfile', 'Gemfile.lock', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'composer.json', 'composer.lock'];
 
@@ -187,6 +188,7 @@ export async function prepareReview(deps: { repo: Repo; pr: PrDriver; git: GitRe
     const runs = await git.checkoutRuns(found.main);
     const worktree = `a new worktree of ${found.repo}`;
     if (!runs) throw new EngineError('unsafe_checkout', `drover cannot tell whether ${worktree} would run a hook or a filter on the pull request's files: review it by hand`);
+    if (runs.hooksPath !== null && !isAbsolute(runs.hooksPath)) throw new EngineError('unsafe_checkout', `${worktree} ${RELATIVE_HOOKS}`);
     if (runs.hook) throw new EngineError('unsafe_checkout', `${worktree} would run the repository's post-checkout hook ${NOT_YET}`);
     if (runs.filters.length) {
       const names = `${runs.filters.slice(0, MAX_FILTERS).map(f => plain(f.slice(0, 40))).join(', ')}${runs.filters.length > MAX_FILTERS ? `, and ${runs.filters.length - MAX_FILTERS} more` : ''}`;

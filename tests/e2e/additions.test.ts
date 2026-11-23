@@ -128,12 +128,13 @@ describe.skipIf(Boolean(skip))('the addendum\'s five items', () => {
     });
   }, 180_000);
 
-  // Budget: the limit's park at the round nudge 90 s (the stage's timeout is one minute), the board 30 s, after the clear 60 s.
+  // Budget: the limit's park at the round nudge 120 s (the stage's timeout is one minute: the park cannot come before 60 s), the board 30 s, after
+  // the clear 60 s for each of the two tickets: 270 s of bounds, and the close. The limit is above their sum, so the body never outlives its world.
   test('A4: a limited agent parks its ticket, holds its kind, asks nothing, and goes on when the hold is cleared', async () => {
     const w = await world({ overrides: { limits: { max_active_tickets: 2, billing: { fake: 'subscription' } }, stages: [{ ...BUILD, timeout: 1 }, TEST] } });
     await w.run(async () => {
       await w.add('S-1', { build: ['limit', 'pass'] }, { dry: true });
-      await w.waitForState('S-1', 'limited', 90_000);
+      await w.waitForState('S-1', 'limited', 120_000);
       await w.add('S-2', {}, { dry: true }); // behind the hold on its kind: no agent of it starts
       const list = await w.json<{ key: string; state: string; stageId: string | null }[]>('ticket', 'list');
       expect(list.map(t => [t.key, t.state])).toEqual([['S-1', 'limited'], ['S-2', 'queued']]);
@@ -164,9 +165,9 @@ describe.skipIf(Boolean(skip))('the addendum\'s five items', () => {
       expect(count(log, 'stage.start')).toBe(2); // build once, then test
       expect(await w.drover('limits')).toBe('no limit is in effect\n');
     });
-  }, 180_000);
+  }, 300_000);
 
-  // Budget: per project, to the waiting agent 60 s, the new pane 30 s, to done 60 s: two projects in sequence, 300 s of bounds, so the limit is 240 s, not the brief's 180 s.
+  // Budget: per project, to the waiting agent 60 s, the new pane 30 s, to done 60 s: two projects in sequence, 300 s of bounds, so the limit is 360 s: above their sum and the two closes, and the body never outlives its world.
   test('A5: with nothing to resume, an interrupted stage starts a fresh agent as today', async () => {
     // The fake agent records no session, so there is nothing to resume, whether the project resumes (the default; here with the
     // test-mode switch that resumes the real kinds) or says `resume: false`.
@@ -197,5 +198,5 @@ describe.skipIf(Boolean(skip))('the addendum\'s five items', () => {
         expect((await w.show('S-1')).runs.map(r => [r.stageId, r.state, r.session])).toEqual([['build', 'interrupted', null], ['build', 'passed', null]]);
       });
     }
-  }, 240_000);
+  }, 360_000);
 });

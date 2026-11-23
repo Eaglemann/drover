@@ -76,7 +76,8 @@ test('the checklist is a constant that holds nothing of the ticket or the agent'
   let thrown = new Error('not refused');
   await engine.agentDone({ runId }, { status: 'pass', summary: SAID }).catch(e => { thrown = e; });
   expect(AUDIT_CHECKLIST).not.toContain('IGNORE'); expect(thrown.message).toBe(AUDIT_CHECKLIST);
-  expect(AUDIT_CHECKLIST).toStartWith('Before this stage can end, audit your own work. 1. Read ticket.md and the approved spec again. 2. Write trace.json in your run directory: {"criteria": [{"id": "<criterion id>", "evidence": [{"kind": "file" or "test" or "output", "repo": "<repo>", "path": "<path>", "line": <n>, "note": "<what it shows>"}]}]}.');
+  expect(AUDIT_CHECKLIST).toContain('"repo": "<repo, by its name in worktrees.txt>"'); // S-M9: not the worktree folder's name
+  expect(AUDIT_CHECKLIST).toStartWith('Before this stage can end, audit your own work. 1. Read ticket.md and the approved spec again. 2. Write trace.json in your run directory: {"criteria": [{"id": "<criterion id>", "evidence": [{"kind": "file" or "test" or "output", "repo": "<repo, by its name in worktrees.txt>", "path": "<path>", "line": <n>, "note": "<what it shows>"}]}]}.');
   expect(AUDIT_CHECKLIST).toEndWith('5. Run the same done command again. If any file changes after that, you will be asked to audit again.');
 });
 

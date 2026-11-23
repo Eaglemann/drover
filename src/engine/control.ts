@@ -486,7 +486,7 @@ export async function close(core: Core, ticket: Ticket): Promise<CloseReport> {
  */
 export async function move(core: Core, ticket: Ticket, stageId: string, answered?: Ask): Promise<void> {
   const { repo } = core.deps;
-  requireState(ticket, ['queued', 'active', 'waiting_human', 'paused', 'failed', 'watching'], 'move');
+  requireState(ticket, ['queued', 'active', 'waiting_human', 'paused', 'failed', 'watching', 'limited'], 'move');
   // No agent starts while a worktree is missing (worktree-recovery.ts); only cancel supersedes that ask.
   if (missingWorktreeOpen(repo, ticket.key)) throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   const stage = core.stage(ticket, stageId);
@@ -503,6 +503,7 @@ export async function move(core: Core, ticket: Ticket, stageId: string, answered
     }
   }
   const run = openRun(repo, ticket.key);
+  unparked(repo, ticket, run); // a limited ticket: its run is no longer one that waits for its limit
   if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, `ticket moved to ${stageId}`);
   // A budget ask is over with its hold or its run (one that failed keeps its asks open); a target still held asks again (`holdForBudget`).

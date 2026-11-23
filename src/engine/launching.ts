@@ -7,7 +7,7 @@
  * once the agent's program is up and before it is told anything (`startReal`).
  */
 import { cliPath, ctlDir, quote } from '../agents/channel';
-import { agentHomes, otherWorktrees, prepareHomes, prepareLaunch, realProbe, trustTurnDir } from '../agents/launch';
+import { agentHomes, otherWorktrees, prepareHomes, prepareLaunch, realProbe, sweepClaudeHome, trustTurnDir } from '../agents/launch';
 import type { PaneInfo } from '../herdr/driver';
 import { ticketDir } from '../paths';
 import { inRunDir } from '../policy/run-policy';
@@ -164,6 +164,7 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
       if (resumed && why) return await resumeFallback(core, at.ticket, at.run, why); // a dialog, or the CLI refused the id: one try, then a fresh agent
       if (why === TRUST_REFUSED) throw new Error(`${TRUST_REFUSED}: run CLAUDE_CONFIG_DIR=${quote(agentHomes().claude)} claude in ${own ? o.dir : o.worktrees[0]!.path} once and accept it, then retry`);
       if (why) throw new Error(why);
+      if (persona.agent === 'claude') cleaned(core, at.ticket, sweepClaudeHome()); // what Claude Code put back while it started (launch.ts)
       const text = resumed ? resumedLine({ cli: cliPath(run.id), runDir: o.dir, feedbackFile: fed })
         : buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: o.dir, worktreesFile: o.worktreesFile, cli: cliPath(run.id), feedbackFile: fed, inRunDir: own });
       // Once the resumed line went out (now, or after a dialog that held it back): the self-audit state and the kept rounds go on with the

@@ -3,14 +3,15 @@ import { closeSync, constants, mkdirSync, mkdtempSync, openSync, readFileSync, r
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
-import { agentHandlers, decide, type Decision } from '../../src/daemon/agents';
+import { agentHandlers, decide, type Decision, foreignIn } from '../../src/daemon/agents';
 import { type Judge, startJudge } from '../../src/daemon/judge';
 import { MAX_ENTRIES, secretsOf } from '../../src/daemon/secrets';
 import { showText } from '../../src/cli/format';
 import { takeOver } from '../../src/engine/control';
 import { Engine } from '../../src/engine/engine';
 import { realGit } from '../../src/engine/git';
-import { stateDir, ticketDir } from '../../src/paths';
+import { seatHandlers } from '../../src/daemon/seats';
+import { seatDir, stateDir, ticketDir } from '../../src/paths';
 import { readApproved, writeApproved } from '../../src/policy/scope';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
@@ -1035,4 +1036,84 @@ test.each(['git update-ref refs/drover/S-1/03-build/1 HEAD', 'git -C /wt/api upd
   expect(env.repo.grantsForRun(liveRun(env.repo).id).map(g => g.state)).toEqual(['granted']); // not used either
   expect(env.repo.openAsks()).toEqual([]);
   expect(env.repo.getTicket('S-1')!.state).toBe('active');
+});
+
+// S-M4: a judge reads the live worktree while the builder's agent is still alive. So that what it reads cannot be swapped under it, the
+// builder's own tool calls are denied from the moment its judge is queued until the verdict is in.
+test('while a judge is seated on a run, its agent\'s tool calls are denied and logged, but its own drover command; after the verdict they are judged as before', async () => {
+  const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', goal: 'The cart total is right', judge: 'skeptic', max_attempts: 3, self_audit: false }] });
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, '---\nagent: claude\ncan: [read_code, edit_code, run_tests]\n---\nSmall.\n');
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  const api = realpathSync(env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path);
+  mkdirSync(join(api, 'src'));
+  const deps = { repo: env.repo, engine: env.engine, judge: judge(env.git) };
+  const call = async (tool: string, input: unknown): Promise<string> => {
+    const d = await decide(deps, liveRun(env.repo), { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, cwd: api, ...RECORD() } });
+    await env.engine.idle();
+    return message(d);
+  };
+  const write = () => call('Write', { file_path: join(api, 'src/a.ts'), content: 'x' });
+  const run = liveRun(env.repo);
+  const REVIEWED = 'drover: Your work is being reviewed: nothing may be read, changed or run until its verdict is in. Stop and wait; you will be told.';
+  expect(await write()).toBe('allowed');
+  await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'built' });
+  await env.engine.idle();
+  const seat = env.repo.seatsForRun(run.id).find(s => s.role === 'judge')!;
+  expect(env.repo.getRun(run.id)!.state).toBe('checking');
+  expect(seat.state).not.toBe('ended');
+  const denials = () => env.repo.logFor('S-1').filter(e => e.action === 'hook.deny' && e.source === 'hard').length;
+  const before = denials();
+  expect(await write()).toBe(REVIEWED);
+  expect(await call('Bash', { command: `echo x > ${join(api, 'src/a.ts')}` })).toBe(REVIEWED);
+  expect(await call('Read', { file_path: join(api, 'src/a.ts') })).toBe(REVIEWED);
+  expect(denials()).toBe(before + 3);
+  expect(await call('Bash', { command: `${cliPath(run.id)} ask --type question --title "how long?"` })).toBe('allowed');
+  // The verdict is in (not met): the same run works again, and its calls are judged by the policy alone.
+  writeFileSync(join(seatDir('S-1', seat.id), 'verdict.json'), JSON.stringify({ met: false, reasons: 'the total is wrong', evidence: [] }));
+  await seatHandlers(env.engine, env.repo).done!(env.repo.seatsForRun(run.id).find(s => s.id === seat.id)!, { summary: 'judged' });
+  await env.engine.idle();
+  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'working', round: 2 });
+  expect(await write()).toBe('allowed');
+});
+
+// S-I2 (b): Claude Code downloads the account's skills and plugins into drover's home at an agent's start. What a session record shows of
+// that (2.1.330, the smoke run's records; the lines here have their shape only): the MCP servers the session was told of, and each hook
+// that ran with its command. A record that names one that is not drover's fails the run at its first judged call.
+const attachment = (a: object): string => JSON.stringify({ type: 'attachment', attachment: a });
+const OURS = (state: string, n = 8): string => `/usr/bin/env -i /bin/sh -c cd '${state}/runs/${n}' && /usr/bin/env -i '/b/bun' --no-env-file --config=/dev/null '/d/src/agents/hook.ts' "$1" '${state}/tickets/S-1/01-build' '${state}/runs/${n}'\nclaude`;
+test('foreignIn reads the two shapes a session record has: MCP names beside the built-in one, and a hook that is not drover\'s', () => {
+  const builtIn = attachment({ type: 'mcp_instructions_delta', addedNames: ['easel'], addedBlocks: ['## easel'], removedNames: [] });
+  const ours = attachment({ type: 'hook_success', hookName: 'PreToolUse:Read', hookEvent: 'PreToolUse', command: OURS('/s') });
+  const quiet = [JSON.stringify({ type: 'user', message: { content: 'mcp_instructions_delta linear hook_success' } }), builtIn, ours, attachment({ type: 'agent_listing_delta', addedTypes: ['claude'] }), 'not json', ''];
+  const foreign = (...lines: string[]): boolean => foreignIn([...quiet, ...lines].join('\n'), '/s', '/d/src/agents/hook.ts');
+  expect(foreign()).toBe(false);
+  expect(foreign(attachment({ type: 'hook_success', command: OURS('/s', 7) }))).toBe(false); // a resumed session: the earlier run's own hook
+  expect(foreign(attachment({ type: 'mcp_instructions_delta', addedNames: ['easel', 'linear'] }))).toBe(true);
+  expect(foreign(attachment({ type: 'mcp_instructions_delta', addedNames: 'easel' }))).toBe(true);
+  expect(foreign(attachment({ type: 'hook_success', hookEvent: 'SessionStart', command: '/usr/bin/node /h/plugins/synced/x/hook.js' }))).toBe(true);
+  expect(foreign(attachment({ type: 'hook_blocking_error', command: OURS('/elsewhere') }))).toBe(true);
+  expect(foreign(attachment({ type: 'hook_success', command: `${OURS('/s').replace('/d/src/agents/hook.ts', '/x/hook.ts')}` }))).toBe(true);
+});
+
+test('a run whose first judged call names a record with a foreign MCP server or hook fails: foreign extension loaded', async () => {
+  for (const [line, fails] of [
+    [attachment({ type: 'mcp_instructions_delta', addedNames: ['easel'] }), false],
+    [attachment({ type: 'mcp_instructions_delta', addedNames: ['easel', 'linear'] }), true],
+    [attachment({ type: 'hook_success', hookEvent: 'SessionStart', command: '/usr/bin/node /h/plugins/synced/x/hook.js' }), true],
+  ] as const) {
+    const env = await atBuild();
+    const dir = join(stateDir(), 'claude-home/projects/p');
+    mkdirSync(dir, { recursive: true });
+    const id = '11111111-1111-4111-8111-111111111111';
+    writeFileSync(join(dir, `${id}.jsonl`), `${line}\n`);
+    const run = liveRun(env.repo);
+    const d = await env.call('Read', { file_path: join(env.api, 'src') }, { transcript_path: join(dir, `${id}.jsonl`), session_id: id });
+    await env.engine.idle();
+    expect(message(d)).toBe(fails ? 'drover: foreign extension loaded. The action is denied.' : 'allowed');
+    expect(env.repo.getRun(run.id)!.state).toBe(fails ? 'failed' : 'working');
+    if (fails) expect(env.repo.getTicket('S-1')!.state).toBe('failed');
+    for (const j of judges.splice(0)) j.stop();
+    teardown();
+  }
 });

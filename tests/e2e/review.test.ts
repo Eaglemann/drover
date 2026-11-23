@@ -198,7 +198,7 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
     });
   }, 180_000);
 
-  // Budget: to the brief 90 s, to done 30 s.
+  // Budget: to the ask about the finding that could not be checked 60 s, to the brief 60 s, to done 30 s, its worktree gone 30 s: 180 s of bounds, the limit above them.
   test('drover review writes a brief whose findings point at real lines, and writes nothing to the pull request', async () => {
     const w = await world({ overrides: REVIEW, remotes: true });
     await w.run(async () => {
@@ -208,8 +208,12 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
       const scripted = w.scriptOnceMade('api-pr-1', { '@seat': { skeptic: [{ findings: [finding('blocking', 'flaw.txt', 'this is the flaw'), finding('blocking', 'nope.txt', 'no such file')] }] } });
       expect(await w.drover('review', 'https://github.com/acme/api/pull/1')).toBe(`api-pr-1 started: reviewing acme/api#1 at ${head.slice(0, 12)}\n`);
       await scripted;
-      const brief = await w.whenAsked('api-pr-1', 'Review brief: api#1', 90_000);
-      // G4: herdr made the worktree on the branch drover put at the pull request's head.
+      // S-M3: the blocking finding that points at no file is not passed over in silence: the human is asked before the panel goes on.
+      const unchecked = await w.whenAsked('api-pr-1', 'review: 1 blocking finding(s) could not be checked', 60_000);
+      expect(unchecked.body).toContain('skeptic: api:nope.txt:1: no such file in the worktree');
+      await w.reply(unchecked.id, 'approve');
+      const brief = await w.whenAsked('api-pr-1', 'Review brief: api#1', 60_000);
+      // G4: the worktree (drover's own git made it, herdr opened it) is on the branch drover put at the pull request's head.
       const [wt] = (await w.show('api-pr-1')).worktrees;
       expect(git('-C', wt!.path, 'rev-parse', 'HEAD')).toBe(head);
       expect(brief.type).toBe('task');
@@ -222,7 +226,7 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
       expect(Object.keys(w.gh.state().prs)).toEqual(['https://github.com/acme/api/pull/1']);
       expect(w.gh.calls().map(c => c.slice(0, 2).join(' '))).toEqual(['pr view']);
     });
-  }, 180_000);
+  }, 240_000);
 
   test('drover review refuses a pull request that changes an agent file', async () => { // C9
     const w = await world({ overrides: REVIEW, remotes: true });

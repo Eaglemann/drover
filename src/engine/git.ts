@@ -76,8 +76,16 @@ export interface GitReader {
    * What creating a worktree of the repository whose main checkout is `main` would run on the files it checks out, as a plain `git worktree
    * add` there reads its config (none of the safe settings): whether there is a `post-checkout` hook someone may execute, where
    * `core.hooksPath` points or else in its own hooks folder, and the filter drivers that have a `smudge` or a `process` command. Null when git cannot say.
+   * `hooksPath`: `core.hooksPath` as git reads it (`~` expanded), null when it is not set. One that is not absolute is read from the folder
+   * a hook runs in: in a new worktree, from the files checked out there.
    */
-  checkoutRuns(main: string): Promise<{ hook: boolean; filters: string[] } | null>;
+  checkoutRuns(main: string): Promise<{ hook: boolean; filters: string[]; hooksPath: string | null } | null>;
+  /**
+   * Makes a worktree of the repository whose main checkout is `main` at `path`, which must not exist, on `branch`, which must: for files
+   * that are a stranger's (a review's, prreview.ts). Every hook is off and every filter driver emptied, for git and for each git it starts,
+   * so nothing of the files checked out and nothing of a hooks folder is run, whatever `core.hooksPath` is. False when git fails.
+   */
+  addWorktree(main: string, path: string, branch: string): Promise<boolean>;
   /** A commit's parents, subject and tree; null when git fails. */
   commitInfo(co: Checkout, sha: string): Promise<{ parents: string[]; subject: string; tree: string } | null>;
   /**
@@ -475,7 +483,8 @@ export const realGit: GitReader = {
     const co = { path: main, gitDir: '' };
     const hook = (await text(co, ['rev-parse', '--git-path', 'hooks/post-checkout'], { plain: true }))?.replace(/\n$/, '');
     const drivers = await run(co, ['config', '-z', '--get-regexp', '^filter\\..*\\.(smudge|process)$'], { plain: true });
-    if (!hook || (drivers.code !== 0 && drivers.code !== 1)) return null; // 1: none
+    const hooks = await run(co, ['config', '--type=path', '--get', 'core.hooksPath'], { plain: true });
+    if (!hook || (drivers.code !== 0 && drivers.code !== 1) || (hooks.code !== 0 && hooks.code !== 1)) return null; // 1: none
     let mode = 0;
     try {
       const st = statSync(resolve(main, hook));
@@ -483,7 +492,15 @@ export const realGit: GitReader = {
     } catch { /* no such hook */ }
     // Each entry is `<key>\n<value>`; a driver whose command is empty is switched off.
     const filters = list(drivers.out.toString('utf8')).filter(e => e.includes('\n') && !e.endsWith('\n')).map(e => e.slice('filter.'.length, e.slice(0, e.indexOf('\n')).lastIndexOf('.')));
-    return { hook: (mode & 0o111) !== 0, filters: [...new Set(filters)].sort() };
+    return { hook: (mode & 0o111) !== 0, filters: [...new Set(filters)].sort(), hooksPath: hooks.code === 0 ? hooks.out.toString('utf8').replace(/\n$/, '') : null };
+  },
+
+  // The safe settings travel in the environment (`run`), so the checkout git starts for the new worktree has them too. No submodule is entered.
+  async addWorktree(main, path, branch) {
+    const co = { path: main, gitDir: '' };
+    const keys = await driverKeys(co);
+    if (!keys || !branch || branch.startsWith('-')) return false;
+    return (await run(co, ['-c', 'submodule.recurse=false', 'worktree', 'add', '--end-of-options', path, branch], { filters: filterNames(keys) })).code === 0;
   },
 
   // Tree against tree: the working tree and the index are not read, and nothing is converted.

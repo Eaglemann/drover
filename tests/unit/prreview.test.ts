@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { ctlDir } from '../../src/agents/channel';
@@ -61,6 +61,9 @@ async function reviewEnv(o: { overrides?: Record<string, unknown>; personas?: Re
     state.diffs.push([from, to]);
     return state.changed;
   };
+  const added: string[][] = []; // every worktree drover's own git made
+  const addWorktree = env.git.addWorktree;
+  env.git.addWorktree = (...args) => (added.push(args), addWorktree(...args));
   const deps = { repo: env.repo, pr: env.pr, git: env.git };
   /** `drover review <url>` as the daemon does it: prepared outside the queue, opened in it, and what follows waited for. */
   const review = async (url = URL) => {
@@ -70,7 +73,7 @@ async function reviewEnv(o: { overrides?: Record<string, unknown>; personas?: Re
     return ticket;
   };
   const driver = () => env.pr.calls.map(c => c.method).filter(m => m !== 'remoteUrl');
-  return { ...env, apiMain, state, deps, review, driver };
+  return { ...env, apiMain, state, deps, review, driver, added };
 }
 
 const stageRun = (env: Env, stageId: string, key = KEY): StageRun => env.repo.runsFor(key).findLast(r => r.stageId === stageId)!;
@@ -174,6 +177,11 @@ test('a review ticket is created at the pull request\'s head, read-only, with th
   expect(config.review).toBeUndefined();
   // The worktree is on the branch the driver put at the head: the pull request's own branch name is no part of it.
   expect(repo.worktreesFor(KEY)).toEqual([expect.objectContaining({ repo: 'api', branch: 'drover/review/api-pr-17' })]);
+  // P-F1: drover's own git makes it (no hook, no filter: git.ts `addWorktree`), beside the state directory; herdr only opens it.
+  const made = join(`${stateDir()}-worktrees`, KEY, 'api');
+  expect(env.added).toEqual([[env.apiMain, made, 'drover/review/api-pr-17']]);
+  expect(env.herdr.calls.filter(c => /Worktree$/.test(c.method)).map(c => [c.method, ...c.args])).toEqual([['openWorktree', made, env.apiMain]]);
+  expect(repo.worktreesFor(KEY)[0]!.path).toBe(made);
   expect(repo.prsFor(KEY)).toEqual([{ ticket: KEY, repo: 'api', branch: 'drover/review/api-pr-17', remote: 'origin', remoteUrl: null, state: 'reviewing', url: URL, number: 17, head: 'H1', seen: { comments: [], failedHead: null } }]);
   const dir = ticketDir(KEY);
   expect(readFileSync(join(dir, 'ticket.md'), 'utf8')).toBe('# api#17: Add cart\n\nAdds a cart.\nTested by hand.\n');
@@ -268,11 +276,15 @@ const hookAt = (dir: string, mode = 0o755): void => {
   chmodSync(join(dir, 'post-checkout'), mode);
 };
 const HOOK = 'a new worktree of api would run the repository\'s post-checkout hook on the pull request\'s files, outside any sandbox: drover review cannot be used with this repository yet';
+const RELATIVE = 'a new worktree of api would read its git hooks from the pull request\'s own files (core.hooksPath is not an absolute path): drover review cannot be used with this repository yet';
 const FILTER = (names: string) => `a new worktree of api would run the git filter ${names} (smudge or process, as git-lfs has) on the pull request's files, outside any sandbox: drover review cannot be used with this repository yet`;
 
 test.each<[string, (main: string) => void, string]>([
   ['a post-checkout hook', main => hookAt(join(main, '.git/hooks')), HOOK],
-  ['a post-checkout hook where core.hooksPath points', main => { sh(['git', '-C', main, 'config', 'core.hooksPath', 'tools/hooks']); hookAt(join(main, 'tools/hooks')); }, HOOK],
+  ['a post-checkout hook where an absolute core.hooksPath points', main => { sh(['git', '-C', main, 'config', 'core.hooksPath', join(main, 'tools/hooks')]); hookAt(join(main, 'tools/hooks')); }, HOOK],
+  // P-F1: a relative hooks folder is read from the new worktree, so from the pull request's own files, whatever hooks the main checkout has there.
+  ['a relative core.hooksPath', main => void sh(['git', '-C', main, 'config', 'core.hooksPath', '.githooks']), RELATIVE],
+  ['a relative core.hooksPath with a post-checkout hook', main => { sh(['git', '-C', main, 'config', 'core.hooksPath', 'tools/hooks']); hookAt(join(main, 'tools/hooks')); }, RELATIVE],
   ['a configured smudge filter', main => void sh(['git', '-C', main, 'config', 'filter.lfs.smudge', 'git-lfs smudge -- %f']), FILTER('lfs')],
   ['a configured process filter', main => { sh(['git', '-C', main, 'config', 'filter.crypt.process', 'tools/crypt']); sh(['git', '-C', main, 'config', 'filter.lfs.smudge', 'x']); }, FILTER('crypt, lfs')],
 ])('a repository with %s is refused before anything is fetched into a branch', async (_what, prepare, message) => {
@@ -497,6 +509,24 @@ test('two reviews prepared at once: the second is refused in the queue', async (
   await expect(env.engine.op(core => openReview(core, b))).rejects.toMatchObject({ code: 'review_open' });
   await env.engine.idle();
   expect(env.repo.listTickets().map(t => t.key)).toEqual([KEY]);
+});
+
+test('a review\'s worktree that went missing is made again by drover\'s own git, never by herdr; an ordinary ticket\'s is herdr\'s to make', async () => { // P-F1
+  const env = await reviewEnv();
+  await env.review();
+  const [wt] = env.repo.worktreesFor(KEY);
+  await env.herdr.removeWorktree(wt!.workspaceId);
+  rmSync(wt!.path, { recursive: true });
+  await env.engine.reconcile();
+  expect(openAsk(env.repo, KEY).title).toBe('worktree for api is missing');
+  await answer(env.engine, env.repo, KEY, 'approve');
+  expect(env.added.map(a => a[1])).toEqual([wt!.path, wt!.path]);
+  expect(env.herdr.calls.filter(c => c.method === 'createWorktree')).toEqual([]);
+  await env.engine.addTicket({ key: 'S-1', project: 'shop', title: 'Cart', body: '' });
+  await env.engine.startTicket('S-1');
+  await env.engine.idle();
+  expect(env.herdr.calls.filter(c => c.method === 'createWorktree').length).toBe(2); // one per repo
+  expect(env.added.length).toBe(2);
 });
 
 test('a review whose branch was moved under it starts no agent: the ticket fails with the reason', async () => {

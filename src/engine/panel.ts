@@ -19,6 +19,7 @@
  * Findings reach the human cleaned (`raiseText`) and the next agent only as the path of the checked
  * copies: nothing of them is typed into a pane.
  */
+import { lstatSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { plain } from '../cli/format';
 import { seatDir, ticketDir } from '../paths';
@@ -27,7 +28,7 @@ import type { Ask, Finding, Proof, Stage, StageRun, Ticket, Worktree } from '../
 import { insertAsk, logApplied } from './asks';
 import type { Core } from './core';
 import { EngineError } from './errors';
-import { keepFile, lineCounter, ownDir, readKept, readRegular, realInside, runPath } from './folder';
+import { keepFile, lineCounter, MAX_LINED, MAX_LINED_TOTAL, ownDir, readKept, readRegular, realInside, runPath } from './folder';
 import { DIFF_SENTENCE, keepRound, roundDiff } from './kept';
 import { reviewBase, sameHead } from './prreview';
 import { park, slotFree } from './schedule';
@@ -45,6 +46,11 @@ const MAX_RAISED = 50;
 const MAX_SHOWN = 300;
 const SEVERITIES: unknown[] = ['blocking', 'raise', 'nit'];
 const CONTROL = /(?!\n)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u; // what `plain` cleans, but a line feed
+const MAX_UNCHECKED = 20; // dropped blocking findings an ask names
+const MAX_PATH_SHOWN = 200;
+const MIB = 1024 * 1024;
+/** The `subject` of the reviewer ask about blocking findings that were dropped; no persona has this name (it is no file name drover reads one from). */
+const UNCHECKED = '/unchecked';
 const SHAPE = `the findings file must hold a JSON array of at most ${MAX_FINDINGS} findings`;
 
 const bad = (what: string): EngineError => new EngineError('bad_findings', what);
@@ -94,6 +100,16 @@ export function checkFindings(worktrees: Worktree[], list: Finding[], lines = li
     return path !== null && f.line <= (lines(path) ?? 0);
   });
   return { kept, dropped: list.length - kept.length };
+}
+
+/** Why `checkFindings` dropped `f`, as a fixed text; `lines`: the counter of that check. */
+function whyDropped(worktrees: Worktree[], f: Finding, lines: (path: string) => number | null): string {
+  const wt = worktrees.find(w => w.repo === f.repo);
+  const path = wt ? realInside(f.file, wt.path, [wt.path]) : null;
+  if (path === null) return 'no such file in the worktree';
+  if (lines(path) === null) return `more than ${MAX_LINED_TOTAL / MIB} MiB to read in one check`;
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  return !st?.isFile() ? 'not a regular file' : st.size > MAX_LINED ? `the file is larger than ${MAX_LINED / MIB} MiB` : 'the file has no such line';
 }
 
 /**
@@ -187,6 +203,7 @@ export const settlePanel: Settler = async (core, run) => {
   const dir = runPath(ticket.key, run.n, run.stageId);
   const worktrees = orderedWorktrees(repo, ticket);
   const all: Finding[] = [];
+  const unchecked: string[] = []; // each blocking finding that was dropped, as its ask shows it
   const settled: Settled = { without: [], dropped: {} };
   for (const { persona, seat } of seats) {
     if (seat!.outcome === 'waived') { // it found nothing, and no file says it did
@@ -196,16 +213,23 @@ export const settlePanel: Settler = async (core, run) => {
     const text = keptOf(seat!);
     if (text === undefined) throw new Error(`the findings kept for reviewer ${persona} are gone: the panel has no verdict`);
     const list: Finding[] = JSON.parse(text);
-    const { kept, dropped } = checkFindings(worktrees, list);
+    const lines = lineCounter();
+    const { kept, dropped } = checkFindings(worktrees, list, lines);
     keepFile(findingsFile(dir, persona), `${JSON.stringify(kept, null, 2)}\n`);
     if (dropped) {
       const blocking = (of: Finding[]): number => of.filter(f => f.severity === 'blocking').length;
       settled.dropped[persona] = { all: dropped, blocking: blocking(list) - blocking(kept) };
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'panel.drop', reason: `${persona}: ${dropped} dropped` });
+      unchecked.push(...list.filter(f => f.severity === 'blocking' && !kept.includes(f))
+        .map(f => plain(`${persona}: ${f.repo}:${[...f.file].slice(0, MAX_PATH_SHOWN).join('')}:${f.line}: ${whyDropped(worktrees, f, lines)}`)));
     }
     all.push(...kept);
   }
   keepFile(settledFile(ticket, run), `${JSON.stringify(settled)}\n`);
+  // A blocking finding that could not be checked is in no verdict: the panel does not go on without it by itself. Only the human's
+  // approve of exactly that ask, the run's latest answer, lets it.
+  const last = repo.lastAnsweredAsk(run.id);
+  if (unchecked.length && !(last?.kind === 'reviewer' && last.subject === UNCHECKED && last.answer === 'approve')) return askUnchecked(core, ticket, run, stage, unchecked, settled);
   const verdict = tally(all);
   const proof: Proof = settled.without.length === seats.length ? 'reported' : 'judged';
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'panel.verdict', reason: verdict });
@@ -245,19 +269,52 @@ function askReviewer(core: Core, ticket: Ticket, run: StageRun, stage: Stage, pe
   });
 }
 
+/** The reviewers of a settled panel that had a blocking finding dropped. */
+const droppedFrom = (settled: Settled): string[] => Object.entries(settled.dropped).filter(([, d]) => d.blocking > 0).map(([persona]) => persona);
+
+/**
+ * One approve ask about blocking findings the check dropped (`unchecked`: one cleaned line each, with the fixed reason), in place of
+ * the verdict; the ticket waits on the human. Approve: the panel settles again and goes on without them. Reject: their reviewers review again.
+ */
+function askUnchecked(core: Core, ticket: Ticket, run: StageRun, stage: Stage, unchecked: string[], settled: Settled): void {
+  const { repo } = core.deps;
+  const n = unchecked.length;
+  repo.atomically(() => {
+    ticketTo(repo, ticket.key, 'waiting_human');
+    insertAsk(core, {
+      ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id}: ${n} blocking finding(s) could not be checked`,
+      body: [
+        `${n} blocking finding(s) point at a file and line drover could not check, so no verdict counts them:`,
+        ...unchecked.slice(0, MAX_UNCHECKED), ...(n > MAX_UNCHECKED ? [`and ${n - MAX_UNCHECKED} more`] : []),
+        `Approve: the panel goes on without them. Reject: ${droppedFrom(settled).join(', ')} review${droppedFrom(settled).length === 1 ? 's' : ''} again.`,
+      ].join('\n'),
+      options: [], kind: 'reviewer', subject: UNCHECKED,
+    }, 'daemon');
+  });
+}
+
 /**
  * The answer to a reviewer ask, from `answer` or from recovery, in one step with its `appliedAt`: a seat
  * for that persona is queued, and for `approve` ended at once as `waived` (`panel.without`, by the
  * human), so the panel settles without it; for `reject` it is a fresh first try. The ticket is active
  * again once it has a ticket slot, and the pass that follows settles the panel or starts the seat.
+ * For the ask about dropped blocking findings (`askUnchecked`): `approve` is logged (`panel.unchecked`, by the human) and the panel
+ * settles again; `reject` queues a fresh first try for each reviewer that had one dropped, as the settled panel's record names them.
  */
 export function answerReviewer(core: Core, ticket: Ticket, run: StageRun, ask: Ask): void {
   const { repo, clock } = core.deps;
   repo.atomically(() => {
-    const [seat] = openSeats(core, ticket, run, 'reviewer', [ask.subject!]);
-    if (ask.answer === 'approve') {
-      seatTo(repo, seat!.id, 'ended', { outcome: 'waived', endedAt: clock.now() });
-      repo.log({ ticket: ticket.key, actor: 'human', action: 'panel.without', reason: `${run.stageId}: reviewer ${ask.subject}` });
+    if (ask.subject === UNCHECKED) {
+      const settled: Settled = JSON.parse(readKept(settledFile(ticket, run)) ?? '{"without":[],"dropped":{}}');
+      const n = Object.values(settled.dropped).reduce((sum, d) => sum + d.blocking, 0);
+      if (ask.answer === 'approve') repo.log({ ticket: ticket.key, actor: 'human', action: 'panel.unchecked', reason: `${run.stageId}: ${n} blocking finding(s) passed over` });
+      else openSeats(core, ticket, run, 'reviewer', droppedFrom(settled));
+    } else {
+      const [seat] = openSeats(core, ticket, run, 'reviewer', [ask.subject!]);
+      if (ask.answer === 'approve') {
+        seatTo(repo, seat!.id, 'ended', { outcome: 'waived', endedAt: clock.now() });
+        repo.log({ ticket: ticket.key, actor: 'human', action: 'panel.without', reason: `${run.stageId}: reviewer ${ask.subject}` });
+      }
     }
     logApplied(repo, ask);
     if (slotFree(repo, ticket, false)) ticketTo(repo, ticket.key, 'active');

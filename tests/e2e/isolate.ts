@@ -74,6 +74,9 @@ writeFileSync(CONFIG, `[worktrees]\ndirectory = ${JSON.stringify(WT)}\n`);
 export const HERDR = join(ROOT, 'herdr');
 writeFileSync(HERDR, `#!/bin/sh\n${Object.entries(ENV).map(([k, v]) => `export ${k}=${JSON.stringify(v)}`).join('\n')}\nexec ${JSON.stringify(bin ?? 'herdr')} "$@"\n`, { mode: 0o755 });
 process.env.DROVER_E2E_HERDR = HERDR;
+// No state directory but a world's own is ever the test process's: with the variable unset, a request would go to the developer's
+// `~/.local/state/drover` and its daemon (the test process keeps the real HOME). A world sets its own and restores this one (world.ts).
+process.env.DROVER_STATE_DIR = join(ROOT, 'none');
 
 /** The environment of a process the suite starts: the test's own, isolated, plus `extra`. */
 export const isolated = (extra: Record<string, string> = {}): Record<string, string | undefined> => ({ ...process.env, ...ENV, ...extra });

@@ -22,7 +22,7 @@ import { present } from './ownership';
 import { answerReviewer } from './panel';
 import { sendPrompt } from './pending';
 import { answerPr, recoverPrs } from './pr';
-import { answerDiff, closeAwaited, resumeCommit } from './stage-diff';
+import { answerDiff, closeAwaited, PANE_LOST, resumeCommit } from './stage-diff';
 import { discardPendingFeedback, park, pendingFeedback, slotFree } from './schedule';
 import { answerScript, scriptUnsure } from './scripts';
 import { reconcileSeats } from './seats';
@@ -462,6 +462,8 @@ export async function interrupt(
       raiseStop(core, ticket, run, 'interrupted', body, 'recover.stop', why);
     });
   }
+  // The interruption uses this round: the run that follows is in the next one (stage-diff.ts `carried`). Marked once, also when a daemon died right here.
+  if (!run.lastOutput?.startsWith(PANE_LOST)) core.deps.repo.updateRun(run.id, { lastOutput: `${PANE_LOST}${run.lastOutput ?? ''}` });
   log(core, ticket.key, 'recover.interrupt', why);
   log(core, ticket.key, 'recover.restart', stage.id);
   const at = when === 'daemon_restarted' ? ' at daemon restart' : when === 'herdr_restarted' ? ' at herdr restart' : '';

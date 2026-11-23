@@ -64,7 +64,7 @@ import type { Repo } from '../store/repo';
 import type { AgentKind, Persona, Power, ProjectConfig, Worktree } from '../types';
 import { codexHookCommand, codexHookFile, hookArgv, hookScript, quote } from './channel';
 
-const HOOK = resolve(import.meta.dir, 'hook.ts');
+export const HOOK = resolve(import.meta.dir, 'hook.ts');
 
 /**
  * Every path is given as its real path. `worktrees` in config order; `hook`: the absolute path of
@@ -91,8 +91,8 @@ const WRITES: Power[] = ['edit_code', 'edit_docs', 'run_tests'];
  * or `git diff` would run in the sandboxed shell. The hook still judges a read of it by name.
  */
 const READ_BY_GIT = ['**/.gitconfig'];
-/** What the daemon keeps in a ticket folder; no file tool may change them (the run directories beside them are the agents'). */
-const TICKET_FILES = ['scope.json', 'repos.json', 'worktrees.txt', 'setup.sh', 'notes/**', 'scopes/**', 'results/**', 'feedback/**', 'diffs/**', 'asks/**', 'scripts/**', 'briefs/**', 'brief.md', 'traces/**', 'reject.human.json'];
+/** What the daemon keeps in a ticket folder; no file tool may change them (the run directories beside them are the agents'). A test reads the names the source joins to a ticket folder and holds this list to them. */
+export const TICKET_FILES = ['scope.json', 'repos.json', 'worktrees.txt', 'setup.sh', 'notes/**', 'scopes/**', 'results/**', 'feedback/**', 'diffs/**', 'asks/**', 'scripts/**', 'briefs/**', 'brief.md', 'traces/**', 'reject.human.json', 'pr/**', 'kept/**', 'panels/**', 'pending-feedback.md'];
 /**
  * At the top of each worktree, never written by a sandboxed command: what an agent's program loads
  * when it starts, and what the shell of a new pane (direnv, mise, asdf, nvm, a `.env` autoloader)
@@ -380,11 +380,37 @@ function putFile(file: string, text: string): void {
 }
 
 /**
+ * The user settings of drover's Claude Code home, the one settings file `--setting-sources user` reads there. Its two keys are the
+ * documented switches (Claude Code's skills page, "Where synced skills load", and its plugins-for-organizations page) that stop Claude Code
+ * downloading the skills and plugins of the claude.ai account drover's login is for into this home (`skills/synced`, `plugins/synced`)
+ * and loading them. Not seen with a real agent yet: `sweepClaudeHome` and the first-call look at the record (daemon/agents.ts) hold either way.
+ */
+const CLAUDE_HOME_SETTINGS = `${JSON.stringify({ syncClaudeAiSkills: false, syncClaudeAiPlugins: false })}\n`;
+
+/** Removes what `FOREIGN` names from the home `dir` of `kind`, and returns the paths it removed. */
+function sweep(dir: string, kind: keyof typeof FOREIGN): string[] {
+  const removed: string[] = [];
+  for (const name of FOREIGN[kind]) {
+    const path = join(dir, name);
+    if (lstatSync(path, { throwIfNoEntry: false }) === undefined) continue;
+    rmSync(path, { recursive: true, force: true }); // a link is removed, not what it leads to
+    removed.push(path);
+  }
+  return removed;
+}
+
+/**
+ * Once a Claude Code agent shows its input box, before it is typed anything: Claude Code 2.1.330 makes `skills`, `plugins` and
+ * `dev-mods` again in its home while it starts, after `prepareHomes` removed them. They are removed again; what was removed is returned.
+ */
+export const sweepClaudeHome = (state: string = stateDir()): string[] => sweep(agentHomes(state).claude, 'claude');
+
+/**
  * Makes drover's home for the agent kinds in `kinds` (0700, in the state directory: daemon-only, in no
  * sandbox write list) and returns, as `removed`, the paths it took out of them (`FOREIGN`). A home that
  * is not a folder of its own in the state directory (a link, say) is refused: nothing is written or
  * removed through it. Every file drover writes there is written by `putFile`. Claude Code's holds an
- * empty `settings.json`, written again each time; Claude Code itself keeps its login, its trust
+ * `settings.json` of drover's (`CLAUDE_HOME_SETTINGS`), written again each time; Claude Code itself keeps its login, its trust
  * records and its session records there. Codex's holds a `config.toml` of drover's and `auth.json` as
  * a link to the user's own login file (`login`), so no secret is copied; a regular file found there
  * (Codex wrote one) is kept, mode 0600. The `config.toml` is rebuilt each time from an allow-list:
@@ -401,16 +427,11 @@ export function prepareHomes(kinds: AgentKind[], projects: string[] = [], state:
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (lstatSync(dir).isSymbolicLink() || realpathSync(dir) !== join(realpathSync(state), basename(dir))) throw new Error(`${dir} is not a folder of drover's own in its state directory: remove it, and drover makes it again`);
     chmodSync(dir, 0o700);
-    for (const name of FOREIGN[kind]) {
-      const path = join(dir, name);
-      if (lstatSync(path, { throwIfNoEntry: false }) === undefined) continue;
-      rmSync(path, { recursive: true, force: true }); // a link is removed, not what it leads to
-      removed.push(path);
-    }
+    removed.push(...sweep(dir, kind));
   };
   if (kinds.includes('claude')) {
     make(homes.claude, 'claude');
-    putFile(join(homes.claude, 'settings.json'), '{}\n');
+    putFile(join(homes.claude, 'settings.json'), CLAUDE_HOME_SETTINGS);
   }
   if (!kinds.includes('codex')) return { ...homes, removed };
   make(homes.codex, 'codex');

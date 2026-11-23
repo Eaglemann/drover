@@ -42,7 +42,8 @@ const MAX_CHECK_NAME = 200;
 const MAX_FILES = 3000;
 const MAX_PATH = 4096;
 const GH_OUTPUT_LIMIT = 16 * 1024 * 1024; // of a pull request's JSON; a longer answer does not parse and fails
-const FAILED_CONCLUSIONS = ['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED'];
+const FAILED_CONCLUSIONS = ['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE'];
+const UNKNOWN_LIST = 'gh pr list gave an answer drover does not know (no isCrossRepository and headRepositoryOwner of a pull request): update gh, then try again';
 const LOCAL_ONLY = 'in a test, drover reaches only local repositories';
 const NOT_GITHUB = 'origin is not on github.com: pull requests on another host are not supported yet';
 const NOT_MAIN = 'not the main checkout of a repository';
@@ -73,7 +74,10 @@ function cut(v: unknown, bytes: number): string {
 function checksOf(rollup: unknown): Pick<PrState, 'checks' | 'failing'> {
   const entries = list(rollup);
   const bad = entries.filter(e => FAILED_CONCLUSIONS.includes(str(e.conclusion)) || ['FAILURE', 'ERROR'].includes(str(e.state)));
-  const ended = (e: Json) => (typeof e.state === 'string' ? e.state === 'SUCCESS' : e.status === 'COMPLETED');
+  // A gh that prints every field of each entry gives a check run an empty `state` and a commit status an empty `status`: the one that
+  // says something is read. An entry that says neither is not known to have ended or not: the answer is not one drover can read.
+  if (entries.some(e => str(e.state) === '' && str(e.status) === '')) throw new PrError('failed', 'gh pr view gave a check with neither a state nor a status');
+  const ended = (e: Json) => (str(e.state) !== '' ? e.state === 'SUCCESS' : e.status === 'COMPLETED');
   return {
     checks: bad.length ? 'failing' : !entries.length ? 'none' : entries.every(ended) ? 'passing' : 'pending',
     failing: bad.map(e => cut(str(e.name) || e.context, MAX_CHECK_NAME)).filter(Boolean).slice(0, MAX_FAILING),
@@ -215,7 +219,10 @@ export function realPr(o: { gh?: string; test?: boolean; timeoutMs?: number } = 
       }
       // `--head` matches a branch name in any repository: only a pull request from origin's own repository is the ticket's, never a fork's.
       const owner = repo.split('/')[0]!.toLowerCase();
-      const first = list(found).find(p => p.isCrossRepository === false && str((p.headRepositoryOwner as Json | null)?.login).toLowerCase() === owner);
+      const login = (p: Json): string => str((p.headRepositoryOwner as Json | null)?.login);
+      const first = list(found).find(p => p.isCrossRepository === false && login(p).toLowerCase() === owner);
+      // Entries, and none that says both things as drover knows them: another gh. Not "no pull request": a second one would be tried.
+      if (!first && list(found).length && !list(found).some(p => typeof p.isCrossRepository === 'boolean' && login(p) !== '')) throw new PrError('failed', UNKNOWN_LIST, r.output);
       if (!first) return null;
       const parsed = parsePrUrl(str(first.url));
       if (!parsed) throw new PrError('failed', 'gh pr list gave no pull request link', r.output);

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cliPath, ctlDir } from '../../src/agents/channel';
@@ -10,7 +10,7 @@ import { decideSeat } from '../../src/daemon/seats';
 import { Engine } from '../../src/engine/engine';
 import { noteUsage } from '../../src/engine/limits';
 import { resumable, RESUME_KINDS, RESUMED_LINE, resumedLine, resumeKinds, UUID } from '../../src/engine/resume';
-import { carried, LIMIT_OVER, NOT_RESUMED as NOT_RESUMED_MARK } from '../../src/engine/stage-diff';
+import { carried, LIMIT_OVER, NOT_RESUMED as NOT_RESUMED_MARK, PANE_LOST } from '../../src/engine/stage-diff';
 import { orderedWorktrees } from '../../src/engine/worktrees';
 import { seatDir, ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
@@ -187,6 +187,56 @@ test('the interruption still counts against max_attempts', async () => {
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'stopped_stage' });
   expect(starts(env)).toHaveLength(1);
   expect(logged(env, 'resume.ok')).toEqual([]);
+});
+
+// E-I2, S-I1 (K6): an interruption uses an attempt. The run after it starts one round on, with the output the rule of the same output
+// twice goes on from, resumed or not; so pane losses hand no round back, and the stage stops at `max_attempts` as for any other round.
+test.each([['resumed', true], ['a fresh agent', false]] as const)('pane losses use the rounds up, they never start them again (%s)', async (_how, resume) => {
+  const env = await interrupted(s => {
+    s.repo.updateRun(s.run.id, { round: 2, lastOutput: 'api\nx1', limited: 1 }); // one failed check behind it
+    if (!resume) s.repo.updateRun(s.run.id, { session: null });
+  }, { stages: [{ ...BUILD, max_attempts: 3 }] });
+  expect(logged(env, 'resume.ok')).toHaveLength(resume ? 1 : 0);
+  expect(env.repo.getRun(env.again.id)).toMatchObject({ state: 'working', round: 3, lastOutput: 'api\nx1', limited: 1 });
+  expect(env.repo.getRun(env.first.id)!.lastOutput).toBe(`${PANE_LOST}api\nx1`);
+  for (let i = 0; i < 3; i++) await lose(env, env.again); // and again: its last round
+  const runs = env.repo.runsFor('S-1');
+  expect(runs.map(r => r.round)).toEqual([2, 3]);
+  expect(env.repo.getRun(env.again.id)!.state).toBe('working'); // kept for the stop's ask
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'stopped_stage', title: 'build stopped: interrupted', runId: env.again.id });
+  expect(logged(env, 'recover.stop')).toHaveLength(1);
+});
+
+test('a stage the human starts over begins in its first round, whatever was interrupted before', async () => {
+  const env = await interrupted(s => s.repo.updateRun(s.run.id, { round: 2, lastOutput: 'api\nx1' }), { stages: [{ ...BUILD, max_attempts: 3 }] });
+  await env.engine.moveTicket('S-1', 'build');
+  await env.engine.idle();
+  expect(env.repo.runsFor('S-1').at(-1)).toMatchObject({ state: 'working', round: 1, lastOutput: null });
+});
+
+// S-I2 (c): Claude Code makes these again in drover's home while it starts, after the clean that came before the launch.
+test('what Claude Code put back into drover\'s home while it started is removed again before the prompt is typed, and logged', async () => {
+  const env = await setup({ stages: [BUILD] });
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE);
+  const start = env.herdr.startAgent.bind(env.herdr);
+  const synced = join(agentHomes().claude, 'skills', 'synced', 'org_1', 'computer-use');
+  const there: boolean[] = []; // at each prompt typed
+  env.herdr.startAgent = async (pane, kind, args) => {
+    mkdirSync(synced, { recursive: true });
+    mkdirSync(join(agentHomes().claude, 'dev-mods'));
+    await start(pane, kind, args);
+  };
+  const prompt = env.herdr.prompt.bind(env.herdr);
+  env.herdr.prompt = async (pane, text, opts) => {
+    there.push(existsSync(synced));
+    return prompt(pane, text, opts);
+  };
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  await env.engine.idle();
+  expect(liveRun(env.repo).state).toBe('working');
+  expect(there).toEqual([false]); // gone when the prompt was typed
+  expect(logged(env, 'home.clean').map(e => e.reason)).toEqual([`${join(agentHomes().claude, 'skills')}, ${join(agentHomes().claude, 'dev-mods')}`]);
 });
 
 test('the audit state, the kept trees and the time of its last try carry over', async () => {
@@ -472,7 +522,7 @@ test('an agent that does not show its box is closed and a fresh one starts, once
   expect(runs.map(r => [r.state, r.session])).toEqual([['interrupted', null], ['interrupted', null], ['working', null]]);
   expect(logged(env, 'stage.restart').at(-1)!.reason).toBe('the session could not be resumed');
   expect(runs[1]!.lastOutput).toBe(NOT_RESUMED_MARK); // the fallback's own carry mark, not a limit's
-  expect(runs[2]).toMatchObject({ round: 1, lastOutput: null, limited: 0 });
+  expect(runs[2]).toMatchObject({ round: 2, lastOutput: null, limited: 0 }); // the interruption used a round; the fallback goes on in the same one
   expect(lastPrompt(env.herdr)).not.toContain(RESUMED_LINE);
   expect(lastPrompt(env.herdr)).toContain(feedbackPath(runs[2]!)); // the fresh agent is told what the resumed one was
   expect(readFileSync(feedbackPath(runs[2]!), 'utf8')).toBe(readFileSync(feedbackPath(runs[1]!), 'utf8'));
@@ -667,5 +717,5 @@ test('a fallback hands its round, last output and limit count to the fresh run u
   const run = liveRun(env.repo);
   expect(NOT_RESUMED_MARK).not.toBe(LIMIT_OVER);
   env.repo.setRunState(run.id, 'interrupted', { round: 2, limited: 1, lastOutput: `${NOT_RESUMED_MARK}api\nboom` });
-  expect(carried(env.repo, 'S-1', 'build')).toEqual({ round: 2, lastOutput: 'api\nboom', limited: 1 });
+  expect(carried(env.repo, 'S-1', 'build', 7)).toEqual({ round: 2, lastOutput: 'api\nboom', limited: 1, limitUntil: null });
 });

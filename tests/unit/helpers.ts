@@ -120,7 +120,8 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
       for (const k of under) refs.delete(k);
       return under.length;
     },
-    checkoutRuns: async () => ({ hook: false, filters: [] }),
+    checkoutRuns: async () => ({ hook: false, filters: [], hooksPath: null }),
+    addWorktree: async (_main, path) => (mkdirSync(path, { recursive: true }), true),
     merges: async () => 0,
     ahead: async () => ({ commits: 1, files: 0, added: 0, deleted: 0 }), // a branch at its pr stage has something to propose (pr.ts `unchanged`); a test sets 0
     tops: async () => ['src', 'lib', 'docs', 'package.json', 'README.md', 'fixed.txt'],
@@ -149,7 +150,7 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
 export async function setup(overrides: Record<string, unknown> = {}, runCheck: CheckRunner = checks(), deps: Pick<EngineDeps, 'onNotice'> = {}) {
   const projectRoot = writeTempProject(overrides);
   const stateDir = mkdtempSync(join(tmpdir(), 'drover-state-'));
-  dirs.push(projectRoot, stateDir);
+  dirs.push(projectRoot, stateDir, `${stateDir}-worktrees`); // the last: where a review's worktree is made (paths.ts `reviewTree`)
   process.env.DROVER_STATE_DIR = stateDir;
   const herdr = new MockHerdr();
   herdrs.push(herdr);

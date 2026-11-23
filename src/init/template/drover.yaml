@@ -16,6 +16,10 @@ limits:
   max_agents: 8           # agents running at once in this project
   tokens_per_ticket: 2000000
   supervisor_tokens: 2000000   # tokens the supervisor may spend for this project
+  # billing: {claude: subscription, codex: api}   # per agent kind, default subscription for each: a kind on a plan whose usage limit is
+  #                                                # hit is held for every ticket until the limit resets; an api kind waits by itself
+
+# resume: false   # default true: a stage that starts again after its pane went goes on in its agent's own session (Claude Code only so far)
 
 # The persona that drafts answers to your inbox (personas/dispatcher.md); it reads, it never edits.
 supervisor: dispatcher
@@ -38,6 +42,8 @@ supervisor: dispatcher
 #   on_reject     the stage the ticket returns to when this one rejects
 #   max_attempts  rounds before the ticket waits for you with a choice: more rounds, take over, or cancel (default 3)
 #   timeout       minutes of agent work per round (default 60)
+#   self_audit    true or false: before the stage's condition is checked, its agent looks at its own work once more and maps the
+#                 acceptance criteria to evidence. Default: true for a stage whose persona holds edit_code (here: build), else false
 # Three stage ids have a fixed meaning: `spec` (its gate approves the scope), `pr` and `watch` (below).
 flows:
   feature:

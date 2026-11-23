@@ -43,6 +43,11 @@ const BAD_TEXT = `the pr stage must write pr.md, a regular file of at most ${MAX
 const NOT_KEPT = 'No pull request text was kept for this gate: approving it pushes nothing. Move the ticket back to pr to be shown what would be pushed.';
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 const NOT_AHEAD = 'no commits ahead of the main checkout';
+const NOT_GITHUB = `${REMOTE} is not on github.com: pull requests on another host are not supported yet, so drover pushes nothing and opens no pull request for this ticket`;
+const NOT_TEXT = /(?!\n)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu; // what `plain` cleans where the text is shown, but a line feed
+const NO_COMMIT = 'this stage changed files and its persona holds no commit: nothing of this repo can be pushed';
+const NO_COMMIT_BODY = (key: string): string => 'The persona of this stage holds no commit, so nothing can commit what it changed: try again would not help. '
+  + `To go on, run drover ticket move ${key} <stage> for a stage whose persona commits. cancel ends the ticket.`;
 const NOTHING = 'pr: nothing to propose';
 const NOTHING_OPTIONS = ['cancel'] as const; // nothing here can be tried again: what is proposed is read at the stage's report
 const NOTHING_BODY = (key: string): string => 'No repo of this ticket has anything to propose: no branch has a commit ahead of its main checkout and this stage changed no file. Nothing was pushed and no pull request was opened.\n'
@@ -63,19 +68,22 @@ const prFile = (ticket: Ticket, run: StageRun, ext: string): string =>
  * regular file of at most 64 KiB (the refusal is a fixed text), and kept with the title and with where
  * each worktree's branch would go: origin's URL as the main checkout has it now, and for a repo that
  * has one the commit the branch is at with what it holds beyond the main checkout's HEAD, all read by
- * the daemon. An origin or a commit that cannot be read refuses the report: it is not "no remote".
+ * the daemon. An origin or a commit that cannot be read refuses the report: it is not "no remote". So does an origin that is not on
+ * github.com (`PrDriver.hosted`), with a fixed text, before anything is kept or shown: no gate ever offers a push to it.
  * Nothing else changes.
  */
 export async function holdPr(core: Core, ticket: Ticket, run: StageRun): Promise<void> {
   const { repo, pr, git } = core.deps;
   const dir = runPath(ticket.key, run.n, run.stageId);
-  const body = ownDir(dir) ? readRegular(join(dir, 'pr.md'), MAX_PR_TEXT) : null;
-  if (body === null) throw new EngineError('bad_pr_text', BAD_TEXT);
+  const written = ownDir(dir) ? readRegular(join(dir, 'pr.md'), MAX_PR_TEXT) : null;
+  if (written === null) throw new EngineError('bad_pr_text', BAD_TEXT);
+  const body = written.replace(NOT_TEXT, '?'); // kept as the gate shows it (`plain`): what is posted is that text, not other bytes
   const repos: Target[] = [];
   for (const w of orderedWorktrees(repo, ticket)) {
     try {
       const main = ticket.config!.repos[w.repo]!;
       const remoteUrl = await pr.remoteUrl(main, REMOTE);
+      if (remoteUrl !== null && !pr.hosted(remoteUrl)) throw new EngineError('pr_remote', `${w.repo}: ${NOT_GITHUB}`);
       const at = remoteUrl === null ? null : await localHead(core, ticket.key, w.repo, w.branch, main);
       const mainDir = at && await git.gitDir(main, main);
       const base = mainDir ? (await git.facts({ path: main, gitDir: mainDir }))?.head : null;
@@ -127,6 +135,7 @@ export function prText(ticket: Ticket, run: StageRun, rows: PrRow[]): string {
   if (!kept) return NOT_KEPT;
   const n = (count: number, what: string): string => `${count} ${what}${count === 1 ? '' : 's'}`;
   const lines = kept.repos.flatMap(r => (r.remoteUrl === null ? [`${r.repo}: no remote named ${REMOTE}; nothing is pushed`]
+    : changedHere(ticket, run, r) && !commits(ticket, run) ? [`${r.repo}: ${NO_COMMIT}`]
     : unchanged(ticket, run, r) ? [`${r.repo}: ${NOT_AHEAD}; ${stillOpen(rows, r) ? 'nothing is pushed; its pull request stays open and is still watched' : 'nothing is pushed and no pull request is opened'}`] : [
     `${r.repo}: push ${r.branch} to ${r.remoteUrl} and open a draft pull request`,
     `${r.repo}: commit ${String(r.commit).slice(0, 12)}, ${r.ahead ? `${n(r.ahead.commits, 'commit')} ahead of the main checkout, ${n(r.ahead.files, 'file')} changed (+${r.ahead.added} -${r.ahead.deleted})`
@@ -195,7 +204,17 @@ function mayPush(p: Pass, t: Target, head: string, info: { parents: string[]; tr
   const own = commits(ticket, run) && head === madeFor(ticket, run, t.repo) && info?.parents.length === 1 && info.parents[0] === t.commit;
   if (head !== t.commit && !own) throw new PrError('failed', 'the branch is not at the commit the gate showed');
   const tree = (JSON.parse(trees) as [string, string][]).find(([name]) => name === t.repo)?.[1];
-  if (!info || info.tree !== tree) throw new PrError('failed', 'the branch does not hold what the gate approved: this stage\'s approved changes are not committed');
+  if (!info || info.tree !== tree) {
+    throw new (commits(ticket, run) ? PrError : Stuck)('failed', 'the branch does not hold what the gate approved: this stage\'s approved changes are not committed', NO_COMMIT_BODY(p.key));
+  }
+}
+
+/** A refusal `try again` cannot lift (the gate said so: `NO_COMMIT`): its ask offers `cancel` alone, and its `output` is drover's own text that names the way on. */
+class Stuck extends PrError {}
+
+/** Before `gh` is told origin's repository again (`find`, `createDraft`): origin is still the one the gate showed, as `nextRepo` asks before a push. */
+async function sameOrigin(p: Pass, t: Target, main: string): Promise<void> {
+  if (await p.core.deps.pr.remoteUrl(main, REMOTE) !== t.remoteUrl) throw new PrError('failed', `${REMOTE} is not the remote the gate showed`);
 }
 
 /**
@@ -275,9 +294,9 @@ function openPull(p: Pass, i: number, row: PrRow, main: string): void {
     repo.log({ ticket: p.key, actor: 'daemon', action: 'pr.open', reason: `${t.repo} ${ref.url} (${how})` });
     return nextRepo(p, i + 1);
   };
-  prJob(p, i, row, () => pr.find(main, t.branch, pgidOf(p)), found => {
+  prJob(p, i, row, () => sameOrigin(p, t, main).then(() => pr.find(main, t.branch, pgidOf(p))), found => {
     if (found) return opened(found, 'already open');
-    prJob(p, i, row, () => pr.createDraft(main, { branch: t.branch, title: p.kept.title, bodyFile, pgidFile: pgidOf(p) }), ref => opened(ref, 'draft'));
+    prJob(p, i, row, () => sameOrigin(p, t, main).then(() => pr.createDraft(main, { branch: t.branch, title: p.kept.title, bodyFile, pgidFile: pgidOf(p) })), ref => opened(ref, 'draft'));
   });
 }
 
@@ -291,7 +310,7 @@ function lookAt(p: Pass, i: number, row: PrRow, main: string, why = 'the daemon 
   const t = p.kept.repos[i]!;
   const tried = <T>(read: Promise<T>): Promise<T | PrError> => read.catch((e: unknown) => (e instanceof PrError ? e : Promise.reject(e)));
   prJob(p, i, row, async () => ({
-    local: (await localHead(p.core, p.key, t.repo, t.branch, main)).head, remote: await tried(pr.remoteHead(main, REMOTE, t.branch)), found: await tried(pr.find(main, t.branch, pgidOf(p))),
+    local: (await localHead(p.core, p.key, t.repo, t.branch, main)).head, remote: await tried(sameOrigin(p, t, main).then(() => pr.remoteHead(main, REMOTE, t.branch))), found: await tried(sameOrigin(p, t, main).then(() => pr.find(main, t.branch, pgidOf(p)))),
   }), ({ local, remote, found }) => {
     const at = remote instanceof PrError ? `unknown (${remote.message})` : remote ?? 'nothing';
     const body = `the branch on ${REMOTE} is at ${at}; the local branch is at ${local}\n${
@@ -342,6 +361,7 @@ function prJob<T>(p: Pass, i: number, back: PrRow, work: () => Promise<T>, apply
       }
       repo.upsertPr(back);
       repo.log({ ticket: p.key, actor: 'daemon', action: 'pr.fail', reason: `${t.repo}: ${e.message}` });
+      if (e instanceof Stuck) return askPr(p, `pr: ${t.repo}: ${e.message}`, e.output, NOTHING_OPTIONS, null);
       askPr(p, `pr: ${t.repo}: ${e.message}`, e.output === '' ? '' : marked(e.output.slice(-MAX_OUTPUT)), PR_OPTIONS, null);
     }
   });

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { diffCommand } from '../../src/daemon/server';
 import { type Change, dropFetchRefs, gitTooOld, realGit } from '../../src/engine/git';
@@ -975,4 +975,47 @@ test('a ref named refs/drover, which would block the namespace, is removed befor
   expect(sh(dir, 'rev-parse', 'refs/heads/main').trim()).toBe(C);
   expect(existsSync(join(dir, '.git', 'refs', 'drover'))).toBe(false);
   expect(await realGit.keepRef(co, 'refs/drover/S-1/03-build/2', { commit: C })).toBe(C);
+});
+
+// P-F1: a review's worktree holds a stranger's files. Under a relative `core.hooksPath` git reads the hooks folder from the folder a hook
+// runs in, so a plain `git worktree add` runs the pull request's own `post-index-change` and `reference-transaction`; under an absolute
+// one it runs the human's hooks on those files. `addWorktree` runs neither, and no filter.
+test.each(['relative', 'absolute'] as const)('a review worktree is made with no hook and no filter run, under a %s core.hooksPath', async kind => {
+  const HOOKS = ['post-index-change', 'reference-transaction', 'post-checkout'];
+  const marks = tmp('drover-git-marks-');
+  const main = repository({ 'a.txt': 'a\n', '.githooks/pre-commit': '#!/bin/sh\n' });
+  sh(main, 'checkout', '-q', '-b', 'pr'); // the pull request: its author adds hooks to the folder the project keeps them in
+  for (const h of HOOKS) trap(join(main, '.githooks', h), join(marks, `theirs-${h}`));
+  write(main, { '.gitattributes': '*.bin filter=big\n', 'x.bin': 'x\n' });
+  sh(main, 'add', '-A');
+  sh(main, 'commit', '-q', '-m', 'pr');
+  sh(main, 'checkout', '-q', 'main');
+  const own = tmp('drover-git-hooks-');
+  for (const h of HOOKS) trap(join(own, h), join(marks, `own-${h}`));
+  sh(main, 'config', 'filter.big.smudge', trap(join(own, 'smudge'), join(marks, 'smudge'), 'cat'));
+  sh(main, 'config', 'core.hooksPath', kind === 'relative' ? '.githooks' : own);
+  expect((await realGit.checkoutRuns(main))!.hooksPath).toBe(kind === 'relative' ? '.githooks' : own);
+
+  const path = join(tmp('drover-git-review-'), 'wt');
+  expect(await realGit.addWorktree(main, path, 'pr')).toBe(true);
+  expect(sh(path, '-c', 'core.hooksPath=/dev/null', 'rev-parse', 'HEAD')).toBe(sh(main, 'rev-parse', 'pr'));
+  expect(readFileSync(join(path, 'x.bin'), 'utf8')).toBe('x\n');
+  expect(statSync(join(path, '.githooks/post-index-change')).mode & 0o111).not.toBe(0); // the author's hooks are there, executable
+  // What the daemon runs there afterwards runs none either.
+  const co = await checkout(main, path);
+  expect((await realGit.snapshot(co, index()))!.tree).toBe(sh(main, 'rev-parse', 'pr^{tree}').trim());
+  expect((await realGit.facts(co))!.head).toBe(sh(main, 'rev-parse', 'pr').trim());
+  expect(readdirSync(marks)).toEqual([]);
+  // A path that is taken, or a branch that does not exist, is a failure, and runs nothing.
+  expect(await realGit.addWorktree(main, path, 'pr')).toBe(false);
+  expect(await realGit.addWorktree(main, join(tmp('drover-git-review-'), 'wt'), 'no-such-branch')).toBe(false);
+  expect(readdirSync(marks)).toEqual([]);
+
+  // The control: the same worktree made by a plain git, as herdr makes one, does run them. The test would see a hook that fired.
+  sh(main, 'worktree', 'add', '-q', '--detach', join(tmp('drover-git-plain-'), 'wt'), 'pr');
+  const fired = readdirSync(marks);
+  expect(fired).toContain('smudge');
+  expect(fired).toContain(kind === 'relative' ? 'theirs-post-index-change' : 'own-post-index-change');
+  expect(fired).toContain(kind === 'relative' ? 'theirs-reference-transaction' : 'own-reference-transaction');
+  if (kind === 'absolute') expect(fired).toContain('own-post-checkout');
 });

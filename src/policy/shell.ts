@@ -127,6 +127,13 @@ export interface Parsed {
   loose: string[];
 }
 
+/** Whether `word` is a refspec whose destination is a pattern that takes in `refs/drover/`: cut at its `*`, it is where that name starts (`refs/*`, `refs/d*`, `refs/drove*`). */
+const reachesKept = (word: string): boolean => {
+  const to = word.slice(word.lastIndexOf(':') + 1);
+  const at = word.includes(':') ? to.indexOf('*') : -1;
+  return at > 0 && 'refs/drover/'.startsWith(to.slice(0, at));
+};
+
 /** What an agent is told of a command `keptRefs` finds, after the hook's `drover: `: denied outright, with no ask a human could approve. */
 export const KEPT_REFS_DENIED = "refs/drover/ is drover's own record; the action is denied.";
 
@@ -134,7 +141,7 @@ export const KEPT_REFS_DENIED = "refs/drover/ is drover's own record; the action
  * Whether a command of the line could write the refs of the rounds drover kept, which are the daemon's to write, or names them at all:
  * - git's own plumbing for refs and objects, `update-ref` and `fast-import`, wherever it runs (behind a `-C`, in `sh -c`, behind `xargs`);
  * - any word that holds `refs/drover`, the folder under `.git` and a ref of exactly that name (which would block the namespace) included;
- * - a git refspec whose destination is all of `refs/*` (`refs/heads/*:refs/*`, `+refs/*:refs/*`);
+ * - a git refspec whose destination is a pattern that takes `refs/drover/` in (`refs/heads/*:refs/*`, `+refs/*:refs/*`, `x*:refs/drove*`);
  * - anything but a read that names a `packed-refs` file of a git directory, where a packed ref could be taken away.
  * No agent has a use for any of them. A git call whose sub-command cannot be told is not found here: it stays the never-auto `push`
  * ask (never.ts `gitRule`).
@@ -143,7 +150,7 @@ export const keptRefs = (parsed: Parsed): boolean => parsed.commands.some(c => {
   const git = c.name === 'git' || c.heads.includes('git');
   const plumbing = (sub: string): boolean => (c.name === 'git' && !c.unknown ? gitCall(c.args).sub === sub : git && c.args.includes(sub));
   return [c.text, ...c.args].some(w => w.includes('refs/drover')) || plumbing('update-ref') || plumbing('fast-import')
-    || (git && c.args.some(w => /:refs\/\*$/.test(w)))
+    || (git && c.args.some(reachesKept))
     || (c.cls !== 'read' && [...c.named, ...c.args].some(w => /(^|\/)\.git\/packed-refs$/.test(w)));
 });
 

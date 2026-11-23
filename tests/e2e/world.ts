@@ -6,6 +6,7 @@ import type { Ask, PrRow, Seat, StageRun, Ticket, TicketState, Worktree } from '
 import { writeTempProject } from '../unit/helpers-config';
 import { readState, type StandinState, writeState } from './gh-standin';
 import { isolated, ROOT } from './isolate';
+import { stillOwn } from './own';
 import { ghSleepCreate, ghWrapper, git, herdr, noneLeft, readPane, remotes, SESSION, waitFor } from './helpers';
 
 /*
@@ -74,7 +75,10 @@ export async function world(o: WorldOptions = {}) {
   if (o.sleepCreateMs !== undefined) ghSleepCreate(root, o.sleepCreateMs);
   const env = (extra: Record<string, string> = {}) => isolated({ DROVER_STATE_DIR: state, DROVER_HERDR_SESSION: SESSION, DROVER_GH: ghPath, ...o.env, ...extra });
 
-  const rpc = <T = any>(method: string, params: object = {}, timeoutMs?: number) => call<T>(method, params, { autoStart: false, timeoutMs });
+  const rpc = <T = any>(method: string, params: object = {}, timeoutMs?: number) => {
+    stillOwn(state); // `call` reads the variable at each request: a world that is over must not reach the next one's daemon (own.ts)
+    return call<T>(method, params, { autoStart: false, timeoutMs });
+  };
 
   /** Which socket file is there (inode and change time), or null. */
   const socketId = (): string | null => {
@@ -103,7 +107,9 @@ export async function world(o: WorldOptions = {}) {
   /** Stops whichever daemon holds the state directory's lock; kills it after 10 s. */
   async function stopDaemon(): Promise<void> {
     const pid = readLockPid(state);
-    await rpc('daemon.stop', {}, 5000).catch(() => {});
+    // By its socket while the test process still points at this world; else (a world closed late) by its pid alone: `rpc` refuses.
+    if (process.env.DROVER_STATE_DIR === state) await rpc('daemon.stop', {}, 5000).catch(() => {});
+    else if (!Number.isNaN(pid) && pidAlive(pid)) process.kill(pid, 'SIGTERM');
     if (Number.isNaN(pid)) return;
     await waitFor(() => !pidAlive(pid), 10_000, 'the daemon to exit').catch(() => process.kill(pid, 'SIGKILL'));
     await waitFor(() => !pidAlive(pid), 5000, 'the killed daemon to exit');
@@ -249,9 +255,12 @@ export async function world(o: WorldOptions = {}) {
       await stopDaemon();
     } finally {
       for (const d of [root, state]) rmSync(d, { recursive: true, force: true });
-      for (const k of SAVED) {
-        if (saved[k] === undefined) delete process.env[k];
-        else process.env[k] = saved[k];
+      // Only while the variable is still this world's: a world closed late (its test ran out of time) leaves the next world's alone.
+      if (process.env.DROVER_STATE_DIR === state) {
+        for (const k of SAVED) {
+          if (saved[k] === undefined) delete process.env[k];
+          else process.env[k] = saved[k];
+        }
       }
     }
   }
@@ -270,7 +279,7 @@ export async function world(o: WorldOptions = {}) {
 
   try {
     await startDaemon();
-    await rpc('project.add', { path: project }, 5000);
+    await rpc('project.add', { path: project }, 15_000); // behind the daemon's first reconcile
   } catch (e) {
     await close();
     throw e;

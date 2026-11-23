@@ -6,6 +6,7 @@ import { cliPath, ctlDir } from '../../src/agents/channel';
 import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { holdSpec } from '../../src/engine/gates';
+import { PANE_LOST } from '../../src/engine/stage-diff';
 import { readApproved, scopeText, widen } from '../../src/policy/scope';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
@@ -103,11 +104,30 @@ test('pane gone mid-stage: interrupted and restarted within rounds', async () =>
   const runs = env.repo.runsFor('SHOP-1');
   expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
   const fresh = runs.at(-1)!;
-  expect(fresh).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working', round: 1 });
+  expect(fresh).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working', round: 2 }); // the interruption used the first round
   expect(feedbackOf(fresh)).toContain('The previous attempt was interrupted.');
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
   expect(recoverEntries(env.repo).map(e => e.action)).toEqual(['recover.interrupt', 'recover.restart']);
   expect(promptsTo(env.herdr, fresh.paneId!)).toEqual([]); // a run this engine started is not nudged
+});
+
+// E-I2, S-I1 (K6): the interruption a restarted daemon finds uses one attempt, however often recovery looks at it.
+test('a daemon restart with the pane gone counts one attempt, not two, also when the daemon died half way through it', async () => {
+  const env = await atStage('SHOP-1', 'build');
+  const run = liveRun(env.repo);
+  env.repo.updateRun(run.id, { lastOutput: 'api\nboom' });
+  env.herdr.killPane(run.paneId!);
+  await reconciled(env);
+  const fresh = env.repo.runsFor('SHOP-1').at(-1)!;
+  expect(fresh).toMatchObject({ n: run.n + 1, state: 'working', round: 2, lastOutput: 'api\nboom' });
+  await reconciled(env); // a second restart finds nothing new
+  expect(env.repo.runsFor('SHOP-1').at(-1)).toMatchObject({ id: fresh.id, state: 'working', round: 2, lastOutput: 'api\nboom' });
+  // The daemon died after it marked the run and before it ended it: the next one ends it, and the round is counted once.
+  env.repo.updateRun(fresh.id, { round: 1, lastOutput: `${PANE_LOST}api\nboom` });
+  env.herdr.killPane(fresh.paneId!);
+  await reconciled(env);
+  expect(env.repo.getRun(fresh.id)).toMatchObject({ state: 'interrupted', lastOutput: `${PANE_LOST}api\nboom` });
+  expect(env.repo.runsFor('SHOP-1').at(-1)).toMatchObject({ n: fresh.n + 1, state: 'working', round: 2, lastOutput: 'api\nboom' });
 });
 
 test('a starting run with no pane is interrupted and restarted', async () => {
@@ -1974,6 +1994,7 @@ async function atPrGate(commits = true) {
   writeFileSync(join(runDirOf(run), 'pr.md'), 'Adds X');
   const api = env.repo.getTicket('S-1')!.config!.repos.api!;
   env.pr.remotes = { [api]: '/r/acme/api.git' };
+  env.pr.test = true; // a local repository stands in for github.com
   await env.engine.agentDone({ runId: run.id }, pass);
   await env.engine.idle();
   const calls = (method: string, from = 0) => env.pr.calls.slice(from).filter(c => c.method === method);

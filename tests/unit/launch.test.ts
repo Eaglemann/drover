@@ -54,6 +54,7 @@ const LOADED = ['.codex', '.agents', '.claude', '.cursor', '.opencode', '.mcp.js
 const loadedIn = (worktrees: string[]): string[] => worktrees.flatMap(w => LOADED.map(n => `${w}/${n}`));
 /** What herdr 0.9.5 sets in a pane (`env` there: the first seven) and what its binary reads besides. */
 const HERDR_VARS = ['HERDR_BIN_PATH', 'HERDR_CLIENT_SOCKET_PATH', 'HERDR_CONFIG_PATH', 'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_PANE_RUNTIME_ID', 'HERDR_SESSION', 'HERDR_SOCKET_PATH', 'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID'];
+const CLAUDE_HOME_SETTINGS = '{"syncClaudeAiSkills":false,"syncClaudeAiPlugins":false}\n';
 const CLAUDE_ARGS = ['--permission-mode', 'dontAsk', '--settings', '/s/runs/9/claude-settings.json', '--setting-sources', 'user', '--strict-mcp-config', '--disable-slash-commands'];
 
 // ---- Claude Code ----
@@ -116,6 +117,7 @@ test('claude, builder: every flag, the environment and every settings key', () =
     'Edit(//s/tickets/*/scope.json)', 'Edit(//s/tickets/*/repos.json)', 'Edit(//s/tickets/*/worktrees.txt)', 'Edit(//s/tickets/*/setup.sh)', 'Edit(//s/tickets/*/notes/**)',
     'Edit(//s/tickets/*/scopes/**)', 'Edit(//s/tickets/*/results/**)', 'Edit(//s/tickets/*/feedback/**)', 'Edit(//s/tickets/*/diffs/**)', 'Edit(//s/tickets/*/asks/**)', 'Edit(//s/tickets/*/scripts/**)',
     'Edit(//s/tickets/*/briefs/**)', 'Edit(//s/tickets/*/brief.md)', 'Edit(//s/tickets/*/traces/**)', 'Edit(//s/tickets/*/reject.human.json)',
+    'Edit(//s/tickets/*/pr/**)', 'Edit(//s/tickets/*/kept/**)', 'Edit(//s/tickets/*/panels/**)', 'Edit(//s/tickets/*/pending-feedback.md)', // P-F3, S-M2
   ]);
   // No Read rule covers the run's own control directory: its `drover` command lies there.
   expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(//s/runs'))).toEqual([]);
@@ -630,7 +632,7 @@ test('the homes are made in the state directory, private, with nothing of the us
   expect(homes).toEqual({ ...agentHomes(state), removed: [] });
   for (const dir of [homes.claude, homes.codex]) expect(statSync(dir).mode & 0o777).toBe(0o700);
   expect(readdirSync(homes.claude)).toEqual(['settings.json']);
-  expect(readFileSync(join(homes.claude, 'settings.json'), 'utf8')).toBe('{}\n');
+  expect(readFileSync(join(homes.claude, 'settings.json'), 'utf8')).toBe(CLAUDE_HOME_SETTINGS); // S-I2: the account's skills and plugins are not synced into drover's home
   expect(readdirSync(homes.codex).sort()).toEqual(['auth.json', 'config.toml']); // no rules, no hooks.json
   expect(lstatSync(join(homes.codex, 'auth.json')).isSymbolicLink()).toBe(true); // the login is not copied
   expect(readlinkSync(join(homes.codex, 'auth.json'))).toBe(login);
@@ -644,7 +646,7 @@ test('the homes are made in the state directory, private, with nothing of the us
   rmSync(join(homes.codex, 'auth.json'));
   writeFileSync(join(homes.codex, 'auth.json'), '{"refreshed":1}', { mode: 0o644 });
   prepareHomes(['claude', 'codex'], [], state, login);
-  expect(readFileSync(join(homes.claude, 'settings.json'), 'utf8')).toBe('{}\n');
+  expect(readFileSync(join(homes.claude, 'settings.json'), 'utf8')).toBe(CLAUDE_HOME_SETTINGS); // S-I2: the account's skills and plugins are not synced into drover's home
   expect(Bun.TOML.parse(readFileSync(join(homes.codex, 'config.toml'), 'utf8'))).toEqual({ cli_auth_credentials_store: 'file', ...CODEX_PINS(state), notice: { hide_full_access_warning: true } });
   expect(readFileSync(join(homes.codex, 'auth.json'), 'utf8')).toBe('{"refreshed":1}');
   expect(statSync(join(homes.codex, 'auth.json')).mode & 0o777).toBe(0o600);

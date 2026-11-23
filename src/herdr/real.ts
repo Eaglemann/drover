@@ -31,6 +31,9 @@
  *   --trust-repository) opens a workspace for a checkout that exists → the same `result` shape as
  *   create, plus `already_open`: when a workspace is open for that checkout it is returned
  *   (`already_open: true`) and nothing is created. A path that is not a checkout: `worktree_not_found`.
+ *   With no workspace active in the session and neither `--workspace` nor `--cwd` it is refused ("workspace_id or cwd
+ *   is required when no workspace is active", seen in the e2e run of a review, whose worktree drover makes itself):
+ *   `--cwd <the repo's main checkout>` is passed where the caller knows it.
  * - `worktree remove --workspace <id>` (also --force, --trust-repository; force is never used) →
  *   `result.type: worktree_removed`, and the workspace closes. Dirty tree: `dirty_worktree_requires_force`
  *   (git's "contains modified or untracked files" message) → HerdrError('dirty'). Unknown workspace:
@@ -303,8 +306,8 @@ export class RealHerdr implements HerdrDriver {
     return worktree(await this.herdr(['worktree', 'create', '--cwd', repoPath, '--branch', branch, '--no-focus'], 'result'), 'herdr worktree create');
   }
 
-  async openWorktree(path: string): Promise<WorktreeInfo> {
-    return worktree(await this.herdr(['worktree', 'open', '--path', path, '--no-focus'], 'result'), 'herdr worktree open');
+  async openWorktree(path: string, repoPath?: string): Promise<WorktreeInfo> {
+    return worktree(await this.herdr(['worktree', 'open', '--path', path, ...(repoPath === undefined ? [] : ['--cwd', repoPath]), '--no-focus'], 'result'), 'herdr worktree open');
   }
 
   async socketPath(): Promise<string> {

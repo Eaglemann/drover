@@ -53,7 +53,7 @@ test('reviewer and judge seats are counted for their persona and stage', async (
   seatOf(repo, built, 'judge', 'skeptic', { tokens: 5, startedAt: 0, endedAt: 200 });
   const row = (persona: string, stage: string) => stats(repo).personas.find(r => r.persona === persona && r.stage === stage);
   expect(row('skeptic', 'review')).toMatchObject({ runs: 1, passes: 1, tokens: 40, ms: 1000 });
-  expect(row('skeptic', 'review')).toEqual({ persona: 'skeptic', stage: 'review', runs: 1, passes: 1, rejects: 0, attempts: 0, tokens: 40, ms: 1000, proof: { verified: 0, judged: 0, reported: 0 } });
+  expect(row('skeptic', 'review')).toEqual({ persona: 'skeptic', stage: 'review', runs: 1, passes: 1, rejects: 0, attempts: 0, tokens: 40, ms: 1000, proof: { verified: 0, judged: 1, reported: 0 } }); // E-M10 (K9): the panel's pass is its finished reviewers' proof
   expect(row('planner2', 'review')).toMatchObject({ runs: 1, passes: 0, tokens: 10 });
   expect(row('coverage', 'review')).toMatchObject({ runs: 1, passes: 0, tokens: null, ms: 0 });
   expect([row('security', 'review'), row('standards', 'review')]).toEqual([undefined, undefined]);

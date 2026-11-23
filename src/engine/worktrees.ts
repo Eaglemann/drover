@@ -1,6 +1,7 @@
-import { join } from 'node:path';
-import { type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
-import { ticketDir } from '../paths';
+import { rmdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { type HerdrDriver, HerdrError, type PaneInfo, type WorktreeInfo } from '../herdr/driver';
+import { reviewTree, ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Ticket, Worktree } from '../types';
 import type { Core } from './core';
@@ -15,12 +16,28 @@ interface Deps { repo: Repo; herdr: HerdrDriver; git: GitReader }
 export type Removal = 'removed' | 'gone' | 'dirty' | 'failed' | 'unread';
 
 /**
+ * The worktree of the ticket's repo `name` on `branch`, in a herdr workspace. herdr makes it (`worktree create`: a plain `git worktree
+ * add`, the human's hooks and filters running on files that are the project's own), but for a review: its branch holds a stranger's
+ * files, so drover makes that worktree itself with every hook and filter off (`addWorktree`, git.ts), at `reviewTree`, and herdr only
+ * opens it. One that is there on that branch already (herdr failed to open it the last time) is opened as it is.
+ */
+export async function makeWorktree({ herdr, git }: Pick<Deps, 'herdr' | 'git'>, ticket: Ticket, name: string, branch: string): Promise<WorktreeInfo> {
+  const main = ticket.config!.repos[name]!;
+  if (ticket.kind !== 'review') return herdr.createWorktree(main, branch);
+  const path = reviewTree(ticket.key, name);
+  if (!(ownDir(path) && await git.branch(path, main) === branch) && !await git.addWorktree(main, path, branch)) {
+    throw new HerdrError('failed', `git could not make the worktree of ${name} at ${path} on ${branch}`);
+  }
+  return herdr.openWorktree(path, main);
+}
+
+/**
  * One worktree per project repo, in config order, all on the ticket's branch. Repos that already have one are skipped.
  * herdr also opens a workspace for the repo's main checkout, or reuses one that is open: one the snapshots
  * before and after show it opened is recorded (`recordMainWorkspace`), for `closeMainWorkspaces`. When
  * either snapshot cannot be read nothing is recorded.
  */
-export async function createWorktrees({ repo, herdr }: Deps, ticket: Ticket): Promise<void> {
+export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket): Promise<void> {
   const config = ticket.config!;
   const branch = branchName(config.branch, ticket.key, ticket.title);
   const existing = new Set(repo.worktreesFor(ticket.key).map(w => w.repo));
@@ -28,7 +45,7 @@ export async function createWorktrees({ repo, herdr }: Deps, ticket: Ticket): Pr
   for (const [name, path] of Object.entries(config.repos)) {
     if (existing.has(name)) continue;
     const before = await snapshot();
-    const wt = await herdr.createWorktree(path, branch);
+    const wt = await makeWorktree({ herdr, git }, ticket, name, branch);
     repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false, kept: false });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${wt.path} on ${branch}` });
     const after = before && await snapshot();
@@ -217,6 +234,11 @@ export async function removeWorktree(
     return dirty ? 'dirty' : 'failed';
   }
   repo.deleteWorktree(wt.ticket, wt.repo);
+  if (wt.path === reviewTree(wt.ticket, wt.repo)) {
+    try {
+      rmdirSync(dirname(wt.path)); // a review's own folder, once empty
+    } catch { /* not empty, or gone */ }
+  }
   repo.log({ ticket: wt.ticket, actor: 'daemon', action: 'worktree.remove', reason: `${wt.repo}: ${why}` });
   return 'removed';
 }

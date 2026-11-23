@@ -368,9 +368,9 @@ export class Engine {
       if (feedback !== undefined) keepFile(feedbackFile(ticket.key, n, stage.id), `${feedback}\n`);
       const human = stage.owner === 'human';
       run = repo.insertRun({
-        ticket: ticket.key, stageId: stage.id, n, ...carried(repo, ticket.key, stage.id), persona: human ? null : stage.owner ?? null, paneId: null,
+        ticket: ticket.key, stageId: stage.id, n, ...carried(repo, ticket.key, stage.id, clock.now()), persona: human ? null : stage.owner ?? null, paneId: null,
         state: 'starting', proof: null, summary: null, startedAt: clock.now(), endedAt: null,
-        terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null, limitUntil: null,
+        terminalId: null, gateAt: null, stops: 0, stopCause: null, transcript: null, tokens: null, cacheTokens: null, audit: null, lastTrees: null, session: null,
       });
       discardPendingFeedback(ticket.key);
       repo.updateTicket(ticket.key, { stageId: stage.id });

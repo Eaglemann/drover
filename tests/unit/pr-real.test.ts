@@ -200,8 +200,13 @@ test('find does not take a pull request from a fork with the same branch name fo
   // Each alone is not enough: gh must say it is not cross-repository, and the head's owner must be origin's.
   stub.answer('[{"url":"https://github.com/acme/api/pull/9","number":9,"isCrossRepository":false,"headRepositoryOwner":{"login":"mallory"}}]');
   expect(await pr.find(work, 'feat/S-1-x')).toBeNull();
-  stub.answer('[{"url":"https://github.com/acme/api/pull/9","number":9,"headRepositoryOwner":{"login":"acme"}}]');
+  stub.answer(`[{"url":"https://github.com/acme/api/pull/9","number":9,"headRepositoryOwner":{"login":"acme"}},${fork}]`);
   expect(await pr.find(work, 'feat/S-1-x')).toBeNull();
+  // P-F5 (K8): a gh whose entries carry neither field as drover knows it is not "no pull request": it says so, so that no second one is tried.
+  for (const unknown of ['[{"url":"https://github.com/acme/api/pull/9","number":9}]', '[{"url":"https://github.com/acme/api/pull/9","number":9,"isCrossRepository":"no","headRepositoryOwner":"acme"}]']) {
+    stub.answer(unknown);
+    await expect(pr.find(work, 'feat/S-1-x')).rejects.toMatchObject({ code: 'failed', message: 'gh pr list gave an answer drover does not know (no isCrossRepository and headRepositoryOwner of a pull request): update gh, then try again' });
+  }
 });
 
 test('find asks for the open pull request of origin\'s repo and gives null when there is none', async () => { // m6, m7
@@ -251,6 +256,11 @@ test('view asks gh for the fields by the link, and gives every field of the stat
   expect(stub.argv()).toEqual(['pr', 'view', url, '--json', 'url,number,state,isDraft,title,body,headRefOid,headRefName,baseRefName,statusCheckRollup,comments,reviews,additions,deletions,files']);
 });
 
+test('a check that says neither a state nor a status is not taken for pending: the pull request could not be read', async () => { // P-F6
+  stub.answer(viewed({ statusCheckRollup: [{ name: 'a', status: 'COMPLETED', conclusion: 'SUCCESS' }, { name: 'b', state: '', status: '' }] }));
+  await expect(pr.view(work, url)).rejects.toMatchObject({ code: 'failed', message: 'gh pr view gave a check with neither a state nor a status' });
+});
+
 test.each([
   [[], 'none', []],
   [[{ name: 'a', status: 'COMPLETED', conclusion: 'SUCCESS' }, { context: 'b', state: 'SUCCESS' }, { name: 'c', status: 'COMPLETED', conclusion: 'SKIPPED' }], 'passing', []],
@@ -259,6 +269,10 @@ test.each([
   [[{ name: 'a', status: 'QUEUED' }, { context: 'b', state: 'ERROR' }, { context: 'c', state: 'FAILURE' }], 'failing', ['b', 'c']],
   [[{ name: 'a', status: 'COMPLETED', conclusion: 'TIMED_OUT' }, { name: 'b', status: 'COMPLETED', conclusion: 'CANCELLED' }, { name: 'c', status: 'COMPLETED', conclusion: 'ACTION_REQUIRED' }], 'failing', ['a', 'b', 'c']],
   [null, 'none', []],
+  // P-F6: a workflow that could not start has ended badly; a gh that prints every field gives a check run an empty `state`
+  [[{ name: 'a', status: 'COMPLETED', conclusion: 'STARTUP_FAILURE' }], 'failing', ['a']],
+  [[{ name: 'a', status: 'COMPLETED', conclusion: 'SUCCESS', state: '' }, { context: 'b', state: 'SUCCESS', status: '' }], 'passing', []],
+  [[{ name: 'a', status: 'IN_PROGRESS', conclusion: '', state: '' }], 'pending', []],
 ] as const)('checks of %j are %s', async (statusCheckRollup, checks, failing) => {
   stub.answer(viewed({ statusCheckRollup }));
   expect(await pr.view(work, url)).toMatchObject({ checks, failing });

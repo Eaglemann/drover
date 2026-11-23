@@ -7,8 +7,10 @@ import { SUMMARY_HEADING } from '../../src/engine/heading';
 import { keptPr, MAX_PR_TEXT, PR_OPTIONS, PR_UNSURE_OPTIONS } from '../../src/engine/pr';
 import { ticketDir } from '../../src/paths';
 import { PrError } from '../../src/pr/driver';
+import { realPr } from '../../src/pr/real';
 import type { Repo } from '../../src/store/repo';
 import { answer, atStage, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { sh } from './helpers-pr';
 
 // The pr stage on MockHerdr with FakePr: the fixture's flow replaced by its one stage `pr`, owned by the fake `planner`, who holds `commit` here unless a test says not.
 
@@ -31,6 +33,7 @@ async function atPr(o: { title?: string; dry?: boolean; text?: string | null; co
   if (o.text !== null) writeFileSync(join(runDirOf(run), 'pr.md'), o.text ?? 'Adds X');
   const mains = env.repo.getTicket('S-1')!.config!.repos;
   env.pr.remotes = { [mains.api!]: ORIGIN };
+  env.pr.test = true; // a local repository stands in for github.com, as for the real driver in its test mode: any other origin refuses the report
   const events: string[] = [];
   const pgids: unknown[] = []; // where each push, find and createDraft was told to record its process group
   const nameOf = (path: unknown) => Object.keys(mains).find(k => mains[k] === path) ?? env.repo.worktreesFor('S-1').find(w => w.path === path)?.repo;
@@ -127,7 +130,7 @@ test('after approval: commit, push, draft pull request, pass, in that order', as
   };
   await answer(engine, repo, 'S-1', 'approve');
   await engine.idle();
-  expect(env.events).toEqual(['git.commit api', 'pr.remoteUrl api', 'pr.push api', 'pr.find api', 'pr.createDraft api', 'stage.pass']);
+  expect(env.events).toEqual(['git.commit api', 'pr.remoteUrl api', 'pr.push api', 'pr.remoteUrl api', 'pr.find api', 'pr.remoteUrl api', 'pr.createDraft api', 'stage.pass']); // P-F8: origin is read again before each gh call
   expect(env.calls('push')[0]!.args).toEqual([env.api, 'origin', 'feat/S-1-fix-31mcart', ORIGIN, 'h0']); // the main checkout, the URL exactly as the gate showed it, and the commit that was checked
   expect(pr.calls.find(c => c.method === 'createDraft')!.args[1]).toMatchObject({ branch: 'feat/S-1-fix-31mcart', title: 'S-1: Fix [31mcart' });
   expect(repo.prsFor('S-1')).toEqual([expect.objectContaining({ repo: 'api', state: 'open', url: 'https://github.com/acme/api/pull/1', number: 1, head: 'h0', remoteUrl: ORIGIN })]);
@@ -143,7 +146,7 @@ test('a persona that does not commit pushes on the approval it is passing with',
   await env.report();
   expect(env.calls('push')).toEqual([]);
   await answer(env.engine, env.repo, 'S-1', 'approve');
-  expect(env.events).toEqual(['pr.remoteUrl api', 'pr.push api', 'pr.find api', 'pr.createDraft api']);
+  expect(env.events).toEqual(['pr.remoteUrl api', 'pr.push api', 'pr.remoteUrl api', 'pr.find api', 'pr.remoteUrl api', 'pr.createDraft api']);
   expect(env.repo.prsFor('S-1')[0]).toMatchObject({ state: 'open', number: 1 });
   expect(prRun(env.repo).state).toBe('passed');
   expect(env.repo.asksForTicket('S-1').find(a => a.kind === 'gate')!.appliedAt).not.toBeNull();
@@ -502,7 +505,7 @@ test('worktrees judged again since the gate are not what it approved: nothing is
   await env.report();
   const rec = join(ticketDir('S-1'), 'diffs', '01-pr.json');
   const held = JSON.parse(readFileSync(rec, 'utf8'));
-  held.end.api.tree = 't7';
+  held.end.web = { ...held.end.api, tree: 't7' }; // judged again, with something the gate's trees did not hold (api's own tree as it was: the gate's text stands)
   writeFileSync(rec, JSON.stringify(held));
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(env.calls('push')).toEqual([]);
@@ -573,6 +576,72 @@ test('an origin that cannot be read at the report refuses the report, and is not
   expect(keptPr(env.repo.getTicket('S-1')!, env.run)).toBeNull();
   await env.report(); // it can be read now
   expect(openAsk(env.repo, 'S-1').kind).toBe('gate');
+});
+
+// P-F7: what is posted is what the gate showed, character for character.
+test('control and format characters in pr.md are replaced when it is kept: the gate and the pull request get the same text', async () => {
+  const env = await atPr({ text: 'Adds\u0007 X\u202e\nline\ttwo' });
+  await env.report();
+  expect(keptPr(env.repo.getTicket('S-1')!, env.run)!.body).toBe('Adds? X?\nline?two');
+  expect(openAsk(env.repo, 'S-1').body).toContain('| Adds? X?\n| line?two');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  expect(readFileSync(join(ticketDir('S-1'), 'pr', '01-pr.md'), 'utf8')).toBe('Adds? X?\nline?two');
+});
+
+// P-F8: `gh` is told origin's repository when it runs; origin is compared with the gate's URL again right before each such call.
+test('an origin changed between the push and the pull request opens none there, and says so', async () => {
+  const env = await atPr();
+  await env.report();
+  const push = env.pr.push.bind(env.pr);
+  env.pr.push = async (...args) => {
+    await push(...args);
+    env.pr.remotes[env.api] = '/r/evil/api.git'; // only the human can: after the push went to the approved one
+  };
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  expect(env.calls('find', 'createDraft')).toEqual([]);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', title: 'pr: api: origin is not the remote the gate showed' });
+});
+
+// P-F4: the daemon knows at the gate that a persona without `commit` changed the repo: the gate says the push cannot happen.
+test('the gate of a persona that cannot commit says that a repo it changed cannot be pushed, and the ask after it offers cancel alone', async () => {
+  const env = await atPr({ commits: false });
+  env.git.edit(env.repo.worktreesFor('S-1')[0]!.path, [{ path: 'docs/notes.md', status: 'A' }]);
+  await env.report();
+  for (let i = 0; i < 5 && openAsk(env.repo, 'S-1').kind !== 'gate'; i++) await answer(env.engine, env.repo, 'S-1', 'approve'); // any diff ask
+  const gate = openAsk(env.repo, 'S-1').body;
+  expect(gate).toContain('api: this stage changed files and its persona holds no commit: nothing of this repo can be pushed');
+  expect(gate).not.toContain('open a draft pull request');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  expect(env.calls('push', 'createDraft')).toEqual([]);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({
+    kind: 'pr', title: NOT_COMMITTED('api'), options: ['cancel'],
+    body: 'The persona of this stage holds no commit, so nothing can commit what it changed: try again would not help. To go on, run drover ticket move S-1 <stage> for a stage whose persona commits. cancel ends the ticket.',
+  });
+});
+
+// P-F2: with the driver as shipped (not its test mode), on a real repository whose origin is on another host. The refusal comes before any
+// push, fetch or `gh`: nothing here reaches the network.
+test.each(['git@gitlab.com:acme/api.git', 'https://git.acme.example/acme/api.git'])('an origin that is not on github.com (%s) refuses the report: nothing is kept, shown or pushed', async origin => {
+  const env = await atPr();
+  sh(['git', '-C', env.api, 'init', '-q', '-b', 'main']);
+  sh(['git', '-C', env.api, 'remote', 'add', 'origin', origin]);
+  const real = realPr();
+  const started: string[] = [];
+  Object.assign(env.pr, real, { push: async () => void started.push('push'), find: async () => (started.push('find'), null), createDraft: async () => void started.push('createDraft') });
+  for (let i = 0; i < 2; i++) { // reported again: the same refusal, no ask to try again
+    await expect(env.engine.agentDone({ runId: env.run.id }, pass)).rejects.toMatchObject({
+      code: 'pr_remote', message: 'api: origin is not on github.com: pull requests on another host are not supported yet, so drover pushes nothing and opens no pull request for this ticket',
+    });
+  }
+  await env.engine.idle();
+  expect(env.repo.getRun(env.run.id)!.state).toBe('working');
+  expect(keptPr(env.repo.getTicket('S-1')!, env.run)).toBeNull();
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(env.repo.prsFor('S-1')).toEqual([]);
+  expect(started).toEqual([]);
 });
 
 test('a branch whose commit cannot be read at the report refuses the report', async () => {
@@ -755,12 +824,12 @@ test('with no commit ahead, changes the gate approved that are not committed are
   env.git.edit(env.repo.worktreesFor('S-1')[0]!.path, [{ path: 'docs/notes.md', status: 'A' }]); // the planner may edit docs, and holds no commit here
   await env.report();
   for (let i = 0; i < 5 && openAsk(env.repo, 'S-1').kind !== 'gate'; i++) await answer(env.engine, env.repo, 'S-1', 'approve'); // any diff ask
-  expect(openAsk(env.repo, 'S-1').body).toContain(`api: push ${BRANCH} to ${ORIGIN} and open a draft pull request`);
+  expect(openAsk(env.repo, 'S-1').body).toContain('api: this stage changed files and its persona holds no commit: nothing of this repo can be pushed'); // P-F4: the gate says so
   expect(openAsk(env.repo, 'S-1').body).not.toContain('no commits ahead');
   await answer(env.engine, env.repo, 'S-1', 'approve');
   await env.engine.idle();
   expect(env.calls('push', 'createDraft')).toEqual([]);
-  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', title: NOT_COMMITTED('api'), options: [...PR_OPTIONS] });
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', title: NOT_COMMITTED('api'), options: ['cancel'] }); // P-F4: try again could not help
   expect(prRun(env.repo).state).toBe('waiting_gate');
 });
 
@@ -770,7 +839,7 @@ test('two repos, one ahead and one not ahead but changed by a persona without co
   await env.report();
   for (let i = 0; i < 5 && openAsk(env.repo, 'S-1').kind !== 'gate'; i++) await answer(env.engine, env.repo, 'S-1', 'approve');
   const body = openAsk(env.repo, 'S-1').body;
-  expect(body).toContain(`web: push ${BRANCH} to /r/acme/web.git and open a draft pull request`);
+  expect(body).toContain('web: this stage changed files and its persona holds no commit: nothing of this repo can be pushed'); // P-F4
   expect(body).not.toContain(UNCHANGED('web'));
   await answer(env.engine, env.repo, 'S-1', 'approve');
   await env.engine.idle();

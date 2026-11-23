@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { seatHandlers } from '../../src/daemon/seats';
 import { Engine } from '../../src/engine/engine';
-import { runPath } from '../../src/engine/folder';
+import { MAX_LINED, runPath } from '../../src/engine/folder';
 import { panelFindings, raiseText } from '../../src/engine/panel';
 import { takeOver } from '../../src/engine/control';
 import { keptOf, seatDone } from '../../src/engine/seats';
@@ -316,18 +316,72 @@ test('the shown text is cut between code points', async () => {
   expect(raiseText(env.repo, env.repo.getTicket('S-1')!).split('\n')[1]).toBe(`skeptic: api:a.txt:1: ${'x'.repeat(299)}\u{1f600}`);
 });
 
-test('findings that point nowhere are dropped, logged, and do not block', async () => {
+test('findings that point nowhere are dropped and logged, and do not block once the human passed over the blocking ones', async () => {
   const env = await atPanel();
   symlinkSync('/etc/hosts', join(env.repo.worktreesFor('S-1')[0]!.path, 'out.txt'));
   await report(env, 'skeptic', [finding('blocking', 'line 99999', { line: 99999 }), finding('blocking', 'a link out', { file: 'out.txt' }), finding('blocking', 'nowhere', { file: 'gone.txt' }), finding('raise', 'real')]);
   await report(env, 'planner2', [finding('nit', 'fine')]);
+  // S-M3: the dropped ones were blocking, so the human is asked before the panel goes on without them.
+  expect(openAsk(env.repo, 'S-1').body.split('\n').slice(1, 4)).toEqual(['skeptic: api:a.txt:99999: the file has no such line', 'skeptic: api:out.txt:1: no such file in the worktree', 'skeptic: api:gone.txt:1: no such file in the worktree']);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'judged', summary: '0 blocking, 1 to raise, 1 nits' });
   expect(checked(env, 'skeptic')).toEqual([finding('raise', 'real')]);
-  expect(logged(env, 'panel.drop').map(e => [e.actor, e.reason])).toEqual([['daemon', 'skeptic: 3 dropped']]);
+  expect(logged(env, 'panel.drop').map(e => [e.actor, e.reason])).toEqual([['daemon', 'skeptic: 3 dropped'], ['daemon', 'skeptic: 3 dropped']]); // checked again after the answer
   // The pr gate says so: the human sees that three findings, all blocking, counted for nothing.
   expect(raiseText(env.repo, env.repo.getTicket('S-1')!)).toBe('3 finding(s) of reviewer skeptic pointed at no file and line and were dropped, 3 of them blocking.\nRaised by the review panel:\nskeptic: api:a.txt:1: real');
   await toPrGate(env);
   expect(openAsk(env.repo, 'S-1').body).toContain('3 finding(s) of reviewer skeptic pointed at no file and line and were dropped, 3 of them blocking.');
+});
+
+// S-M3: a blocking finding the check cannot anchor is not passed over in silence. The builder controls both cases: a file it deleted,
+// and a file it made larger than drover reads.
+test('a blocking finding dropped for a file that is gone or too large asks the human: the panel does not pass as judged by itself', async () => {
+  const env = await atPanel();
+  const { repo } = env;
+  const wt = repo.worktreesFor('S-1')[0]!.path;
+  writeFileSync(join(wt, 'big.txt'), 'x\n'.repeat(MAX_LINED / 2 + 1));
+  await report(env, 'skeptic', [finding('blocking', 'the generated file is wrong', { file: 'big.txt' }), finding('blocking', 'this one was deleted', { file: 'gone.txt' }), finding('nit', 'dropped too', { file: 'also-gone.txt' })]);
+  await report(env, 'planner2', [finding('raise', 'real')]);
+  expect(reviewRun(env)).toMatchObject({ state: 'working', proof: null });
+  expect(repo.getTicket('S-1')!.state).toBe('waiting_human');
+  const ask = openAsk(repo, 'S-1');
+  expect(ask).toMatchObject({ kind: 'reviewer', type: 'approve', title: 'review: 2 blocking finding(s) could not be checked', runId: reviewRun(env).id });
+  expect(ask.body).toBe([
+    '2 blocking finding(s) point at a file and line drover could not check, so no verdict counts them:',
+    'skeptic: api:big.txt:1: the file is larger than 8 MiB',
+    'skeptic: api:gone.txt:1: no such file in the worktree',
+    'Approve: the panel goes on without them. Reject: skeptic reviews again.',
+  ].join('\n'));
+  await env.engine.tick();
+  expect(repo.openAsks()).toHaveLength(1); // asked once
+  await answer(env.engine, repo, 'S-1', 'approve');
+  expect(logged(env, 'panel.unchecked').map(e => [e.actor, e.reason])).toEqual([['human', 'review: 2 blocking finding(s) passed over']]);
+  expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'judged', summary: '0 blocking, 1 to raise, 0 nits' });
+  expect(repo.openAsks().filter(a => a.kind === 'reviewer')).toEqual([]);
+
+  // (second ticket) reject: the reviewer whose finding was dropped reviews again, the other does not
+  teardown();
+  const two = await atPanel();
+  await report(two, 'skeptic', [finding('blocking', 'deleted', { file: 'gone.txt' })]);
+  await report(two, 'planner2');
+  await answer(two.engine, two.repo, 'S-1', 'reject');
+  expect(seatsOf(two, 'skeptic').map(s => [s.try, s.state, s.outcome])).toEqual([[1, 'ended', 'done'], [1, 'working', null]]);
+  expect(seatsOf(two, 'planner2').map(s => [s.state, s.outcome])).toEqual([['ended', 'done']]);
+  expect(reviewRun(two).state).toBe('working');
+  await report(two, 'skeptic', [finding('blocking', 'still there, on a line that exists')]);
+  expect(reviewRun(two).state).toBe('rejected'); // a checked blocking finding: back to build, without the human
+});
+
+test('a blocking finding dropped because the check had read its fill asks the human too', async () => {
+  const env = await atPanel();
+  const wt = env.repo.worktreesFor('S-1')[0]!.path;
+  const names = ['f1.txt', 'f2.txt', 'f3.txt', 'f4.txt', 'f5.txt'];
+  for (const name of names) writeFileSync(join(wt, name), 'x\n'.repeat(MAX_LINED / 2 - 1024)); // five just under the bound each: the fifth takes the check over its total
+  await report(env, 'skeptic', names.map((file, i) => finding(i === 4 ? 'blocking' : 'nit', 'x', { file })));
+  await report(env, 'planner2');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'reviewer', title: 'review: 1 blocking finding(s) could not be checked' });
+  expect(openAsk(env.repo, 'S-1').body).toContain('skeptic: api:f5.txt:1: more than 32 MiB to read in one check');
+  expect(reviewRun(env).state).toBe('working');
 });
 
 // Review Focus 4
