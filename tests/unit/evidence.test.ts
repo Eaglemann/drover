@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { seatHandlers } from '../../src/daemon/seats';
@@ -202,6 +202,31 @@ test('a run lists its check, its trace, its judge and what became of each findin
   await built(other, 'S-2');
   const run = textOf(other, 'S-2');
   expect(run.slice(run.indexOf('### 03-build'))).toMatch(/^### 03-build: [^\n]*round 2[^\n]*\ncheck api: failed\ncheck api: exit 0\n/);
+});
+
+test('a run\'s rules result is in the evidence', async () => { // plan 5, Task 5: the linter's outcome, from the daemon's record of the run
+  const runCheck = checks(['pass', 'fail:src/a.ts -> src/db.ts']);
+  const env = await setup({ repos: { api: 'repos/api' }, stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', gate: 'human' }] }, runCheck);
+  env.git.holds = async (co, _tree, paths) => paths.filter(p => lstatSync(join(co.path, p), { throwIfNoEntry: false }) !== undefined);
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'Ticket S-1', body: 'Body' });
+  await env.engine.startTicket('S-1');
+  const api = env.repo.worktreesFor('S-1')[0]!.path;
+  writeFileSync(join(api, '.dependency-cruiser.cjs'), 'module.exports = {};\n');
+  mkdirSync(join(api, 'node_modules/.bin'), { recursive: true });
+  writeFileSync(join(api, 'node_modules/.bin/depcruise'), '#!/bin/sh\nexit 0\n');
+  chmodSync(join(api, 'node_modules/.bin/depcruise'), 0o755);
+  expect(textOf(env)).not.toContain('rules ');
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
+  await env.engine.idle();
+  const text = readFileSync(evidenceFile('S-1'), 'utf8'); // as written at the gate
+  expect(text).toContain('### 01-build: waiting_gate, proof reported, minimalist, round 1, tokens unknown\nrules api: dependency-cruiser passed\n');
+  // A human's reject starts build again; its linter fails: that run says failed, the first still says passed.
+  await answer(env.engine, env.repo, 'S-1', 'reject', 'again');
+  edited(env, 'S-1');
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
+  await env.engine.idle();
+  expect(textOf(env)).toMatch(/### 01-build: rejected[^\n]*\nrules api: dependency-cruiser passed\n### 02-build: working, [^\n]*\nrules api: dependency-cruiser failed\n/);
+  expect(textOf(env)).not.toContain('src/db.ts'); // the linter's output is in no evidence
 });
 
 test('a panel that went on past a dropped blocking finding is shown as reported, with the approval that let it', async () => {

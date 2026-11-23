@@ -224,6 +224,18 @@ function project(overrides: Record<string, unknown>, ...agents: string[]): strin
 }
 const twoFlows = (bug: Record<string, unknown>[], extra: object = {}) => ({ stages: undefined, flows: { feature: six(), bug }, default_flow: 'feature', ...extra });
 
+test('drift.linters defaults to true, takes false, and refuses anything else', () => { // plan 5, P22
+  expect(loadProject(project({})).drift).toEqual({ linters: true });
+  expect(loadProject(project({ drift: {} })).drift).toEqual({ linters: true });
+  expect(loadProject(project({ drift: { linters: true } })).drift).toEqual({ linters: true });
+  expect(loadProject(project({ drift: { linters: false } })).drift).toEqual({ linters: false });
+  for (const [drift, problem] of [[{ linters: 'no' }, 'drift.linters must be true or false'], [{ linter: false }, 'drift: unknown key linter'], [false, 'drift must be a mapping'], [['linters'], 'drift must be a mapping']] as const) {
+    expect(() => loadProject(project({ drift }))).toThrow(problem);
+    expect(problemsOf(project({ drift }))).toEqual([problem]);
+  }
+  expect(flowConfig(loadProject(project({ drift: { linters: false } })), 'default')!.drift).toEqual({ linters: false }); // what a ticket takes with it
+});
+
 test.each<[string, RegExp, () => string]>([
   ['owners: [minimalist]', /^stage review: owners: persona minimalist may hold only read_code, comment, reject_stage$/, () => project(panel(['minimalist']))],
   ['owners: [skeptic, skeptic]', /^stage review: owners must list 1 to 8 different personas$/, () => project(panel(['skeptic', 'skeptic']))],

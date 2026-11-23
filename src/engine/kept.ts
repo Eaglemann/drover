@@ -30,7 +30,7 @@ import { runTrees, treeNow, treesOf } from './stage-diff';
 import { orderedWorktrees } from './worktrees';
 
 export const MAX_ROUND_DIFF = 256 * 1024;
-export type KeepCause = 'check' | 'commit' | 'judge' | 'panel' | 'human';
+export type KeepCause = 'check' | 'commit' | 'judge' | 'panel' | 'human' | 'rules' | 'records';
 /** One kept round: its run (`stage`, `n`), the round it was, why it did not hold, and its trees (`treesOf`). */
 export interface KeptRound { stage: string; n: number; round: number; cause: KeepCause; trees: string; at: number }
 

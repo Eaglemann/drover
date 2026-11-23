@@ -35,9 +35,10 @@ const LIVE = `state IN (${LIVE_RUN_STATES.map(s => `'${s}'`).join(',')})`;
  * A ticket's config snapshot. One written before schema 4 has none of its fields, and reads as the ticket started: one flow
  * named `default`, resume on, every agent kind on a subscription, and no stage audited (a rule it did not start under).
  * Its `review` block, kept then as the file had it (`brief_prompt`), is no `ReviewConfig` and is dropped: nothing reads a ticket's.
+ * One written before `drift.linters` reads with it true, as the linters ran by default from then on (engine/rules.ts).
  */
 function snapshot(json: string): ProjectConfig {
-  const c = JSON.parse(json);
+  const c = { drift: { linters: true }, ...JSON.parse(json) };
   if (c.flows !== undefined) return c;
   const stages = c.stages.map((s: Stage) => ({ ...s, selfAudit: false }));
   return {

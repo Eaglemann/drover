@@ -366,7 +366,7 @@ All commands also accept `--json`. `done` and `ask` are for agents only, and `pr
 
 One daemon per state directory holds the store, runs the flow and talks to herdr. The CLI connects to it over a Unix socket and starts it if needed.
 
-The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock, `daemon.log` (look here when the daemon will not start) and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs. Next to those, the daemon keeps what it writes for agents and about runs, which no agent can change: `results/<run>.json` and `feedback/<run>.md` for each stage run, `notes/` (check, setup, script and commit output, lists of changes to revert, and what the watch read on a pull request, that an agent is pointed to), `worktrees.txt` (the ticket's worktrees), `repos.json` (the repos intake kept), `scripts/` (the copy of each stage script that ran, its context file and whether it finished) and `diffs/` (what each stage run's changes are compared against).
+The state directory is `$DROVER_STATE_DIR`, else `$XDG_STATE_HOME/drover`, else `~/.local/state/drover`. It holds the database, the socket, the daemon lock, `daemon.log` (look here when the daemon will not start) and one folder per ticket under `tickets/<key>/`. The ticket folder holds `ticket.md` and a directory for each stage run, where agents write their outputs. Next to those, the daemon keeps what it writes for agents and about runs, which no agent can change: `results/<run>.json` and `feedback/<run>.md` for each stage run, `notes/` (check, setup, script and commit output, lists of changes to revert, and what the watch read on a pull request, that an agent is pointed to), `worktrees.txt` (the ticket's worktrees), `repos.json` (the repos intake kept), `scripts/` (the copy of each stage script that ran, its context file and whether it finished), `diffs/` (what each stage run's changes are compared against) and `rules/` (what became of each stage run's dependency linter).
 
 The daemon takes a snapshot of the project's flow, personas, prompts, `setup` script and stage scripts when a ticket starts. Editing `drover.yaml`, a persona, a prompt, the setup script or a stage script later does not change tickets already started; the setup script a ticket runs is the copy in its ticket folder (`setup.sh`).
 
@@ -569,6 +569,54 @@ A stage whose agent edits code has the agent look at its own work once more befo
 - **The kept copy.** A trace that passed is kept as checked in `<ticket folder>/traces/<nn>-<stage>.json` (the log says `audit.pass`). Agents may read that folder and none can write it. Every panel reviewer's prompt names it as data to read; the template's `coverage` reviewer checks each criterion's evidence against the change.
 - **A restart** between the two calls loses nothing: the trees of the refusal are in the store. If drover cannot take a worktree's tree, the `done` is refused with a text that says to run it again, and nothing is kept. A worktree that is no longer a folder of its own fails the ticket at that `done`, as on any stage.
 - **Dry runs.** drover's fake agent answers `audit_required` by writing a trace (one saved output per approved criterion) and reporting again, so a dry run passes an audited stage with two `done` calls.
+
+## Architecture
+
+A change of architecture often matches no path pattern: a new layer, a module that starts to import another, a pattern replaced in place. drover holds it in four layers.
+
+1. **The fence.** The spec lists, per repo, the files and folders the ticket may touch; you approve it at the spec gate. An edit outside it asks you first, and each stage's changes are compared with it before the stage passes (see "The fence and important changes").
+2. **`ARCHITECTURE.md`**, at the top of a repo: its layers and modules, which may depend on which, and what is never done. It is on the ask-first list (`ask_first.architecture`), so a change to it needs your approval, in the spec or when an agent tries it. The default prompts do not name the file yet.
+3. **The linter.** Where the repo has a rule file of a dependency linter drover knows, the daemon runs that linter itself after every stage that edits code. The rest of this section is about it.
+4. **The records.** `docs/decisions/` is on the ask-first list too. Writing a record there for each important change you approved is not built yet.
+
+**What is looked for.** Nothing is added to `drover.yaml`: a repo that has the rule file gets the linter.
+
+| Linter | Rule file, at the repo's top | Program, in the ticket's worktree | Command, run in the worktree |
+|---|---|---|---|
+| dependency-cruiser (TypeScript, JavaScript) | the first of `.dependency-cruiser.js`, `.dependency-cruiser.cjs`, `.dependency-cruiser.mjs`, `.dependency-cruiser.json` | `node_modules/.bin/depcruise` | `<worktree>/node_modules/.bin/depcruise --config <rule file> --output-type err <target>`, where `<target>` is `src` when the repo has `src` at its top and `.` when it has not |
+| import-linter (Python) | `.importlinter` | the first of `.venv/bin/lint-imports`, `venv/bin/lint-imports` | `<worktree>/<program> --config .importlinter` |
+
+Both command lines are written from each tool's documentation. Neither has been run against the real tool from drover yet: no machine drover was built on had one installed.
+
+A repo that has both rule files gets dependency-cruiser alone. Rules kept in `package.json`, `pyproject.toml` or `setup.cfg`, a linter installed somewhere else, and sources that are neither in `src` nor meant to be read from the top are not covered: add your own command to the stage's `check`.
+
+**When it runs.** After every stage whose persona holds `edit_code`, on a ticket and on a loop, a dry run included: once the stage's `check` passed and its changes were read with nothing in them left for you to approve, and before the review panel's verdict, a judge's verdict and the gate. It never runs in `drover review` (the rule file and the linter there are the pull request author's), nor after a stage whose persona cannot edit code. It runs as `check` runs: in the worktree, with the same reduced environment, stopped with everything it started after 10 minutes or the stage's `timeout`, whichever is less, its last 64 KiB of output kept.
+
+**What follows.** A linter that passes changes nothing but the gate's text, and no proof level: a stage is `verified` by its `check`, not by the linter. A linter that fails, or runs out of time, is a failed round like a failed `check`: its output goes to a file under `notes/`, the agent is told where it is, and the same output twice, or a failure in the last round, stops the stage for you. Every gate of such a stage has one line, and `evidence.md` has the same per run:
+
+```
+Architecture rules: api: dependency-cruiser passed; web: import-linter is not installed in the worktree (not run)
+```
+
+**A rule file that is found and not run.** Each of these is said in that line and is no failure:
+
+- `<linter> is not installed in the worktree (not run)`: the program is not there or is not executable. drover installs nothing; your `setup` script can.
+- `<file> found, not run: drift.linters is false in drover.yaml`: you switched the linters off for the project:
+
+  ```yaml
+  drift:
+    linters: false   # default true
+  ```
+
+  The switch is part of the snapshot a ticket takes when it starts.
+- `<file> found, not run: it was changed in this ticket and that change is not approved`: the rule file differs from what the ticket started with, and no approved important change names it. With the default `ask_first` list a change to the rule file asks you before this point; a project that removed those patterns gets no ask and no run. Approve the change (in the spec, or at the ask) and the linter runs with it.
+- `<file> found, not run: the repo's git config is not safe`: read again in the worktree right before the linter, the git config names a program drover would refuse a ticket for (see `unsafe_repo_config` under "Things to know").
+
+A rule file that is a link or anything but a plain file fails the round without anything being run.
+
+**Other languages.** drover runs no other linter by itself. Add one to the stage's `check`: `go-arch-lint` for Go, ArchUnit for Java and Kotlin (as a test), `cargo-deny` for Rust (which crates may be depended on), `eslint-plugin-boundaries` where ESLint already runs.
+
+**What stays uncaught.** A redesign inside fenced files that breaks no dependency rule. The reviewer persona and you at the PR gate are the last checks.
 
 ## The review panel
 
@@ -836,6 +884,7 @@ drover's limits are rules the daemon enforces. They are not containment.
 The daemon enforces the flow (gates, limits, bounded rounds) and decides every tool call of a Claude Code or Codex agent. For a shell command that decision is a screening of the command's text, which a determined command gets past. What holds a shell command is the agent's own sandbox, as drover configures it: no network, writes only in the stage-run directory and the worktrees. What that leaves open, each as one sentence:
 
 - `check` and `setup` commands, git, and your repository's commit hooks run outside every sandbox, with your user's rights and a reduced environment, on code an agent edited.
+- `check` and the dependency linter (see "Architecture") run unsandboxed, as your user, on code an agent wrote, with a reduced environment that still holds `HOME` and `PATH`: the network and every login kept in a file under your home folder are in reach of what they run. The linter's program (`node_modules/.bin/depcruise`, `.venv/bin/lint-imports`) and every config it loads other than its rule file (`tsconfig.json`, a babel or webpack config, the packages of the venv) are files an agent can change without an ask, so an agent that changes one has its code run as your user, outside its sandbox. That is what a `check` already gives it and no more; but a repo with a rule file gets it without a line in `drover.yaml`. `drift.linters: false` turns the linter off. Only the rule file itself is held: changed in the ticket without your approval, it is not run.
 - A stage's `script` is run by the daemon, outside any sandbox, with the same reduced environment as `check`. That environment keeps `HOME`, so a script can reach the network and any login kept in a file under your home folder, exactly as `check` can: a reduced environment is not "no credentials". What limits it is that it is your file: the copy taken when the ticket started, kept in a folder no agent can write.
 - Agents do not commit: drover does, as the repository's configured git user. A commit that is refused starts the stage again with a fresh agent that is given git's output; the same refusal twice stops the stage for you.
 - When drover commits a stage, the stage's agent is no longer running: its pane is closed first, and drover looks once more at the repositories and at the secret, agent and hook files in the worktree before git starts. What is left: a process the agent started so that it outlives its pane is still inside the agent's sandbox and can still write the worktree while the commit runs; and the commit hooks you configured run outside any sandbox on the worktree's files. The last look narrows that to the time between it and the start of your hook.
@@ -855,7 +904,7 @@ The daemon enforces the flow (gates, limits, bounded rounds) and decides every t
 - Claude Code's sandbox settings were checked against its documentation for macOS only; no session on Linux has been observed. On Linux: without the sandbox runtime's seccomp filter an agent can reach Unix sockets, and while the key file keeps it from drover's socket, nothing keeps it from herdr's, which takes commands for any pane; a sandboxed command can create the agent and shell-environment files that do not exist yet in a worktree (drover write-denies only those that exist there, so that its own list leaves no empty placeholder files behind), so the hook, the diff check and the launch's file check are what cover them; Claude Code itself still holds its own protected paths that way, and a session killed mid-command can leave empty read-only files in the first worktree at `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, `.bashrc`, `.zshrc`, `.gitconfig`, `HEAD`, `objects` or `refs` (`claude doctor` lists them; remove them with `rm`); the launch's file check ignores such an empty read-only file at Claude Code's own `.claude` settings paths and `.mcp.json` on Linux, but the stage's diff check and `git status` see them; and wildcards in read rules work in fewer places.
 - Deleting `human.key` from the state directory while the daemon runs locks you out until you stop the daemon by hand (`kill` its pid from `daemon.lock`) and start it again.
 - A worktree holds files an agent wrote, and your own tools (bun, npm, Claude Code, Codex, your editor) load some of them when you run them there; drover's own command does not, when run as shown under "Install from source", and the daemon it starts runs in the state directory.
-- A redesign inside fenced files that breaks no rule is caught only by the reviewer persona and by you at the PR gate.
+- A redesign inside fenced files that breaks no dependency rule is caught only by the reviewer persona and by you at the PR gate.
 - `opencode` and `cursor` agents cannot be stopped before an action; that is why they get read-only powers, and the diff check after the stage is all that judges them. For the same reason neither may be the supervisor, whose turns have no diff check.
 
 For stronger containment there are microVM sandboxes (OpenShell, Docker Sandboxes, E2B). They are optional; drover neither needs nor configures them.
@@ -864,7 +913,7 @@ The stage's commit has the same exposure as a check. Your repository's commit ho
 
 ## Not built yet
 
-- Drift guards
+- Drift guards, but for the linter (see "Architecture"): `ARCHITECTURE.md` in the default prompts, decision records, the onboarding ticket
 - Vault keeping
 
 ## Development

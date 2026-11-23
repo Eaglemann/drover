@@ -10,7 +10,7 @@ import { vaultPathProblem } from './vault';
 export { ConfigError, parsePersona };
 
 const TOP_KEYS = ['name', 'repos', 'branch', 'limits', 'setup', 'never_auto', 'ask_first', 'supervisor',
-  'stages', 'flows', 'default_flow', 'resume', 'review', 'vault', 'trusted_git_programs'];
+  'stages', 'flows', 'default_flow', 'resume', 'review', 'vault', 'trusted_git_programs', 'drift'];
 const STAGE_KEYS = ['id', 'owner', 'owners', 'prompt', 'instructions', 'script', 'check', 'goal', 'judge',
   'gate', 'on_reject', 'max_attempts', 'timeout', 'self_audit'];
 /** The agents drover can hold to a directory of their own: a reviewer, a judge or a brief writer runs one of them. */
@@ -99,6 +99,13 @@ export function loadProject(rootArg: string): ProjectConfig {
   if (raw.resume !== undefined && typeof raw.resume !== 'boolean') problems.push('resume must be true or false');
   if (raw.never_auto !== undefined && !isStrList(raw.never_auto)) problems.push('never_auto must be a list of strings');
   if (raw.trusted_git_programs !== undefined && !isStrList(raw.trusted_git_programs)) problems.push('trusted_git_programs must be a list of strings');
+  if (raw.drift !== undefined) {
+    if (!isMap(raw.drift)) problems.push('drift must be a mapping');
+    else {
+      for (const k of Object.keys(raw.drift)) if (k !== 'linters') problems.push(`drift: unknown key ${k}`);
+      if (raw.drift.linters !== undefined && typeof raw.drift.linters !== 'boolean') problems.push('drift.linters must be true or false');
+    }
+  }
   if (raw.ask_first !== undefined) {
     const a = raw.ask_first;
     if (!a || typeof a !== 'object' || Array.isArray(a) || !Object.values(a).every(isStrList)) {
@@ -351,7 +358,7 @@ export function loadProject(rootArg: string): ProjectConfig {
     setup: raw.setup, neverAuto: raw.never_auto ?? [], askFirst: raw.ask_first ?? DEFAULT_ASK_FIRST,
     supervisor: raw.supervisor, stages: flows[defaultFlow]!, review,
     vault, flows, defaultFlow, resume: raw.resume ?? true, trustedGitPrograms: raw.trusted_git_programs ?? [],
-    personas: plain, prompts,
+    drift: { linters: raw.drift?.linters ?? true }, personas: plain, prompts,
   };
 }
 

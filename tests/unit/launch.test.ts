@@ -122,7 +122,7 @@ test('claude, builder: every flag, the environment and every settings key', () =
     'Edit(//s/tickets/*/scopes/**)', 'Edit(//s/tickets/*/results/**)', 'Edit(//s/tickets/*/feedback/**)', 'Edit(//s/tickets/*/diffs/**)', 'Edit(//s/tickets/*/asks/**)', 'Edit(//s/tickets/*/scripts/**)',
     'Edit(//s/tickets/*/briefs/**)', 'Edit(//s/tickets/*/brief.md)', 'Edit(//s/tickets/*/traces/**)', 'Edit(//s/tickets/*/reject.human.json)',
     'Edit(//s/tickets/*/pr/**)', 'Edit(//s/tickets/*/kept/**)', 'Edit(//s/tickets/*/panels/**)', 'Edit(//s/tickets/*/pending-feedback.md)', // P-F3, S-M2
-    'Edit(//s/tickets/*/ticket.md)', 'Edit(//s/tickets/*/evidence.md)', 'Edit(//w/api/.git)', 'Edit(//w/web/.git)', 'Edit(//s/tickets/*/*/findings.*.json)', // EN-F3.1, EN-F3.2: the ticket's own text, and a panel's checked findings in its run directory
+    'Edit(//s/tickets/*/ticket.md)', 'Edit(//s/tickets/*/evidence.md)', 'Edit(//s/tickets/*/rules/**)', 'Edit(//w/api/.git)', 'Edit(//w/web/.git)', 'Edit(//s/tickets/*/*/findings.*.json)', // EN-F3.1, EN-F3.2: the ticket's own text, and a panel's checked findings in its run directory
   ]);
   // No Read rule covers the run's own control directory: its `drover` command lies there.
   expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(//s/runs'))).toEqual([]);
@@ -471,7 +471,7 @@ test('over generated layouts: the write list holds the run directory and worktre
 
 const config = (agents: AgentKind[], repos: Record<string, string> = { api: '/p/api', web: '/p/web' }): ProjectConfig => ({
   name: 'shop', root: '/p', repos, branch: 'feat/{key}', limits: { maxActiveTickets: 1, maxAgents: 1, tokensPerTicket: 1, supervisorTokens: 1, billing: { claude: 'subscription', codex: 'subscription', fake: 'subscription' }, warnAt: 80, limitProbeMin: 30 },
-  neverAuto: [], askFirst: {}, prompts: {}, flows: {}, defaultFlow: 'default', resume: true,
+  neverAuto: [], askFirst: {}, prompts: {}, flows: {}, defaultFlow: 'default', resume: true, drift: { linters: true },
   personas: Object.fromEntries(agents.map((agent, k) => [`p${k}`, persona(agent, READER)])),
   stages: [...agents.map((_, k) => ({ id: `s${k}`, owner: `p${k}`, maxAttempts: 3, timeoutMin: 30, selfAudit: false })), { id: 'test', owner: 'human', maxAttempts: 3, timeoutMin: 30, selfAudit: false }],
 });
@@ -1764,6 +1764,12 @@ test('the Edit deny list holds evidence.md', () => { // plan 5, Task 4: written 
     const deny: string[] = settingsOf({ ...base, persona: persona('claude', can) }).permissions.deny;
     expect(deny.filter(r => r.includes('evidence.md'))).toEqual(['Edit(//s/tickets/*/evidence.md)']); // readable: no Read rule
   }
+});
+
+test('the rules folder is on the Edit deny list', () => { // plan 5, Task 5: the daemon's record of a run's linters
+  expect(TICKET_FILES).toContain('rules/**');
+  const deny: string[] = settingsOf({ ...base, persona: persona('claude', BUILDER) }).permissions.deny;
+  expect(deny).toContain('Edit(//s/tickets/*/rules/**)');
 });
 
 test('a claude launch denies Edit on reject.human.json', () => { // Task A3, D3: the human's reject notes, readable by the next agent and written by the daemon alone

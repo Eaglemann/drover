@@ -27,6 +27,8 @@ export interface ProjectConfig {
   stages: Stage[]; review?: ReviewConfig; vault?: { path: string; mcp?: string };   // vault.path: absolute
   /** `trusted_git_programs`: the commands of the git config that git starts by itself and the human vouches for (engine/repo-config.ts); none in an older snapshot. */
   trustedGitPrograms?: string[];
+  /** `drift.linters`: whether the daemon runs a repo's dependency linter after a stage that edits code (engine/rules.ts); a snapshot from before reads as true. */
+  drift: { linters: boolean };
   flows: Record<string, Stage[]>; defaultFlow: string; resume: boolean;   // stages: the default flow's, or the one flow of a ticket's snapshot
   personas: Record<string, Persona>; prompts: Record<string, string>;   // prompts: file path -> contents
 }

@@ -307,6 +307,19 @@ test('a snapshot written before this plan reads with the new fields filled', () 
   expect(r.listTickets().find(t => t.key === 'S-1')!.config).toEqual(c);
 });
 
+test('a snapshot written before this plan reads with drift.linters true', () => { // plan 5, P22
+  const file = tmpFile(); seedV3(file);
+  const r = new Repo(openDb(file));
+  expect(r.getTicket('S-1')!.config!.drift).toEqual({ linters: true });
+  expect(r.listTickets().find(t => t.key === 'S-1')!.config!.drift).toEqual({ linters: true });
+  // A plan 4 snapshot too (it has its flows, and no drift), and one that says false keeps it.
+  const { drift: _, ...plan4 } = { ...r.getTicket('S-1')!.config!, drift: undefined };
+  r.updateTicket('S-1', { config: plan4 as never });
+  expect(r.getTicket('S-1')!.config).toEqual({ ...plan4, drift: { linters: true } } as never);
+  r.updateTicket('S-1', { config: { ...r.getTicket('S-1')!.config!, drift: { linters: false } } });
+  expect(r.getTicket('S-1')!.config!.drift).toEqual({ linters: false });
+});
+
 test('a failed version 3 migration leaves version 3 untouched', () => {
   const file = tmpFile(); seedV3(file);
   const db = new Database(file); db.run('ALTER TABLE stage_runs ADD COLUMN session TEXT'); db.close();

@@ -704,7 +704,7 @@ test('a folder that could not be read when the stage started and holds nothing t
     await done(env);
     expect(env.repo.openAsks()).toEqual([]);
     expect(liveRun(env.repo).stageId).toBe('review');
-    expect(asked).toEqual([['src/pgdata']]);
+    expect(asked.filter(paths => !paths.includes('.importlinter'))).toEqual([['src/pgdata']]); // the other question is rules.ts's: whether the judged tree holds a rule file
     // One that becomes unreadable during the stage is a finding, and so is the first once the base tree holds something of it.
     chmodSync(join(api, 'src/later'), 0o000);
     await done(env);

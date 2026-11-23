@@ -43,6 +43,7 @@ import { feedbackAfter } from './recovery';
 import { editsCode, keepRound, rejectedTrees } from './kept';
 import { markTouched } from './reject-notes';
 import { stopStage } from './rounds';
+import { rulesHold } from './rules';
 import { runTo, ticketTo } from './transitions';
 import { gitEntry, isGitEntry, neverCtx, watchedFiles as look } from './watched';
 import { orderedWorktrees } from './worktrees';
@@ -512,6 +513,7 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
       // before its gate, its commit or the panel that follows (kept.ts). `more rounds` comes back to this line.
       if (editsCode(ticket, run) && trees(end) === rejectedTrees(repo, ticket, run)) return stopStage(core, ticket, run, stage, 'no progress', UNCHANGED(ticket.key));
     }
+    if (await rulesHold(core, ticket, run, stage)) return; // the repo's dependency linter, as a second check, on a diff that was read and accepted (rules.ts)
     if (await panelRejects(core, ticket, run, stage)) return; // a panel's blocking verdict is applied only now, on a diff that was read and accepted (panel.ts)
     if (await judgeHolds(core, ticket, run, stage)) return; // and so is a judge's: a judged stage goes on only on its kept verdict of met (judging.ts)
     const proof = run.proof ?? 'reported';

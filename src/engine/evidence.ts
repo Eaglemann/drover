@@ -22,6 +22,7 @@ import type { Core } from './core';
 import { message } from './errors';
 import { keepFile, readKept } from './folder';
 import { panelFindings } from './panel';
+import { ruleWords } from './rules';
 import { WHY_KINDS } from './why';
 
 export const MAX_EVIDENCE = 512 * 1024;
@@ -84,6 +85,7 @@ function runLines(repo: Repo, ticket: Ticket, run: StageRun, stage: Stage | unde
   const lines = [`### ${String(run.n).padStart(2, '0')}-${bare(run.stageId, MAX_NAME)}: ${run.state}, proof ${run.proof ?? 'none'}, ${run.persona === null ? 'drover' : bare(run.persona, MAX_NAME)}, round ${run.round}, ${tokens}`];
   // No exit code of a failed check is stored: it is shown as `failed`.
   lines.push(...listed(said.filter(e => e.action === 'check.pass' || e.action === 'check.fail'), e => [`check ${bare(e.reason, MAX_NAME)}: ${e.action === 'check.pass' ? 'exit 0' : 'failed'}`]));
+  lines.push(...ruleWords(ticket, run).map(([name, words]) => `rules ${bare(name, MAX_NAME)}: ${words}`)); // the daemon's own record of the run's linters (rules.ts)
   if (said.some(e => e.action === 'audit.pass')) lines.push(...traceLines(ticket, run));
   // A verdict as it was applied (`judge.met`, `judge.unmet`): a judge's kept copy goes with its seat's control directory.
   lines.push(...listed(said.filter(e => e.action === 'judge.met' || e.action === 'judge.unmet'),
