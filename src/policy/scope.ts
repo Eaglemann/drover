@@ -30,9 +30,9 @@ const MAX_IMPORTANT = 100;
 const MAX_FILES = 50;
 const MAX_PATH = 300;
 const MAX_WHY = 200;
-const MAX_CRITERIA = 200;
+export const MAX_CRITERIA = 200;
 const MAX_CRITERION = 500;
-const CRITERION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
+export const CRITERION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
 const BAD_CRITERIA = `criteria must be a list of at most ${MAX_CRITERIA} entries {"id", "text"}: each id 1 to 32 letters, digits, _ or -, starting with a letter or digit, and none twice; each text one line of 1 to ${MAX_CRITERION} characters`;
 // Control and format characters (bidi overrides, zero-width), line and paragraph separators: nothing that can reorder or hide a gate line.
 const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;

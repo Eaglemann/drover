@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import {
-  branchName, createTicketFolder, feedbackFile, keepFile, note, ownDir, readKept, readRegular, readRepos, readTicketRepos, realInside, resultFile, runDir, runPath,
+  branchName, createTicketFolder, feedbackFile, keepFile, lineCounter, MAX_LINED, MAX_LINED_TOTAL, note, ownDir, readKept, readRegular, readRepos, readTicketRepos, realInside, resultFile, runDir, runPath,
   validKey, writeAtomic, writeRepos, writeResult,
 } from '../../src/engine/folder';
 import { buildPrompt } from '../../src/engine/prompt';
@@ -303,4 +303,27 @@ test('prompt names the command and the feedback file', () => {
   const fb = p.indexOf('Feedback from the previous attempt');
   expect(fb).toBeGreaterThan(p.indexOf('STAGE'));
   expect(fb).toBeLessThan(p.indexOf('The ticket is in'));
+});
+
+test('lineCounter counts a regular file\'s lines once per path and stops reading at 32 MiB in all', () => { // Task A2 fix round 1
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'drover-lines-')));
+  try {
+    writeFileSync(join(dir, 'a.txt'), 'one\ntwo\nthree\n');
+    writeFileSync(join(dir, 'b.txt'), 'one\ntwo');
+    writeFileSync(join(dir, 'empty.txt'), '');
+    writeFileSync(join(dir, 'over.txt'), 'x'.repeat(MAX_LINED + 1));
+    symlinkSync(join(dir, 'a.txt'), join(dir, 'link.txt'));
+    const lines = lineCounter();
+    expect(['a.txt', 'b.txt', 'empty.txt', 'over.txt', 'link.txt', 'missing.txt', '.'].map(f => lines(join(dir, f)))).toEqual([3, 2, 0, 0, 0, 0, 0]);
+    writeFileSync(join(dir, 'a.txt'), 'one\n');
+    expect(lines(join(dir, 'a.txt'))).toBe(3); // as first read: one check sees one file one way
+    expect(lineCounter()(join(dir, 'a.txt'))).toBe(1);
+    for (let i = 0; i < 5; i++) writeFileSync(join(dir, `f${i}.txt`), 'x\n'.repeat(7 * 1024 * 1024 / 2));
+    const bounded = lineCounter();
+    expect([0, 1, 2, 3, 4, 0].map(i => bounded(join(dir, `f${i}.txt`)))).toEqual([3670016, 3670016, 3670016, 3670016, null, 3670016]);
+    expect(bounded(join(dir, 'b.txt'))).toBe(2); // a small one still fits
+    expect([MAX_LINED, MAX_LINED_TOTAL]).toEqual([8 * 1024 * 1024, 32 * 1024 * 1024]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

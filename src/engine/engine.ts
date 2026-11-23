@@ -190,8 +190,8 @@ export class Engine {
       const scope = r.status === 'pass' && stage.id === 'spec' ? readSpecScope(this.deps.repo, ticket, run) : null; // refused before anything changes
       if (r.status === 'pass' && stage.id === 'intake' && !stage.check) readRepos(runPath(ticket.key, run.n, stage.id)); // so is a bad repo list
       vetReport(this.core, ticket, run, r); // so is this
-      if (r.status === 'pass' && stage.id === 'pr') await holdPr(this.core, ticket, run); // and a pr stage without its text; what is kept is what its gate shows
       if (r.status === 'pass') await audit(this.core, ticket, run, stage); // and an audited stage's pass before its agent audited itself
+      if (r.status === 'pass' && stage.id === 'pr') await holdPr(this.core, ticket, run); // and a pr stage without its text; what is kept is what its gate shows
       if (scope) holdSpec(ticket, run, scope);
       const actor: Actor = `persona:${run.persona}`;
       if (r.status === 'reject') await this.rejectRun(ticket, run, stage, r.summary, actor);

@@ -5,6 +5,8 @@ import { AUDIT_CHECKLIST, traceFile } from '../../src/engine/audit';
 import type { CheckRunner } from '../../src/engine/check';
 import { Engine } from '../../src/engine/engine';
 import { agentHandlers } from '../../src/daemon/agents';
+import { seatHandlers } from '../../src/daemon/seats';
+import { seatDir, ticketDir } from '../../src/paths';
 import { readApproved } from '../../src/policy/scope';
 import type { StageRun } from '../../src/types';
 import { answer, checks, liveRun, openAsk, passAudited, runDirOf, setup, teardown } from './helpers';
@@ -141,7 +143,7 @@ test('same trees but a bad trace is bad_trace, changes nothing and echoes nothin
   trace(JSON.stringify({ ...VALID, pad: 'x'.repeat(300 * 1024) }));
   await expect(done()).rejects.toMatchObject(BAD);
   rmSync(file);
-  await expect(done()).rejects.toMatchObject(BAD); // none at all
+  await expect(done()).rejects.toMatchObject(CHECKLIST); // none at all: the checklist again, as for a done whose first answer was lost; nothing is stored or logged for it
   trace({ criteria: [one('AC-1', { ...ev, line: 4 })] }); // a.txt has three lines
   await expect(done()).rejects.toMatchObject({ code: 'bad_trace', message: expect.stringMatching(/ \(criterion 1, evidence 1: line\)$/) });
   trace({ criteria: [one('AC-1', { kind: 'output', path: 'saved.txt' })] }); // nothing saved under that name
@@ -272,7 +274,8 @@ test('a tree that cannot be taken refuses the done and leaves the audit as it wa
   const before = repo.getRun(runId);
   const snapshot = git.snapshot;
   git.snapshot = async () => null;
-  await expect(done()).rejects.toMatchObject({ code: 'bad_state', message: 'ticket S-1: the worktree\'s tree to diff against could not be read' });
+  await expect(done()).rejects.toMatchObject({ code: 'bad_state', message: 'ticket S-1: a worktree\'s tree could not be read; run the same done command again' });
+  expect(repo.getTicket('S-1')!.state).toBe('active'); // a snapshot that failed is no worktree that is gone
   expect(repo.getRun(runId)).toEqual(before);
   git.snapshot = snapshot;
   await done();
@@ -281,10 +284,13 @@ test('a tree that cannot be taken refuses the done and leaves the audit as it wa
 });
 
 test('refusals are not rounds and the timeout still stops the stage', async () => {
-  // five refused dones (a first one, then four with no trace: bad_trace): run.round is 1 and no stopped_stage ask; clock past twice the stage timeout; ticks
-  const { engine, repo, runId, done, clock, edit, logged } = await building();
+  // five refused dones (a first one, two with no trace: the checklist again; two with a trace that does not hold: bad_trace): run.round is 1 and no stopped_stage ask; clock past twice the stage timeout; ticks
+  const { engine, repo, runId, done, clock, edit, logged, trace } = await building();
   await expect(done()).rejects.toMatchObject(CHECKLIST);
-  for (let i = 0; i < 4; i++) await expect(done()).rejects.toMatchObject(BAD);
+  for (let i = 0; i < 2; i++) await expect(done()).rejects.toMatchObject(CHECKLIST);
+  trace('{');
+  for (let i = 0; i < 2; i++) await expect(done()).rejects.toMatchObject(BAD);
+  expect(logged('audit.required')).toHaveLength(1);
   expect(repo.getRun(runId)).toMatchObject({ state: 'working', round: 1, stops: 0 });
   expect(repo.openAsks()).toEqual([]);
   // an agent that edits before every done is refused each time, and gains no time by it: the round's timer runs from its start
@@ -312,16 +318,86 @@ test('passAudited reports a pass as an agent that audited itself would', async (
   expect(env.logged('audit.required')).toHaveLength(1);
 });
 
-test('a script-only stage, a panel and a human stage have no audit, and an old snapshot none either', async () => {
-  const env = await setup({ repos: { api: 'repos/api' }, stages: [{ id: 'test', owner: 'human', instructions: 'prompts/manual-test.md' }, BUILD] });
-  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
-  await env.engine.startTicket('S-1');
-  expect(env.repo.getTicket('S-1')!.config!.stages.map(s => s.selfAudit)).toEqual([false, true]);
-  await answer(env.engine, env.repo, 'S-1', 'pass');
-  const run: StageRun = liveRun(env.repo);
-  // a ticket whose snapshot says the stage is not audited (as every snapshot from before the rule is read: store/repo.ts) is not
-  const ticket = env.repo.getTicket('S-1')!;
-  env.repo.updateTicket('S-1', { config: { ...ticket.config!, stages: ticket.config!.stages.map(s => ({ ...s, selfAudit: false })) } });
-  await env.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'x' });
-  expect(env.repo.getRun(run.id)).toMatchObject({ state: 'passed', audit: null });
+// Fix round 1.
+
+test('a done replayed after a refusal whose answer was lost gets the checklist again while there is no trace', async () => {
+  // the daemon stored the refusal and stopped before its answer was written: the agent's command sends the same done again
+  const env = await building();
+  const { repo, runId, done, trace, logged, file, api } = env;
+  await expect(done()).rejects.toMatchObject(CHECKLIST);
+  const before = repo.getRun(runId);
+  const again = new Engine({ repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: env.pr, git: env.git });
+  await again.reconcile();
+  await again.idle();
+  await expect(done(again)).rejects.toMatchObject(CHECKLIST); // not bad_trace: it never saw what to write
+  expect(repo.getRun(runId)).toEqual(before);
+  expect(logged('audit.required')).toHaveLength(1); // one refusal, told twice
+  symlinkSync(join(api, 'a.txt'), file); // something is there that is no trace: that is a bad trace, not a missing one
+  await expect(done(again)).rejects.toMatchObject(BAD);
+  rmSync(file);
+  trace();
+  await done(again);
+  await again.idle();
+  expect(repo.getRun(runId)!.state).not.toBe('working');
+});
+
+test('a worktree that is no longer a folder of its own fails the ticket at the done, as on a stage without an audit', async () => {
+  for (const audited of [true, false]) {
+    const { engine, repo, runId, done, api, logged } = await building({ build: { self_audit: audited } });
+    if (audited) await expect(done()).rejects.toMatchObject(CHECKLIST);
+    rmSync(api, { recursive: true });
+    writeFileSync(api, 'not a folder');
+    const why = `the worktree for api at ${api} is no longer a folder of its own (it is a link, a file, or gone): nothing was run there`;
+    if (audited) await expect(done()).rejects.toMatchObject({ code: 'bad_state', message: 'ticket S-1 failed: a worktree is no longer a folder of its own' });
+    else await done();
+    await engine.idle();
+    expect(repo.getTicket('S-1')!.state).toBe('failed');
+    expect(repo.getRun(runId)!.state).not.toBe('working');
+    expect(openAsk(repo, 'S-1')).toMatchObject({ kind: 'failed', body: expect.stringContaining(why) });
+    expect(logged('audit.required')).toHaveLength(audited ? 1 : 0);
+    rmSync(api);
+    teardown();
+  }
+});
+
+test('on an audited pr stage the pull request text is kept only by the done that is accepted', async () => {
+  const env = await setup({ repos: { api: 'repos/api' }, stages: [{ id: 'pr', owner: 'minimalist', prompt: 'prompts/pr.md', gate: 'human', self_audit: true }] });
+  const { engine, repo } = env;
+  await engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await engine.startTicket('S-1');
+  const run = liveRun(repo);
+  const kept = join(ticketDir('S-1'), 'pr', '01-pr.json');
+  const done = () => engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'x' });
+  const before = env.pr.calls.length;
+  await expect(done()).rejects.toMatchObject(CHECKLIST); // the audit comes first: not `bad_pr_text`, and nothing is read of the remote
+  writeFileSync(join(runDirOf(run), 'pr.md'), 'the text');
+  writeFileSync(join(runDirOf(run), 'trace.json'), '{');
+  await expect(done()).rejects.toMatchObject(BAD);
+  expect(existsSync(kept)).toBe(false);
+  expect(env.pr.calls).toHaveLength(before);
+  await passAudited(env);
+  expect(JSON.parse(readFileSync(kept, 'utf8'))).toMatchObject({ body: 'the text' });
+  expect(openAsk(repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'pr ready' });
+});
+
+test('a script-only stage and a panel have no audit, and a snapshot from before the rule none either', async () => {
+  const env = await setup({ repos: { api: 'repos/api' }, stages: [{ id: 'notify', script: 'scripts/ok.ts' }, { id: 'review', owners: ['skeptic'] }, BUILD] });
+  const { engine, repo } = env;
+  await engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await engine.startTicket('S-1');
+  await engine.idle();
+  expect(repo.getTicket('S-1')!.config!.stages.map(s => s.selfAudit)).toEqual([false, false, true]);
+  const seat = repo.liveSeats().find(s => s.state === 'working')!; // the script has passed: the panel's reviewer is at work
+  writeFileSync(join(seatDir('S-1', seat.id), 'findings.skeptic.json'), '[]');
+  await seatHandlers(engine, repo).done!(seat, { summary: 'none' });
+  await engine.idle();
+  expect(repo.runsFor('S-1').map(r => `${r.stageId} ${r.state} ${r.persona} ${JSON.stringify(r.audit)}`)).toEqual(['notify passed null null', 'review passed null null', 'build working minimalist null']);
+  // The snapshot as a store from before the rule holds it (no `flows`): read through store/repo.ts, no stage of it is audited, whatever it says.
+  const config = repo.getTicket('S-1')!.config!;
+  repo.updateTicket('S-1', { config: { ...config, flows: undefined } as unknown as typeof config });
+  expect(repo.getTicket('S-1')!.config!.stages.map(s => s.selfAudit)).toEqual([false, false, false]);
+  const run: StageRun = liveRun(repo);
+  await engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'x' });
+  expect(repo.getRun(run.id)).toMatchObject({ state: 'passed', audit: null });
+  expect(repo.logFor('S-1').filter(e => e.action.startsWith('audit.'))).toEqual([]);
 });

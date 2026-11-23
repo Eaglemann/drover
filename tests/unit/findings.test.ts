@@ -1,8 +1,10 @@
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, spyOn, test } from 'bun:test';
+import * as nodeFs from 'node:fs';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkFindings, MAX_FINDINGS, MAX_FINDINGS_BYTES, MAX_LINED, parseFindings } from '../../src/engine/panel';
+import { MAX_LINED } from '../../src/engine/folder';
+import { checkFindings, MAX_FINDINGS, MAX_FINDINGS_BYTES, parseFindings } from '../../src/engine/panel';
 import type { Finding, Worktree } from '../../src/types';
 
 const dirs: string[] = [];
@@ -78,4 +80,20 @@ test('a last line without a line feed counts, an empty file has no line, and a r
   const f = (file: string, line: number, repo = 'api'): Finding => ({ severity: 'raise', repo, file, line, text: 'x' });
   const list = [f('a.txt', 2), f('inside.txt', 1), f('a.txt', 3), f('empty.txt', 1), f('a.txt', 1, 'web'), f('a.txt', 99999)];
   expect(checkFindings([wt], list)).toEqual({ kept: [list[0]!, list[1]!], dropped: 4 });
+});
+
+test('findings on one file read it once, and files over 32 MiB together are not read: their findings are dropped', () => { // Task A2 fix round 1: one shared counter
+  const wt = worktree();
+  for (let i = 0; i < 5; i++) writeFileSync(join(wt.path, `f${i}.txt`), 'x\n'.repeat(7 * 1024 * 1024 / 2)); // 35 MiB in all
+  const f = (file: string, line: number): Finding => ({ severity: 'nit', repo: 'api', file, line, text: 'x' });
+  const opened = spyOn(nodeFs, 'openSync');
+  try {
+    const same = Array.from({ length: 200 }, (_, i) => f('f0.txt', i + 1));
+    expect(checkFindings([wt], same)).toEqual({ kept: same, dropped: 0 });
+    expect(opened.mock.calls.filter(c => String(c[0]).endsWith('f0.txt'))).toHaveLength(1);
+  } finally {
+    opened.mockRestore();
+  }
+  const list = [0, 1, 2, 3, 4].map(i => f(`f${i}.txt`, 1));
+  expect(checkFindings([wt], [...list, f('f4.txt', 1), f('f0.txt', 2)])).toEqual({ kept: [...list.slice(0, 4), f('f0.txt', 2)], dropped: 2 });
 });

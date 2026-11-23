@@ -356,3 +356,22 @@ test('openTicket refuses a key that is invalid or exists before its vet runs, an
   expect(t).toMatchObject({ key: 'R-1', kind: 'review', flow: null, dry: false, title: 'T' });
   expect(readFileSync(join(ticketDir('R-1'), 'ticket.md'), 'utf8')).toBe('# T\n\nB\n');
 });
+
+test('a loop whose persona edits code is audited before its condition is checked, and a reader\'s loop is not', async () => { // Task A2
+  const editor = await looping([]);
+  const run = liveRun(editor.repo);
+  await expect(editor.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' })).rejects.toMatchObject({ code: 'audit_required' });
+  expect(editor.runCheck.calls).toEqual([]); // refused before the check
+  expect(editor.repo.getRun(run.id)).toMatchObject({ state: 'working', round: 1, audit: { trace: 'none' } });
+  await passAudited(editor);
+  expect(editor.repo.getTicket('LOOP-1')!.state).toBe('done');
+  expect(editor.repo.logFor('LOOP-1').filter(e => e.action.startsWith('audit.')).map(e => `${e.action} ${e.reason}`)).toEqual(['audit.required loop round 1', 'audit.pass loop round 1']);
+  teardown();
+  const reader = await looping([], { persona: 'planner' });
+  const read = liveRun(reader.repo);
+  await reader.engine.agentDone({ runId: read.id }, { status: 'pass', summary: 'ok' });
+  await reader.engine.idle();
+  expect(reader.repo.getTicket('LOOP-1')!.state).toBe('done');
+  expect(reader.repo.getRun(read.id)!.audit).toBeNull();
+  expect(reader.repo.logFor('LOOP-1').filter(e => e.action.startsWith('audit.'))).toEqual([]);
+});

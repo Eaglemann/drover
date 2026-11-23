@@ -27,7 +27,7 @@ import type { Ask, Finding, Proof, Stage, StageRun, Ticket, Worktree } from '../
 import { insertAsk, logApplied } from './asks';
 import type { Core } from './core';
 import { EngineError } from './errors';
-import { keepFile, ownDir, readKept, readRegular, realInside, runPath } from './folder';
+import { keepFile, lineCounter, ownDir, readKept, readRegular, realInside, runPath } from './folder';
 import { reviewBase, sameHead } from './prreview';
 import { park, slotFree } from './schedule';
 import { type Settler, settlers, type Vetter, vetters } from './seat-roles';
@@ -38,7 +38,6 @@ import { orderedWorktrees } from './worktrees';
 
 export const MAX_FINDINGS = 200;
 export const MAX_FINDINGS_BYTES = 256 * 1024;
-export const MAX_LINED = 8 * 1024 * 1024;
 
 const MAX_TEXT = 2000;
 const MAX_RAISED = 50;
@@ -83,23 +82,15 @@ export function parseFindings(text: string, repos: string[]): Finding[] {
 
 /**
  * The findings of `list` that point at something: the file, by its real path, is a regular file inside
- * its repo's worktree, of at most `MAX_LINED` bytes, with at least `line` lines. The rest are dropped and counted.
+ * its repo's worktree, of at most `MAX_LINED` bytes, with at least `line` lines. The rest are dropped and counted, and so is one whose
+ * file would take what this check reads over `MAX_LINED_TOTAL` (folder.ts `lineCounter`: each file is read once).
  */
 export function checkFindings(worktrees: Worktree[], list: Finding[]): { kept: Finding[]; dropped: number } {
-  const lines = new Map<string, number>(); // by real path; 0 for what is no regular file of at most MAX_LINED
-  const lined = (path: string): number => {
-    const text = readRegular(path, MAX_LINED);
-    if (text === null || text === '') return 0;
-    let n = text.endsWith('\n') ? 0 : 1; // a last line without a line feed is a line
-    for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) n++;
-    return n;
-  };
+  const lines = lineCounter();
   const kept = list.filter(f => {
     const wt = worktrees.find(w => w.repo === f.repo);
     const path = wt ? realInside(f.file, wt.path, [wt.path]) : null;
-    if (path === null) return false;
-    if (!lines.has(path)) lines.set(path, lined(path));
-    return f.line <= lines.get(path)!;
+    return path !== null && f.line <= (lines(path) ?? 0);
   });
   return { kept, dropped: list.length - kept.length };
 }

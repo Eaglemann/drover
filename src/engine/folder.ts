@@ -127,6 +127,41 @@ export function readRegular(file: string, max: number): string | null {
   }
 }
 
+export const MAX_LINED = 8 * 1024 * 1024;
+export const MAX_LINED_TOTAL = 32 * 1024 * 1024;
+
+/**
+ * A line counter for one check of what an agent cited (a reviewer's findings, a judge's evidence, a self-audit's trace): the lines of
+ * the regular file at `path`, a real path, read bounded (`readRegular`) and once, however often the check asks for it; 0 for what is
+ * no regular file of at most `MAX_LINED` bytes. A check reads at most `MAX_LINED_TOTAL` bytes in all: a file that would take it over
+ * is not read and gives null. The files are read inside the engine's queue, so what one agent's file can make the daemon read is bounded.
+ */
+export function lineCounter(): (path: string) => number | null {
+  const seen = new Map<string, number | null>();
+  let total = 0;
+  const lined = (path: string): number | null => {
+    let size: number;
+    try {
+      const st = lstatSync(path);
+      if (!st.isFile() || st.size > MAX_LINED) return 0;
+      size = st.size;
+    } catch {
+      return 0;
+    }
+    if (total + size > MAX_LINED_TOTAL) return null;
+    const text = readRegular(path, MAX_LINED);
+    if (text === null || text === '') return 0;
+    total += size;
+    let n = text.endsWith('\n') ? 0 : 1; // a last line without a line feed is a line
+    for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) n++;
+    return n;
+  };
+  return path => {
+    if (!seen.has(path)) seen.set(path, lined(path));
+    return seen.get(path)!;
+  };
+}
+
 const real = (p: string): string | null => {
   try {
     return realpathSync(p);
