@@ -106,6 +106,8 @@ test('bad scalar and collection shapes are problems', () => {
   expect(one({ never_auto: [1] })).toMatch(/never_auto must be a list/);
   expect(one({ ask_first: { infra: 'x' } })).toMatch(/ask_first must map/);
   expect(one({ ask_first: ['x'] })).toMatch(/ask_first must map/);
+  for (const name of ['infra (your reason: x)', 'infra: x', 'in fra', '']) expect(one({ ask_first: { [name]: ['x'] } })).toMatch(/ask_first category .* must be letters, digits, _ and - only/); // shown before a human's reason at a gate
+  expect(loadProject(writeTempProject({ ask_first: { data_model: ['x'], 'my-infra2': ['y'] } })).askFirst).toEqual({ data_model: ['x'], 'my-infra2': ['y'] });
   expect(one(st({ check: 'true' }))).toMatch(/check must map/);
   expect(one(st({ check: { api: 1 } }))).toMatch(/check must map/);
   expect(one(st({ check: { apii: 'true' } }))).toMatch(/check names undeclared repo apii/);

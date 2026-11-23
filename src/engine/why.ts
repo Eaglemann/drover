@@ -11,9 +11,9 @@ export const MAX_WHY = 300;
 export const WHY_REQUIRED = 'This approval needs your reason: drover answer <ask-id> approve --why "<one line>". It is kept with the approval.';
 export const BAD_WHY = `a reason is one line of 1 to ${MAX_WHY} characters, and goes with approve on an approve ask`;
 
-/** The reason as it is kept: line breaks and runs of white space one space, nothing `plain` would replace, trimmed; null when empty or over `MAX_WHY` characters. */
+/** The reason as it is kept: well formed (a lone surrogate is U+FFFD: what is stored is what was checked), line breaks and runs of white space one space, nothing `plain` would replace, trimmed; null when empty or over `MAX_WHY` characters. */
 export function cleanWhy(text: string): string | null {
-  const line = plain(text.replace(/\s+/g, ' ')).trim();
+  const line = plain(text.toWellFormed().replace(/\s+/g, ' ')).trim();
   return line === '' || [...line].length > MAX_WHY ? null : line;
 }
 

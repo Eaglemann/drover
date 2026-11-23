@@ -415,3 +415,17 @@ test('the reason line shows as reason: <text> with its hint, and the detail of a
   const detail = render(view('grant'), ui({ focus: 'inbox', mode: 'detail' }), 80, 24);
   expect(detail.slice(1, 5).map(l => l.slice(2, -1).trimEnd())).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', '', 'the body']);
 });
+
+test('the key hints name w, and at 60 columns the lines still fit', () => {
+  const view: BoardView = { projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'needs you', { kind: 'diff', body: 'the body' })] })] };
+  for (const mode of ['list', 'detail'] as const) {
+    const lines = render(view, ui({ focus: 'inbox', mode }), 60, 20);
+    for (const l of lines) expect(width(l)).toBe(60);
+    expect(lines.at(-2)).toContain('enter accept  a answer  w reason');
+  }
+  // The reason line: over the limit the hint says so while it is typed, and the line is still the pane's width.
+  const long = render(view, ui({ focus: 'inbox', mode: { input: 'why', text: 'x'.repeat(301) } }), 60, 20);
+  for (const l of long) expect(width(l)).toBe(60);
+  expect(long.at(-2)).toBe('  a reason is at most 300 characters; shorten it, then enter'.padEnd(60));
+  expect(render(view, ui({ focus: 'inbox', mode: { input: 'why', text: 'x'.repeat(300) } }), 60, 20).at(-2)).toBe('  type your reason, then enter; esc leaves the ask open'.padEnd(60));
+});

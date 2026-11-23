@@ -10,7 +10,7 @@
 import { call } from '../daemon/client';
 import { RpcError } from '../daemon/protocol';
 import type { LogEntry } from '../types';
-import { type BoardView, follow, PASTE, press, selection, staled, type Ui } from './keys';
+import { type BoardView, follow, PASTE, press, selection, staled, type Ui, WHY_NEEDED } from './keys';
 import { detailMax, EDIT_TOO_LONG, editFits, proposalFits, proposalOnScreen, render, type TicketDetail } from './render';
 
 export interface BoardIO { call<T>(method: string, params: object): Promise<T>; out(s: string): void; keys: AsyncIterable<string>; size(): { cols: number; rows: number } }
@@ -164,8 +164,8 @@ export function keyReader(): {
 /** Errors that mean the daemon is not there to answer (down, starting, restarting): the board shows the retry line. */
 const GONE_CODES = ['daemon_unavailable', 'timeout', 'bad_response', 'ECONNREFUSED', 'ENOENT', 'ECONNRESET', 'EPIPE'];
 const unreachable = (e: unknown) => GONE_CODES.includes((e as { code?: unknown })?.code as string);
-/** A daemon's refusal as it said it; anything else is the board's own error, said as one. */
-const message = (e: unknown) => (e instanceof RpcError ? e.message : `the board hit an error: ${e instanceof Error ? e.message : String(e)}`);
+/** A daemon's refusal as it said it (a missing reason in the board's own keys: the daemon's text names the CLI); anything else is the board's own error, said as one. */
+const message = (e: unknown) => (e instanceof RpcError ? (e.code === 'why_required' ? WHY_NEEDED : e.message) : `the board hit an error: ${e instanceof Error ? e.message : String(e)}`);
 
 /** `pane`: the herdr pane this board runs in, when it runs in one (Ui.pane). */
 export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs?: number; pane?: string } = {}): Promise<number> {

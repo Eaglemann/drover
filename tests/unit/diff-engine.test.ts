@@ -279,7 +279,7 @@ test('an ask-first change approved at the diff check is listed at the pr gate', 
   await answer(env.engine, env.repo, 'S-1', 'pass');
   await done(env); // pr
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'pr ready' });
-  expect(openAsk(env.repo, 'S-1').body).toStartWith('Important changes:\n- dependencies in api: approved at the build diff check (your reason: test)\n    package.json\n');
+  expect(openAsk(env.repo, 'S-1').body).toStartWith('Important changes:\n- dependencies in api (your reason: test): approved at the build diff check\n    package.json\n');
 });
 
 test('an approval given between a spec pass and its gate answer survives the gate', async () => {
@@ -293,7 +293,7 @@ test('an approval given between a spec pass and its gate answer survives the gat
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'diff', runId: spec.id, body: 'ask_first: api:docs/decisions/0001.md: architecture' });
   await answer(env.engine, env.repo, 'S-1', 'approve');
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'spec ready' });
-  expect(openAsk(env.repo, 'S-1').body).toContain('Approved earlier, kept:\nImportant changes:\n- architecture in api: approved at the spec diff check (your reason: test)\n    docs/decisions/0001.md');
+  expect(openAsk(env.repo, 'S-1').body).toContain('Approved earlier, kept:\nImportant changes:\n- architecture in api (your reason: test): approved at the spec diff check\n    docs/decisions/0001.md');
   await answer(env.engine, env.repo, 'S-1', 'approve');
   const scope = readApproved('S-1')!;
   expect(scope.important).toEqual([{ category: 'architecture', repo: 'api', file: 'docs/decisions/0001.md', why: 'approved at the spec diff check', approved: 'later', reason: 'test' }]);

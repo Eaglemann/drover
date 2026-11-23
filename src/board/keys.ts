@@ -60,6 +60,13 @@ export type Line = 'answer' | 'edit' | 'note' | 'move' | 'why';
 /** The kinds of approve ask whose approval needs a reason: the engine's `WHY_KINDS` (engine/why.ts), kept here since this module loads no engine code (a test holds the two equal). */
 export const BOARD_WHY_KINDS = ['grant', 'diff', 'budget'];
 export const WHY_HINT = 'type your reason, then enter; esc leaves the ask open';
+/** The longest reason the daemon keeps: the engine's `MAX_WHY` (a test holds the two equal). */
+export const BOARD_MAX_WHY = 300;
+export const WHY_LONG = `a reason is at most ${BOARD_MAX_WHY} characters; shorten it, then enter`;
+/** What the board says when the daemon refuses an approval for its missing reason (`why_required`), in the board's own keys. */
+export const WHY_NEEDED = 'this approval needs your reason: enter or w opens a line for it';
+/** The length of a typed reason as the daemon will count it (engine/why.ts `cleanWhy`): characters, runs of white space once, the ends trimmed. */
+export const whyLength = (text: string): number => [...text.replace(/\s+/g, ' ').trim()].length;
 /**
  * What waits for `y`: cancelling the ticket, accepting the supervisor's proposed `cancel` of one of the daemon's own choices,
  * or turning autonomous mode on for the project or the ticket (off is one key).
@@ -176,6 +183,8 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
         return { ui: { ...list, mode: { confirm: 'accept-cancel' }, shown: p.id } };
       }
       const send = submit(mode.input, mode.text, s);
+      // A reason too long would be refused by the daemon with the line already closed: it stays as typed.
+      if (mode.input === 'why' && whyLength(mode.text) > BOARD_MAX_WHY) return { ui: { ...ui, status: WHY_LONG } };
       return send ? { ui: list, send } : { ui: mode.input === 'why' ? { ...ui, status: WHY_HINT } : ui };
     }
     const text = key.startsWith(PASTE) ? pasted(key.slice(PASTE.length)) : typed(key) ? key : '';

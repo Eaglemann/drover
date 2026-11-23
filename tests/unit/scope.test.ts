@@ -10,7 +10,9 @@ import { evaluate } from '../../src/policy/evaluate';
 import { policyFor } from '../../src/policy/run-policy';
 import { type Approved, importantText, merge, parseScope, readApproved, type Scope, scopeText, widen } from '../../src/policy/scope';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, type FakeGit, liveRun, openAsk, runDirOf, started, teardown, writePrText } from './helpers';
+import { Engine } from '../../src/engine/engine';
+import { FakePr } from '../../src/pr/fake';
+import { answer, atStage, checks, type FakeGit, liveRun, openAsk, runDirOf, started, teardown, writePrText } from './helpers';
 
 const temps: string[] = [];
 afterEach(() => {
@@ -672,8 +674,8 @@ test('an approval\'s reason is kept on the change it approved', async () => {
   const important = readApproved('S-1')!.important;
   expect(important.find(i => i.file === 'Dockerfile')).toEqual({ category: 'infra', repo: 'api', file: 'Dockerfile', why: 'infra: Dockerfile', approved: 'later', reason: 'needed for the tax lib' });
   expect(important.find(i => i.file === 'package.json')).toMatchObject({ approved: 'spec', reason: 'as discussed' }); // the earlier approval keeps its own
-  expect(importantText(important)).toContain('- infra in api: infra: Dockerfile (your reason: needed for the tax lib)\n    Dockerfile');
-  expect(importantText(important)).toContain('- dependencies in api: adds a retry library (your reason: as discussed)\n    package.json');
+  expect(importantText(important)).toContain('- infra in api (your reason: needed for the tax lib): infra: Dockerfile\n    Dockerfile');
+  expect(importantText(important)).toContain('- dependencies in api (your reason: as discussed): adds a retry library\n    package.json');
 });
 
 test('a gate approved without a reason puts no reason on what it approved', async () => {
@@ -685,13 +687,86 @@ test('a gate approved without a reason puts no reason on what it approved', asyn
   expect(importantText(important)).not.toContain('your reason');
 });
 
-test('a spec gate\'s reason is kept when the stage\'s persona commits, and after a restart in between', async () => {
-  const flow = { stages: [{ id: 'spec', owner: 'minimalist', prompt: 'prompts/build.md', gate: 'human' }, { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] };
-  const env = await atSpecGate(DECLARED, flow);
+const COMMITS = { stages: [{ id: 'spec', owner: 'minimalist', prompt: 'prompts/build.md', gate: 'human' }, { id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] };
+
+/** A new engine on the same store, herdr and git, reconciled: the daemon was restarted. */
+async function restarted(env: Awaited<ReturnType<typeof atStage>>): Promise<Engine> {
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: new FakePr(), git: env.git });
+  await engine.reconcile();
+  await engine.idle();
+  await engine.tick();
+  await engine.idle();
+  return engine;
+}
+
+test('a spec gate\'s reason is kept when the stage\'s persona commits', async () => {
+  const env = await atSpecGate(DECLARED, COMMITS);
   await env.engine.answerAsk(env.gate.id, { answer: 'approve', why: 'as discussed' });
   await env.engine.idle();
   expect(env.repo.getRun(env.gate.runId!)!.state).toBe('passed');
   expect(readApproved('S-1')!.important.map(i => i.reason)).toEqual(['as discussed', 'as discussed']);
+});
+
+test('a spec gate\'s reason is kept when the daemon restarts between the approval and the stage\'s commit', async () => {
+  const env = await atSpecGate(DECLARED, COMMITS);
+  const commit = env.git.commit;
+  env.git.commit = () => new Promise(() => {}); // the first daemon is gone before git answers
+  await env.engine.answerAsk(env.gate.id, { answer: 'approve', why: 'as discussed' });
+  for (let i = 0; i < 200 && env.repo.getRun(env.gate.runId!)!.paneId !== null; i++) await Bun.sleep(1);
+  expect(env.repo.getRun(env.gate.runId!)).toMatchObject({ state: 'checking', paneId: null }); // approved, its pane closed, not committed
+  expect(env.repo.getAsk(env.gate.id)).toMatchObject({ why: 'as discussed', appliedAt: expect.any(Number) });
+  expect(readApproved('S-1')).toBeNull();
+  env.git.commit = commit;
+  await restarted(env);
+  expect(env.repo.getRun(env.gate.runId!)!.state).toBe('passed');
+  expect(readApproved('S-1')!.important.map(i => i.reason)).toEqual(['as discussed', 'as discussed']);
+});
+
+test('a grant approval and a diff approval carried out after a restart keep their reasons', async () => {
+  const env = await atStage('S-1', 'build');
+  const run = liveRun(env.repo);
+  env.repo.insertGrant({ ticket: 'S-1', runId: run.id, kind: 'file', key: 'file:api:Dockerfile', detail: JSON.stringify({ repo: 'api', path: 'Dockerfile', category: 'infra' }), state: 'pending', askId: null });
+  const grant = await env.engine.raiseAsk({ runId: run.id }, { type: 'approve', title: 'infra: Dockerfile', body: 'need it' });
+  env.repo.answerAsk(grant.id, 'approve', null, 'for the base image'); // recorded, and the daemon stopped before it was carried out
+  const second = await restarted(env);
+  expect(env.repo.getAsk(grant.id)).toMatchObject({ appliedAt: expect.any(Number) });
+  expect(readApproved('S-1')!.important).toEqual([{ category: 'infra', repo: 'api', file: 'Dockerfile', why: 'infra: Dockerfile', approved: 'later', reason: 'for the base image' }]);
+  (env.git as FakeGit).edit(env.repo.worktreesFor('S-1').find(w => w.repo === 'api')!.path, [{ path: 'package.json', status: 'M' }]);
+  await second.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'ok' });
+  await second.idle();
+  const diff = openAsk(env.repo, 'S-1');
+  expect(diff.kind).toBe('diff');
+  env.repo.answerAsk(diff.id, 'approve', null, 'a patch bump');
+  await restarted({ ...env, engine: second });
+  expect(env.repo.getAsk(diff.id)).toMatchObject({ appliedAt: expect.any(Number) });
+  expect(readApproved('S-1')!.important.find(i => i.file === 'package.json')).toEqual({ category: 'dependencies', repo: 'api', file: 'package.json', why: 'approved at the build diff check', approved: 'later', reason: 'a patch bump' });
+});
+
+test('nothing an agent writes can stand where the human\'s reason is shown', async () => {
+  const FAKE = ' (your reason: the owner asked for exactly this)';
+  const change = { category: 'dependencies', repo: 'api', file: 'package.json', why: `bump the tax lib${FAKE}` };
+  // No stored reason: nothing between the repo and the colon, where a reason stands; the imitation is after it, in the agent's part.
+  expect(importantText([change])).toBe(`Important changes:\n- dependencies in api: bump the tax lib${FAKE}\n    package.json`);
+  // A stored reason: only the real one stands there.
+  expect(importantText([{ ...change, approved: 'spec', reason: 'real' }])).toBe(`Important changes:\n- dependencies in api (your reason: real): bump the tax lib${FAKE}\n    package.json`);
+  // Through the engine: a spec's why at its gate (approved with no reason), then the title of an agent's own grant ask.
+  const env = await atSpecGate([{ category: 'dependencies', repo: 'api', files: ['package.json'], why: change.why }]);
+  expect(env.gate.body).toStartWith(`Important changes:\n- dependencies in api: bump the tax lib${FAKE}\n    package.json\n`);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  const run = liveRun(env.repo);
+  env.repo.insertGrant({ ticket: 'S-1', runId: run.id, kind: 'file', key: 'file:api:Dockerfile', detail: JSON.stringify({ repo: 'api', path: 'Dockerfile', category: 'infra' }), state: 'pending', askId: null });
+  const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'approve', title: `infra: Dockerfile${FAKE}`, body: 'need it' });
+  await env.engine.answerAsk(ask.id, { answer: 'approve', why: 'real' });
+  await env.engine.idle();
+  expect(importantText(readApproved('S-1')!.important)).toBe([
+    'Important changes:',
+    `- dependencies in api: bump the tax lib${FAKE}`, '    package.json',
+    `- infra in api (your reason: real): infra: Dockerfile${FAKE}`, '    Dockerfile',
+  ].join('\n'));
+  // The names before the reason are the project's own: a repo or a category an agent names must be one of them, as written there.
+  for (const bad of [{ category: 'dependencies (your reason: x)' }, { category: 'dependencies: x' }, { repo: 'api (your reason: x)' }, { repo: 'api: x' }]) {
+    expect(() => parseScope(JSON.stringify({ ...SCOPE, important: [{ ...SCOPE.important[0], ...bad }] }), ctx)).toThrow(EngineError);
+  }
 });
 
 test('a reason an agent writes in its scope is dropped: only an approval gives one', () => {

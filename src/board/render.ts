@@ -7,7 +7,7 @@
  */
 import { logLine, plain, prLine, runLine, seatLine, type TicketRow, tokensLine } from '../cli/format';
 import type { LogEntry, PrRow, Seat, StageRun } from '../types';
-import { BOARD_WHY_KINDS, type BoardAsk, type BoardProject, type BoardView, columnsOf, selection, type Ui, WHY_HINT } from './keys';
+import { BOARD_MAX_WHY, BOARD_WHY_KINDS, type BoardAsk, type BoardProject, type BoardView, columnsOf, selection, type Ui, WHY_HINT, WHY_LONG, whyLength } from './keys';
 
 /** What `ticket.show` and the end of `log` give for the detail of a ticket. */
 export interface TicketDetail {
@@ -167,12 +167,12 @@ function flowLines(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols:
 function keyHint(ui: Ui): string {
   if (ui.held) return '  esc go on';
   if (ui.stale !== undefined) return '  esc close   nothing here can be sent';
-  if (typeof ui.mode === 'object' && 'input' in ui.mode && ui.mode.input === 'why') return `  ${WHY_HINT}`;
+  if (typeof ui.mode === 'object' && 'input' in ui.mode && ui.mode.input === 'why') return `  ${whyLength(ui.mode.text) > BOARD_MAX_WHY ? WHY_LONG : WHY_HINT}`;
   if (typeof ui.mode === 'object') return 'input' in ui.mode ? '  enter send   esc drop' : '  y yes   any other key no';
-  if (ui.mode === 'detail') return ui.focus === 'inbox' ? '  j/k scroll  esc back  enter accept  a answer  e edit proposal  r reject/fail  q quit' : '  j/k scroll  esc back  g go to its pane  q quit';
+  if (ui.mode === 'detail') return ui.focus === 'inbox' ? '  j/k scroll  esc back  enter accept  a answer  w reason  e edit proposal  r reject/fail  q quit' : '  j/k scroll  esc back  g go to its pane  q quit';
   return ui.focus === 'board'
     ? '  j/k move  tab inbox  [ ] project  o open  g go to  t take over/hand back  p pause/resume  x cancel  m move  D kept rounds  d diff  v pull request  A auto project  T auto ticket  q quit'
-    : '  j/k move  tab board  enter accept  a answer  e edit proposal  r reject/fail  n notes  o open  g go to  q quit';
+    : '  j/k move  tab board  enter accept  a answer  w reason  e edit proposal  r reject/fail  n notes  o open  g go to  q quit';
 }
 
 function statusLine(view: BoardView, ui: Ui, cols: number): string {

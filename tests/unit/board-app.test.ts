@@ -1,7 +1,7 @@
 import { afterEach, expect, setSystemTime, spyOn, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import { type BoardIO, boardOnTerminal, keyReader, PASTE_HELD, PASTE_IGNORED, PASTE_RESUMED, RESTORE, runBoard, type Terminal } from '../../src/board/app';
-import { type BoardView, press, type Ui } from '../../src/board/keys';
+import { type BoardView, press, type Ui, WHY_NEEDED } from '../../src/board/keys';
 import { RpcError, WRONG_VERSION } from '../../src/daemon/protocol';
 import { NO_DAEMON } from '../../src/board/render';
 import { ask, project, reviewing, sketch, ticket, ui } from './helpers-board';
@@ -942,4 +942,23 @@ test('on an ask that needs a reason, a held or pasted enter approves nothing; th
     io.press('ctrl-c');
     await done;
   }
+});
+
+test('a daemon\'s refusal for a missing reason is said in the board\'s keys, not as a CLI command', async () => {
+  const view = (): BoardView => ({ projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'build: 1 change(s) need your approval', { kind: 'diff' })] })] });
+  const io = scripted(m => {
+    if (m === 'board') return view();
+    throw new RpcError('why_required', 'This approval needs your reason: drover answer <ask-id> approve --why "<one line>". It is kept with the approval.');
+  });
+  const done = runBoard(io, { intervalMs: 1000 });
+  await until(() => io.screen().includes('+ BOARD'), 'a frame');
+  io.press('tab', 'a', ...'approve', 'enter'); // approve typed as an answer: the daemon refuses it
+  await until(() => io.calls.some(c => c[0] === 'ask.answer'), 'the answer sent');
+  await tick(20);
+  expect(io.calls.filter(c => c[0] !== 'board')).toEqual([['ask.answer', { id: 7, answer: 'approve' }]]);
+  expect(io.lines().at(-1)!.trimEnd()).toBe(WHY_NEEDED);
+  expect(WHY_NEEDED).toBe('this approval needs your reason: enter or w opens a line for it');
+  expect(io.screen()).not.toContain('drover answer');
+  io.press('ctrl-c');
+  await done;
 });

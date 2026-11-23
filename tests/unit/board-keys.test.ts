@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
-import { BOARD_WHY_KINDS, type BoardView, boardOrder, follow, PASTE, press, selection, type Ui, WHY_HINT } from '../../src/board/keys';
-import { WHY_KINDS } from '../../src/engine/why';
+import { BOARD_MAX_WHY, BOARD_WHY_KINDS, type BoardView, boardOrder, follow, PASTE, press, selection, type Ui, WHY_HINT, WHY_LONG, whyLength } from '../../src/board/keys';
+import { cleanWhy, MAX_WHY, WHY_KINDS } from '../../src/engine/why';
 import { ask, project, review, reviewing, sketch, ticket, ui } from './helpers-board';
 
 /** One project with an inbox of every kind of ask and a board holding a taken-over ticket. */
@@ -565,4 +565,24 @@ test('a reason line whose ask went can no longer send', () => {
   expect(press(moved, 'enter', view).send).toBeUndefined();
 });
 
-test('the board\'s list of kinds that need a reason is the engine\'s', () => expect(BOARD_WHY_KINDS).toEqual(WHY_KINDS));
+test('the board\'s list of kinds that need a reason, and its longest reason, are the engine\'s', () => {
+  expect(BOARD_WHY_KINDS).toEqual(WHY_KINDS);
+  expect(BOARD_MAX_WHY).toBe(MAX_WHY);
+});
+
+test('a reason too long is not sent: the line stays as typed, and the status says so', () => {
+  const view = viewWith({ kind: 'diff' });
+  expect(WHY_LONG).toBe('a reason is at most 300 characters; shorten it, then enter');
+  for (const text of ['x'.repeat(301), '😀'.repeat(301), `${'x '.repeat(150)}y`]) {
+    const r = press(whyLine(text), 'enter', view);
+    expect(r.send).toBeUndefined();
+    expect(r.ui).toEqual({ ...whyLine(text), status: WHY_LONG });
+    expect(cleanWhy(text)).toBeNull(); // the daemon would refuse it
+    expect(press(press(r.ui, 'backspace', view).ui, 'enter', view).send).toMatchObject({ method: 'ask.answer' }); // one character shorter, it goes
+  }
+  // What the daemon keeps is counted, as the daemon counts it: characters, runs of spaces once, the ends trimmed.
+  for (const text of ['x'.repeat(300), '😀'.repeat(300), `  ${'x'.repeat(300)}  `, `${'x'.repeat(150)}${' '.repeat(40)}${'y'.repeat(149)}`]) {
+    expect(whyLength(text)).toBe([...cleanWhy(text)!].length);
+    expect(press(whyLine(text), 'enter', view).send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: text } });
+  }
+});

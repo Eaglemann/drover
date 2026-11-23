@@ -209,15 +209,15 @@ export function widen(deps: { repo: Repo }, ticketKey: string, add: { repo: stri
 }
 
 /*
- * Gate text: a heading line holds only drover's words and config names (categories, repos) and, last,
- * a why; each path stands alone on its own indented line. A name holding `, ` or `: ` cannot read as
- * two entries, and no path or why can make a line of its own that looks like drover's.
+ * Gate text: a heading line holds only drover's words, config names (categories, repos: letters, digits, `_` and `-`, config/project.ts)
+ * and the human's own reason, and, last, a why; each path stands alone on its own indented line. Nothing an agent wrote comes before the
+ * why, so a why cannot pass for a name or for the human's reason, and no path or why can make a line of its own that looks like drover's.
  */
 const pathLines = (paths: string[]): string[] => paths.map(p => `    ${p}`);
 
-/** `Important changes:` and, per change, `- <category> in <repo>: <why>` (then ` (your reason: <reason>)` when it was approved with one) with its file on the next line; or `- none`. */
+/** `Important changes:` and, per change, `- <category> in <repo>: <why>` (` (your reason: <reason>)` before the colon when it was approved with one) with its file on the next line; or `- none`. */
 export function importantText(list: Important[]): string {
-  const lines = list.flatMap(i => [`- ${i.category} in ${i.repo}: ${i.why}${i.reason === undefined ? '' : ` (your reason: ${i.reason})`}`, ...pathLines([i.file])]);
+  const lines = list.flatMap(i => [`- ${i.category} in ${i.repo}${i.reason === undefined ? '' : ` (your reason: ${i.reason})`}: ${i.why}`, ...pathLines([i.file])]);
   return ['Important changes:', ...(lines.length ? lines : ['- none'])].join('\n');
 }
 

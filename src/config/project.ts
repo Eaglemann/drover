@@ -103,6 +103,9 @@ export function loadProject(rootArg: string): ProjectConfig {
     const a = raw.ask_first;
     if (!a || typeof a !== 'object' || Array.isArray(a) || !Object.values(a).every(isStrList)) {
       problems.push('ask_first must map each category to a list of strings');
+    } else {
+      // A gate shows a category before the human's reason (policy/scope.ts `importantText`): its name is plain.
+      for (const name of Object.keys(a)) if (!ID.test(name)) problems.push(`ask_first category ${name} must be ${ID_RULE}`);
     }
   }
 

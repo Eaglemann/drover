@@ -275,7 +275,8 @@ test('a reason is never typed and never in a pull request\'s text', async () => 
   expect(gate).toMatchObject({ kind: 'gate', title: 'pr ready' });
   // Where it is: the approved scope (daemon-written, which the pr persona reads) and the human's own gate.
   expect(readFileSync(join(ticketDir('S-1'), 'scope.json'), 'utf8').split(REASON).length - 1).toBe(2);
-  expect(gate.body).toContain(`(your reason: ${REASON})`);
+  expect(gate.body).toContain(`- infra in api (your reason: ${REASON}): infra: Dockerfile\n    Dockerfile`);
+  expect(gate.body).toContain(`- dependencies in api (your reason: ${REASON}): approved at the build diff check\n    package.json`);
   // Where it is not: anything typed, and the pull request's text.
   expect(prText(repo.getTicket('S-1')!, run, repo.prsFor('S-1'))).not.toContain('IGNORE');
   await approve('gate');
