@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { constants, copyFileSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { constants, copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { KEEP_ENV, runGroup } from './check';
 import { ownDir } from './folder';
@@ -42,7 +43,11 @@ export interface Ahead { commits: number; files: number; added: number; deleted:
  * `core.sshcommand`, credential helpers and gpg programs (the general key and each per-URL or per-format one), and every alias that is
  * a shell line (`!...`, kept with its `!`).
  */
-export interface Programs { hooksPath: string | null; fsmonitor: string | null; filters: { key: string; command: string }[]; others: { key: string; command: string }[] }
+export interface Programs {
+  hooksPath: string | null; fsmonitor: string | null; filters: { key: string; command: string }[]; others: { key: string; command: string }[];
+  /** `hooks`: the hooks git reads from its config, not from a hooks folder (`hook.<name>.command`), each not empty. `signs`: `commit.gpgsign` is on. */
+  hooks: { key: string; command: string }[]; signs: boolean;
+}
 
 export interface GitReader {
   /** The branch checked out at `path`, a worktree of the repository whose main checkout is `main`; null when it is none, its HEAD is detached, or git fails. */
@@ -90,7 +95,7 @@ export interface GitReader {
    * a hook runs in: in a new worktree, from the files checked out there.
    */
   /** `clean`: the filter drivers that have a `clean` command and are not among `filters` (any `git status` in the worktree runs one). `fsmonitor`: `core.fsmonitor` when it names a program. */
-  checkoutRuns(main: string): Promise<{ hook: boolean; filters: string[]; clean: string[]; fsmonitor: string | null; hooksPath: string | null; others: Programs['others'] } | null>;
+  checkoutRuns(main: string): Promise<{ hook: boolean; filters: string[]; clean: string[]; fsmonitor: string | null; hooksPath: string | null; others: Programs['others']; hooks: Programs['hooks'] } | null>;
   /**
    * Whether the `.git` of the worktree at `path` of `main` is what git made it: a regular file (no link) that holds `gitdir: ` and the
    * git directory the main repository has for that worktree, and nothing else. An agent that rewrote it would lead every plain git
@@ -176,7 +181,8 @@ function gitEnv(): Record<string, string> {
  * - names the git directory and the work tree itself (`--git-dir`, `--work-tree`): the worktree's
  *   `.git` is never read;
  * - carries the settings below as command-level config (`GIT_CONFIG_COUNT`), which no config file
- *   overrides: no file-system monitor, no hooks (`post-index-change` runs when an index is written),
+ *   overrides: no file-system monitor, no hooks (`post-index-change` runs when an index is written; the hooks of the config itself
+ *   are switched off one by one, `configHooks`),
  *   no pager or editor, no external diff, no transport (a partial clone would fetch a missing object
  *   through ssh or a credential helper), no automatic maintenance;
  * - when it reads the working tree (`snapshot`), also empties every filter driver the config defines
@@ -202,6 +208,25 @@ function withConfig(env: Record<string, string>, pairs: [string, string][]): Rec
   return env;
 }
 
+/**
+ * The hooks git reads from its config at `co` (`hook.<name>.command`: git 2.5x on), by name. They live in no hooks folder, so
+ * `core.hooksPath` does not switch them off: each wrapped command passes `hook.<name>.enabled=false` for every one. Read as git reads
+ * the config there (a conditional include holds per checkout), and again once `HOOKS_FOR_MS` has passed: a config the human changes
+ * is seen by the daemon's next operation. A config that cannot be read gives none, as for a git that knows no such key.
+ */
+const HOOKS_FOR_MS = 1000;
+const hooksAt = new Map<string, { at: number; names: Promise<string[]> }>();
+function configHooks(co: Checkout): Promise<string[]> {
+  const key = `${co.gitDir}\0${co.path}`;
+  const kept = hooksAt.get(key);
+  if (kept && Date.now() - kept.at < HOOKS_FOR_MS) return kept.names;
+  const names = run(co, ['config', '-z', '--name-only', '--get-regexp', '^hook\\..*\\.(command|event)$'], { plain: true })
+    .then(r => (r.code === 0 ? [...new Set(list(r.out.toString('utf8')).map(k => k.slice('hook.'.length, k.lastIndexOf('.'))))] : []));
+  if (hooksAt.size > 500) hooksAt.clear();
+  hooksAt.set(key, { at: Date.now(), names });
+  return names;
+}
+
 /** `magic`: the command does not take `--literal-pathspecs` (`check-ignore`); a name it reads as pathspec magic makes it fail. */
 /** `cut`: with `max`, more output than that is no failure: its first `max` bytes are returned, marked `cut`. */
 /** `env`: variables added to the stripped environment. */
@@ -222,7 +247,7 @@ async function run(co: Checkout, args: string[], o: Opts = {}): Promise<{ code: 
   if (o.index) env.GIT_INDEX_FILE = o.index;
   if (!o.plain) {
     const off = (o.filters ?? []).flatMap(name => [...OFF.map((v): [string, string] => [`filter.${name}.${v}`, '']), [`filter.${name}.required`, 'false'] as [string, string]]);
-    withConfig(env, [...SAFE, ...off]);
+    withConfig(env, [...SAFE, ...off, ...(await configHooks(co)).map((name): [string, string] => [`hook.${name}.enabled`, 'false'])]);
   }
   try {
     const stdin = o.stdin === undefined ? 'ignore' : Buffer.from(o.stdin);
@@ -270,7 +295,7 @@ async function driverKeys(co: Checkout): Promise<string[] | null> {
 
 const BOOLEAN = /^(true|false|yes|no|on|off|1|0|)$/i;
 /** The config keys whose value is a command git starts (`Programs`), as a pattern for `git config --get-regexp` (names are matched in lower case). */
-const PROGRAM_KEYS = '^(filter\\..*\\.(clean|smudge|process)|diff\\..*\\.(textconv|command)|diff\\.external|merge\\..*\\.driver|core\\.(pager|editor|sshcommand)|pager\\..*|sequence\\.editor|credential\\.(.*\\.)?helper|gpg\\.(.*\\.)?program|alias\\..*)$';
+const PROGRAM_KEYS = '^(filter\\..*\\.(clean|smudge|process)|diff\\..*\\.(textconv|command)|diff\\.external|merge\\..*\\.driver|core\\.(pager|editor|sshcommand)|pager\\..*|sequence\\.editor|credential\\.(.*\\.)?helper|gpg\\.(.*\\.)?program|alias\\..*|hook\\..*\\.command|gpg\\.ssh\\.defaultkeycommand|core\\.(askpass|gitproxy|alternaterefscommand)|trailer\\..*\\.(command|cmd)|interactive\\.difffilter|(difftool|mergetool)\\..*\\.cmd|sendemail\\.sendmailcmd|uploadpack\\.packobjectshook)$';
 
 /** `GitReader.programs`. */
 async function programsAt(co: Checkout): Promise<Programs | null> {
@@ -284,9 +309,12 @@ async function programsAt(co: Checkout): Promise<Programs | null> {
   const all = list(drivers.out.toString('utf8')).filter(e => e.includes('\n') && !e.endsWith('\n')).map(e => ({ key: e.slice(0, e.indexOf('\n')), command: e.slice(e.indexOf('\n') + 1) }));
   const fsmonitor = value(monitor);
   const filter = (f: { key: string }): boolean => f.key.startsWith('filter.');
+  const hook = (f: { key: string }): boolean => f.key.startsWith('hook.');
+  const signs = await run(co, ['config', '--type=bool', '--get', 'commit.gpgsign'], { plain: true });
   return {
-    hooksPath: value(hooks), fsmonitor: fsmonitor !== null && !BOOLEAN.test(fsmonitor) ? fsmonitor : null, filters: all.filter(filter),
-    others: all.filter(f => !filter(f) && (!f.key.startsWith('alias.') || f.command.startsWith('!'))), // an alias that is no shell line is git's own command
+    hooksPath: value(hooks), fsmonitor: fsmonitor !== null && !BOOLEAN.test(fsmonitor) ? fsmonitor : null, filters: all.filter(filter), hooks: all.filter(hook),
+    others: all.filter(f => !filter(f) && !hook(f) && (!f.key.startsWith('alias.') || f.command.startsWith('!'))), // an alias that is no shell line is git's own command
+    signs: signs.code !== 1 && value(signs) !== 'false', // unreadable counts as on
   };
 }
 
@@ -319,6 +347,36 @@ export async function dropFetchRefs(main: string): Promise<boolean> {
   const refs = (await text(co, ['for-each-ref', '--format=%(refname)', FETCH_REFS]))?.split('\n').filter(r => r.startsWith(FETCH_REFS));
   if (!refs) return false;
   return !refs.length || (await run(co, ['update-ref', '--stdin'], { stdin: refs.map(r => `delete ${r}\n`).join('') })).code === 0;
+}
+
+/**
+ * Whether this git runs a hook of its config (`hook.<name>.command`) inside drover's own wrapped commands: tried for real in a
+ * repository of its own under the temp directory, with such a hook on `post-index-change` and `reference-transaction`, a wrapped
+ * `status` and `update-ref`. A git that knows no such hooks runs none.
+ */
+export async function hooksStayOn(): Promise<boolean> {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'drover-git-selftest-')));
+  try {
+    const co = { path: join(dir, 'r'), gitDir: '' };
+    const mark = join(dir, 'ran');
+    writeFileSync(join(dir, 'hook'), `#!/bin/sh\necho ran >> '${mark}'\n`, { mode: 0o755 });
+    const plain = (...args: string[]): Promise<{ code: number; out: Buffer }> => run({ path: dir, gitDir: '' }, args, { plain: true });
+    await plain('init', '-q', co.path);
+    for (const args of [['hook.t.command', join(dir, 'hook')], ['--add', 'hook.t.event', 'post-index-change'], ['--add', 'hook.t.event', 'reference-transaction']]) await run(co, ['config', ...args], { plain: true });
+    writeFileSync(join(co.path, 'a.txt'), 'a\n');
+    const tree = (await text(co, ['mktree'], { stdin: '' }))?.trim() ?? '';
+    const commit = (await text(co, ['commit-tree', '--no-gpg-sign', '-m', 'x', tree], { env: KEEPER }))?.trim() ?? '';
+    await run(co, ['status', '--porcelain']);
+    await run(co, ['update-ref', 'refs/drover-selftest/x', commit]);
+    return existsSync(mark);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Why the daemon cannot run with the git it starts, in one sentence, when `hooksStayOn`; else null. */
+export async function gitHooksProblem(stayOn: () => Promise<boolean> = hooksStayOn): Promise<string | null> {
+  return await stayOn() ? 'drover cannot switch off the hooks this git reads from its config (hook.<name>.command): its own git commands would run them. Use another git version.' : null;
 }
 
 /** The oldest git drover runs with: `add --sparse` (`stage`) came in 2.34.0, and older git refuses the option, so every snapshot would fail. */
@@ -543,7 +601,7 @@ export const realGit: GitReader = {
     } catch { /* no such hook */ }
     const names = (...vars: string[]): string[] => [...new Set(found.filters.filter(f => vars.some(v => f.key.endsWith(`.${v}`))).map(f => f.key.slice('filter.'.length, f.key.lastIndexOf('.'))))].sort();
     const filters = names('smudge', 'process');
-    return { hook: (mode & 0o111) !== 0, filters, clean: names('clean').filter(n => !filters.includes(n)), fsmonitor: found.fsmonitor, hooksPath: found.hooksPath, others: found.others };
+    return { hook: (mode & 0o111) !== 0, filters, clean: names('clean').filter(n => !filters.includes(n)), fsmonitor: found.fsmonitor, hooksPath: found.hooksPath, others: found.others, hooks: found.hooks };
   },
 
   programs: programsAt,
@@ -572,7 +630,7 @@ export const realGit: GitReader = {
     const keys = at && await driverKeys(at);
     const key = !found || !keys ? null
       : found.hooksPath !== null && !isAbsolute(found.hooksPath) ? 'core.hooksPath' : found.fsmonitor !== null ? 'core.fsmonitor'
-      : (found.filters[0] ?? found.others.find(f => unsafeTyped(f.command) !== null))?.key;
+      : (found.filters[0] ?? found.hooks[0] ?? found.others.find(f => unsafeTyped(f.command) !== null))?.key;
     if (found && keys && key === undefined && (await run(at!, ['-c', 'submodule.recurse=false', 'reset', '--hard'], { filters: filterNames(keys) })).code === 0) return null;
     await run(co, ['worktree', 'remove', '--force', '--end-of-options', path], { filters: keys ? filterNames(keys) : [] });
     return key ? `its git config, as the new worktree reads it, sets ${key.replace(/[^\w.:/-]/g, '?').slice(0, 100)} to a program that git run there would start among the pull request's files` : failed;

@@ -25,6 +25,8 @@ export interface ProjectConfig {
     billing: Record<LimitKind, Billing>; warnAt: number; limitProbeMin: number };
   setup?: string; neverAuto: string[]; askFirst: Record<string, string[]>; supervisor?: string;
   stages: Stage[]; review?: ReviewConfig; vault?: { path: string; mcp?: string };
+  /** `trusted_git_programs`: the commands of the git config that git starts by itself and the human vouches for (engine/repo-config.ts); none in an older snapshot. */
+  trustedGitPrograms?: string[];
   flows: Record<string, Stage[]>; defaultFlow: string; resume: boolean;   // stages: the default flow's, or the one flow of a ticket's snapshot
   personas: Record<string, Persona>; prompts: Record<string, string>;   // prompts: file path -> contents
 }

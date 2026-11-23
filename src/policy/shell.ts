@@ -139,7 +139,7 @@ const reachesKept = (word: string): boolean => {
  * that follows a `-c`. No other sub-command takes one: `git log --format='%h:*'` or `git show HEAD:*` hold a colon and a star, and no ref.
  * Where git stands behind another program its sub-command is not known: any of those words among the arguments counts.
  */
-const REFSPEC_SUBS = ['fetch', 'push', 'pull', 'remote', 'config'];
+const REFSPEC_SUBS = ['fetch', 'push', 'pull', 'remote', 'config', 'send-pack', 'fetch-pack'];
 const refspecWords = (c: { name: string; unknown?: boolean; args: string[] }): string[] => {
   const known = c.name === 'git' && !c.unknown;
   if (known ? REFSPEC_SUBS.includes(gitCall(c.args).sub ?? '') : c.args.some(w => REFSPEC_SUBS.includes(w))) return c.args;

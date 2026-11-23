@@ -1003,7 +1003,7 @@ test('git commands that neither write a ref nor name refs/drover/ are judged as 
   // G5: a colon and a star in a command that takes no refspec are no refspec
   for (const c of ["git log --format='%h:*'", 'git show HEAD:*', "git grep -n 'a:*'", "git log --grep 'fix:*'"]) expect(evaluate(p, shell(c))).not.toMatchObject({ message: KEPT });
   // ... while one in a fetch, push, pull or remote, or in a config value, still is
-  for (const c of ["git pull . 'refs/heads/zz*:*'", "git remote add x . && git -c 'remote.x.fetch=refs/heads/*:refs/dro*' fetch x", "git config remote.x.fetch 'refs/heads/*:*'", "git remote set-branches x 'a:*'"]) {
+  for (const c of ["git pull . 'refs/heads/zz*:*'", "git remote add x . && git -c 'remote.x.fetch=refs/heads/*:refs/dro*' fetch x", "git config remote.x.fetch 'refs/heads/*:*'", "git remote set-branches x 'a:*'", "git send-pack . 'x*:*'", "git fetch-pack . 'refs/heads/*:refs/dro*'"]) {
     expect(evaluate(p, shell(c))).toEqual({ decision: 'deny', reason: 'hard', message: KEPT });
   }
   // a refspec whose destination only looks alike is no kept ref: it is judged as any fetch

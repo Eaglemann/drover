@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { diffCommand } from '../../src/daemon/server';
-import { type Change, dropFetchRefs, gitTooOld, realGit } from '../../src/engine/git';
+import { type Change, dropFetchRefs, gitHooksProblem, gitTooOld, hooksStayOn, realGit } from '../../src/engine/git';
 import { checkout, isolate, ran, repository, restore, sh, tmp, trap, worktree, write } from './helpers-git';
 
 let home = '';
@@ -1133,5 +1133,57 @@ test('the daemon\'s commit is signed as the config says: its gpg program is star
   sh(main, 'config', 'gpg.program', gpg);
   expect(await realGit.commit(co, 'S-1: build', tree, BRANCH, index())).toMatchObject({ ok: false, changed: false });
   expect(ran(mark)).toBe(true);
-  expect(readFileSync(new URL('../../src/engine/git.ts', import.meta.url), 'utf8')).not.toContain("'commit.gpgsign'");
+  expect(readFileSync(new URL('../../src/engine/git.ts', import.meta.url), 'utf8').includes("['commit.gpgsign'")).toBe(false); // no pair that sets it
+});
+
+// H1 (last touch 3): git's config-defined hooks (`hook.<name>.command` with `hook.<name>.event`) are not in a hooks folder, so
+// `core.hooksPath=/dev/null` does not reach them. drover's git switches each one off by name; a review refuses a config that has any.
+const hookConfig = (main: string, command: string): void => {
+  sh(main, 'config', 'hook.t.command', command);
+  for (const event of ['post-index-change', 'reference-transaction', 'post-checkout']) sh(main, 'config', '--add', 'hook.t.event', event);
+};
+
+test.each(['relative', 'absolute'] as const)('a config-defined hook with a %s command: no review worktree is made, and drover\'s own git never runs it', async kind => {
+  const { main, mark, path } = withProgram('');
+  const own = trap(join(tmp('drover-git-hooks-'), 'hook'), mark);
+  const command = kind === 'relative' ? './.tools/run' : own; // the pull request's own file, or the human's hook
+  // What drover's own git does in the main checkout and in a worktree with that config: nothing of it runs.
+  const plain = join(tmp('drover-git-plain-'), 'wt');
+  sh(main, 'worktree', 'add', '-q', '--detach', plain, 'pr');
+  hookConfig(main, command);
+  expect((await realGit.checkoutRuns(main))!.hooks).toEqual([{ key: 'hook.t.command', command }]);
+  const co = await checkout(main, plain);
+  expect((await realGit.facts(co))!.head).toBe(sh(main, 'rev-parse', 'pr').trim());
+  expect((await realGit.snapshot(co, index()))!.tree).toBe(sh(main, 'rev-parse', 'pr^{tree}').trim());
+  expect(await realGit.keepRef({ path: main, gitDir: '' }, 'refs/drover/S-1/01-build/1', { commit: sh(main, 'rev-parse', 'pr').trim() })).not.toBeNull();
+  expect(await realGit.addWorktree(main, path, 'pr')).toBe("its git config, as the new worktree reads it, sets hook.t.command to a program that git run there would start among the pull request's files");
+  expect(existsSync(path)).toBe(false);
+  expect(ran(mark)).toBe(false);
+  // The control: a plain git in that worktree does run it (a ref update is enough).
+  Bun.spawnSync(['git', 'update-ref', 'refs/control/x', 'HEAD'], { cwd: plain, stdin: 'ignore', timeout: 20_000 });
+  expect(ran(mark)).toBe(true);
+  rmSync(mark);
+  expect(await realGit.removeWorktree(main, plain)).toBe('removed'); // and drover's removal of it does not
+  expect(ran(mark)).toBe(false);
+});
+
+test('an ordinary ticket\'s worktree with a config-defined hook that names an agent-written file: drover\'s look runs nothing', async () => {
+  const main = repository();
+  const wt = worktree(main);
+  const mark = join(tmp('drover-git-marks-'), 'ran');
+  trap(join(wt, 'tools/run'), mark); // the agent's file
+  hookConfig(main, './tools/run');
+  const co = await checkout(main, wt);
+  write(wt, { 'a.txt': 'b\n' });
+  expect((await realGit.snapshot(co, index()))).not.toBeNull();
+  expect((await realGit.facts(co))!.branch).toBe(BRANCH);
+  expect(ran(mark)).toBe(false);
+  Bun.spawnSync(['git', 'update-ref', 'refs/control/x', 'HEAD'], { cwd: wt, stdin: 'ignore', timeout: 20_000 }); // the control: a plain git in the worktree
+  expect(ran(mark)).toBe(true);
+});
+
+test('the daemon\'s start checks, with real git, that its own git runs no config-defined hook; a git it cannot switch them off for refuses the start', async () => {
+  expect(await hooksStayOn()).toBe(false); // this git: the wrapper switches them off
+  expect(await gitHooksProblem()).toBeNull();
+  expect(await gitHooksProblem(async () => true)).toBe('drover cannot switch off the hooks this git reads from its config (hook.<name>.command): its own git commands would run them. Use another git version.');
 });

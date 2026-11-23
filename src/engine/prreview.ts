@@ -195,6 +195,7 @@ export async function prepareReview(deps: { repo: Repo; pr: PrDriver; git: GitRe
     const named = (names: string[]): string => `${names.slice(0, MAX_FILTERS).map(f => plain(f.slice(0, 40))).join(', ')}${names.length > MAX_FILTERS ? `, and ${names.length - MAX_FILTERS} more` : ''}`;
     if (runs.fsmonitor !== null) throw new EngineError('unsafe_checkout', `${worktree} has core.fsmonitor set to a program, which any git status there would run among the pull request's files, outside any sandbox: ${NOT_YET_SHORT}`);
     if (runs.clean.length) throw new EngineError('unsafe_checkout', `${worktree} has the git filter ${named(runs.clean)} (filter.<name>.clean), which any git status there would run on the pull request's files, outside any sandbox: ${NOT_YET_SHORT}`);
+    if (runs.hooks.length) throw new EngineError('unsafe_checkout', `${worktree} has a hook set in the git config (${plain(runs.hooks[0]!.key.slice(0, 100))}), which git run there would start among the pull request's files, outside any sandbox: ${NOT_YET_SHORT}`);
     const other = runs.others.find(f => unsafeTyped(f.command) !== null);
     if (other) throw new EngineError('unsafe_checkout', `${worktree} has ${plain(other.key.slice(0, 100))} set to ${unsafeTyped(other.command)}, which git run there could start from the pull request's files, outside any sandbox: ${NOT_YET_SHORT}`);
     if (runs.filters.length) {

@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { realGit } from '../../src/engine/git';
 import { unsafeConfig } from '../../src/engine/repo-config';
 import { createWorktrees } from '../../src/engine/worktrees';
-import { checks, setup, teardown } from './helpers';
+import { loadProject } from '../../src/config/project';
+import { checks, setup, teardown, tempProject } from './helpers';
 import { isolate, ran, repository, restore, sh, tmp, trap, worktree, write } from './helpers-git';
 
 // Last touch, item 2: an agent writes files in its ticket's worktree. Where the repository's git config names a program by a relative
@@ -29,44 +30,69 @@ test('the mechanism, with real git: a relative core.fsmonitor or clean filter ru
   }
 });
 
-const SHELL = 'a command with a shell operator or expansion';
 const WORD = 'a command that names a relative path';
-const ASSIGN = 'a command that starts with a variable assignment';
 const VIA = (name: string) => `a command run through ${name}, which can load a file from the folder it runs in`;
+/** The refusal of the first class: what git starts by itself is trusted by name, never by its looks. */
+const AUTO = (repo: string, key: string, value: string) => `${repo}: its git config sets ${key} to ${key === 'core.hooksPath' ? 'a hooks folder' : 'a program'} drover does not know as safe (${value}). git starts it by itself in a ticket's worktree, where an agent writes files, so no ticket starts on this repo until you say it is yours to trust. To do that, add this line to drover.yaml under trusted_git_programs:\n  - ${JSON.stringify(value)}\nA trusted program that loads code from the folder it runs in (an interpreter, a build tool) can be made to run files an agent wrote.`;
+const at = (main: string) => unsafeConfig(realGit, 'api', { path: main, gitDir: '' }, { trusted: [], trees: [main] });
+
+// H2: the first class is an allow-list. What passes: nothing set, a boolean, an absolute hooks folder outside the project, and git-lfs's own lines.
+test.each<[string, string, boolean]>([
+  ['core.hooksPath', '.githooks', true], ['core.hooksPath', 'hooks', true], ['core.hooksPath', '/opt/hooks', false], ['core.hooksPath', '~/hooks', false],
+  ['core.fsmonitor', 'true', false], ['core.fsmonitor', 'false', false],
+  ['core.fsmonitor', 'tools/watch', true], ['core.fsmonitor', '/opt/watch', true], ['core.fsmonitor', 'fsmonitor-watchman', true], ['core.fsmonitor', 'nice sh strip.sh', true],
+  ['filter.lfs.clean', 'git-lfs clean -- %f', false], ['filter.lfs.smudge', 'git-lfs smudge -- %f', false], ['filter.lfs.process', 'git-lfs filter-process', false],
+  ['filter.lfs.smudge', 'git-lfs smudge --skip -- %f', false], ['filter.lfs.process', 'git-lfs filter-process --skip', false], ['filter.lfs.clean', '  git-lfs   clean -- %f ', false],
+  ['filter.off.clean', '', false],
+  ['filter.lfs.process', '/usr/local/bin/git-lfs filter-process', true], ['filter.lfs.clean', 'git-lfs clean -- %f; ./x', true],
+  ['filter.x.clean', 'cat', true], ['filter.x.clean', 'tools/strip %f', true], ['filter.x.clean', '"./tools/strip" %f', true], ['filter.x.smudge', '../bin/big', true],
+  ['filter.x.clean', 'sh tools/strip', true], ['filter.x.clean', 'FOO=1 ./tools/strip', true], ['filter.x.clean', 'exec ./tools/strip', true], ['filter.x.clean', 'cd tools && ./strip', true],
+  ['filter.x.clean', 'python3 -m stripmod', true], ['filter.x.clean', '/usr/bin/python3 -m stripmod', true], ['filter.x.clean', '"/opt/py/bin/python3.12" -m nbstripout', true],
+  ['filter.x.clean', 'nice sh strip.sh', true], ['filter.x.clean', 'awk -f strip.awk', true], ['filter.x.clean', 'make -s strip', true], ['filter.x.clean', 'timeout 5 sh strip.sh', true],
+  ['filter.x.clean', 'npx strip', true], ['filter.x.clean', 'jupyter nbconvert --to=notebook --stdin --stdout', true], ['filter.x.clean', '/usr/local/bin/nbstripout', true],
+  ['hook.t.command', './tools/run', true], ['hook.t.command', '/opt/hooks/run', true], ['hook.t.command', 'git-lfs filter-process', false],
+])('what git starts by itself: %s = %p is refused: %p', async (key, value, refused) => {
+  const main = repository();
+  sh(main, 'config', key, value);
+  const shown = key === 'core.hooksPath' && value.startsWith('~') ? value.replace('~', process.env.HOME!) : value.trim();
+  expect(await at(main)).toBe(refused ? AUTO('api', key, shown) : null);
+});
+
+test('a value you listed under trusted_git_programs passes, exactly that value and no other; a hooks folder inside the project never passes unlisted', async () => {
+  const main = repository();
+  sh(main, 'config', 'filter.nb.clean', '"/opt/py/bin/python3" -m nbstripout');
+  const ask = (trusted: string[], trees = [main]) => unsafeConfig(realGit, 'api', { path: main, gitDir: '' }, { trusted, trees });
+  expect(await ask(['"/opt/py/bin/python3" -m nbstripout'])).toBeNull();
+  expect(await ask(['  "/opt/py/bin/python3" -m nbstripout  '])).toBeNull(); // trimmed
+  expect(await ask(['/opt/py/bin/python3 -m nbstripout'])).toBe(AUTO('api', 'filter.nb.clean', '"/opt/py/bin/python3" -m nbstripout'));
+  sh(main, 'config', '--unset', 'filter.nb.clean');
+  sh(main, 'config', 'core.hooksPath', join(main, 'hooks')); // absolute, and inside the checkout: its files are a ticket's to write
+  expect(await ask([])).toBe(AUTO('api', 'core.hooksPath', join(main, 'hooks')));
+  expect(await ask([], ['/elsewhere'])).toBeNull();
+  expect(await ask([join(main, 'hooks')])).toBeNull();
+});
+
+// H4: the daemon's stage commit signs when the config says so, so the signing program is one git starts in the daemon.
+test('with commit.gpgsign on, the gpg programs pass only as an absolute path outside the project, or listed', async () => {
+  const main = repository();
+  const ask = (trusted: string[] = []) => unsafeConfig(realGit, 'api', { path: main, gitDir: '' }, { trusted, trees: [main] });
+  sh(main, 'config', 'gpg.program', 'gpg2');
+  expect(await ask()).toBeNull(); // not signing: a program only a typed command starts
+  sh(main, 'config', 'commit.gpgsign', 'true');
+  expect(await ask()).toBe(AUTO('api', 'gpg.program', 'gpg2'));
+  expect(await ask(['gpg2'])).toBeNull();
+  sh(main, 'config', 'gpg.program', '/opt/homebrew/bin/gpg');
+  expect(await ask()).toBeNull();
+  sh(main, 'config', 'gpg.program', join(main, 'tools/gpg'));
+  expect(await ask()).toBe(AUTO('api', 'gpg.program', join(main, 'tools/gpg')));
+  sh(main, 'config', '--unset', 'gpg.program');
+  sh(main, 'config', 'gpg.ssh.defaultKeyCommand', 'ssh-add -L');
+  expect(await ask()).toBe(AUTO('api', 'gpg.ssh.defaultkeycommand', 'ssh-add -L'));
+  sh(main, 'config', 'gpg.ssh.program', '/usr/bin/ssh-keygen');
+  expect(await ask(['ssh-add -L'])).toBeNull();
+});
+
 test.each<[string, string, string | null]>([
-  ['core.hooksPath', '.githooks', 'a relative path'],
-  ['core.hooksPath', 'hooks', 'a relative path'],
-  ['core.hooksPath', '/opt/hooks', null],
-  ['core.hooksPath', '~/hooks', null],
-  ['core.fsmonitor', 'tools/watch', WORD],
-  ['core.fsmonitor', './watch --all', WORD],
-  ['core.fsmonitor', 'sh tools/run', VIA('sh')],
-  ['core.fsmonitor', '/opt/watch', null],
-  ['core.fsmonitor', 'true', null],
-  ['core.fsmonitor', 'fsmonitor-watchman', null],
-  ['filter.strip.clean', 'tools/strip %f', WORD],
-  ['filter.strip.clean', '"./tools/strip" %f', WORD],
-  ['filter.big.smudge', '../bin/big', WORD],
-  ['filter.big.process', 'bin/big process', WORD],
-  // G1: the whole command is judged, not its first word.
-  ['filter.x.clean', 'sh tools/strip', VIA('sh')],
-  ['filter.x.clean', 'FOO=1 ./tools/strip', ASSIGN],
-  ['filter.x.clean', 'exec ./tools/strip', VIA('exec')],
-  ['filter.x.clean', 'cd tools && ./strip', SHELL],
-  ['filter.x.clean', 'python3 -m stripmod', VIA('python3')],
-  ['filter.x.clean', '/usr/bin/python3 -m stripmod', VIA('python3')],
-  ['filter.x.clean', '"/opt/py/bin/python3.12" -m nbstripout', VIA('python3.12')],
-  ['filter.x.clean', '/usr/bin/env strip-it', VIA('env')],
-  ['filter.x.clean', 'strip-it --config tools/strip.cfg', WORD],
-  ['filter.x.clean', 'strip-it ..', WORD],
-  ['filter.x.clean', 'strip-it $HOME/x', SHELL],
-  ['filter.x.clean', 'strip-it `pwd`', SHELL],
-  ['filter.x.clean', 'strip-it > out', SHELL],
-  ['filter.x.clean', 'strip-it "unclosed', 'a command whose quotes do not close'],
-  ['filter.lfs.clean', 'git-lfs clean -- %f', null],
-  ['filter.lfs.process', '/usr/local/bin/git-lfs filter-process', null],
-  ['filter.strip.clean', 'cat', null],
-  ['filter.off.clean', '', null],
   // Ruling A, the second class: programs only a person's own git command starts (never herdr's status refresh). Refused only for what can
   // start a file of the worktree: a relative path anywhere in the line, and an interpreter or wrapper given no absolute file to run, or `-m`.
   ['diff.x.textconv', './tools/strip', WORD],
@@ -111,27 +137,43 @@ test.each<[string, string, string | null]>([
   ['alias.x', '!env FOO=1 /opt/tools/x', null],
   ['alias.x', '!env node', VIA('env')],
   ['alias.x', '!$HOME/bin/x', null],
-])('%s = %p: %p', async (key, value, why) => {
+  // H3: a path built from where the command runs
+  ['alias.x', '!$(pwd)/tools/run', WORD],
+  ['alias.x', '!$(git rev-parse --show-toplevel)/tools/run', WORD],
+  ['alias.x', '!"$PWD"/tools/run', WORD],
+  ['alias.x', '!`pwd`/tools/run', WORD],
+  ['alias.x', '!${PWD}/tools/run', WORD],
+  ['alias.x', '!"$HOME"/bin/x', WORD],
+  ['alias.x', '!${HOME}/bin/x', null],
+  ['alias.x', '!"/opt/tools/x" --all', null],
+  ['alias.x', '!source env.sh', VIA('source')],
+  ['alias.x', '!source /opt/env.sh', null],
+  // H4: more keys of this class
+  ['core.askPass', './tools/ask', WORD], ['trailer.sign.command', 'tools/sign', WORD], ['trailer.sign.cmd', 'tools/sign', WORD], ['interactive.diffFilter', 'tools/df', WORD],
+  ['difftool.x.cmd', './tools/dt "$LOCAL" "$REMOTE"', WORD], ['mergetool.x.cmd', 'tools/mt', WORD], ['sendemail.sendmailCmd', './tools/mail', WORD],
+  ['core.gitProxy', './tools/proxy', WORD], ['core.alternateRefsCommand', 'tools/refs', WORD], ['uploadpack.packObjectsHook', './tools/pack', WORD],
+  ['difftool.x.cmd', 'opendiff "$LOCAL" "$REMOTE"', null], ['interactive.diffFilter', 'delta --color-only', null], ['gpg.ssh.defaultKeyCommand', 'ssh-add -L', null],
+])('what only a typed command starts: %s = %p: %p', async (key, value, why) => {
   const main = repository();
   sh(main, 'config', key, value);
-  const shown = key.replace('core.hooksPath', 'core.hooksPath').replace('core.sshCommand', 'core.sshcommand').replace('core.fsmonitor', 'core.fsmonitor');
-  expect(await unsafeConfig(realGit, 'api', { path: main, gitDir: '' })).toBe(why === null ? null : TEXT('api', shown, why));
+  const lower = key.split('.').map((part, i, all) => (i === 0 || i === all.length - 1 ? part.toLowerCase() : part)).join('.'); // as git lists a key: section and name in lower case
+  expect(await at(main)).toBe(why === null ? null : TEXT('api', lower, why));
 });
 
 test('a repository git cannot read is refused too', async () => {
-  expect(await unsafeConfig(realGit, 'api', { path: tmp('drover-rc-none-'), gitDir: '' })).toBe('api: drover cannot read its git config (is it a git repository?), so it cannot tell whether git would start a file from a ticket\'s worktree.');
+  expect(await unsafeConfig(realGit, 'api', { path: tmp('drover-rc-none-'), gitDir: '' }, { trusted: [], trees: [] })).toBe('api: drover cannot read its git config (is it a git repository?), so it cannot tell whether git would start a file from a ticket\'s worktree.');
 });
 
 test('a ticket is not started on such a repo, and project add warns with the same text', async () => {
   const env = await setup();
-  const bad = TEXT('web', 'core.fsmonitor', 'a command that names a relative path');
-  env.git.programs = async co => (co.path.endsWith('/web') ? { hooksPath: null, fsmonitor: 'tools/watch', filters: [], others: [] } : { hooksPath: null, fsmonitor: null, filters: [], others: [] });
+  const bad = AUTO('web', 'core.fsmonitor', 'tools/watch');
+  env.git.programs = async co => (co.path.endsWith('/web') ? { hooksPath: null, fsmonitor: 'tools/watch', filters: [], others: [], hooks: [], signs: false } : { hooksPath: null, fsmonitor: null, filters: [], others: [], hooks: [], signs: false });
   await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
   await expect(env.engine.startTicket('S-1')).rejects.toMatchObject({ code: 'unsafe_repo_config', message: bad });
   expect(env.repo.getTicket('S-1')).toMatchObject({ state: 'new', config: null });
   expect(env.herdr.calls.filter(c => c.method === 'createWorktree')).toEqual([]);
   expect(await env.engine.repoWarnings(env.projectRoot)).toEqual([bad]);
-  env.git.programs = async () => ({ hooksPath: '/opt/hooks', fsmonitor: null, filters: [], others: [] });
+  env.git.programs = async () => ({ hooksPath: '/opt/hooks', fsmonitor: null, filters: [], others: [], hooks: [], signs: false });
   expect(await env.engine.repoWarnings(env.projectRoot)).toEqual([]);
   await env.engine.startTicket('S-1');
   expect(env.repo.getTicket('S-1')!.state).not.toBe('new');
@@ -141,12 +183,12 @@ test('the config is read once more as each new worktree sees it: a relative path
   const env = await setup();
   await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
   // As a conditional include does: nothing in the main checkout, a relative hooks folder in the worktree.
-  env.git.programs = async co => ({ hooksPath: co.gitDir === '' ? null : '.githooks', fsmonitor: null, filters: [], others: [] });
+  env.git.programs = async co => ({ hooksPath: co.gitDir === '' ? null : '.githooks', fsmonitor: null, filters: [], others: [], hooks: [], signs: false });
   await env.engine.startTicket('S-1');
   await env.engine.idle();
   expect(env.repo.getTicket('S-1')!.state).toBe('failed');
   expect(env.repo.runsFor('S-1')).toEqual([]);
-  expect(env.repo.openAsks().find(a => a.kind === 'failed')!.body).toBe(TEXT('api', 'core.hooksPath'));
+  expect(env.repo.openAsks().find(a => a.kind === 'failed')!.body).toBe(AUTO('api', 'core.hooksPath', '.githooks'));
   expect(env.herdr.calls.filter(c => c.method === 'startAgent' || c.method === 'runInPane')).toEqual([]);
   void createWorktrees;
 });
@@ -177,4 +219,22 @@ test('a new worktree whose git directory cannot be found fails the ticket', asyn
   expect(env.repo.getTicket('S-1')!.state).toBe('failed');
   expect(env.repo.runsFor('S-1')).toEqual([]);
   expect(env.repo.openAsks().find(a => a.kind === 'failed')!.body).toBe("api: drover cannot find the git directory of its new worktree, so it cannot tell whether git would start a file from that worktree.");
+});
+
+// H2: `trusted_git_programs` in drover.yaml is the human's own list; the ticket's snapshot keeps it.
+test('a program listed in drover.yaml starts tickets; the list must be strings; an old snapshot has none', async () => {
+  expect(loadProject(tempProject({ trusted_git_programs: [' nbstripout '] })).trustedGitPrograms).toEqual([' nbstripout ']);
+  expect(loadProject(tempProject()).trustedGitPrograms).toEqual([]);
+  expect(() => loadProject(tempProject({ trusted_git_programs: 'nbstripout' }))).toThrow('trusted_git_programs must be a list of strings');
+  const programs = async () => ({ hooksPath: null, fsmonitor: null, filters: [{ key: 'filter.nb.clean', command: 'nbstripout' }], others: [], hooks: [], signs: false });
+  const refused = await setup();
+  refused.git.programs = programs;
+  await refused.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await expect(refused.engine.startTicket('S-1')).rejects.toMatchObject({ code: 'unsafe_repo_config', message: AUTO('api', 'filter.nb.clean', 'nbstripout') });
+  const env = await setup({ trusted_git_programs: ['nbstripout'] });
+  env.git.programs = programs;
+  await env.engine.addTicket({ project: 'shop', key: 'S-2', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-2');
+  await env.engine.idle();
+  expect(env.repo.getTicket('S-2')).toMatchObject({ state: 'active', config: { trustedGitPrograms: ['nbstripout'] } });
 });

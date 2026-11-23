@@ -5,7 +5,7 @@ import { loadProject } from '../config/project';
 import { budgetReader } from '../engine/budget';
 import { runCheck } from '../engine/check';
 import { Engine } from '../engine/engine';
-import { dropFetchRefs, FETCH_REFS, gitTooOld, realGit } from '../engine/git';
+import { dropFetchRefs, FETCH_REFS, gitHooksProblem, gitTooOld, realGit } from '../engine/git';
 import { type HerdrDriver, HerdrError } from '../herdr/driver';
 import { createHerdr } from '../herdr/index';
 import { socketPath, stateDir } from '../paths';
@@ -85,7 +85,7 @@ async function main(): Promise<void> {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   // Here and not in a ticket's preflight: every stage's diff check snapshots with this git, fake and `--dry` tickets too, and so do the tickets the start reconciles.
-  const oldGit = await gitTooOld();
+  const oldGit = await gitTooOld() ?? await gitHooksProblem(); // the second: tried for real, in a repository of its own under the temp directory
   if (oldGit !== null) {
     console.error(`error: ${oldGit}`);
     process.exit(1);

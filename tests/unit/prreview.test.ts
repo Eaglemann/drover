@@ -295,6 +295,8 @@ test.each<[string, (main: string) => void, string]>([
   ['a core.fsmonitor program', main => void sh(['git', '-C', main, 'config', 'core.fsmonitor', 'tools/watch']), FSMONITOR],
   // G3: a program a person's own git command starts there (`git diff` in the review's pane), named so that it would be the pull request's file.
   ['a relative diff.external', main => void sh(['git', '-C', main, 'config', 'diff.external', './tools/show']), "a new worktree of api has diff.external set to a command that names a relative path, which git run there could start from the pull request's files, outside any sandbox: drover review cannot be used with this repository yet"],
+  // H1: a hook set in the git config is in no hooks folder; a plain git in the worktree runs it among the pull request's files.
+  ['a hook set in the git config', main => { sh(['git', '-C', main, 'config', 'hook.lint.command', '/opt/hooks/lint']); sh(['git', '-C', main, 'config', 'hook.lint.event', 'post-index-change']); }, "a new worktree of api has a hook set in the git config (hook.lint.command), which git run there would start among the pull request's files, outside any sandbox: drover review cannot be used with this repository yet"],
   ['a configured smudge filter', main => void sh(['git', '-C', main, 'config', 'filter.lfs.smudge', 'git-lfs smudge -- %f']), FILTER('lfs')],
   ['a configured process filter', main => { sh(['git', '-C', main, 'config', 'filter.crypt.process', 'tools/crypt']); sh(['git', '-C', main, 'config', 'filter.lfs.smudge', 'x']); }, FILTER('crypt, lfs')],
 ])('a repository with %s is refused before anything is fetched into a branch', async (_what, prepare, message) => {

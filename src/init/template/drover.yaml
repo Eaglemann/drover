@@ -19,6 +19,10 @@ limits:
   # billing: {claude: subscription, codex: api}   # per agent kind, default subscription for each: a kind on a plan whose usage limit is
   #                                                # hit is held for every ticket until the limit resets; an api kind waits by itself
 
+# trusted_git_programs:        # commands of your git config that git starts by itself (a filter, core.fsmonitor, a config hook, a
+#   - "nbstripout"             # relative hooks folder) and that you vouch for. Without this, `ticket start` refuses such a repo and
+#                              # prints the line to add. A listed program that loads code from the folder it runs in can run an agent's files.
+
 # resume: false   # default true: a stage that starts again after its pane went goes on in its agent's own session (Claude Code only so far)
 
 # The persona that drafts answers to your inbox (personas/dispatcher.md); it reads, it never edits.
