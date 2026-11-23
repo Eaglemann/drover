@@ -1,3 +1,5 @@
+import { chmodSync, writeFileSync } from 'node:fs';
+
 // End-to-end tests run against a headless herdr server for the named session `drover-test`, never the
 // default session. The e2e suite runs every herdr command through the wrapper isolate.ts names in
 // DROVER_E2E_HERDR, which keeps herdr's config, state and home inside the suite's root: worktrees land
@@ -120,4 +122,69 @@ export async function inNewPane(cwd: string, command: string): Promise<string> {
   await waitForPane(pane, ['ready-2']);
   herdr('pane', 'run', pane, command);
   return pane;
+}
+
+const sq = (text: string): string => `'${text.replaceAll('\'', '\'\\\'\'')}'`;
+
+/** Runs git as a person would, killed after 10 s; what it printed, trimmed. Throws when it fails. */
+export function git(...args: string[]): string {
+  return gitWith(undefined, args);
+}
+
+/** The developer's own git config is neither read nor at risk: an empty one unless the test set another. */
+const gitEnv = () => ({ ...process.env, GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL ?? '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' });
+
+function gitWith(stdin: string | undefined, args: string[]): string {
+  const r = Bun.spawnSync(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.com', ...args], {
+    timeout: SPAWN_TIMEOUT_MS, env: gitEnv(), ...(stdin === undefined ? {} : { stdin: Buffer.from(stdin) }),
+  });
+  if (r.exitCode !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr.toString()}`);
+  return r.stdout.toString().trim();
+}
+
+/** Puts `refs/pull/<number>/head` of the bare repository at a new commit on top of its `main` that adds `file`; the commit. */
+export function pullHead(bare: string, number: number, file: string, text = `${file}\n`): string {
+  const inBare = (...args: string[]) => git('--git-dir', bare, ...args);
+  const blob = gitWith(text, ['--git-dir', bare, 'hash-object', '-w', '--stdin']);
+  const tree = gitWith(`100644 blob ${blob}\t${file}\n`, ['--git-dir', bare, 'mktree']);
+  const commit = inBare('commit-tree', '-p', 'refs/heads/main', '-m', `add ${file}`, tree);
+  inBare('update-ref', `refs/pull/${number}/head`, commit);
+  return commit;
+}
+
+/**
+ * Local remotes for the fixture project at `<root>/shop`: a bare repository per repo at `<root>/remotes/acme/<repo>.git`, set as
+ * `origin` of its main checkout and holding its `main`; on `api`, `refs/pull/1/head` is a commit that adds `flaw.txt`.
+ * Returns each bare repository by repo name. Nothing here is a remote host.
+ */
+export function remotes(root: string): Record<string, string> {
+  const bares: Record<string, string> = {};
+  for (const name of ['api', 'web']) {
+    const main = `${root}/shop/repos/${name}`;
+    const bare = `${root}/remotes/acme/${name}.git`;
+    git('init', '-q', '--bare', '-b', 'main', bare);
+    git('--git-dir', bare, 'config', 'core.logAllRefUpdates', 'true'); // a reflog, so a test can count the pushes of a branch
+    git('-C', main, 'remote', 'add', 'origin', bare);
+    git('-C', main, 'push', '-q', 'origin', 'main');
+    bares[name] = bare;
+  }
+  pullHead(bares.api!, 1, 'flaw.txt');
+  return bares;
+}
+
+/**
+ * The `sh` wrapper a test's daemon gets as `DROVER_GH`: the driver gives `gh` only its own short list of variables, so the wrapper
+ * itself names the stand-in's state file, `<root>/gh-state.json`, and the delay of `pr create` when asked for. Returns its path.
+ */
+export function ghWrapper(root: string, o: { sleepCreateMs?: number } = {}): string {
+  const path = `${root}/gh`;
+  const lines = [
+    '#!/bin/sh',
+    `export GH_STANDIN_STATE=${sq(`${root}/gh-state.json`)}`,
+    ...(o.sleepCreateMs === undefined ? [] : [`export GH_STANDIN_SLEEP_CREATE=${sq(String(o.sleepCreateMs))}`]),
+    `exec ${sq(process.execPath)} --no-env-file --config=/dev/null ${sq(`${import.meta.dir}/gh-standin.ts`)} "$@"`,
+  ];
+  writeFileSync(path, `${lines.join('\n')}\n`, { mode: 0o755 });
+  chmodSync(path, 0o755);
+  return path;
 }
