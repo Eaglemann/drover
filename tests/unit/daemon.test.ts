@@ -1,6 +1,6 @@
 import { PROTOCOL } from '../../src/daemon/protocol';
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join, resolve } from 'node:path';
 import { call } from '../../src/daemon/client';
@@ -870,8 +870,20 @@ test('ask.notes opens an editor on the ask\'s notes file beside the board, and a
   expect(JSON.parse(readFileSync(join(stateDirOf(), 'tickets', 'SHOP-1', 'reject.human.json'), 'utf8'))).toEqual({
     findings: [{ severity: 'blocking', repo: 'api', file: 'a.txt', line: 1, text: 'fix this' }], notes: ['and the naming'] });
   await expect(call('ask.notes', { id: gate.id }, noAuto)).rejects.toMatchObject({ code: 'already_answered' });
+  // the next gate: a draft that is a link is not opened in an editor, and a reject that cannot take it says so in its answer (fix round 1, Minor 4 and 5)
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'built' });
+  await env.engine.idle();
+  const next = env.repo.openAsks()[0]!;
+  const planted = join(stateDirOf(), 'tickets', 'SHOP-1', 'asks', `${next.id}.notes.txt`);
+  symlinkSync(file, planted);
+  const panes = env.herdr.calls.length;
+  await expect(call('ask.notes', { id: next.id }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'the notes file of this ask is not a regular file of drover\'s own; nothing was opened' });
+  expect(env.herdr.calls.slice(panes).filter(c => c.method === 'splitPane' || c.method === 'runInPane')).toEqual([]);
+  expect(await call('ask.answer', { id: next.id, answer: 'reject' }, noAuto)).toEqual({ ok: true, warning: 'the notes file of this ask could not be read (it must be a regular file of at most 64 KiB): the reject went through without notes' });
+  await env.engine.idle();
+  expect(existsSync(join(stateDirOf(), 'tickets', 'SHOP-1', 'reject.human.json'))).toBe(false);
 });
 
 test('the socket protocol is at the version that knows kept rounds and reject notes', () => {
-  expect(PROTOCOL).toBe(4);
+  expect(PROTOCOL).toBe(5);
 });

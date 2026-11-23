@@ -508,11 +508,9 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
       }
       writeRec(ticket, run, { base: rec.base, end, checked });
       markTouched(ticket, run, Object.fromEntries(worktrees.map(wt => [wt.repo, (found[wt.repo]?.diff.changes ?? []).flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])])])));
-      // A stage that edits code and was sent back by the panel or the human must change what was rejected: the same trees stop it here,
+      // A stage that edits code and was sent back by the review panel must change what was rejected: the same trees stop it here,
       // before its gate, its commit or the panel that follows (kept.ts). `more rounds` comes back to this line.
-      if (editsCode(ticket, run) && trees(end) === rejectedTrees(repo, ticket, run)) {
-        return stopStage(core, ticket, run, stage, 'no progress', 'The worktrees are exactly as they were when they were last rejected.');
-      }
+      if (editsCode(ticket, run) && trees(end) === rejectedTrees(repo, ticket, run)) return stopStage(core, ticket, run, stage, 'no progress', UNCHANGED(ticket.key));
     }
     if (await panelRejects(core, ticket, run, stage)) return; // a panel's blocking verdict is applied only now, on a diff that was read and accepted (panel.ts)
     if (await judgeHolds(core, ticket, run, stage)) return; // and so is a judge's: a judged stage goes on only on its kept verdict of met (judging.ts)
@@ -530,6 +528,9 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
   }
 }
 
+/** The body of the stop of a stage that came back from the panel's reject with the same trees: what is so, and every way on. */
+const UNCHANGED = (key: string): string => 'The worktrees are exactly as they were when the review panel last rejected them. Ways on: answer more rounds, and the agent must change a '
+  + `file before it reports again; take over and change one yourself; or start a stage of your choice with drover ticket move ${key} <stage>.`;
 const STALE = 'the worktree changed while its check ran';
 const STALE_BODY = 'Twice in a row the worktree was not what the stage\'s check ran on when the diff was read after it passed. Either the agent kept '
   + 'changing files while the check ran, or the check itself writes files git does not ignore (snapshots, generated code, coverage): '

@@ -263,8 +263,8 @@ const commands: Record<string, Cmd> = {
     usage: 'answer <ask-id> <answer> [--note <text>] [--notes-file <f>]', args: 2, options: { note: { type: 'string' }, 'notes-file': { type: 'string' } },
     run: async ([id, answer], v) => {
       const notes = v['notes-file'] === undefined ? undefined : readNotes(v['notes-file']);
-      await call('ask.answer', { id: num(id!, 'ask-id'), answer, note: v.note, notes });
-      return { data: { ok: true }, text: `ask ${id} answered` };
+      const r = await call<{ warning?: string }>('ask.answer', { id: num(id!, 'ask-id'), answer, note: v.note, notes });
+      return { data: r, text: [`ask ${id} answered`, ...(r.warning ? [plain(`warning: ${r.warning}`)] : [])].join('\n') };
     },
   },
   accept: {

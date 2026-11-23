@@ -216,7 +216,6 @@ export function failTicket(core: Core, ticket: Ticket, reason: string, run?: Sta
   const now = repo.getTicket(ticket.key)!.state;
   const ended = now === 'done' || now === 'cancelled';
   if (!ended) ticketTo(repo, ticket.key, 'failed');
-  if (!ended) markPrune(ticket.key); // its kept refs go, unless it is retried first (kept.ts)
   repo.log({ ticket: ticket.key, actor: 'daemon', action, reason });
   if (ended || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'failed')) return;
   insertAsk(core, {

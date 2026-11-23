@@ -131,12 +131,21 @@ export interface Parsed {
 export const KEPT_REFS_DENIED = "refs/drover/ is drover's own record; the action is denied.";
 
 /**
- * Whether a command of the line writes a ref with git's own plumbing (`update-ref`, wherever it runs: behind a `-C`, in `sh -c`, behind
- * `xargs`), or holds `refs/drover/` in any word: the refs of the rounds drover kept are the daemon's to write, and no agent has a use
- * for either. A git call whose sub-command cannot be told is not found here: it stays the never-auto `push` ask (never.ts `gitRule`).
+ * Whether a command of the line could write the refs of the rounds drover kept, which are the daemon's to write, or names them at all:
+ * - git's own plumbing for refs and objects, `update-ref` and `fast-import`, wherever it runs (behind a `-C`, in `sh -c`, behind `xargs`);
+ * - any word that holds `refs/drover`, the folder under `.git` and a ref of exactly that name (which would block the namespace) included;
+ * - a git refspec whose destination is all of `refs/*` (`refs/heads/*:refs/*`, `+refs/*:refs/*`);
+ * - anything but a read that names a `packed-refs` file of a git directory, where a packed ref could be taken away.
+ * No agent has a use for any of them. A git call whose sub-command cannot be told is not found here: it stays the never-auto `push`
+ * ask (never.ts `gitRule`).
  */
-export const keptRefs = (parsed: Parsed): boolean => parsed.commands.some(c => [c.text, ...c.args].some(w => w.includes('refs/drover/'))
-  || (c.name === 'git' && !c.unknown ? gitCall(c.args).sub === 'update-ref' : c.heads.includes('git') && c.args.includes('update-ref')));
+export const keptRefs = (parsed: Parsed): boolean => parsed.commands.some(c => {
+  const git = c.name === 'git' || c.heads.includes('git');
+  const plumbing = (sub: string): boolean => (c.name === 'git' && !c.unknown ? gitCall(c.args).sub === sub : git && c.args.includes(sub));
+  return [c.text, ...c.args].some(w => w.includes('refs/drover')) || plumbing('update-ref') || plumbing('fast-import')
+    || (git && c.args.some(w => /:refs\/\*$/.test(w)))
+    || (c.cls !== 'read' && [...c.named, ...c.args].some(w => /(^|\/)\.git\/packed-refs$/.test(w)));
+});
 
 export const MAX_WORDS = 256;
 /** The parts of all the paths one command names, added up. */

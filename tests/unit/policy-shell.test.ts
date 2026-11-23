@@ -174,6 +174,9 @@ test.each([
   ['echo HEAD | xargs git update-ref refs/heads/main', true], ['git -c core.editor=true --no-pager update-ref --stdin', true], ['/usr/bin/git update-ref -d refs/heads/x', true],
   ['nice git update-ref refs/heads/x HEAD', true], ['cat .git/refs/drover/S-1/03-build/1', true], ['git log "refs/dro"ver/S-1/03-build/1', true], ['git show \'refs/drover/S-1/03-build/1\'', true],
   ['find . -name x -exec git update-ref refs/heads/x HEAD ;', true],
-  ['git status', false], ['git push origin HEAD', false], ['git log refs/heads/main', false], ['echo update-ref', false], ['git commit -m update-ref', false], ['ls refs/drover', false],
-  ['git show-ref', false], ['git for-each-ref refs/heads/', false],
+  ['git fetch . main:refs/drover', true], ['git symbolic-ref refs/drover refs/heads/main', true], ["git fetch . 'refs/heads/*:refs/*'", true], ['git fetch . +refs/*:refs/*', true],
+  ['git fast-import', true], ['git -C /x fast-import', true], ['git push . HEAD:refs/drover', true], ['rm -rf .git/refs/drover', true], ['rm .git/packed-refs', true],
+  ['mv .git/packed-refs /tmp/x', true], ['ls refs/drover', true], ['truncate -s 0 /tmp/.git/packed-refs', true],
+  ['git status', false], ['git push origin HEAD', false], ['git log refs/heads/main', false], ['echo update-ref', false], ['git commit -m update-ref', false],
+  ['git show-ref', false], ['git for-each-ref refs/heads/', false], ['cat .git/packed-refs', false], ['git fetch origin refs/heads/*:refs/remotes/origin/*', false], ['rm packed-refs.txt', false],
 ] as [string, boolean][])('%j: on drover\'s kept refs, %p', (cmd, want) => expect(keptRefs(parse(cmd, CLI, '/tmp'))).toBe(want));

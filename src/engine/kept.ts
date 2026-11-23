@@ -13,7 +13,8 @@
  *
  * Between two kept rounds the daemon writes the diff: for the next agent as a note it is given by
  * path (`roundDiff`), for the human on request (`roundsDiff`). The refs go when the ticket ends
- * (`markPrune`, `prunePass`), the list with them.
+ * (`markPrune`, `prunePass`), the list with them: at once for a ticket that is done or cancelled, at
+ * the next daemon start for one that failed and was not retried.
  */
 import { existsSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -58,20 +59,25 @@ export function keptRounds(ticket: Ticket, stageId?: string): KeptRound[] {
 
 /**
  * Keeps the round `run` is in, which did not hold for `cause`. Per worktree the tree is the one the
- * run's diff check judged and accepted, or, after a failed check (which comes before any diff of its
- * round is read), the worktree as it is now. `same`: the trees are the run's `lastTrees` as it was
+ * run's diff check judged and accepted; after a failed check (which comes before any diff of its
+ * round is read) it is the one that check ran on (`checked`, its own look: loop.ts), or the worktree
+ * as it is now when the check could not tell. `same`: the trees are the run's `lastTrees` as it was
  * before this call. Any failure is logged (`round.keep.fail`) and gives null, `lastTrees` left alone:
- * keeping is a record, never a gate.
+ * keeping is a record, never a gate. A reject (`panel`, `human`) ends its run, so one carried out a
+ * second time (recovery, after a daemon stopped in between) finds its round kept and keeps nothing.
  */
-export async function keepRound(core: Core, ticket: Ticket, run: StageRun, cause: KeepCause): Promise<{ trees: string; same: boolean } | null> {
+export async function keepRound(core: Core, ticket: Ticket, run: StageRun, cause: KeepCause, checked?: string | null): Promise<{ trees: string; same: boolean } | null> {
   const { repo, git, clock } = core.deps;
   try {
     const all = keptRounds(ticket);
+    const last = all.at(-1);
+    if ((cause === 'panel' || cause === 'human') && last?.n === run.n && last.cause === cause) return { trees: last.trees, same: false };
+    const looked = new Map<string, string | null>(checked ? JSON.parse(checked) : []);
     const ref = refOf(ticket.key, run, all.filter(r => r.n === run.n).length + 1);
     const trees: Record<string, string> = {};
     for (const wt of orderedWorktrees(repo, ticket)) {
       const main = ticket.config!.repos[wt.repo]!;
-      const tree = (cause === 'check' ? null : runTrees(ticket, run, wt.repo).end) ?? await treeNow(core, ticket, run, wt);
+      const tree = (cause === 'check' ? looked.get(wt.repo) : runTrees(ticket, run, wt.repo).end) ?? await treeNow(core, ticket, run, wt);
       if (tree === null) throw new Error(`${wt.repo}: the worktree's tree could not be read`);
       const gitDir = await git.gitDir(main, wt.path);
       const co = (): Checkout => ({ path: wt.path, gitDir: gitDir!, until: Date.now() + GIT_MS });
@@ -97,15 +103,16 @@ export const editsCode = (ticket: Ticket, run: StageRun): boolean =>
   run.persona !== null && ticket.config!.personas[run.persona]?.can.includes('edit_code') === true;
 
 /**
- * The trees `run`'s stage was last rejected at by the panel or the human: those kept for the ticket's
- * latest run before `run` that ended `rejected` and whose stage sends to `run`'s. Read from the kept
- * list, never from `lastTrees`, which may be an older failed round of a run that later ended by its
- * agent's own reject. Null when there is none.
+ * The trees the review panel last rejected `run`'s stage at: those kept, with cause `panel`, for the
+ * ticket's latest run before `run` that ended `rejected` and whose stage sends to `run`'s. A human's
+ * reject holds the next run to nothing: what they rejected may lie outside the trees. Read from the
+ * kept list, never from `lastTrees`, which may be an older failed round of a run that later ended by
+ * its agent's own reject. Null when there is none.
  */
 export function rejectedTrees(repo: Repo, ticket: Ticket, run: StageRun): string | null {
   const sendsHere = (r: StageRun): boolean => (ticket.config!.stages.find(s => s.id === r.stageId)?.onReject ?? r.stageId) === run.stageId;
   const last = repo.runsFor(ticket.key).findLast(r => r.n < run.n && r.state === 'rejected' && sendsHere(r));
-  return (last && keptRounds(ticket).findLast(k => k.n === last.n && (k.cause === 'panel' || k.cause === 'human'))?.trees) ?? null;
+  return (last && keptRounds(ticket).findLast(k => k.n === last.n && k.cause === 'panel')?.trees) ?? null;
 }
 
 interface RepoDiff { repo: string; from: string; to: string; text: string; cut: boolean }
@@ -172,9 +179,13 @@ export function markPrune(key: string): void {
   } catch { /* remembered for this daemon's next pass all the same */ }
 }
 
-/** At a daemon's start: every ended ticket that still has its marker is remembered, so a prune that failed is tried again. */
+/**
+ * At a daemon's start: every ended ticket that still has kept rounds is marked, so a prune that failed is tried again, and a ticket
+ * that failed under an earlier daemon and was not retried since loses its rounds now. (A ticket that fails is not marked then: a retry
+ * goes on from its kept rounds.)
+ */
 export function pruneLeft(core: Core): void {
-  for (const t of core.deps.repo.ticketRows()) if (ENDED.includes(t.state) && existsSync(marker(t.key))) marked.add(t.key);
+  for (const t of core.deps.repo.ticketRows()) if (ENDED.includes(t.state) && existsSync(dirname(marker(t.key)))) markPrune(t.key);
 }
 
 /**

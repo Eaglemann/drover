@@ -32,7 +32,7 @@ export function stopStage(core: Core, ticket: Ticket, run: StageRun, stage: Stag
 
 /**
  * A round of a run past its agent's report (`checking`) that did not hold: its check failed, or its
- * judge found the goal not met (`cause`). The round is kept first (kept.ts). The same `key` and output
+ * judge found the goal not met (`cause`; `trees`: those a failed check ran on). The round is kept first (kept.ts). The same `key` and output
  * as the last failed round stops for no progress, and so do, for a run whose persona edits code, the
  * same trees as the round kept before it, whatever the output; at `maxAttempts` it stops for rounds;
  * otherwise the output goes to a note, `text` names it to the same pane, with the note of what changed
@@ -41,15 +41,15 @@ export function stopStage(core: Core, ticket: Ticket, run: StageRun, stage: Stag
  * blocked waits, and is sent once the pane is no longer shown `blocked` (pending.ts).
  */
 export async function failedRound(
-  core: Core, ticket: Ticket, run: StageRun, stage: Stage, f: { key: string; output: string; name: string; cause: KeepCause; text(file: string): string },
+  core: Core, ticket: Ticket, run: StageRun, stage: Stage, f: { key: string; output: string; name: string; cause: KeepCause; trees?: string | null; text(file: string): string },
 ): Promise<void> {
   const { repo } = core.deps;
   const output = `${f.key}\n${normalise(f.output)}`;
   repo.updateRun(run.id, { lastOutput: output });
-  const kept = await keepRound(core, ticket, run, f.cause);
+  const kept = await keepRound(core, ticket, run, f.cause, f.trees);
   if (output === run.lastOutput || (kept?.same && editsCode(ticket, run))) return stopStage(core, ticket, run, stage, 'no progress', f.output);
   if (run.round >= stage.maxAttempts) return stopStage(core, ticket, run, stage, 'rounds used up', f.output);
-  const diff = await roundDiff(core, ticket, run);
+  const diff = kept ? await roundDiff(core, ticket, run) : null; // a round that was not kept has no diff of its own
   runTo(repo, run.id, 'working', { round: run.round + 1, proof: null });
   core.startTimer(run.id, f.output);
   try {

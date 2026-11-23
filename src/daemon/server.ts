@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -11,7 +11,7 @@ import { chosenFlow } from '../engine/commands';
 import { takeOver } from '../engine/control';
 import type { Core } from '../engine/core';
 import { EngineError } from '../engine/errors';
-import { readKept, resultFile } from '../engine/folder';
+import { ownDir, readKept, resultFile } from '../engine/folder';
 import { keptRounds, roundsDiff } from '../engine/kept';
 import { present } from '../engine/ownership';
 import { type LoopInput, LOOP_ROUNDS, loopPlan, startLoop } from '../engine/oneoff';
@@ -208,7 +208,7 @@ async function prPane(core: Core, key: string, beside: string | undefined, viewe
  * A pane with the human's editor on the notes file of a gate's or a human stage's open ask (reject-notes.ts `notesDraft`), made empty
  * when it is not there; a reject of that ask then takes what was saved. Split off `beside` or the ticket's root pane, in the human's
  * home, as a pull request's pane is. What is typed is fixed but for that path, which is drover's own (the state directory, the ticket's
- * key, the ask's number) and is refused when it holds a quote. Returns the new pane's id.
+ * key, the ask's number) and is refused when it holds a quote; a file already there must be a regular one. Returns the new pane's id.
  */
 async function notesPane(core: Core, askId: number, beside: string | undefined): Promise<string> {
   const { repo, herdr } = core.deps;
@@ -224,11 +224,10 @@ async function notesPane(core: Core, askId: number, beside: string | undefined):
   const target = beside !== undefined && panes.some(p => p.paneId === beside) ? beside : wt && present(wt, panes) ? rootPane(core, ticket, panes) : undefined;
   if (target === undefined) throw new EngineError('bad_state', `ticket ${ticket.key} has no pane in herdr to open its notes beside`);
   mkdirSync(dirname(file), { recursive: true });
-  try {
-    writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; // what the human saved there before stays
-  }
+  // The editor writes what it is given: only a regular file, in an asks folder that is drover's own (no link in either place). What the human saved there before stays.
+  const there = lstatSync(file, { throwIfNoEntry: false });
+  if (!ownDir(dirname(file)) || (there && !there.isFile())) throw new EngineError('bad_state', 'the notes file of this ask is not a regular file of drover\'s own; nothing was opened');
+  if (!there) writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
   const paneId = await herdr.splitPane(target, { cwd: homedir() });
   await herdr.runInPane(paneId, `"\${EDITOR:-vi}" '${file}'`);
   return paneId;
@@ -353,7 +352,12 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       reason: repo.logFor(t.key).filter(e => e.action === 'stage.fail' || e.action === 'ticket.fail').at(-1)?.reason ?? '',
     })),
     // `notes`: a human's reject notes, kept as a file for the next agent and never typed (reject-notes.ts).
-    'ask.answer': async p => (await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note'), notes: optStr(p, 'notes') }), ok),
+    // `warning` in the answer: the reject went through, but the notes file the board's editor left for the ask could not be taken.
+    'ask.answer': async p => {
+      let warning: string | undefined;
+      await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note'), notes: optStr(p, 'notes'), warn: text => void (warning = text) });
+      return warning === undefined ? ok : { ...ok, warning };
+    },
     // `pane`: the board's own pane, as its `n` key sends it.
     'ask.notes': p => {
       const id = int(p, 'id'), beside = optStr(p, 'pane');

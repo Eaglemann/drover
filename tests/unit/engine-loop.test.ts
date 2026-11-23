@@ -807,6 +807,8 @@ test('a reject from the board with no notes param uses the ask\'s notes file whe
     expect(repo.getAsk(next.id)).toMatchObject({ state: 'answered', answer: 'reject', note: 'again' });
     expect(repo.runsFor('SHOP-1').at(-1)).toMatchObject({ stageId: 'spec', state: 'working' });
   }
+  // each draft that could not be taken is said, with a fixed reason and nothing of the file (fix round 1, Minor 4)
+  expect(repo.logFor('SHOP-1').filter(e => e.action === 'reject.notes').map(e => e.reason)).toEqual(['1 anchored, 0 general, 0 anchors not found', 'the notes file could not be read', 'the notes file could not be read']);
   // notes given with the answer win over the file
   writeDefaultScope(liveRun(repo));
   await done(engine, liveRun(repo).id);

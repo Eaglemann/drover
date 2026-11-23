@@ -10,9 +10,10 @@ export const MAX_LINE = 1024 * 1024;
  * (the board view's `reviews`, `ticket.show`'s `prs` and `seats`); a daemon from before answers `ping` without the field. 2: named flows
  * (the board view's `flows`; `flow` in the params of `ticket.add` and `ticket.start`). 3: a project's stored default flow (`defaultFlow` in
  * `project.list`; `otherFlow` on the ticket of `ticket.add`, `ticket.list` and `ticket.show`). 4: kept rounds and reject notes (`notes` in
- * the params of `ask.answer`; `rounds` in those of `ticket.diff`; the methods `ticket.rounds` and `ask.notes`).
+ * the params of `ask.answer`; `rounds` in those of `ticket.diff`; the methods `ticket.rounds` and `ask.notes`). 5: `warning` in the
+ * answer of `ask.answer`, when a reject could not take its ask's notes file.
  */
-export const PROTOCOL = 4;
+export const PROTOCOL = 5;
 /** What a client says of a daemon whose `ping` gives another `PROTOCOL`, or none. */
 export const WRONG_VERSION = 'the running daemon is from another version of drover: run drover daemon stop, then try again';
 

@@ -244,7 +244,8 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
   };
   const send = async (method: string, params: object) => {
     try {
-      await io.call(method, params);
+      const warning = (await io.call(method, params) as { warning?: unknown } | null)?.warning; // a reject that could not take its notes file
+      if (typeof warning === 'string') say(new Error(warning));
     } catch (e) {
       say(e);
       draw();

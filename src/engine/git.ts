@@ -240,6 +240,12 @@ export const KEPT_REFS = 'refs/drover/';
 const KEEPER = { GIT_AUTHOR_NAME: 'drover', GIT_AUTHOR_EMAIL: 'drover@localhost', GIT_COMMITTER_NAME: 'drover', GIT_COMMITTER_EMAIL: 'drover@localhost' };
 const OBJECT_ID = /^[0-9a-f]{40,64}$/;
 
+/**
+ * Removes a ref named exactly `refs/drover`, should one exist: while it does, git can make no ref under it, and no round could be kept.
+ * drover makes none; `--no-deref`: a symbolic ref of that name is removed itself, never what it points at. Nothing to remove is no failure.
+ */
+const freeKeptRefs = (co: Checkout): Promise<unknown> => run(co, ['update-ref', '--no-deref', '-d', KEPT_REFS.slice(0, -1)]);
+
 /** Where the pull request driver fetches into (src/pr/real.ts): one ref per fetch, removed once read. Not under `refs/drover/`. */
 export const FETCH_REFS = 'refs/drover-fetch/';
 
@@ -249,6 +255,7 @@ export const FETCH_REFS = 'refs/drover-fetch/';
  */
 export async function dropFetchRefs(main: string): Promise<boolean> {
   const co = { path: main, gitDir: '' };
+  await freeKeptRefs(co); // at a daemon's start too: nothing of the fetch refs, but the same look at the repository's refs
   const refs = (await text(co, ['for-each-ref', '--format=%(refname)', FETCH_REFS]))?.split('\n').filter(r => r.startsWith(FETCH_REFS));
   if (!refs) return false;
   return !refs.length || (await run(co, ['update-ref', '--stdin'], { stdin: refs.map(r => `delete ${r}\n`).join('') })).code === 0;
@@ -674,6 +681,7 @@ export const realGit: GitReader = {
     if (!ref.startsWith(KEPT_REFS) || (await run(co, ['check-ref-format', ref])).code !== 0) return null;
     const ids = 'commit' in at ? [at.commit] : [at.tree, ...(at.parent === null ? [] : [at.parent])];
     if (!ids.every(id => OBJECT_ID.test(id))) return null;
+    await freeKeptRefs(co);
     const sha = 'commit' in at ? at.commit
       : (await text(co, ['commit-tree', '--no-gpg-sign', ...(at.parent === null ? [] : ['-p', at.parent]), '-m', 'drover: kept round', at.tree], { env: KEEPER }))?.trim();
     return sha && OBJECT_ID.test(sha) && (await run(co, ['update-ref', ref, sha])).code === 0 ? sha : null;

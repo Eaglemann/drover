@@ -276,9 +276,10 @@ const RUN_BOUND: AskKind[] = ['agent', 'block', 'grant', 'diff', 'gate', 'human_
  * answer: what `deliveryText` types depends on it.
  *
  * `notes`: a human's reject notes, with a reject of a gate or of a human stage only; kept as a file before the answer is recorded and
- * never typed (reject-notes.ts). Such a reject without them takes the notes the board's editor left for the ask, when there are any.
+ * never typed (reject-notes.ts). Such a reject without them takes the notes the board's editor left for the ask, when there are any;
+ * `warn` is told when that file is there and cannot be taken (the reject goes through without notes).
  */
-export async function answer(core: Core, askId: number, a: { answer: string; note?: string; notes?: string }, proposal?: Proposal, actor: Actor = 'human'): Promise<void> {
+export async function answer(core: Core, askId: number, a: { answer: string; note?: string; notes?: string; warn?(text: string): void }, proposal?: Proposal, actor: Actor = 'human'): Promise<void> {
   const { repo } = core.deps;
   const ask = repo.getAsk(askId);
   if (!ask) throw new EngineError('unknown_ask', `unknown ask: ${askId}`);
@@ -313,7 +314,8 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   if (kind === 'stopped_stage' && a.answer === 'take over') await paneToTake(core, ticket); // a refused take over records nothing
   const note = a.note ?? null;
   const open = repo.proposalFor(ask.id);
-  if (rejects) takeNotes(core, ticket, ask.id, a.notes); // before the answer is recorded: a daemon that stops in between has lost no note
+  const unread = rejects && takeNotes(core, ticket, ask.id, a.notes); // before the answer is recorded: a daemon that stops in between has lost no note
+  if (unread) a.warn?.(unread);
   repo.atomically(() => {
     repo.answerAsk(ask.id, a.answer, note);
     if (open?.state === 'open') repo.updateProposal(open.id, { state: open.id === proposal?.id ? 'applied' : 'superseded' });
@@ -384,8 +386,8 @@ export async function applyGateAnswer(core: Core, ticket: Ticket, run: StageRun,
  * their notes are when the reject came with some (reject-notes.ts), then where the diff since the round kept before is.
  */
 async function rejected(core: Core, ticket: Ticket, run: StageRun, reason: string): Promise<string> {
-  await keepRound(core, ticket, run, 'human');
-  const diff = await roundDiff(core, ticket, run);
+  const kept = await keepRound(core, ticket, run, 'human');
+  const diff = kept ? await roundDiff(core, ticket, run) : null;
   const notes = notesKept(ticket.key);
   return `${reason}${notes === null ? '' : ` ${NOTES_SENTENCE(notes)}`}${diff === null ? '' : DIFF_SENTENCE(diff)}`;
 }

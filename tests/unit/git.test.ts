@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { diffCommand } from '../../src/daemon/server';
-import { type Change, gitTooOld, realGit } from '../../src/engine/git';
+import { type Change, dropFetchRefs, gitTooOld, realGit } from '../../src/engine/git';
 import { checkout, isolate, ran, repository, restore, sh, tmp, trap, worktree, write } from './helpers-git';
 
 let home = '';
@@ -961,4 +961,18 @@ test('diffTrees gives the diff and cuts it', async () => {
   const { treeA, otherTree, co } = kept();
   expect((await realGit.diffTrees(co, treeA, otherTree, 1024 * 1024))!.text).toContain('+second line');
   expect(await realGit.diffTrees(co, treeA, otherTree, 10)).toMatchObject({ cut: true });
+});
+
+test('a ref named refs/drover, which would block the namespace, is removed before a keep and at a daemon start', async () => { // fix round 1, Minor 2
+  const { dir, C, otherTree, co } = kept();
+  sh(dir, 'update-ref', 'refs/drover', C);
+  expect(await realGit.keepRef(co, 'refs/drover/S-1/03-build/1', { tree: otherTree, parent: C })).toMatch(/^[0-9a-f]{40}$/);
+  expect(sh(dir, 'for-each-ref', '--format=%(refname)', 'refs/drover').trim()).toBe('refs/drover/S-1/03-build/1');
+  // as a symbolic ref it is removed itself: what it points at stays
+  expect(await realGit.dropRefs(co, 'refs/drover/S-1/')).toBe(1);
+  sh(dir, 'symbolic-ref', 'refs/drover', 'refs/heads/main');
+  expect(await dropFetchRefs(dir)).toBe(true);
+  expect(sh(dir, 'rev-parse', 'refs/heads/main').trim()).toBe(C);
+  expect(existsSync(join(dir, '.git', 'refs', 'drover'))).toBe(false);
+  expect(await realGit.keepRef(co, 'refs/drover/S-1/03-build/2', { commit: C })).toBe(C);
 });

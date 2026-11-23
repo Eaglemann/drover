@@ -9,7 +9,7 @@
  *
  * The next gate says which anchored notes' files have been touched since (`markTouched`, `touchedText`).
  */
-import { readdirSync, rmSync } from 'node:fs';
+import { lstatSync, readdirSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { plain } from '../cli/format';
 import { ticketDir } from '../paths';
@@ -71,15 +71,27 @@ export function keepNotes(ticket: Ticket, worktrees: Worktree[], text: string): 
  * the board's editor left for the ask (a regular file of at most `MAX_NOTES_BYTES`), are kept
  * (`keepNotes`, logged `reject.notes` by their counts alone). With none, an older `reject.human.json`
  * is removed, so no later gate lists notes this reject did not have. Called before the answer is
- * recorded: a daemon that stops in between has lost nothing.
+ * recorded: a daemon that stops in between has lost nothing. A notes file that is there and cannot be
+ * taken (too large, not a regular file) is logged with a fixed reason, and `UNREAD` is returned for
+ * the human to be told: the reject goes through without notes. Null otherwise.
  */
-export function takeNotes(core: Core, ticket: Ticket, askId: number, given?: string): void {
+export function takeNotes(core: Core, ticket: Ticket, askId: number, given?: string): string | null {
   const { repo } = core.deps;
-  const text = given ?? readRegular(notesDraft(ticket.key, askId), MAX_NOTES_BYTES);
-  if (text === null || text.trim() === '') return rmSync(humanFile(ticket.key), { force: true });
+  const draft = notesDraft(ticket.key, askId);
+  const text = given ?? readRegular(draft, MAX_NOTES_BYTES);
+  if (text === null || text.trim() === '') {
+    rmSync(humanFile(ticket.key), { force: true });
+    if (text !== null || !lstatSync(draft, { throwIfNoEntry: false })) return null;
+    repo.log({ ticket: ticket.key, actor: 'daemon', action: 'reject.notes', reason: 'the notes file could not be read' });
+    return UNREAD;
+  }
   const k = keepNotes(ticket, orderedWorktrees(repo, ticket), text);
   repo.log({ ticket: ticket.key, actor: 'human', action: 'reject.notes', reason: `${k.anchored} anchored, ${k.general} general, ${k.notFound} anchors not found` });
+  return null;
 }
+
+/** What the human is told when a reject could not take the notes file of its ask. */
+export const UNREAD = `the notes file of this ask could not be read (it must be a regular file of at most ${MAX_NOTES_BYTES / 1024} KiB): the reject went through without notes`;
 
 /** What the feedback of a reject says of its notes: the one path, nothing of what they hold. */
 export const NOTES_SENTENCE = (file: string): string =>

@@ -2,10 +2,9 @@ import { afterEach, expect, test } from 'bun:test';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { seatHandlers } from '../../src/daemon/seats';
-import { move } from '../../src/engine/control';
 import { Engine } from '../../src/engine/engine';
 import { runPath } from '../../src/engine/folder';
-import { keptRounds, refOf, rejectedTrees, roundsDiff } from '../../src/engine/kept';
+import { keepRound, keptRounds, refOf, rejectedTrees, roundsDiff } from '../../src/engine/kept';
 import { seatDir, ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { StageRun, Ticket } from '../../src/types';
@@ -72,6 +71,7 @@ test('a failed check keeps the round under the ticket\'s ref in each repo and re
   const run = runOf(env);
   const trees = [await treeOf(env, 'api'), await treeOf(env, 'web')];
   expect(new Set(trees).size).toBe(2);
+  const shots = env.git.calls.length;
   await done(env);
   const ref = `refs/drover/S-1/${basename(runPath('S-1', run.n, 'build'))}/1`;
   expect(refOf('S-1', run, 1)).toBe(ref);
@@ -86,6 +86,8 @@ test('a failed check keeps the round under the ticket\'s ref in each repo and re
   expect(keptRounds(ticketOf(env))).toEqual([expect.objectContaining({ stage: 'build', n: run.n, round: 1, cause: 'check', trees: repo.getRun(run.id)!.lastTrees })]);
   expect(logged(env, 'round.keep').map(e => e.reason)).toEqual([`${basename(runPath('S-1', run.n, 'build'))} round 1: check`]);
   expect(repo.getRun(run.id)).toMatchObject({ state: 'working', round: 2 });
+  // what is kept is what the check ran on: its own look at the trees, no second snapshot inside the queue (fix round 1, Minor 1)
+  expect(env.git.calls.slice(shots).filter(c => c.startsWith('snapshot'))).toHaveLength(2);
 });
 
 test('a round whose worktree is as its branch head has it is kept as that head itself', async () => {
@@ -220,7 +222,8 @@ test('a build sent back by the panel that changes nothing stops before the panel
   const again = runOf(env);
   await done(env); // the new build run reports a pass with the worktree as it was rejected
   expect(openAsk(env.repo, 'S-1')).toMatchObject(stopped);
-  expect(openAsk(env.repo, 'S-1').body).toBe('The worktrees are exactly as they were when they were last rejected.');
+  expect(openAsk(env.repo, 'S-1').body).toBe('The worktrees are exactly as they were when the review panel last rejected them. Ways on: answer more rounds, and the agent must change a '
+    + 'file before it reports again; take over and change one yourself; or start a stage of your choice with drover ticket move S-1 <stage>.');
   expect(env.repo.runsFor('S-1').filter(r => r.stageId === 'review')).toHaveLength(1); // no second panel
   // more rounds does not get it past the rule
   await answer(env.engine, env.repo, 'S-1', 'more rounds');
@@ -235,14 +238,43 @@ test('a build sent back by the panel that changes nothing stops before the panel
   expect(env.repo.runsFor('S-1').filter(r => r.stageId === 'review')).toHaveLength(2);
 });
 
-test('a human reject at a gate is kept, and its build must change the trees it was rejected at', async () => {
+test('a human reject at a gate is kept, and does not hold the next run to other trees: only a panel\'s reject does', async () => { // fix round 1, ruling 1
   const env = await begin([{ ...PLAIN, gate: 'human' }], [], { repos: ['api'] });
   edit(env);
   await done(env);
-  await answer(env.engine, env.repo, 'S-1', 'reject', 'not yet');
+  await answer(env.engine, env.repo, 'S-1', 'reject', 'the summary says too little');
   expect(keptRounds(ticketOf(env)).map(r => [r.stage, r.cause])).toEqual([['build', 'human']]);
+  expect(rejectedTrees(env.repo, ticketOf(env), runOf(env))).toBeNull();
+  await done(env); // the same trees, a better summary
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'build ready' });
+  expect(env.repo.logFor('S-1').some(e => e.action === 'stage.stop')).toBe(false);
+});
+
+test('a reject carried out twice keeps its round once', async () => { // fix round 1, Minor 7: recovery carries out an answer a stopped daemon recorded
+  const env = await begin([{ ...PLAIN, gate: 'human' }], [], { repos: ['api'] });
+  edit(env);
   await done(env);
-  expect(openAsk(env.repo, 'S-1')).toMatchObject(stopped);
+  const run = runOf(env);
+  for (const cause of ['human', 'human', 'panel', 'panel'] as const) await env.engine.op(core => keepRound(core, ticketOf(env), run, cause));
+  expect(keptRounds(ticketOf(env)).map(r => r.cause)).toEqual(['human', 'panel']);
+  expect(calls(env, 'keepRef')).toHaveLength(2);
+  expect(refNames(env)).toEqual([1, 2].map(place => refOf('S-1', run, place)));
+});
+
+test('a round that could not be kept names no diff of older rounds', async () => { // fix round 1, Minor 3
+  const env = await begin([{ ...BUILD, max_attempts: 5 }], ['fail:A', 'fail:B', 'fail:C'], { repos: ['api'] });
+  env.git.diffTrees = async () => ({ text: '+x\n', cut: false });
+  for (let i = 0; i < 2; i++) {
+    edit(env);
+    await done(env);
+  }
+  expect(lastPrompt(env.herdr)).toContain('What changed since');
+  env.git.keepRef = async () => null;
+  edit(env);
+  await done(env);
+  expect(logged(env, 'round.keep.fail')).toHaveLength(1);
+  expect(lastPrompt(env.herdr)).toContain('The check failed in api');
+  expect(lastPrompt(env.herdr)).not.toContain('What changed since');
 });
 
 test('after more rounds the first new round has its own ref and is not stopped at once', async () => { // D6
@@ -338,29 +370,38 @@ test('a finished, cancelled or failed ticket has its refs pruned; a failed prune
   expect(drops('S-2')).toEqual([...mains, ...mains]);
   expect(existsSync(marker('S-2'))).toBe(false);
   expect([...env.git.refs.keys()]).toEqual([]);
-  // S-3 failed: pruned by the pass that follows
+  // S-3 failed: nothing is pruned while this daemon runs (a retry would want its rounds); a later start prunes a ticket still failed
   await add(env, 'S-3');
   edit(env, 'api', 'S-3');
   await done(env, 'S-3');
   await engine.op(core => core.failTicket(core.ticket('S-3'), 'boom', liveRun(repo)));
+  await engine.tick();
   expect(repo.getTicket('S-3')!.state).toBe('failed');
-  expect(drops('S-3')).toEqual(mains);
-  expect(existsSync(marker('S-3'))).toBe(false);
-  // S-4 failed, then retried before the next pass: the marker goes, nothing is dropped, its kept list and refs are intact (D7)
+  expect(drops('S-3')).toEqual([]);
+  expect(keptRounds(ticketOf(env, 'S-3'))).toHaveLength(1);
+  // S-4 failed, then retried: its kept list and refs are intact, and its next round that does not hold is compared with them (D7, Minor 8)
   await add(env, 'S-4');
   edit(env, 'api', 'S-4');
   await done(env, 'S-4');
-  await engine.op(async core => {
-    core.failTicket(core.ticket('S-4'), 'boom', repo.liveRuns().find(r => r.ticket === 'S-4'));
-    expect(existsSync(marker('S-4'))).toBe(true);
-    await move(core, core.ticket('S-4'), 'build');
-  });
-  await engine.idle();
+  await engine.op(core => core.failTicket(core.ticket('S-4'), 'boom', repo.liveRuns().find(r => r.ticket === 'S-4')));
+  await engine.tick();
+  await answer(engine, repo, 'S-4', 'retry');
   expect(repo.getTicket('S-4')!.state).toBe('active');
-  expect(existsSync(marker('S-4'))).toBe(false);
   expect(drops('S-4')).toEqual([]);
-  expect(keptRounds(ticketOf(env, 'S-4'))).toHaveLength(1);
-  expect([...env.git.refs.keys()].map(k => k.split(' ').at(-1))).toEqual([refOf('S-4', repo.runsFor('S-4')[0]!, 1), refOf('S-4', repo.runsFor('S-4')[0]!, 1)]);
+  edit(env, 'api', 'S-4');
+  await done(env, 'S-4');
+  expect(keptRounds(ticketOf(env, 'S-4')).map(r => r.n)).toEqual(repo.runsFor('S-4').map(r => r.n));
+  expect((await engine.op(c => roundsDiff(c, 'S-4', {})))[0]).toMatchObject({ repo: 'api' });
+  const [first, second] = repo.runsFor('S-4');
+  expect([...env.git.refs.keys()].filter(k => k.includes('/S-4/')).map(k => k.split(' ').at(-1)).sort()).toEqual([refOf('S-4', first!, 1), refOf('S-4', first!, 1), refOf('S-4', second!, 1), refOf('S-4', second!, 1)].sort());
+  // a daemon that starts later: S-3, still failed, is pruned; S-4, at work, is not
+  const later = new Engine({ repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, git: env.git, pr: new FakePr() });
+  await later.reconcile();
+  await later.tick();
+  expect(drops('S-3')).toEqual(mains);
+  expect(existsSync(index('S-3'))).toBe(false);
+  expect(drops('S-4')).toEqual([]);
+  expect(keptRounds(ticketOf(env, 'S-4'))).toHaveLength(2);
 });
 
 test('a dry run keeps and prunes too', async () => {
