@@ -1,6 +1,7 @@
 import { cliPath, seatCli, seatDir, turnCli, turnDir } from '../agents/channel';
 import { overBudget } from '../engine/budget';
 import { runPath } from '../engine/folder';
+import { recordRepos } from '../engine/records';
 import { orderedWorktrees } from '../engine/worktrees';
 import { stateDir, ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
@@ -20,6 +21,7 @@ export const inRunDir = (ticket: Ticket): boolean => ticket.kind === 'review';
  * changes the human approved count as approved, each exactly its one file. A panel's run (no persona,
  * a stage with `owners`) has no agent of its own and its reviewers only read: it holds `read_code`
  * alone, so whatever changed in a worktree while it ran is held against that by its diff check.
+ * A `pr` run whose persona holds `edit_docs` may write its ticket's decision records in the repos that have an approved important change (`records`).
  * An agent works in the first worktree, or in its run directory when it was started there (`inRunDir`).
  */
 export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, overBudget: boolean): RunPolicy {
@@ -28,6 +30,7 @@ export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, o
   const persona: Pick<Persona, 'agent' | 'can'> = panel ? { agent: 'fake', can: ['read_code'] } : config.personas[run.persona!]!;
   const worktrees = orderedWorktrees(deps.repo, ticket).map(w => ({ repo: w.repo, path: w.path }));
   const scope = readApproved(ticket.key);
+  const records = recordRepos(ticket, run);
   return {
     agent: persona.agent, can: persona.can, cli: cliPath(run.id), cwd: inRunDir(ticket) ? runPath(ticket.key, run.n, run.stageId) : worktrees[0]!.path,
     stateDir: stateDir(), ticketDir: ticketDir(ticket.key), runDir: runPath(ticket.key, run.n, run.stageId), projectRoot: config.root,
@@ -38,6 +41,7 @@ export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, o
     neverAutoExtra: config.neverAuto,
     grants: deps.repo.grantsForRun(run.id).filter(g => g.state === 'granted').map(g => g.key),
     overBudget,
+    ...(records.length ? { records: { key: ticket.key, repos: records } } : {}),
   };
 }
 

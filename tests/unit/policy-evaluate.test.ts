@@ -1,10 +1,10 @@
 import { afterAll, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, relative } from 'node:path';
 import { type Action, actionKey, actionsOf, MAX_COMMAND, realNearest } from '../../src/policy/actions';
 import { TICKET_FILES } from '../../src/agents/launch';
-import { evaluate, evaluateAll, type Verdict } from '../../src/policy/evaluate';
+import { evaluate, evaluateAll, isRecord, type Verdict } from '../../src/policy/evaluate';
 import { layout } from './helpers-policy';
 
 const l = layout();
@@ -1085,4 +1085,85 @@ test('the .git file of a worktree is denied outright to every write, by a file t
   // Reading it, and a file that only has such a name further down, are judged as before.
   expect(evaluate(policy(), shell('cat .git'))).toMatchObject({ decision: 'allow' });
   expect(evaluate(policy({ can: ['read_code', 'edit_code', 'run_tests'] }), shell('echo x > src/notes.git'))).not.toMatchObject({ message: POINTER });
+});
+
+// Plan 5 Task 6 (P4): a decision record is the one write the pr stage's persona makes with no ask and outside the fence.
+// `records` is set by `policyFor` for a pr run whose persona holds `edit_docs`, with the repos that have an approved important change.
+const scribe = (over: Parameters<typeof policy>[0] = {}) => policy({ can: ['read_code', 'edit_docs'], records: { key: 'S-1', repos: ['api'] }, ...over });
+
+test.each([
+  ['docs/decisions/2026-11-24-S-1.md', 'allow'],
+  ['docs/decisions/S-1-tax.md', 'allow'],
+  ['docs/decisions/2026-11-24-other.md', 'deny'],          // no ticket key: ask_first, as today
+  ['docs/decisions/sub/S-1.md', 'deny'], ['docs/decisions/S-1.txt', 'deny'], ['docs/decisions/../../S-1.md', 'deny'],
+  ['ARCHITECTURE.md', 'deny'],                             // still ask-first
+  ['src/S-1.md', 'deny'],                                  // outside powers (edit_code)
+])('a decision record write of api:%s is %s', (rel, decision) => {
+  expect(call('claude', 'Write', { file_path: `${wt}/${rel}`, content: 'x' }, scribe())).toMatchObject({ decision });
+});
+
+test('isRecord: docs/decisions/<name>.md, one level deep, a plain name that holds the ticket key as a word of its own', () => {
+  for (const rel of ['docs/decisions/S-1.md', 'docs/decisions/2026-11-24-S-1.md', 'docs/decisions/S-1-tax.md', 'docs/decisions/0007.S-1.md', `docs/decisions/S-1-${'a'.repeat(96)}.md`]) expect(isRecord(rel, 'S-1')).toBe(true);
+  for (const rel of ['docs/decisions/S-10.md', 'docs/decisions/XS-1.md', 'docs/decisions/S-1a.md', 'docs/decisions/2026-S-12-x.md', // another ticket's key
+    'docs/decisions/s-1.md', 'Docs/decisions/S-1.md', 'docs/Decisions/S-1.md', 'docs/decisions/S-1.MD', // case
+    'docs/decisions/S‐1.md', 'docs/decisions/Ѕ-1.md', 'docs/decisions/S-1​.md', 'docs/decisions/Ｓ-1.md', // look-alikes, a zero-width mark
+    'docs/decisions/S-1 .md', 'docs/decisions/.S-1.md', 'docs/decisions/-S-1.md', 'docs/decisions/S-1.md/', 'docs/decisions//S-1.md', 'docs/decisions/a/S-1.md',
+    'docs/decisions/../decisions/S-1.md', 'docs/decisions/S-1.md\n', 'docs/decisions/S-1\n.md', `docs/decisions/S-1-${'a'.repeat(97)}.md`,
+    'docs/decisions/.md', 'docs/decisions/S-1', 'docs/S-1.md', 'x/docs/decisions/S-1.md', 'docs/decisions.md', 'ARCHITECTURE.md', 'S-1.md']) expect([rel, isRecord(rel, 'S-1')]).toEqual([rel, false]);
+});
+
+test('the exemption is the repo\'s with an approved change, never a removal\'s, and no policy without `records` has it', () => {
+  const at = { repo: 'api', path: 'docs/decisions/S-1.md' };
+  expect(evaluate(scribe(), write(at.path))).toEqual({ decision: 'allow' });
+  expect(evaluate(scribe({ fence: { api: ['src'] } }), write('docs/decisions/new-S-1.md'))).toEqual({ decision: 'allow' }); // outside the fence
+  expect(evaluate(scribe({ records: { key: 'S-1', repos: ['web'] } }), write(at.path))).toMatchObject({ decision: 'deny', reason: 'ask_first', ...at });   // a repo with no approved change
+  expect(evaluate(scribe({ records: undefined }), write(at.path))).toMatchObject({ decision: 'deny', reason: 'ask_first', ...at });   // a builder's run, a spec run
+  expect(evaluate(scribe({ records: { key: 'S-2', repos: ['api'] } }), write(at.path))).toMatchObject({ decision: 'deny', reason: 'ask_first' });   // another ticket's record
+  expect(evaluate(scribe(), write(at.path, true))).toMatchObject({ decision: 'deny', reason: 'ask_first' });
+  expect(evaluate(scribe({ can: ['read_code', 'edit_docs', 'run_tests'] }), shell('rm docs/decisions/S-1.md'))).toMatchObject({ decision: 'deny', reason: 'ask_first' });
+  expect(evaluate(scribe({ can: ['read_code', 'edit_docs', 'run_tests'] }), shell('echo x > docs/decisions/S-1.md'))).toMatchObject({ decision: 'allow' });
+  // the rule lifts the ask and the fence, not the power: a persona without edit_docs writes no record
+  expect(evaluate(scribe({ can: ['read_code'] }), write(at.path))).toMatchObject({ decision: 'deny', reason: 'power', title: expect.stringContaining('(edit_docs)') });
+  // and nothing else it writes is judged otherwise than before
+  expect(evaluate(scribe(), write('ARCHITECTURE.md'))).toMatchObject({ decision: 'deny', reason: 'ask_first', category: 'architecture' });
+  expect(evaluate(scribe(), write('docs/decisions/0001.md'))).toMatchObject({ decision: 'deny', reason: 'ask_first' });
+  expect(evaluate(scribe(), write('docs/decisions/S-1/x.md'))).toMatchObject({ decision: 'deny', reason: 'ask_first' });
+  expect(evaluate(scribe(), write('README.md'))).toMatchObject({ decision: 'deny', reason: 'power' });
+  expect(evaluate(scribe(), write('CLAUDE.md'))).toMatchObject({ decision: 'deny', reason: 'never_auto' });
+  // another case: the name is compared as written (so is the key), and a folder is taken by its real path, which on a volume that ignores case is the same folder
+  expect(evaluate(scribe(), write('docs/decisions/s-1.md'))).toMatchObject({ decision: 'deny', reason: 'ask_first' });
+  expect(evaluate(scribe(), write('DOCS/DECISIONS/S-1.md'))).toMatchObject(caseBlind ? { decision: 'allow' } : { decision: 'deny', reason: 'power' });
+  expect(evaluate(scribe(), write('DOCS/DECISIONS/s-1.md'))).toMatchObject({ decision: 'deny' });
+});
+
+test('a record that is a symlink, or lies behind one, is judged by where it leads', () => {
+  const r = layout();
+  try {
+    const p = r.policy({ can: ['read_code', 'edit_docs'], records: { key: 'S-1', repos: ['api'] } });
+    const at = (rel: string) => ({ kind: 'write' as const, path: join(r.wt, rel) });
+    symlinkSync('../../src/a.ts', join(r.wt, 'docs/decisions/S-1.md')); // docs/decisions/S-1.md -> ../../src/a.ts
+    expect(evaluate(p, at('docs/decisions/S-1.md'))).toMatchObject({ decision: 'deny', reason: 'power' });
+    symlinkSync('../../ARCHITECTURE.md', join(r.wt, 'docs/decisions/S-1-arch.md'));
+    expect(evaluate(p, at('docs/decisions/S-1-arch.md'))).toMatchObject({ decision: 'deny', reason: 'ask_first', path: 'ARCHITECTURE.md' });
+    symlinkSync(join(r.outsideDir, 'f.txt'), join(r.wt, 'docs/decisions/S-1-out.md'));
+    expect(evaluate(p, at('docs/decisions/S-1-out.md'))).toMatchObject({ decision: 'deny', reason: 'fence', repo: null });
+    // a symlinked docs/decisions, and a symlinked docs: the record's real path is elsewhere
+    mkdirSync(join(r.wt, 'notes/decisions'), { recursive: true });
+    symlinkSync('../src', join(r.wt, 'notes/decisions/link'));
+    renameSync(join(r.wt, 'docs'), join(r.wt, 'docs-real'));
+    mkdirSync(join(r.wt, 'docs'));
+    symlinkSync('../src', join(r.wt, 'docs/decisions'));
+    expect(evaluate(p, at('docs/decisions/S-1.md'))).toMatchObject({ decision: 'deny', reason: 'power' }); // src/S-1.md
+    rmSync(join(r.wt, 'docs'), { recursive: true });
+    symlinkSync(r.outsideDir, join(r.wt, 'docs'));
+    expect(evaluate(p, at('docs/decisions/S-1.md'))).toMatchObject({ decision: 'deny', reason: 'fence', repo: null });
+    // the other way round: a path that only normalises there is the record, and one that leaves is not
+    rmSync(join(r.wt, 'docs'));
+    renameSync(join(r.wt, 'docs-real'), join(r.wt, 'docs'));
+    rmSync(join(r.wt, 'docs/decisions/S-1.md'));
+    expect(call('claude', 'Write', { file_path: `${r.wt}/src/../docs/decisions/S-1.md`, content: '' }, p, r.wt)).toMatchObject({ decision: 'allow' });
+    expect(call('claude', 'Write', { file_path: `${r.wt}/docs/decisions/x/../../../S-1.md`, content: '' }, p, r.wt)).toMatchObject({ decision: 'deny' });
+  } finally {
+    r.remove();
+  }
 });

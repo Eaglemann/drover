@@ -42,6 +42,7 @@ import { panelRejects } from './panel';
 import { feedbackAfter } from './recovery';
 import { editsCode, keepRound, rejectedTrees } from './kept';
 import { markTouched } from './reject-notes';
+import { recordsHold } from './records';
 import { stopStage } from './rounds';
 import { rulesBase, rulesHold, rulesReported } from './rules';
 import { runTo, ticketTo } from './transitions';
@@ -515,6 +516,7 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
       if (editsCode(ticket, run) && trees(end) === rejectedTrees(repo, ticket, run)) return stopStage(core, ticket, run, stage, 'no progress', UNCHANGED(ticket.key));
     }
     if (await rulesHold(core, ticket, run, stage)) return; // the repo's dependency linter, as a second check, on a diff that was read and accepted (rules.ts)
+    if (await recordsHold(core, ticket, run, stage)) return; // a pr run's decision records, for the important changes a human approved (records.ts)
     if (await panelRejects(core, ticket, run, stage)) return; // a panel's blocking verdict is applied only now, on a diff that was read and accepted (panel.ts)
     if (await judgeHolds(core, ticket, run, stage)) return; // and so is a judge's: a judged stage goes on only on its kept verdict of met (judging.ts)
     const proof = run.proof ?? 'reported';

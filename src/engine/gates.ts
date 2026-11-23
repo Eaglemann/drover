@@ -18,6 +18,7 @@ import { keepFile, ownDir, readKept, readRegular, runPath } from './folder';
 import { SUMMARY_HEADING } from './heading';
 import { raiseText } from './panel';
 import { prText } from './pr';
+import { recordsLine } from './records';
 import { touchedText } from './reject-notes';
 import { rulesLine } from './rules';
 import { orderedWorktrees } from './worktrees';
@@ -100,7 +101,7 @@ export function approveSpec(ticket: Ticket, run: StageRun, gated: boolean, reaso
  * The spec gate shows the scope first and what is kept from before, frozen now (`freezeKept`); the
  * PR gate every important change approved in the ticket, then what the review panel raised (`raiseText`,
  * panel.ts), then what would be pushed where and the pull request's title and body, as kept at the report (`prText`). After the important
- * changes any gate says what became of the repo's dependency linter (`rulesLine`, rules.ts) and which of the human's anchored reject notes are on files
+ * changes the PR gate names the ticket's decision records (`recordsLine`, records.ts), and any gate says what became of the repo's dependency linter (`rulesLine`, rules.ts) and which of the human's anchored reject notes are on files
  * touched since (`touchedText`, reject-notes.ts).
  */
 export function gateBody(repo: Repo, ticket: Ticket, run: StageRun, stage: Stage, summary: string): string {
@@ -111,6 +112,8 @@ export function gateBody(repo: Repo, ticket: Ticket, run: StageRun, stage: Stage
     if (h.kept) parts.push(keptText(h.kept));
   }
   if (stage.id === 'pr') parts.push(importantText((readApproved(ticket.key)?.important ?? []).filter(i => i.approved)));
+  const records = recordsLine(ticket, run);
+  if (records !== null) parts.push(records);
   const rules = rulesLine(ticket, run);
   if (rules !== null) parts.push(rules);
   const touched = touchedText(ticket, run);

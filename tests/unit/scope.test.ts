@@ -375,6 +375,9 @@ async function toPrGate(env: Awaited<ReturnType<typeof atStage>>): Promise<void>
   }
 }
 
+// The fixture's planner, who owns pr, holds edit_docs, and the fake git's trees hold neither ARCHITECTURE.md nor docs/decisions: the gate says no record is needed (records.ts).
+const NO_RECORDS = (...repos: string[]): string => `Decision records: ${repos.map(r => `${r}: no ARCHITECTURE.md and no docs/decisions, so none (drover project onboard)`).join('; ')}`;
+
 test('the pr gate lists approved important changes', async () => {
   const env = await atStage('S-1', 'spec');
   const { engine, repo } = env;
@@ -385,7 +388,7 @@ test('the pr gate lists approved important changes', async () => {
   await toPrGate(env);
   expect(openAsk(repo, 'S-1')).toMatchObject({
     kind: 'gate', title: 'pr ready',
-    body: `${BOTH_TEXT}\n\n${PR_TEXT}\n\n${HEADING}\nready for review`,
+    body: `${BOTH_TEXT}\n\n${NO_RECORDS('api', 'web')}\n\n${PR_TEXT}\n\n${HEADING}\nready for review`,
   });
 });
 
@@ -442,7 +445,7 @@ test('a spec passed again keeps every approval of the ticket: shown under its ow
   });
   await toPrGate(env);
   expect(openAsk(repo, 'S-1').body).toBe(
-    `${BOTH_TEXT}\n\n${PR_TEXT}\n\n${HEADING}\nready for review`);
+    `${BOTH_TEXT}\n\n${NO_RECORDS('api', 'web')}\n\n${PR_TEXT}\n\n${HEADING}\nready for review`);
 });
 
 test('a spec after widening with no spec before keeps the widened paths only, not the default whole repos', async () => {
@@ -498,7 +501,7 @@ test('an approval given after the spec gate was raised survives its approve, and
     widened: { api: ['docs/notes.md'], web: ['Dockerfile'] }, declared: true,
   });
   await toPrGate(env);
-  expect(openAsk(repo, 'S-1').body).toBe(`${BOTH_TEXT}\n\n${PR_TEXT}\n\n${HEADING}\nready for review`);
+  expect(openAsk(repo, 'S-1').body).toBe(`${BOTH_TEXT}\n\n${NO_RECORDS('api', 'web')}\n\n${PR_TEXT}\n\n${HEADING}\nready for review`);
 });
 
 test('a change a later spec declares again is listed, kept and approved once', async () => {
@@ -519,7 +522,7 @@ test('a change a later spec declares again is listed, kept and approved once', a
   await answer(engine, repo, 'S-1', 'approve');
   expect(readApproved('S-1')!.important).toEqual([{ ...CHANGE, approved: 'spec' }]);
   await toPrGate(env);
-  expect(openAsk(repo, 'S-1').body).toBe(`Important changes:\n- dependencies in api: adds a retry library\n    package.json\n\n${PR_TEXT}\n\n${HEADING}\nready for review`);
+  expect(openAsk(repo, 'S-1').body).toBe(`Important changes:\n- dependencies in api: adds a retry library\n    package.json\n\n${NO_RECORDS('api')}\n\n${PR_TEXT}\n\n${HEADING}\nready for review`);
 });
 
 test('widen checks its path and why as parseScope does, and writes nothing when it refuses', async () => {

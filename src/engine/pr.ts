@@ -1,6 +1,8 @@
 import { basename, join } from 'node:path';
 import { ctlDir } from '../agents/channel';
+import { plain } from '../cli/format';
 import { ticketDir } from '../paths';
+import { readApproved } from '../policy/scope';
 import { PrError } from '../pr/driver';
 import type { Ask, PrRow, Stage, StageRun, Ticket } from '../types';
 import { applyGateAnswer, insertAsk, logApplied, unappliedGate } from './asks';
@@ -40,6 +42,7 @@ const REMOTE = 'origin';
 const MAX_TITLE = 200;
 const MAX_OUTPUT = 4096;
 const BAD_TEXT = `the pr stage must write pr.md, a regular file of at most ${MAX_PR_TEXT / 1024} KiB, in its run directory`;
+export const PR_HOLDS_REASON = 'pr.md holds a human\'s reason for an approval. A reason is quoted in a decision record only: remove it from pr.md, then run done again.';
 const NOT_KEPT = 'No pull request text was kept for this gate: approving it pushes nothing. Move the ticket back to pr to be shown what would be pushed.';
 const UNPRINTABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 const NOT_AHEAD = 'no commits ahead of the main checkout';
@@ -69,7 +72,8 @@ const prFile = (ticket: Ticket, run: StageRun, ext: string): string =>
  * each worktree's branch would go: origin's URL as the main checkout has it now, and for a repo that
  * has one the commit the branch is at with what it holds beyond the main checkout's HEAD, all read by
  * the daemon. An origin or a commit that cannot be read refuses the report: it is not "no remote". So does, but for a dry run (which pushes nothing), an origin that is not on
- * github.com (`PrDriver.hosted`), with a fixed text, before anything is kept or shown: no gate ever offers a push to it.
+ * github.com (`PrDriver.hosted`), with a fixed text, before anything is kept or shown: no gate ever offers a push to it. So does a text that
+ * holds a human's reason for an approval (`holdsReason`).
  * Nothing else changes.
  */
 export async function holdPr(core: Core, ticket: Ticket, run: StageRun): Promise<void> {
@@ -80,6 +84,7 @@ export async function holdPr(core: Core, ticket: Ticket, run: StageRun): Promise
   // Kept cleaned: the gate's ask holds exactly this text (`marked` adds its line marks), and exactly this text is posted. A CR/LF line
   // end is kept as a line feed (the gate's lines have no other end); a carriage return by itself is no text.
   const body = written.replace(/\r\n/g, '\n').replace(NOT_TEXT, '?');
+  if (holdsReason(core, ticket, written)) throw new EngineError('pr_reason', PR_HOLDS_REASON);
   const repos: Target[] = [];
   for (const w of orderedWorktrees(repo, ticket)) {
     try {
@@ -98,6 +103,23 @@ export async function holdPr(core: Core, ticket: Ticket, run: StageRun): Promise
   }
   const title = [...`${ticket.key}: ${ticket.title}`.replace(UNPRINTABLE, '')].slice(0, MAX_TITLE).join('');
   keepFile(prFile(ticket, run, 'json'), `${JSON.stringify({ title, body, repos } satisfies Kept)}\n`);
+}
+
+/**
+ * Whether the pull request's text holds a reason a human gave with an approval in this ticket: one kept on an important change of its
+ * approved scope, or on any of its asks. A reason reaches a pull request only inside a decision record, a file of the diff the human
+ * approves at the pr gate; never in the text drover posts. Both sides are compared as a reason is kept (`cleanWhy`: runs of white
+ * space one space), and the reason as words of its own: no letter or digit right before or after it.
+ */
+function holdsReason(core: Core, ticket: Ticket, text: string): boolean {
+  const reasons = [...(readApproved(ticket.key)?.important ?? []).map(i => i.reason), ...core.deps.repo.asksForTicket(ticket.key).map(a => a.why)];
+  const cleaned = plain(text.toWellFormed().replace(/\s+/g, ' '));
+  const alnum = (c: string | undefined): boolean => c !== undefined && /[\p{L}\p{N}]/u.test(c);
+  return reasons.some(r => {
+    if (!r) return false;
+    for (let i = cleaned.indexOf(r); i >= 0; i = cleaned.indexOf(r, i + 1)) if (!alnum(cleaned[i - 1]) && !alnum(cleaned[i + r.length])) return true;
+    return false;
+  });
 }
 
 const commits = (ticket: Ticket, run: StageRun): boolean => run.persona !== null && ticket.config!.personas[run.persona]?.can.includes('commit') === true;

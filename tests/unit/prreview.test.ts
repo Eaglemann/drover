@@ -660,6 +660,14 @@ test('reviewConfig keeps nothing of the project that runs or writes', () => {
   expect(made.limits).toEqual(config.limits); // its own token budget and the project's agent slots
 });
 
+test('a review\'s brief writer gains nothing from what its persona holds in the project: scribe reads, and writes no record', () => {
+  const root = tempProject({ review: REVIEW });
+  writeFileSync(join(root, 'personas', 'scribe.md'), '---\nagent: fake\ncan: [read_code, edit_docs, commit, comment]\n---\nYou write.\n');
+  const config = loadProject(root);
+  expect(config.personas.scribe!.can).toEqual(['read_code', 'edit_docs', 'commit', 'comment']);
+  expect(reviewConfig(config, 'web').personas.scribe!.can).toEqual(['read_code']);
+});
+
 test('finalBrief puts drover\'s checked list first, cleaned and bounded', () => {
   expect(finalBrief('All good.', {})).toBe('## Findings as checked by drover\nnone\n0 nits\n\n## The reviewer\'s brief\nAll good.');
   const many = Array.from({ length: 60 }, (_, i) => finding('raise', `r${i} ${'y'.repeat(400)}`));

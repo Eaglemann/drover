@@ -297,3 +297,20 @@ test('folders that cannot be read: one finding naming the first five, with the r
   const [long] = found({ blocked: Array.from({ length: 5 }, (_, i) => `${'deep/'.repeat(30)}${i}`) });
   expect(long![2]!.slice(0, 300)).toContain('restore its permissions or remove it');
 });
+
+// Plan 5 Task 6: the pr stage's persona writes a decision record with no ask (evaluate.ts `isRecord`); the folder it makes for it is no finding.
+test('a new docs folder made for a record is no finding, and anything beside the record still is', () => {
+  const p = policy({ can: ['read_code', 'edit_docs'], fence: { api: ['src'] }, records: { key: 'S-1', repos: ['api'] } });
+  const diff = d({ baseTops: ['src', 'package.json'], changes: [{ path: 'docs/decisions/2026-11-24-S-1.md', status: 'A' }, { path: 'docs/notes.md', status: 'A' }] });
+  L.file(join(L.wt, 'docs/decisions/2026-11-24-S-1.md'));
+  L.file(join(L.wt, 'docs/notes.md'));
+  expect(checkDiff(p, wt, diff, []).map(v => [v.path, v.reason])).toEqual([['docs/notes.md', 'power']]);
+  // without the rule (a builder's run, a repo with no approved change) the record asks and the folder is a finding, as before
+  for (const records of [undefined, { key: 'S-1', repos: ['web'] }, { key: 'S-2', repos: ['api'] }]) {
+    expect(checkDiff({ ...p, records }, wt, diff, []).map(v => [v.path, v.reason])).toEqual([['docs/decisions/2026-11-24-S-1.md', 'ask_first'], ['docs', 'fence'], ['docs/notes.md', 'power']]);
+  }
+  // a new folder that holds no record of the ticket is a finding with the rule too; so are a record's removal and a change of ARCHITECTURE.md
+  expect(checkDiff(p, wt, d({ baseTops: ['src'], changes: [{ path: 'docs/decisions/0001.md', status: 'A' }] }), []).map(v => [v.path, v.reason])).toEqual([['docs/decisions/0001.md', 'ask_first'], ['docs', 'fence']]);
+  expect(checkDiff(p, wt, d({ changes: [{ path: 'docs/decisions/2026-11-24-S-1.md', status: 'D' }, { path: 'ARCHITECTURE.md', status: 'A' }] }), []).map(v => [v.path, v.reason]))
+    .toEqual([['docs/decisions/2026-11-24-S-1.md', 'ask_first'], ['ARCHITECTURE.md', 'ask_first']]);
+});

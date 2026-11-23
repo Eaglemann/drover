@@ -576,9 +576,9 @@ A stage whose agent edits code has the agent look at its own work once more befo
 A change of architecture often matches no path pattern: a new layer, a module that starts to import another, a pattern replaced in place. drover holds it in four layers.
 
 1. **The fence.** The spec lists, per repo, the files and folders the ticket may touch; you approve it at the spec gate. An edit outside it asks you first, and each stage's changes are compared with it before the stage passes (see "The fence and important changes").
-2. **`ARCHITECTURE.md`**, at the top of a repo: its layers and modules, which may depend on which, and what is never done. It is on the ask-first list (`ask_first.architecture`), so a change to it needs your approval, in the spec or when an agent tries it. The default prompts do not name the file yet.
+2. **`ARCHITECTURE.md`**, at the top of a repo: its layers and modules, which may depend on which, and what is never done. It is on the ask-first list (`ask_first.architecture`), so a change to it needs your approval, in the spec or when an agent tries it. The default prompts name it: the spec says, per repo, that the change fits it or how it departs from it (a departure is an important change, listed with the repo's rule file when it has one); the builder edits it, with the rule file, only for a departure the approved spec declares; each reviewer checks the change against it and against the records in `docs/decisions/`. These are sentences in `prompts/` of your project: yours to edit, and words to an agent, not a check.
 3. **The linter.** Where the repo has a rule file of a dependency linter drover knows, the daemon runs that linter itself after every stage that edits code. The rest of this section is about it.
-4. **The records.** `docs/decisions/` is on the ask-first list too. Writing a record there for each important change you approved is not built yet.
+4. **The records.** For each repo in which you approved an important change, the `pr` stage's persona writes a decision record in `docs/decisions/`, in the same pull request. See "Decision records" below.
 
 **What is looked for.** Nothing is added to `drover.yaml`: a repo that has the rule file gets the linter.
 
@@ -623,6 +623,21 @@ A rule file that is a link or anything but a plain file fails the round without 
 **Other languages.** drover runs no other linter by itself. Add one to the stage's `check`: `go-arch-lint` for Go, ArchUnit for Java and Kotlin (as a test), `cargo-deny` for Rust (which crates may be depended on), `eslint-plugin-boundaries` where ESLint already runs.
 
 **What stays uncaught.** A redesign inside fenced files that breaks no dependency rule. The reviewer persona and you at the PR gate are the last checks.
+
+### Decision records
+
+When you approved an important change in a ticket (in the spec, or later in an ask), the `pr` stage's persona writes a short record of it in that repo: what changed, why, and the ticket key. It lands in the same pull request as the change.
+
+- **Who writes it.** The persona that owns the `pr` stage, when it holds `edit_docs` (the template's `scribe` holds `read_code`, `edit_docs`, `commit` and `comment`). The default `prompts/pr.md` tells it to. drover does not write the record. A `pr` persona without `edit_docs` writes none, and the gate says so: `Decision records: none: <persona> does not hold edit_docs`.
+- **The file name.** `docs/decisions/<name>.md`, directly in that folder, where `<name>` is 1 to 100 letters, digits, `.`, `_` or `-`, starts with a letter or digit, and holds the ticket key as a word of its own (`2026-11-24-S-1.md` is S-1's; `S-10.md` is not). The prompt asks for `<today's date>-<ticket key>.md`.
+- **What needs no ask, and what still does.** Creating or changing a file of that name, by the `pr` stage's persona, in a repo that has an important change you approved in this ticket, needs no ask and is outside the scope fence: it records what you already approved. Everything else that persona writes is judged as before. `ARCHITECTURE.md`, a record under another name (another ticket's included), a file in a subfolder of `docs/decisions/`, a record in a repo with no approved change, and deleting a record all ask you first; any other file of a repo is outside the powers of a persona that holds `edit_docs` without `edit_code`. A path is taken by where it really leads, so a link named like a record is judged as the file it points at.
+- **How the persona is held to that.** Its file tools by the hook, as above. Its sandbox is not narrower than the worktrees: a command it runs can write elsewhere in a worktree during the stage. The check of the stage's changes judges every changed path by the same rule, so such a write is a finding you are asked about before anything is committed, and nothing reaches a branch that is pushed without your answer.
+- **What drover checks before the `pr` gate.** For each repo with an approved important change whose tree holds `ARCHITECTURE.md` or `docs/decisions/`: that the ticket has a record there (a regular file, not a link, of at most 64 KiB, in a `docs/decisions` that is a real folder of the worktree; at most 50 records of one ticket, in a folder of at most 1000 entries), that one of its records holds the ticket key, and that its records together hold each reason you gave with an approval, word for word, exactly as it was stored. A record that fails is a failed round: the agent is sent one fixed sentence that says what to write, and the stage stops for you when the same thing is missing twice in a row or its rounds are used up. This is a check of shape. drover does not judge whether the record says what really changed or why: it is an agent's text, and you read it in the diff.
+- **Your reason is part of the diff.** A reason you give with `--why` is kept with the approved change, in the ticket's `scope.json`, where the `pr` persona reads it. The record quotes it, so your words are committed to the repo and are part of what you approve at the `pr` gate, and of the pull request. That is the only way a reason reaches a pull request: a `pr.md` that holds a reason of the ticket is refused (`pr_reason`), so it is never in a title or body drover posts. A very short reason (`ok`) is refused there wherever those words stand alone in `pr.md`. An important change approved at the spec gate with no reason, or by a drover from before reasons were kept, has none to quote: the record then needs the key alone, and the gate says `reason not recorded` for it.
+- **Approvals that need no record.** Only an important change does. Widening the fence, a one-time grant of an action and a raised token budget are approvals with no important change, and no record is asked for them.
+- **A repo you did not onboard.** A repo with neither `ARCHITECTURE.md` nor `docs/decisions/` needs no record, and the gate says so.
+- **At the gate.** After the important changes: `Decision records: api: docs/decisions/2026-11-24-S-1.md; web: no ARCHITECTURE.md and no docs/decisions, so none (drover project onboard)`. The line names files; the text of a record is never shown there, typed to an agent or put in a note.
+- **Later readers.** A record is read later by people and by agents (a reviewer's prompt points at `docs/decisions/`). It is text an agent wrote and a human approved in a diff, to be read as data like any file of the repo.
 
 ## The review panel
 
@@ -836,7 +851,7 @@ The version is read from the `claude` or `codex` the daemon finds on its `PATH`;
 
 - `read_code`: read files in the ticket's worktrees and run read-only commands there.
 - `edit_code`: change code files inside the scope fence.
-- `edit_docs`: change documentation files inside the scope fence.
+- `edit_docs`: change `ARCHITECTURE.md` and the files under `docs/decisions/`, and nothing else of a repo. Both are on the ask-first list, so each such edit still asks you, but for the `pr` stage's decision record (see "Decision records").
 - `run_tests`: run programs: tests, builds, scripts.
 - `commit`: the daemon commits this persona's stage when it passes. Agents never commit themselves.
 - `comment`: write findings in the stage-run directory.
@@ -919,7 +934,7 @@ The stage's commit has the same exposure as a check. Your repository's commit ho
 
 ## Not built yet
 
-- Drift guards, but for the linter (see "Architecture"): `ARCHITECTURE.md` in the default prompts, decision records, the onboarding ticket
+- Drift guards: the onboarding ticket (`drover project onboard`, which the `pr` gate's records line names, is not a command yet)
 - Vault keeping
 
 ## Development

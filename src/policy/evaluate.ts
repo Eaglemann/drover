@@ -72,6 +72,12 @@ export interface RunPolicy {
    * there is none. For the daemon to fill from its listing.
    */
   searchIgnores?: boolean;
+  /**
+   * Set for a run of the `pr` stage whose persona holds `edit_docs`: the ticket's key and the repos with an important change a human
+   * approved (engine/records.ts `recordRepos`). In those repos a decision record of the ticket (`isRecord`) is written with no ask and
+   * outside the fence.
+   */
+  records?: { key: string; repos: string[] };
 }
 
 export type Verdict =
@@ -100,6 +106,20 @@ function spells(text: string, dirs: string[], except: string[]): boolean {
   for (let i = low.indexOf('/'); i >= 0; i = low.indexOf('/', i + 1)) {
     if (dirs.some(dir => at(dir, i)) && !except.some(dir => at(dir, i))) return true;
   }
+  return false;
+}
+
+const RECORD = /^docs\/decisions\/([A-Za-z0-9][A-Za-z0-9._-]{0,99})\.md$/;
+/**
+ * Whether `rel` (from the top of a worktree) names a decision record of the ticket `key`: `docs/decisions/<name>.md`, one level deep,
+ * the name plain letters, digits, `.`, `_` and `-`, and holding the key with no letter or digit right before or after it, so that
+ * S-1's record is not S-10's. Compared as written: another case or a look-alike character is another path.
+ */
+export function isRecord(rel: string, key: string): boolean {
+  const name = RECORD.exec(rel)?.[1];
+  if (name === undefined || key === '') return false;
+  const alnum = (c: string | undefined): boolean => c !== undefined && /[A-Za-z0-9]/.test(c);
+  for (let i = name.indexOf(key); i >= 0; i = name.indexOf(key, i + 1)) if (!alnum(name[i - 1]) && !alnum(name[i + key.length])) return true;
   return false;
 }
 
@@ -195,6 +215,9 @@ function judge(p: RunPolicy, a: Action): Verdict {
       const power: Power = rel === 'ARCHITECTURE.md' || rel.startsWith('docs/decisions/') ? 'edit_docs' : 'edit_code';
       if (!p.can.includes(power)) return { decision: 'deny', reason: 'power', key, title: `outside powers (${power}): ${subject}` };
     }
+    // A decision record of the ticket, made or changed by the pr stage's persona in a repo with an approved important change: no ask, and
+    // outside the fence (spec section 12, layer 4). Its removal, and everything else that persona writes, is judged as any write is.
+    if (!remove && !restores && !whole && p.records?.repos.includes(repo) && isRecord(rel, p.records.key)) return { decision: 'allow' };
     const category = restores ? undefined : important(repo, rel);
     if (category !== undefined) return { decision: 'deny', reason: 'ask_first', key, category, repo, path: rel };
     const fence = Object.hasOwn(p.fence, repo) ? p.fence[repo]! : [];

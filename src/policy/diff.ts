@@ -22,7 +22,7 @@
 import { dirname, isAbsolute, join, normalize } from 'node:path';
 import type { Change } from '../engine/git';
 import { inside, kindOf, lookups, real, realNearest } from './actions';
-import { evaluate, type RunPolicy, type Verdict } from './evaluate';
+import { evaluate, isRecord, type RunPolicy, type Verdict } from './evaluate';
 import { fold } from './glob';
 import { neverAuto, type NeverContext, readAtCommit } from './never';
 import { widenProblem } from './scope';
@@ -165,8 +165,11 @@ export function checkDiff(policy: RunPolicy, wt: { repo: string; path: string; b
   if (n > MAX_JUDGED) whole('fence', `${n} files changed, more than the ${MAX_JUDGED} that are judged at once`, true);
   const fence = Object.hasOwn(policy.fence, wt.repo) ? policy.fence[wt.repo]! : [];
   // A new top-level folder, as the hook's rule has it: a file at the top itself makes none.
+  // `docs`, when the stage wrote a decision record the policy lets it write with no ask: the folder was made for that record.
+  const recorded = policy.records?.repos.includes(wt.repo) === true && diff.changes.some(c => c.status !== 'D' && !c.gitlink && c.link === undefined && isRecord(c.path, policy.records!.key));
   const top = (rel: string, folder = rel.includes('/')): void => {
     const segment = rel.split('/')[0]!;
+    if (recorded && segment === 'docs') return;
     if (!folder || diff.baseTops.includes(segment) || fence.some(e => e !== '.' && inside(segment, tidy(e)))) return;
     add({ repo: wt.repo, path: segment, reason: 'fence', detail: `new top-level folder ${segment}` });
   };
