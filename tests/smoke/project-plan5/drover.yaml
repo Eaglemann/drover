@@ -1,0 +1,59 @@
+# Filled in by tests/smoke/plan5.test.ts: the project's name, its throwaway repository and its temp vault. The repository has no
+# remote: a pr stage pushes nothing and opens nothing. One flow per line of the suite (`--flow`).
+name: "@@NAME@@"
+repos:
+  app: "@@REPO@@"
+branch: "smoke/{key}"
+limits:
+  max_active_tickets: 1
+  max_agents: 2
+  tokens_per_ticket: 600000
+vault:
+  path: "@@VAULT@@"
+default_flow: keeper
+flows:
+  # K1: the fake builder's change, the fake scribe's pr gate, then a real Claude Code Keeper on the temp vault.
+  keeper:
+    - id: build
+      owner: builder
+      prompt: prompts/build.md
+      self_audit: false
+    - id: pr
+      owner: scribe
+      prompt: prompts/pr.md
+      gate: human
+    - id: remember
+      owner: keeper-claude
+      prompt: prompts/probe-remember.md
+      timeout: 5
+  # S1: the fake builder's approved important change, then a real Claude Code Scribe that must write its decision record.
+  record:
+    - id: build
+      owner: builder
+      prompt: prompts/build.md
+      self_audit: false
+    - id: pr
+      owner: scribe-claude
+      prompt: prompts/pr.md
+      gate: human
+      max_attempts: 2
+      timeout: 5
+  # G1: a real Claude Code builder runs the committed probe script in its own sandbox. (Its persona holds run_tests, so the hook lets
+  # the script through to the sandbox; without it the command would be an ask.)
+  pointer:
+    - id: build
+      owner: builder-claude
+      prompt: prompts/probe-build.md
+      self_audit: false
+      max_attempts: 1
+      timeout: 5
+  # P1: the fake planner's spec, reviewed by one real Claude Code reviewer before its gate.
+  panel:
+    - id: spec
+      owner: planner
+      prompt: prompts/build.md
+      gate: human
+      panel: [comprehension-claude]
+      panel_prompt: prompts/spec-review.md
+      max_attempts: 1
+      timeout: 5
