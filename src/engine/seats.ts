@@ -35,6 +35,8 @@ import { orderedWorktrees, rootPane, writeWorktreeList } from './worktrees';
 
 export const JUDGE_TIMEOUT_MS = 10 * 60_000;
 export const MAX_TRIES = 2;
+/** How long an ended keeper seat's vault work waits for its pane to be closed. */
+export const KEEPER_CLOSE_MS = 60_000;
 
 // Per role, registered by the role's module when it loads; kept in a leaf module so that no load order finds them unset (seat-roles.ts).
 export { type Settler, settlers, type Vetter, vetters } from './seat-roles';
@@ -71,7 +73,8 @@ export function agentsLive(repo: Repo, project: string, but?: number): number {
  */
 export function panelsOwed(repo: Repo, project: string, but: string): number {
   const active = new Set(repo.ticketRows(project).filter(t => t.state === 'active' && t.key !== but).map(t => t.key));
-  const seats = repo.liveSeats().filter(s => s.role === 'reviewer' && active.has(s.ticket));
+  // Not the reviewers of a stage's own panel: they sit on a persona's run, which `agentsLive` counts already, and take its slot.
+  const seats = repo.liveSeats().filter(s => s.role === 'reviewer' && active.has(s.ticket) && repo.getRun(s.runId)?.persona === null);
   const started = new Set(seats.filter(s => s.state !== 'queued').map(s => s.runId));
   return new Set(seats.filter(s => !started.has(s.runId)).map(s => s.runId)).size;
 }
@@ -136,14 +139,16 @@ async function agentGone(core: Core, seat: Seat, panes: PaneInfo[] | null): Prom
 
 /**
  * The store's part of a seat's end: its outcome, the log line, and its one successor when it did not finish (`RETRIED`, below
- * `MAX_TRIES`), unless `successor` is false. A keeper seat's end, however it ended, starts the vault's work after it (remember.ts).
+ * `MAX_TRIES`), unless `successor` is false. A keeper seat's end, however it ended, starts the vault's work after it (remember.ts): at
+ * once for a seat that names no pane, else when its pane was closed, so that its agent writes nothing between the daemon's listing of
+ * the vault and its commit.
  */
 function finish(core: Core, seat: Seat, outcome: SeatOutcome, why: string, successor = true): void {
   const { repo, clock } = core.deps;
   const who = `${seat.role} ${seat.persona}`;
   seatTo(repo, seat.id, 'ended', { outcome, endedAt: clock.now() });
   repo.log({ ticket: seat.ticket, actor: 'daemon', action: outcome === 'done' ? 'seat.done' : 'seat.end', reason: outcome === 'done' ? `${who}: ${why}`.slice(0, 300) : `${who}: ${outcome}: ${why}` });
-  if (seat.role === 'keeper') afterKeeper(core, seat);
+  if (seat.role === 'keeper' && seat.paneId === null) afterKeeper(core, seat); // one with a pane: once that is closed (`closeSeatPane`)
   if (!successor || !RETRIED.includes(outcome) || seat.try >= MAX_TRIES) return;
   queue(core, seat, seat.persona, seat.try + 1);
   repo.log({ ticket: seat.ticket, actor: 'daemon', action: 'seat.retry', reason: `${who} try ${seat.try + 1}` });
@@ -211,6 +216,7 @@ export async function closeSeatPane(core: Core, seat: Seat, panes: PaneInfo[] | 
   }
   refused.delete(seat.id);
   repo.updateSeat(seat.id, { paneId: null });
+  if (seat.role === 'keeper') afterKeeper(core, seat); // its agent is gone: what it left in the vault is looked at now
   return mine;
 }
 
@@ -304,6 +310,8 @@ export async function seatsPass(core: Core): Promise<void> {
     let panes = await core.snapshot();
     await each(left, async seat => {
       if (await closeSeatPane(core, seat, panes)) panes = await core.snapshot();
+      // A pane that cannot be closed (herdr refuses, or cannot be read) does not hold the vault's work for good.
+      else if (seat.role === 'keeper' && repo.getSeat(seat.id)!.paneId !== null && core.deps.clock.now() - (seat.endedAt ?? 0) >= KEEPER_CLOSE_MS) afterKeeper(core, seat);
     });
     await each(live, async seat => {
       const why = endsWhy(core, seat, panes) ?? (await agentGone(core, seat, panes));

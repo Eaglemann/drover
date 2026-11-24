@@ -37,6 +37,11 @@ const BAD_CRITERIA = `criteria must be a list of at most ${MAX_CRITERIA} entries
 // Control and format characters (bidi overrides, zero-width), line and paragraph separators: nothing that can reorder or hide a gate line.
 const CONTROL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 
+/** How a gate shows the human's own reason (`importantText`): no text an agent declares may hold these words, wherever it is shown. */
+const REASON_WORDS = /\(\s*your\s+reason\s*:/i;
+const REASON_SAID = '"(your reason:", the words drover shows a human\'s reason with';
+const WHY_PROBLEM = (why: unknown): string => (typeof why === 'string' && REASON_WORDS.test(why) ? `why may not hold ${REASON_SAID}` : `why must be one line of 1 to ${MAX_WHY} characters`);
+
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** What is wrong with one path of the scope, or null. */
@@ -47,6 +52,7 @@ function pathProblem(p: unknown): string | null {
   if (CONTROL.test(p)) return 'holds a control character';
   if (p.trim() !== p) return 'starts or ends with a space';
   if (p.includes(SUMMARY_HEADING)) return 'holds the gate\'s summary heading';
+  if (REASON_WORDS.test(p)) return `holds ${REASON_SAID}`;
   if (p.startsWith('/') || p.startsWith('~')) return 'is not relative';
   if (p.split('/').includes('..')) return 'has a .. segment';
   return null;
@@ -55,7 +61,7 @@ function pathProblem(p: unknown): string | null {
 /** Whether `text` is one line a gate can show: 1 to `max` characters, nothing that hides, reorders or breaks a line, no summary heading. */
 const oneLine = (text: unknown, max: number): text is string =>
   typeof text === 'string' && text.length >= 1 && text.length <= max && !CONTROL.test(text) && !text.includes(SUMMARY_HEADING);
-const goodWhy = (why: unknown): why is string => oneLine(why, MAX_WHY);
+const goodWhy = (why: unknown): why is string => oneLine(why, MAX_WHY) && !REASON_WORDS.test(why);
 
 /** Whether two important changes are the same change: category, repo and file. */
 const sameChange = (a: Important, b: Important): boolean => a.category === b.category && a.repo === b.repo && a.file === b.file;
@@ -123,7 +129,7 @@ export function parseScope(text: string, ctx: { worktrees: Record<string, string
       if (own && checked.some(f => typeof f === 'string' && pathProblem(f) === null && (folder(f) || !own.some(p => matches(p, f))))) {
         problems.push(`${where}: each file must be a file, not a folder, that a ${category} pattern of ask_first matches`);
       }
-      if (!goodWhy(why)) problems.push(`${where}: why must be one line of 1 to ${MAX_WHY} characters`);
+      if (!goodWhy(why)) problems.push(`${where}: ${WHY_PROBLEM(why)}`);
       for (const file of checked) {
         const change = { category: category as string, repo: repo as string, file, why: why as string };
         if (!important.some(i => sameChange(i, change))) important.push(change); // one entry per file, each once
@@ -184,7 +190,7 @@ const addPaths = (to: Record<string, string[]>, repo: string, paths: string[]): 
 export function widenProblem(add: { path: string; why?: string }): string | null {
   const problem = pathProblem(add.path);
   if (problem) return `the path ${problem}`;
-  return add.why !== undefined && !goodWhy(add.why) ? `why must be one line of 1 to ${MAX_WHY} characters` : null;
+  return add.why !== undefined && !goodWhy(add.why) ? WHY_PROBLEM(add.why) : null;
 }
 
 /**

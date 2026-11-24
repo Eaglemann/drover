@@ -27,6 +27,7 @@ import { basename, join } from 'node:path';
 import { cliPath, quote } from '../agents/channel';
 import { ticketDir } from '../paths';
 import { readApproved } from '../policy/scope';
+import type { Repo } from '../store/repo';
 import type { Stage, StageRun, Ticket } from '../types';
 import { rootGone } from './commands';
 import type { Core } from './core';
@@ -134,10 +135,24 @@ const WORDS: Record<RuleOutcome, (r: RuleResult) => string> = {
 export const ruleWords = (ticket: Ticket, run: StageRun): [repo: string, words: string][] =>
   (readRec(ticket, run)?.results ?? []).map(r => [r.repo, WORDS[r.outcome](r)]);
 
-/** The line any gate shows of the run's linters; null when the run has no record of any. */
-export function rulesLine(ticket: Ticket, run: StageRun): string | null {
+/** The line of the run's linters; null when the run has no record of any. `of`: the stage the line is named after, when it is not the gate's own. */
+export function rulesLine(ticket: Ticket, run: StageRun, of?: string): string | null {
   const said = ruleWords(ticket, run);
-  return said.length ? `Architecture rules: ${said.map(([repo, words]) => `${repo}: ${words}`).join('; ')}` : null;
+  return said.length ? `Architecture rules${of === undefined ? '' : ` (${of})`}: ${said.map(([repo, words]) => `${repo}: ${words}`).join('; ')}` : null;
+}
+
+/**
+ * The line a gate of `run` shows: its own run's, else that of the ticket's latest earlier run that has a record, named after its stage.
+ * So a gate after the stage that edited code (the `pr` gate, where `build` has none) still says what became of the linter there.
+ */
+export function gateRulesLine(repo: Repo, ticket: Ticket, run: StageRun): string | null {
+  const own = rulesLine(ticket, run);
+  if (own !== null) return own;
+  for (const earlier of repo.runsFor(ticket.key).filter(r => r.id < run.id).reverse()) {
+    const line = rulesLine(ticket, earlier, earlier.stageId);
+    if (line !== null) return line;
+  }
+  return null;
 }
 
 const BINS = LINTERS.flatMap(l => l.bins);
@@ -146,12 +161,17 @@ const programsNow = (core: Core, ticket: Ticket): Record<string, string[]> =>
   Object.fromEntries(orderedWorktrees(core.deps.repo, ticket).map(wt => [wt.repo, BINS.filter(b => runnable(join(wt.path, b)))]));
 
 /**
- * The base of `run` is being recorded, right before its agent starts and after any `setup`: for the first run of a ticket or a loop,
- * whatever its persona, which linter programs each worktree holds is kept. That is the one look of the ticket: a ticket that has none
- * (it was started by an older daemon) gets none later, and runs no linter. A program that is not on the list was put there while agents ran.
+ * The base of `run` is being recorded, right before its agent starts and after any `setup`: for the first run of a ticket or a loop
+ * that gets here (no earlier run of it has a recorded base: a human's or drover's own stage before it, or a `setup` that failed, started
+ * no agent), whatever its persona, which linter programs each worktree holds is kept. That is the one look of the ticket: a ticket whose
+ * earlier run has a base and that has none (it was started by an older daemon) gets none later, and runs no linter. A program that is
+ * not on the list was put there while agents ran.
  */
 export function rulesBase(core: Core, ticket: Ticket, run: StageRun): void {
-  if (run.n !== 1 || (ticket.kind !== 'ticket' && ticket.kind !== 'loop') || readKept(programsFile(ticket.key)) !== undefined) return;
+  if ((ticket.kind !== 'ticket' && ticket.kind !== 'loop') || readKept(programsFile(ticket.key)) !== undefined) return;
+  const { repo } = core.deps;
+  const names = orderedWorktrees(repo, ticket).map(wt => wt.repo);
+  if (repo.runsFor(ticket.key).some(r => r.n < run.n && names.some(name => runTrees(ticket, r, name).base !== null))) return; // an agent ran before this look
   keepFile(programsFile(ticket.key), `${JSON.stringify(programsNow(core, ticket))}\n`);
 }
 
@@ -325,7 +345,6 @@ async function lint(core: Core, ticket: Ticket, run: StageRun, stage: Stage, tre
     stopStage(core, ticket, run, stage, RULES_MOVED, RULES_MOVED_BODY);
     return true;
   }
-  keep(ticket, run, { trees: rec?.trees ?? '', results: rec?.results ?? [], jobs: jobs + 1 }); // counted before it starts: a daemon that stops meanwhile has started it
   core.startCheck(run.id, steps, Math.min(RULES_LIMIT_MS, stage.timeoutMin * 60_000), outcome => applyRules(core, run.id, run.round, results, outcome), checkedTrees(core, ticket, run));
   return true;
 }
@@ -400,7 +419,9 @@ async function applyRules(core: Core, runId: number, round: number, results: Rul
     });
     if (outcome.failure) return await failedRules(core, ticket, run, stage, said, said.find(r => r.outcome === 'failed')!, outcome.failure.output, outcome.trees);
     for (const r of said) if (r.outcome === 'passed') repo.log({ ticket: ticket.key, actor: 'daemon', action: 'rules.pass', reason: `${r.repo}: ${r.linter}` });
-    keep(ticket, run, { trees: outcome.trees ?? '', results: said });
+    // Counted here, when it ran through: a job a stopping daemon or a pause killed is no job of the report, so the stop for `MAX_JOBS` (`lint`)
+    // is only ever reached by linters that ran on trees the diff then did not judge, which is what its text says.
+    keep(ticket, run, { trees: outcome.trees ?? '', results: said, jobs: (readRec(ticket, run)?.jobs ?? 0) + 1 });
     diffCheck(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
   } catch (e) {
     core.failRun(ticket, run, e);

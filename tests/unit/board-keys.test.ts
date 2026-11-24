@@ -494,6 +494,15 @@ const viewWith = (a: Partial<BoardView['projects'][number]['inbox'][number]>): B
 const inbox = ui({ focus: 'inbox' });
 const whyLine = (text: string): Ui => ({ ...inbox, mode: { input: 'why', text } });
 
+test('enter on a vault ask that restores a flagged write opens the reason line; on a look-only vault ask it approves', () => { // V-M10
+  const restore = viewWith({ kind: 'vault', subject: 'a'.repeat(40) });
+  const r = press(inbox, 'enter', restore);
+  expect(r.send).toBeUndefined(); // the one key does not put a flagged secret back
+  expect(r.ui.mode).toEqual({ input: 'why', text: '' });
+  expect(press(whyLine('it is a test fixture, not a secret'), 'enter', restore).send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: 'it is a test fixture, not a secret' } });
+  expect(press(inbox, 'enter', viewWith({ kind: 'vault', subject: null })).send).toEqual({ method: 'ask.accept', params: { id: 7 } });
+});
+
 test.each(BOARD_WHY_KINDS)('enter on a %s ask opens the reason line and sends nothing', kind => {
   const view = viewWith({ kind });
   const r = press(inbox, 'enter', view);

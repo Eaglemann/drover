@@ -252,3 +252,29 @@ test('a run directory that was replaced by a link is not read for its drift.md',
   await expect(w.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'x' })).rejects.toMatchObject({ code: 'bad_drift', message: BAD_DRIFT });
   expect(existsSync(join(ticketDir('DRIFT-1'), 'drift.md'))).toBe(false);
 });
+
+// ---- The final fix wave of plan 5 (D-M6)
+
+test('a drift report skips the number a ticket of the human\'s holds in another case, and that ticket is untouched', async () => {
+  const w = await world();
+  await w.engine.addTicket({ project: 'shop', key: 'drift-1', title: 'The human\'s', body: 'Body' });
+  const before = readFileSync(join(ticketDir('drift-1'), 'ticket.md'), 'utf8');
+  expect(await w.engine.op(c => startDrift(c, { project: 'shop' }))).toMatchObject({ key: 'DRIFT-2', kind: 'drift' });
+  expect(readFileSync(join(ticketDir('drift-1'), 'ticket.md'), 'utf8')).toBe(before);
+  expect(await w.engine.op(c => startDrift(c, { project: 'shop' }))).toMatchObject({ key: 'DRIFT-3' }); // and it moves on: no drift is refused for good
+});
+
+test('a rejected drift run after one that passed shows no report: the last run decides, not any run', async () => { // T12-M4
+  const w = await world();
+  await w.drift();
+  await w.report('- REPORT A\n');
+  expect(openAsk(w.repo, 'DRIFT-1')).toMatchObject({ kind: 'human_stage', body: '- REPORT A' });
+  await w.engine.moveTicket('DRIFT-1', 'drift');
+  await w.engine.idle();
+  w.git.edit(w.repo.worktreesFor('DRIFT-1')[0]!.path, [{ path: 'a.txt', status: 'M' }]);
+  await w.report('- REPORT B, OF A RUN THAT EDITED A FILE\n');
+  await answer(w.engine, w.repo, 'DRIFT-1', 'reject'); // its diff ask
+  expect(w.repo.runsFor('DRIFT-1').filter(r => r.stageId === 'drift').map(r => r.state === 'passed')).toEqual([true, false]);
+  await w.engine.moveTicket('DRIFT-1', 'read');
+  expect(openAsk(w.repo, 'DRIFT-1')).toMatchObject({ kind: 'human_stage', body: '(no report was written)' });
+});

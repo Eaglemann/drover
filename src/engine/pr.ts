@@ -1,6 +1,5 @@
 import { basename, join } from 'node:path';
 import { ctlDir } from '../agents/channel';
-import { plain } from '../cli/format';
 import { ticketDir } from '../paths';
 import { standsAlone } from '../policy/evaluate';
 import { readApproved } from '../policy/scope';
@@ -112,13 +111,15 @@ export async function holdPr(core: Core, ticket: Ticket, run: StageRun): Promise
  * Whether the pull request's text holds a reason a human gave with an approval in this ticket: one kept on an important change of its
  * approved scope, or on any of its asks. A reason reaches a pull request only inside a decision record, a file of the stage's diff;
  * never in the text drover posts. Only a reason of at least `REASON_WORDS` words or `REASON_CHARS` characters is looked for: a shorter
- * one (`ok`, `needed`) says nothing of its own and cannot be told from prose. Both sides are compared as a reason is kept (`cleanWhy`:
- * runs of white space one space) and in lower case, the reason as words of its own: no letter or digit right before or after it.
+ * one (`ok`, `needed`) says nothing of its own and cannot be told from prose. Both sides are compared by their letters and digits
+ * alone, in lower case, every run of anything else one space (so marks put between a reason's words do not hide it), the reason as
+ * words of its own: no letter or digit right before or after it. A reworded reason is not found: the human reads the body at the gate.
  */
 function holdsReason(core: Core, ticket: Ticket, text: string): boolean {
   const reasons = [...(readApproved(ticket.key)?.important ?? []).map(i => i.reason), ...core.deps.repo.asksForTicket(ticket.key).map(a => a.why)];
-  const cleaned = plain(text.toWellFormed().replace(/\s+/g, ' ')).toLowerCase();
-  return reasons.some(r => !!r && (r.split(' ').length >= REASON_WORDS || [...r].length >= REASON_CHARS) && standsAlone(cleaned, r.toLowerCase()));
+  const words = (of: string): string => of.toWellFormed().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const cleaned = words(text);
+  return reasons.map(r => words(r ?? '')).some(r => (r.split(' ').length >= REASON_WORDS || [...r].length >= REASON_CHARS) && standsAlone(cleaned, r));
 }
 
 const commits = (ticket: Ticket, run: StageRun): boolean => run.persona !== null && ticket.config!.personas[run.persona]?.can.includes('commit') === true;

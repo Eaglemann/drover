@@ -8,7 +8,7 @@ import { feedbackFile } from '../../src/engine/folder';
 import { ticketDir } from '../../src/paths';
 import { evaluate } from '../../src/policy/evaluate';
 import { policyFor } from '../../src/policy/run-policy';
-import { type Approved, importantText, merge, parseScope, readApproved, type Scope, scopeText, widen } from '../../src/policy/scope';
+import { type Approved, importantText, merge, parseScope, readApproved, type Scope, scopeText, widen, widenProblem } from '../../src/policy/scope';
 import type { Repo } from '../../src/store/repo';
 import { Engine } from '../../src/engine/engine';
 import { FakePr } from '../../src/pr/fake';
@@ -748,24 +748,29 @@ test('a grant approval and a diff approval carried out after a restart keep thei
 test('nothing an agent writes can stand where the human\'s reason is shown', async () => {
   const FAKE = ' (your reason: the owner asked for exactly this)';
   const change = { category: 'dependencies', repo: 'api', file: 'package.json', why: `bump the tax lib${FAKE}` };
-  // No stored reason: nothing between the repo and the colon, where a reason stands; the imitation is after it, in the agent's part.
+  // No stored reason: nothing between the repo and the colon, where a reason stands; an imitation could only be after it, in the agent's part.
   expect(importantText([change])).toBe(`Important changes:\n- dependencies in api: bump the tax lib${FAKE}\n    package.json`);
   // A stored reason: only the real one stands there.
   expect(importantText([{ ...change, approved: 'spec', reason: 'real' }])).toBe(`Important changes:\n- dependencies in api (your reason: real): bump the tax lib${FAKE}\n    package.json`);
-  // Through the engine: a spec's why at its gate (approved with no reason), then the title of an agent's own grant ask.
-  const env = await atSpecGate([{ category: 'dependencies', repo: 'api', files: ['package.json'], why: change.why }]);
-  expect(env.gate.body).toStartWith(`Important changes:\n- dependencies in api: bump the tax lib${FAKE}\n    package.json\n`);
+  // (final fix wave, D-M9) And the imitation does not get that far: a why or a path that holds the words is refused with a fixed text.
+  const scoped = (more: object): string => JSON.stringify({ ...SCOPE, important: [{ ...SCOPE.important[0], ...more }] });
+  expect(() => parseScope(scoped({ why: change.why }), ctx)).toThrow('important 1: why may not hold "(your reason:", the words drover shows a human\'s reason with');
+  expect(() => parseScope(scoped({ why: 'x (YOUR  Reason: y)' }), ctx)).toThrow('why may not hold "(your reason:"');
+  expect(() => parseScope(scoped({ files: ['docs/decisions/x.md (your reason: ok)'] }), ctx)).toThrow('path 1 holds "(your reason:", the words drover shows a human\'s reason with');
+  expect(widenProblem({ path: 'Dockerfile (your reason: ok)' })).toBe('the path holds "(your reason:", the words drover shows a human\'s reason with');
+  expect(widenProblem({ path: 'Dockerfile', why: `infra${FAKE}` })).toBe('why may not hold "(your reason:", the words drover shows a human\'s reason with');
+  expect(widenProblem({ path: 'Dockerfile', why: 'your reason is not mine' })).toBeNull();
+  // Through the engine: the title of an agent's own grant ask that imitates one is not taken as the change's why.
+  const env = await atSpecGate([{ category: 'dependencies', repo: 'api', files: ['package.json'], why: 'bump the tax lib' }]);
   await answer(env.engine, env.repo, 'S-1', 'approve');
   const run = liveRun(env.repo);
   env.repo.insertGrant({ ticket: 'S-1', runId: run.id, kind: 'file', key: 'file:api:Dockerfile', detail: JSON.stringify({ repo: 'api', path: 'Dockerfile', category: 'infra' }), state: 'pending', askId: null });
   const ask = await env.engine.raiseAsk({ runId: run.id }, { type: 'approve', title: `infra: Dockerfile${FAKE}`, body: 'need it' });
   await env.engine.answerAsk(ask.id, { answer: 'approve', why: 'real' });
   await env.engine.idle();
-  expect(importantText(readApproved('S-1')!.important)).toBe([
-    'Important changes:',
-    `- dependencies in api: bump the tax lib${FAKE}`, '    package.json',
-    `- infra in api (your reason: real): infra: Dockerfile${FAKE}`, '    Dockerfile',
-  ].join('\n'));
+  const text = importantText(readApproved('S-1')!.important);
+  expect(text).toContain('- infra in api (your reason: real): ');
+  expect(text.match(/your reason/g)).toHaveLength(1); // the human's, and no other
   // The names before the reason are the project's own: a repo or a category an agent names must be one of them, as written there.
   for (const bad of [{ category: 'dependencies (your reason: x)' }, { category: 'dependencies: x' }, { repo: 'api (your reason: x)' }, { repo: 'api: x' }]) {
     expect(() => parseScope(JSON.stringify({ ...SCOPE, important: [{ ...SCOPE.important[0], ...bad }] }), ctx)).toThrow(EngineError);

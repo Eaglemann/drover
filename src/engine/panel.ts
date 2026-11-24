@@ -383,6 +383,9 @@ function settledOf(ticket: Ticket, run: StageRun): Settled {
   return kept === undefined ? { without: [], dropped: {} } : JSON.parse(kept);
 }
 
+/** The reviewers the run's last settle passed without: each did not finish and was waived by the human (the evidence file). */
+export const panelWithout = (ticket: Ticket, run: StageRun): string[] => settledOf(ticket, run).without;
+
 /** Per reviewer, how many of its findings the run's last settle dropped for pointing nowhere (the evidence file). */
 export const panelDropped = (ticket: Ticket, run: StageRun): Record<string, number> =>
   Object.fromEntries(Object.entries(settledOf(ticket, run).dropped).map(([persona, d]) => [persona, d.all]));

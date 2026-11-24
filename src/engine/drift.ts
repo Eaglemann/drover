@@ -15,7 +15,7 @@ import { loadProject, SEAT_AGENTS } from '../config/project';
 import { ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { ProjectConfig, Stage, StageRun, Ticket } from '../types';
-import { openTicket } from './commands'; // a cycle (control.ts and asks.ts use this file): each uses the other's functions only when called
+import { keyTaken, openTicket } from './commands'; // a cycle (control.ts and asks.ts use this file): each uses the other's functions only when called
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { keepFile, ownDir, readKept, readRegular, runPath } from './folder';
@@ -79,7 +79,7 @@ export function driftPlan(repo: Pick<Repo, 'getProject'>, i: DriftInput): { conf
 }
 
 /**
- * Starts a drift report: ticket `DRIFT-<n>`, the first number from 1 that no ticket has, made and started in one step (`openTicket`).
+ * Starts a drift report: ticket `DRIFT-<n>`, the first number from 1 that no ticket has in any case, made and started in one step (`openTicket`).
  * Refused by `driftPlan`, by `vet` or for a repo whose git config is not safe, before anything is written.
  */
 export async function startDrift(core: Core, i: DriftInput, vet?: (config: ProjectConfig) => Promise<void>): Promise<Ticket> {
@@ -88,7 +88,7 @@ export async function startDrift(core: Core, i: DriftInput, vet?: (config: Proje
   await vet?.(config);
   await requireSafeRepos(git, config, knownTrees(repo, config));
   let n = 1;
-  while (repo.getTicket(`DRIFT-${n}`)) n++;
+  while (keyTaken(repo, `DRIFT-${n}`) !== undefined) n++; // also a number a ticket of the human's holds in another case
   return openTicket(core, { key: `DRIFT-${n}`, project: i.project, title: `Drift report: ${i.project}`, body: DRIFT_BODY, kind: 'drift', config, dry: i.dry ?? false });
 }
 

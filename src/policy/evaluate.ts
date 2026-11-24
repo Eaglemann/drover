@@ -120,6 +120,7 @@ export const VAULT_IGNORED = 'git ignores this file in the vault, so nothing cou
 const VAULT_GIT = 'The vault\'s .git folders are never written by an agent: drover commits what you wrote. The action is denied.';
 const VAULT_HEAD = 'No file named HEAD is written in the vault: git takes a folder that holds one for a repository. Give the note another name.';
 const VAULT_IGNORE = 'What the vault\'s git ignores is its owner\'s to say: no .gitignore is written there by an agent. The action is denied.';
+export const VAULT_DOT = 'Notes do not live in dot files or dot folders: no path with a part that starts with a dot is written in the vault. Give the note another path.';
 const REVIEWED = 'Your work is being reviewed: nothing may be read, changed or run until its verdict is in. Stop and wait; you will be told.';
 const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt', 'reject.human.json', 'evidence.md', 'brief.md'];
 const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks', 'traces', 'vault', 'outputs'];
@@ -213,7 +214,8 @@ function judge(p: RunPolicy, a: Action): Verdict {
    * What no write reaches inside the vault, by a file tool or a command, before any other rule of it: a path its owner has uncommitted
    * (compared folded: another case or unicode form of a name is the same note on most disks), a `.git` folder at any depth, a file git
    * ignores there (nothing could bring it back), a file
-   * named `HEAD` (with it a folder can pass for a git directory) and a `.gitignore` (it would hide files from drover's commit and check). Null for a path that is not in the vault, and for one none of these names.
+   * named `HEAD` (with it a folder can pass for a git directory), a `.gitignore` (it would hide files from drover's commit and check) and any
+   * path with a part that starts with a dot (`VAULT_DOT`). Null for a path that is not in the vault, and for one none of these names.
    */
   const ignored = new Set((p.vaultIgnored ?? []).map(named));
   const vaultDenied = (path: string): Verdict | null => {
@@ -223,15 +225,20 @@ function judge(p: RunPolicy, a: Action): Verdict {
     if (at.split('/').includes('.git')) return hard(VAULT_GIT);
     if (ignored.has(at)) return hard(VAULT_IGNORED);
     const name = named(basename(path));
-    return name === 'head' ? hard(VAULT_HEAD) : name === '.gitignore' ? hard(VAULT_IGNORE) : null;
+    if (name === 'head') return hard(VAULT_HEAD);
+    if (name === '.gitignore') return hard(VAULT_IGNORE);
+    // A dot folder is where an editor, a host or a tool of the owner's keeps what it runs (`.obsidian`, `.github`, `.vscode`): no note lives in one.
+    return named(path.slice(vault.length + 1)).split('/').some(part => part.startsWith('.')) ? hard(VAULT_DOT) : null;
   };
   const never = { cwd, worktrees: [...worktrees.map(w => w.path), ...(vault === null ? [] : [vault])], runDir: run, projectRoot: p.projectRoot, extra: p.neverAutoExtra, secretFiles: p.secretFiles, searchIgnores: p.searchIgnores, ticketDir: ticket };
   const ownRun = dirname(run) === ticket ? /^(\d+)-/.exec(basename(run)) : null;
   // A supervisor turn's directory (`sup-<n>`), or a seat's (`seat-<n>`): it may read every stage run directory of its ticket.
   const turn = dirname(run) === ticket && (turnIdOf(run) !== null || seatIdOf(run) !== null);
   // In the ticket's own folder the refusal says what may be read and where to write.
+  // `vault/` holds what the vault's owner has uncommitted, by name: the keeper seat's alone to read.
+  const folders = TICKET_FOLDERS.filter(f => f !== 'vault' || vault !== null);
   const own = (path: string): Verdict => hard(inside(ticket, path)
-    ? `${OWN}${path}. Of this ticket's folder you may read ${TICKET_FILES.join(', ')}, ${TICKET_FOLDERS.map(f => `${f}/`).join(', ')} and the run directories so far; write only inside ${run}.`
+    ? `${OWN}${path}. Of this ticket's folder you may read ${TICKET_FILES.join(', ')}, ${folders.map(f => `${f}/`).join(', ')} and the run directories so far; write only inside ${run}.`
     : `${OWN}${path}`);
 
   /**
@@ -248,7 +255,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
     if (reach === ticket || !inside(ticket, reach)) return 'deny';
     const [top = '', ...rest] = reach.slice(ticket.length + 1).split('/');
     const earlier = /^(\d+)-/.exec(top);
-    if (TICKET_FOLDERS.includes(top) || (rest.length === 0 && TICKET_FILES.includes(top))) return 'allow';
+    if (folders.includes(top) || (rest.length === 0 && TICKET_FILES.includes(top))) return 'allow';
     return inside(run, reach) || (earlier && (turn || (ownRun && Number(earlier[1]) <= Number(ownRun[1])))) ? 'allow' : 'deny';
   };
 

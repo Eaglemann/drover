@@ -143,6 +143,7 @@ test('500 uncommitted paths are not too many, and a project with no vault has no
     detached: 'the vault is on no branch', midway: 'the vault is in the middle of a merge, a rebase, a cherry-pick, a revert, a bisect or an am',
     unsafe: 'the vault\'s git config names a program drover does not know as safe', tooDirty: 'the vault has more than 500 uncommitted paths',
     sparse: 'the vault is a sparse checkout with more than 500 paths left out or uncommitted',
+    included: 'the vault\'s git config includes a file inside the vault', filtered: 'the vault runs its files through a git filter, which drover does not run',
   });
   expect([MAX_VAULT_FILES, MAX_VAULT_BYTES, MAX_HITS_SHOWN, MAX_DIRTY]).toEqual([200, 2 * 1024 * 1024, 50, 500]);
 });
@@ -1030,7 +1031,8 @@ test('a commit message that holds a record made to look like drover\'s does not 
 test('a .gitignore in the commit is a hit: what the vault ignores decides what the check sees', async () => { // N4
   const what = 'a .gitignore: what the vault ignores is its owner\'s to say';
   expect(pathHits([{ path: '.gitignore', status: 'M' }, { path: 'notes/q/.gitignore', status: 'A' }, { path: 'x/.GitIgnore', status: 'A' }, { path: 'x/.gitignore.md', status: 'A' }, { path: '.gitignore/x.md', status: 'A' }, { path: 'a.gitignore', status: 'A' }], () => null))
-    .toEqual(['.gitignore', 'notes/q/.gitignore', 'x/.GitIgnore'].map(path => ({ path, line: null, what })));
+    .toEqual([...['.gitignore', 'notes/q/.gitignore', 'x/.GitIgnore'].map(path => ({ path, line: null, what })),
+      ...['x/.gitignore.md', '.gitignore/x.md'].map(path => ({ path, line: null, what: 'a dot path: Keeper writes notes only' }))]); // (final fix wave, V-I3: any dot path is a hit; a name that only ends in `.gitignore` is none)
   const { start, r } = await seat(v => write(v, { 'notes/q/.gitignore': 'HEAD\nconfig\n', 'notes/q/HEAD': 'ref: refs/heads/main\n', 'notes/q/readme.md': 'a note\n' }));
   expect(r.paths).toEqual(['notes/q/.gitignore', 'notes/q/readme.md']); // the HEAD file is hidden from the commit
   expect(await checkCommit(GIT, start.co, r)).toEqual([{ path: 'notes/q/.gitignore', line: null, what }]);
@@ -1081,4 +1083,53 @@ test('droverCommit answers only for the commit it was asked about: a record of a
   } finally {
     process.env.PATH = path;
   }
+});
+
+// ---- The final fix wave of plan 5
+
+test('a path with a dot-prefixed part is a hit wherever it lies: notes do not live there', async () => { // V-I3
+  const what = 'a dot path: Keeper writes notes only';
+  const dots = ['.github/workflows/leak.yml', '.obsidian/plugins/x/main.js', '.vscode/tasks.json', 'notes/.hidden.md', 'a/.b/c.md', '.husky/pre-commit'];
+  expect(pathHits([...dots, 'notes/a.b.md', 'notes/v1..2.md'].map(path => ({ path, status: 'A' as const })), () => null)).toEqual(dots.map(path => ({ path, line: null, what })));
+  const { start, r } = await seat(v => write(v, { '.github/workflows/leak.yml': 'on: push\n', 'notes/a.md': 'a note\n' }));
+  expect(await checkCommit(GIT, start.co, r)).toEqual([{ path: '.github/workflows/leak.yml', line: null, what }]);
+});
+
+test('a secret pattern in a file\'s name is a hit, as one in its text is', async () => { // V-M9
+  const path = 'notes/ghp_abcdefghijklmnopqrstuvwxyz0123456789.md';
+  expect(pathHits([{ path, status: 'A' }, { path: 'notes/ok.md', status: 'A' }], () => null)).toEqual([{ path, line: null, what: 'github token in the file\'s name' }]);
+  const { start, r } = await seat(v => write(v, { [path]: 'a note\n' }));
+  expect(await checkCommit(GIT, start.co, r)).toEqual([{ path, line: null, what: 'github token in the file\'s name' }]);
+});
+
+test.each<[string, (v: string) => unknown]>([
+  ['an include of a file in the vault', v => { write(v, { 'shared.gitconfig': '[core]\n\tabbrev = 12\n' }); sh(v, 'config', 'include.path', '../shared.gitconfig'); }],
+  ['an include of a file in the vault that is not there yet', v => sh(v, 'config', 'include.path', join(v, 'later.gitconfig'))],
+  ['a conditional include of a file in the vault', v => sh(v, 'config', 'includeIf.gitdir:/nowhere/.path', join(v, 'tools/x.gitconfig'))],
+])('a vault whose git config has %s is skipped: Keeper could write what your own git then reads', async (_n, spoil) => { // V-I3
+  const v = tempVault();
+  spoil(v);
+  expect(SKIP.included).toBe('the vault\'s git config includes a file inside the vault');
+  expect(await vaultReady(GIT, config(v))).toEqual({ skip: SKIP.included });
+});
+
+test('an include of a file outside the vault, or inside its .git, is no reason to skip', async () => { // V-I3
+  const v = tempVault();
+  const out = join(tmp('inc-'), 'x.gitconfig');
+  writeFileSync(out, '[core]\n\tabbrev = 12\n');
+  sh(v, 'config', 'include.path', out);
+  sh(v, 'config', '--add', 'include.path', 'extra.config'); // beside .git/config
+  expect(await vaultReady(GIT, config(v))).toMatchObject({ branch: 'main' });
+});
+
+test('a vault whose files go through a clean filter is skipped, also when its program is trusted: drover would commit Keeper\'s notes unfiltered', async () => { // V-I4
+  const v = tempVault();
+  sh(v, 'config', 'filter.crypt.clean', '/usr/bin/tr a-z n-za-m');
+  sh(v, 'config', 'filter.crypt.smudge', '/usr/bin/tr a-z n-za-m');
+  expect(SKIP.filtered).toBe('the vault runs its files through a git filter, which drover does not run');
+  expect(await vaultReady(GIT, { ...config(v), trustedGitPrograms: ['/usr/bin/tr a-z n-za-m'] } as ProjectConfig)).toEqual({ skip: SKIP.filtered });
+  expect(await vaultReady(GIT, config(v))).toEqual({ skip: SKIP.unsafe }); // not trusted: said first, as before
+  sh(v, 'config', 'filter.crypt.clean', ''); // switched off: no filter
+  sh(v, 'config', '--unset', 'filter.crypt.smudge');
+  expect(await vaultReady(GIT, config(v))).toMatchObject({ branch: 'main' });
 });

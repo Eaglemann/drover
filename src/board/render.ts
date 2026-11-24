@@ -7,7 +7,7 @@
  */
 import { logLine, plain, prLine, runLine, seatLine, type TicketRow, tokensLine } from '../cli/format';
 import type { LogEntry, PrRow, Seat, StageRun } from '../types';
-import { BOARD_MAX_WHY, BOARD_WHY_KINDS, type BoardAsk, type BoardProject, type BoardView, columnsOf, selection, type Ui, WHY_HINT, WHY_LONG, whyLength } from './keys';
+import { BOARD_MAX_WHY, type BoardAsk, type BoardProject, type BoardView, columnsOf, selection, type Ui, WHY_HINT, WHY_LONG, whyAsked, whyLength } from './keys';
 
 /** What `ticket.show` and the end of `log` give for the detail of a ticket. */
 export interface TicketDetail {
@@ -217,7 +217,7 @@ function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { 
         `${ask.mark} ${ask.ticket} ${ask.type}  ${ask.title}`,
         ...(ask.options.length ? [`options: ${ask.options.join(' | ')}`] : []),
         ...(p ? [`proposed: ${p.answer} (source${p.sourceOk ? '' : ' not found'}: ${p.source})`] : []),
-        ...(ask.type === 'approve' && BOARD_WHY_KINDS.includes(ask.kind) ? ['enter: approve with a reason'] : []),
+        ...(whyAsked(ask) ? ['enter: approve with a reason'] : []),
         '',
         ...ask.body.split(/\r\n|\r|\n/),
       ],

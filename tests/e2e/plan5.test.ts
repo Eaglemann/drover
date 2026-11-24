@@ -50,6 +50,35 @@ const porcelain = (w: World): string => {
 };
 const logged = async (w: World, key: string, action: string): Promise<string[]> => (await w.logOf(key)).filter(l => l.action === action).map(l => l.reason ?? '');
 const vaultAsks = async (w: World, key: string): Promise<Ask[]> => (await w.asksOf(key)).filter(a => a.kind === 'vault');
+/**
+ * Every pane id a seat of the ticket is seen with, from now until `stop`: `ticket show` names a seat's pane only while the seat has
+ * one (the daemon clears it when it closed the pane, and also when it left a pane that is no longer the ticket's own), so a check
+ * that no seat pane is left must hold the ids from while the seats worked. Polled over the socket; a daemon that is down is waited out.
+ */
+function seatPanes(w: World, key: string): { stop(): Promise<string[]> } {
+  const seen = new Set<string>();
+  let on = true;
+  const end = Date.now() + 10 * 60_000; // a test that threw before `stop` leaves no poller behind for good
+  const polling = (async () => {
+    while (on && Date.now() < end) {
+      try {
+        for (const s of (await w.show(key)).seats) if (s.paneId) seen.add(s.paneId);
+      } catch { /* no such ticket yet, or no daemon right now */ }
+      await new Promise(r => setTimeout(r, 25));
+    }
+  })();
+  return { stop: async () => { on = false; await polling; return [...seen]; } };
+}
+
+/** A folder with a `git` that writes down where it runs and its arguments, then runs the real one: put first on a daemon's PATH, it is that daemon's git command log. */
+function loggedGit(): { dir: string; lines(): string[] } {
+  const dir = mkdtempSync(join(ROOT, 'g-'));
+  const log = join(dir, 'git.log');
+  writeFileSync(join(dir, 'git.tmp'), `#!/bin/sh\n{ printf '%s\\t' "$PWD"; for a in "$@"; do printf '%s\\t' "$a"; done; printf '\\n'; } >> '${log}'\nexec '${Bun.which('git')}' "$@"\n`, { mode: 0o755 });
+  renameSync(join(dir, 'git.tmp'), join(dir, 'git'));
+  return { dir, lines: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []) };
+}
+
 const inbox = async (w: World) => (await w.json<{ asks: { ticket: string; kind: string; title: string; body: string }[] }>('inbox')).asks;
 
 /** Commits `files` on `main` of the repo's main checkout, as its owner would before a ticket starts. */
@@ -172,8 +201,11 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
 
   // Case a (a fake Keeper end to end). Bounds: to the gate 45 s, to watching 30 s, the restart 20 s, to done 45 s.
   test('Keeper writes the vault after pr and again with the outcome; drover commits; nothing is pushed', async () => {
-    const w = await world({ overrides: KEPT, files: FILES, remotes: true, vault: true });
+    // T12-M3: every git command of this world's daemon is written down, so "the real vault was never named" is a check that can fail.
+    const daemonGit = loggedGit();
+    const w = await world({ overrides: KEPT, files: FILES, remotes: true, vault: true, env: { PATH: `${daemonGit.dir}:${process.env.PATH}` } });
     await w.run(async () => {
+      const panes = seatPanes(w, 'S-1');
       // Hooks `--no-verify` does not skip: none of them may run for a commit of drover's.
       const marker = join(w.root, 'hook-ran');
       for (const hook of ['post-commit', 'prepare-commit-msg', 'reference-transaction']) {
@@ -198,9 +230,16 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
       const { seats, runs } = await w.show('S-1');
       expect(runs.filter(r => r.stageId === 'remember').map(r => r.state)).toEqual(['passed', 'passed']);
       expect(seats.map(s => [s.role, s.persona, s.outcome])).toEqual([['keeper', 'keeper', 'done'], ['keeper', 'keeper', 'done']]);
+      // T12-I1: the panes the Keepers had while they worked (the store names none any more) are closed.
+      const had = await panes.stop();
+      expect(had.length).toBeGreaterThan(0);
       const open = openPanes();
-      expect(seats.map(s => s.paneId).filter(p => p !== null && open.includes(p))).toEqual([]);
+      expect(had.filter(p => open.includes(p))).toEqual([]);
       expect(await inbox(w)).toEqual([]);
+      // The daemon's own git: it worked in this world's vault, and no command of it named the owner's real vault, by either home.
+      const ran = daemonGit.lines();
+      expect(ran.filter(l => l.includes(`--git-dir=${w.vault}/.git`)).length).toBeGreaterThan(0);
+      expect(ran.filter(l => l.includes(realVault()) || l.includes(join(ENV.HOME, 'Documents', 'vault')))).toEqual([]);
     });
   }, 170_000);
 
@@ -222,7 +261,7 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
       const pane = await w.board();
       await waitForPane(pane, ['+ BOARD - shop', 'S-1 v!'], 30_000);
       const [ask] = await vaultAsks(w, 'S-1');
-      await w.drover('answer', String(ask!.id), 'approve');
+      await w.drover('answer', String(ask!.id), 'approve', '--why', 'a fixture, not a real password'); // (final fix wave, V-M10: a restore needs a reason)
       expect(readFileSync(join(w.vault, 'notes/S-1.md'), 'utf8')).toBe('api_key = abcdefghijklmnop\n');
       expect(await inbox(w)).toEqual([]);
       await w.drover('ticket', 'cancel', 'S-1');
@@ -254,28 +293,34 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
   }, 120_000);
 
   // With case c (a failed remember run does not block: the ticket finishes and a vault ask exists).
-  // Bounds: (a) the gate 40 s, watching 20 s, the board 20 s; (c) the gate 30 s, done 20 s; case c the restart 20 s, done 30 s; (b) the gate 40 s, watching 20 s: 260 s of
-  // bounds for what are four runs in two worlds, so the limit is 300 s, not the brief's 180 s.
+  // Bounds: (c) the gate 30 s, done 20 s; (a) the gate 40 s, watching 20 s, the board 20 s; case c the restart 20 s, done 30 s; (b) the gate 40 s, watching 20 s:
+  // 240 s of bounds for four runs in two worlds, each world's start (30 s) and close (15 s) besides: 330 s, so the limit is 360 s, not the brief's 180 s.
   test('a vault in the middle of a merge, a missing vault block and a dry run each skip Keeper and hold nothing', async () => {
     const w = await world({ overrides: KEPT, files: FILES, remotes: true, vault: true });
     await w.run(async () => {
+      // Each ticket's Keeper is scripted to write a note: one that ran, where none may, would leave it in the vault.
+      const keeper = (name: string) => ({ '@seat': { keeper: [write(`VAULT:notes/${name}.md`, 'written by a Keeper that should not have run\n'), 'done'] } });
+      // (c) a dry run with the vault, while the vault is ready for a Keeper: it is skipped all the same, and no seat is made
+      await w.add('S-3', { build: BUILDS, ...keeper('S-3') }, { dry: true });
+      await w.reply((await w.whenAsked('S-3', 'pr ready', 30_000)).id, 'approve');
+      await whenState(w, 'S-3', 'done', 20_000);
+      expect(await logged(w, 'S-3', 'remember.skip')).toEqual(['a dry run writes nothing to the vault', 'a dry run writes nothing to the vault']); // after pr, and with the outcome
+      expect((await w.show('S-3')).seats).toEqual([]);
+      expect(inVault(w, 'rev-list', '--count', 'HEAD')).toBe('1');
+      expect(porcelain(w)).toBe('');
+
       // (a) the owner is in the middle of a merge when Keeper would start
-      const gate = await toPrGate(w, {}, 'S-1', 40_000);
+      const gate = await toPrGate(w, keeper('S-1'), 'S-1', 40_000);
       writeFileSync(join(w.vault, '.git', 'MERGE_HEAD'), `${inVault(w, 'rev-parse', 'HEAD')}\n`);
       await w.reply(gate.id, 'approve');
       await w.waitForState('S-1', 'watching', 20_000);
       expect(await logged(w, 'S-1', 'remember.fail')).toEqual([expect.stringContaining('the vault is in the middle of a merge')]);
+      expect((await w.show('S-1')).seats.map(s => [s.role, s.outcome, s.paneId])).toEqual([['keeper', 'failed', null]]); // refused when it would start: no agent, no pane
+      expect(await logged(w, 'S-1', 'seat.start')).toEqual([]);
+      expect(existsSync(join(w.vault, 'notes/S-1.md'))).toBe(false);
       expect(await inbox(w)).toEqual([]);
       const pane = await w.board();
       await waitForPane(pane, ['+ BOARD - shop', 'S-1 v!'], 20_000);
-
-      // (c) a dry run with the vault: Keeper is skipped, the vault is not looked at
-      const before = inVault(w, 'rev-list', '--count', 'HEAD');
-      await w.add('S-3', { build: BUILDS }, { dry: true });
-      await w.reply((await w.whenAsked('S-3', 'pr ready', 30_000)).id, 'approve');
-      await whenState(w, 'S-3', 'done', 20_000);
-      expect(await logged(w, 'S-3', 'remember.skip')).toEqual(['a dry run writes nothing to the vault', 'a dry run writes nothing to the vault']); // after pr, and with the outcome
-      expect(inVault(w, 'rev-list', '--count', 'HEAD')).toBe(before);
 
       // Case c: the outcome run fails too (the merge is still there): the ticket is done all the same, and that is said in an ask beside it.
       await merged(w);
@@ -284,7 +329,9 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
       const asks = await inbox(w);
       expect(asks.map(a => [a.ticket, a.kind, a.title])).toEqual([['S-1', 'vault', 'S-1: the vault was not written']]);
       expect(asks[0]!.body).toContain('the vault is in the middle of a merge');
-      expect(inVault(w, 'rev-list', '--count', 'HEAD')).toBe(before);
+      expect(await logged(w, 'S-1', 'seat.start')).toEqual([]);
+      expect(existsSync(join(w.vault, 'notes/S-1.md'))).toBe(false);
+      expect(inVault(w, 'rev-list', '--count', 'HEAD')).toBe('1');
     });
 
     // (b) a project with a remember stage and no vault block
@@ -297,7 +344,7 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
       expect((await none.show('S-2')).seats).toEqual([]);
       await none.drover('ticket', 'cancel', 'S-2');
     });
-  }, 300_000);
+  }, 360_000);
 
   // Bounds: the first rejection 45 s, the gate 60 s, to done 30 s.
   test('the spec is reviewed before its gate: a blocking finding on spec.md sends it back, and the gate comes only after a pass', async () => {
@@ -309,6 +356,7 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
     const w = await world({ overrides: { stages: [SPEC] }, env: { PATH: `${dir}:${process.env.PATH}` } });
     await w.run(async () => {
       const at = (severity: string, text: string) => ({ severity, repo: '@stage', file: 'spec.md', line: 1, text });
+      const panes = seatPanes(w, 'S-1');
       await w.add('S-1', { '@seat': { readiness: [{ findings: [at('blocking', 'nothing can be checked')] }, { findings: [at('raise', 'say who owns the queue')] }] } });
       // After the first report the panel sends the spec back by itself: nothing is asked of the human.
       await until('the panel to send the spec back', async () => ((await w.actions('S-1')).includes('stage.reject') ? true : undefined), 45_000);
@@ -320,8 +368,11 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
       expect(existsSync(join(w.state, 'tickets', 'S-1', 'outputs', '02-spec', 'spec.md'))).toBe(true);
       await w.reply(gate.id, 'approve');
       await whenState(w, 'S-1', 'done', 30_000);
+      // T12-I1: the panes the reviewers had while they worked (two at a time, in two rounds) are closed.
+      const had = await panes.stop();
+      expect(had.length).toBeGreaterThanOrEqual(2);
       const open = openPanes();
-      expect((await w.show('S-1')).seats.map(s => s.paneId).filter(p => p !== null && open.includes(p))).toEqual([]);
+      expect(had.filter(p => open.includes(p))).toEqual([]);
       // What the daemon put into any pane: the fake agent's own command line to start it and, where a line was typed, its continue line.
       // No agent was prompted and no other text was sent. (Here every agent reported by itself: nothing needed a line.)
       const calls = readFileSync(typed, 'utf8').split('\n').filter(Boolean).map(l => l.split('\t').slice(2, -1)); // after `--session drover-test`
@@ -333,11 +384,13 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
     });
   }, 170_000);
 
-  // Case e. Bounds: the seats 45 s, their panes 30 s, the kill and the restart 30 s, the gate 45 s, to done 30 s: 180 s of bounds, so the limit is 200 s.
+  // Case e. Bounds: the seats 45 s, their panes 30 s, the kill and the restart 30 s, the gate 45 s, to done 30 s: 180 s of bounds; the world's
+  // start (30 s) and close (15 s) besides: 225 s, so the limit is 240 s.
   test('a daemon killed while a stage panel is seated starts no second panel after its restart, and the gate has the kept proof', async () => {
     const w = await world({ overrides: { stages: [SPEC] } });
     await w.run(async () => {
       // Both reviewers do nothing until a line reaches them: the panel is certainly seated when the daemon dies.
+      const panes = seatPanes(w, 'S-1');
       await w.add('S-1', { spec: [write('spec.md', 'one\ntwo\n'), 'pass'], '@seat': { comprehension: ['hang'], readiness: ['hang'] } });
       const seated = await until('both reviewers at work', async () => {
         const { seats } = await w.show('S-1');
@@ -356,17 +409,21 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
       expect(seats.slice(0, 2).map(s => s.id)).toEqual(seated.map(s => s.id));
       expect(new Set(seats.map(s => s.runId)).size).toBe(1);
       expect(await logged(w, 'S-1', 'panel.verdict')).toEqual(['0 blocking, 0 to raise, 0 nits']); // one panel, one verdict
+      // T12-I1: by the ids taken while the seats worked, those from before the kill among them: the store names no pane any more, closed or left.
+      const had = await panes.stop();
+      expect(had).toEqual(expect.arrayContaining(seated.map(s => s.paneId!)));
       const open = openPanes();
-      expect(seats.map(s => s.paneId).filter(p => p !== null && open.includes(p))).toEqual([]); // the panes of the first two are closed too
+      expect(had.filter(p => open.includes(p))).toEqual([]); // the panes of the first two are closed too
       expect(runs.map(r => [r.stageId, r.state, r.proof])).toEqual([['spec', 'waiting_gate', 'judged']]);
       expect(readFileSync(join(w.state, 'tickets', 'S-1', 'outputs', '01-spec', 'spec.md'), 'utf8')).toBe('one\ntwo\n');
       expect(gate.body).toContain(join(w.state, 'tickets', 'S-1', 'outputs', '01-spec', 'spec.md'));
       await w.reply(gate.id, 'approve');
       await whenState(w, 'S-1', 'done', 30_000);
     });
-  }, 200_000);
+  }, 240_000);
 
-  // Case b (a review ticket's remember run). Bounds: the brief 60 s, to done 45 s, the worktree 30 s.
+  // Case b (a review ticket's remember run). Bounds: the script 30 s, the brief 60 s, to done 45 s, the worktree 30 s: 165 s; the world's start
+  // (30 s) and close (15 s) besides: 210 s, so the limit is 220 s.
   test('a review writes its brief to the vault once the human has read it', async () => {
     const w = await world({ overrides: { review: { owners: ['skeptic'], brief: 'planner', remember: 'keeper' } }, remotes: true, vault: true });
     await w.run(async () => {
@@ -390,9 +447,10 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
       expect(w.gh.calls().map(c => c.slice(0, 2).join(' '))).toEqual(['pr view']);
       expect(await inbox(w)).toEqual([]);
     });
-  }, 170_000);
+  }, 220_000);
 
-  // Case d (a drift ticket end to end). Bounds: the report 60 s, to done 30 s, the worktree 30 s.
+  // Case d (a drift ticket end to end). Bounds: the script 30 s, the report 60 s, to done 30 s, the worktree 30 s, the second report 60 s: 210 s;
+  // the world's start (30 s) and close (15 s) besides: 255 s, so the limit is 270 s.
   test('drover drift --dry ends in a report in the inbox and changes nothing', async () => {
     const w = await world({ files: { 'personas/standards.md': STANDARDS }, remotes: true });
     await w.run(async () => {
@@ -423,8 +481,15 @@ describe.skipIf(Boolean(skip))('plan 5: rules, records, the vault, a stage panel
       const none = await w.cli('drift', 'shop', '--repo', 'web');
       expect(none.code).toBe(1);
       expect(none.err).toContain('nothing to compare');
+      // T12-M2: once more with no script: the dry reader's own report, end to end, as the README has it ("a report that says nothing differs").
+      expect(await w.drover('drift', 'shop', '--dry')).toBe('DRIFT-2 started: api\n');
+      const plain = await w.whenAsked('DRIFT-2', 'Drift report: shop', 60_000);
+      expect(plain.body).toBe('## api: ARCHITECTURE.md\nNo drift detected');
+      await w.drover('ticket', 'cancel', 'DRIFT-2');
+      expect(refs(w)).toBe(before);
+      expect(w.gh.calls()).toEqual([]);
     });
-  }, 170_000);
+  }, 270_000);
 
   // Bounds: none but the command line's own (60 s a command).
   test('project add offers onboarding and project onboard adds the ticket', async () => {

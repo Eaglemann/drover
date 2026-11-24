@@ -15,6 +15,7 @@ import { ownDir, readRegular, runPath } from '../engine/folder';
 import { resumeFallback, UUID } from '../engine/resume';
 import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
 import { recordRepos } from '../engine/records';
+import { keeperResult } from '../engine/remember';
 import { orderedWorktrees } from '../engine/worktrees';
 import { stateDir, ticketDir } from '../paths';
 import { realNearest } from '../policy/actions';
@@ -431,7 +432,8 @@ interface Caller { key: string; ticket: string; label: string; dir: string; ctl:
  * A pass also removes the control directory of every run, turn and seat that ended, whichever way, `keepMs` after it
  * was first seen ended (its command reads its last answer meanwhile) and never while a request of
  * it is being handled. A run waiting at a gate keeps its own: its artifact is still to be recorded. An ended
- * seat keeps its own while its run is open: what its vetter read is kept there for the settler (engine/seats.ts).
+ * seat keeps its own while its run is open: what its vetter read is kept there for the settler (engine/seats.ts); a keeper seat
+ * also until its vault work was applied (engine/remember.ts).
  *
  * `stop()` ends the polling and resolves once the handlers in flight have answered.
  */
@@ -557,7 +559,8 @@ export function startAgentChannel(
     const liveTurns = new Set(live.map(t => t.id));
     const seatKept = (id: number): boolean => {
       const seat = repo.getSeat(id);
-      return seat !== null && (seat.state !== 'ended' || openRun(repo, seat.ticket)?.id === seat.runId);
+      // A keeper seat's holds what its vault work goes on from (`vault.json`, `vault-step`): kept until that work was applied, whatever became of its run.
+      return seat !== null && (seat.state !== 'ended' || openRun(repo, seat.ticket)?.id === seat.runId || (seat.role === 'keeper' && keeperResult(seat) === undefined));
     };
     for (const [root, prefix, keep] of [
       [runsDir(), 'r', (id: number) => liveRuns.has(id) || repo.getRun(id)?.state === 'waiting_gate'],

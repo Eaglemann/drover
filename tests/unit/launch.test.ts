@@ -87,7 +87,7 @@ test('claude, builder: every flag, the environment and every settings key', () =
   expect(s.permissions.deny).toContain('Edit(//w/api/.git)');
   expect(s.permissions.deny).toContain('Edit(//w/web/.git)');
   // The whole state directory, the user's own Claude Code and Codex folders (history, session records, settings), other tickets' worktrees, then the secret files.
-  const own = ['/s', '/s/tickets/S-1/scopes', '/s/tickets/S-1/diffs', '/h/.claude', '/h/.codex', '/w/other-ticket'];
+  const own = ['/s', '/s/tickets/S-1/scopes', '/s/tickets/S-1/diffs', '/s/tickets/S-1/vault', '/h/.claude', '/h/.codex', '/w/other-ticket']; // (final fix wave, V-M8: the ticket's `vault/` folder is the keeper seat's alone to read)
   expect(fs.denyRead.slice(0, own.length)).toEqual(own);
   const home = BELOW.filter(p => p !== '**/.gitconfig');
   const trees = ['/w/api', '/w/web', '/m/api', '/m/web'];
@@ -117,7 +117,7 @@ test('claude, builder: every flag, the environment and every settings key', () =
   expect(s.permissions).toMatchObject({ defaultMode: 'dontAsk', disableBypassPermissionsMode: 'disable' });
   expect(s.permissions.deny).toEqual([
     'WebFetch', 'WebSearch', 'mcp__*',
-    'Read(//s/human.key)', 'Read(//s/drover.db*)', 'Read(//s/daemon.log)', 'Read(//s/claude-home/**)', 'Read(//s/codex-home/**)', 'Read(//s/tickets/S-1/scopes/**)', 'Read(//s/tickets/S-1/diffs/**)', 'Read(//h/.claude/**)', 'Read(//h/.codex/**)',
+    'Read(//s/human.key)', 'Read(//s/drover.db*)', 'Read(//s/daemon.log)', 'Read(//s/claude-home/**)', 'Read(//s/codex-home/**)', 'Read(//s/tickets/S-1/scopes/**)', 'Read(//s/tickets/S-1/diffs/**)', 'Read(//s/tickets/S-1/vault/**)', 'Read(//h/.claude/**)', 'Read(//h/.codex/**)',
     ...fs.denyRead.slice(own.length).map((p: string) => `Read(/${p})`), // the same paths, in the same order (the real vault last, under test)
     'Edit(//s/human.key)', 'Edit(//s/drover.db*)', 'Edit(//s/runs/**)', 'Edit(//s/supervisor/**)', 'Edit(//s/seats/**)', 'Edit(//s/claude-home/**)', 'Edit(//s/codex-home/**)', // EN-F3.3
     'Edit(//s/tickets/*/scope.json)', 'Edit(//s/tickets/*/repos.json)', 'Edit(//s/tickets/*/worktrees.txt)', 'Edit(//s/tickets/*/setup.sh)', 'Edit(//s/tickets/*/notes/**)',
@@ -1806,6 +1806,14 @@ test('a keeper launch may write its seat directory and the vault, and nothing of
   }
   for (const p of [`${VAULT}/**/.env`, `${VAULT}/**/*.pem`, `${VAULT}/**/id_rsa*`]) expect(s.sandbox.filesystem.denyRead).toContain(p); // fix round 1, M3: its secret-named files are read-denied, as a worktree's
   expect(s.permissions.deny).toContain(`Read(/${VAULT}/**/.env)`);
+  // V-M8: the ticket's `vault/` folder (what the vault's owner has uncommitted, by name) is this seat's to read, and no other agent's
+  expect(s.sandbox.filesystem.denyRead).not.toContain('/s/tickets/S-1/vault');
+  expect(s.permissions.deny).not.toContain('Read(//s/tickets/S-1/vault/**)');
+  for (const i of [{ ...keeperInput(), vault: undefined, persona: persona('claude', READER) }, { ...base, persona: persona('claude', BUILDER) }]) {
+    const other = JSON.parse(launch(i).files[0]!.text);
+    expect(other.sandbox.filesystem.denyRead).toContain('/s/tickets/S-1/vault');
+    expect(other.permissions.deny).toContain('Read(//s/tickets/S-1/vault/**)');
+  }
   // a seat that only reads, and a builder, get nothing of it: the vault is in no list of theirs
   for (const i of [{ ...keeperInput(), vault: undefined, persona: persona('claude', READER) }, { ...base, persona: persona('claude', BUILDER) }]) {
     expect(launch(i).files[0]!.text).not.toContain(VAULT);

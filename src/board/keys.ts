@@ -16,6 +16,8 @@ export interface BoardReview { key: string; title: string; stageId: string; mark
 export interface BoardAsk {
   id: number; ticket: string; type: 'approve' | 'question' | 'task' | 'choice'; title: string; body: string; options: string[]; kind: string;
   mark: '^' | '!'; proposal: { id: number; answer: string; source: string; sourceOk: boolean } | null;
+  /** What the ask is about, where it has one: on a `vault` ask, the revert its approval would undo. */
+  subject?: string | null;
 }
 export interface BoardProject {
   name: string; active: number; maxActive: number; agents: number; maxAgents: number; auto: boolean;
@@ -59,6 +61,8 @@ export type Request = { method: string; params: Record<string, unknown> };
 export type Line = 'answer' | 'edit' | 'note' | 'move' | 'why';
 /** The kinds of approve ask whose approval needs a reason: the engine's `WHY_KINDS` (engine/why.ts), kept here since this module loads no engine code (a test holds the two equal). */
 export const BOARD_WHY_KINDS = ['grant', 'diff', 'budget'];
+/** Whether approving `ask` needs a reason (engine/why.ts `needsWhy`): one of those kinds, or a `vault` ask that restores a reverted write. */
+export const whyAsked = (ask: BoardAsk): boolean => ask.type === 'approve' && (BOARD_WHY_KINDS.includes(ask.kind) || (ask.kind === 'vault' && ask.subject != null));
 export const WHY_HINT = 'type your reason, then enter; esc leaves the ask open';
 /** The longest reason the daemon keeps: the engine's `MAX_WHY` (a test holds the two equal). */
 export const BOARD_MAX_WHY = 300;
@@ -213,8 +217,8 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
   if (ask) {
     // A proposed cancel of a stopped stage, a stage stopped for its rejects or a failed ticket waits for `y`, as `x` does.
     if (key === 'enter' && ask.proposal?.answer === 'cancel' && ask.kind !== 'agent') return { ui: { ...ui, mode: { confirm: 'accept-cancel' }, shown: ask.proposal.id } };
-    // Approving a grant, a diff finding or a budget needs the human's reason: `enter` opens its line and sends nothing; the `enter` that sends is another key, typed in the line.
-    if (ask.type === 'approve' && ((key === 'enter' && BOARD_WHY_KINDS.includes(ask.kind)) || key === 'w')) return input('why');
+    // Approving a grant, a diff finding, a budget or the restore of a reverted vault write needs the human's reason: `enter` opens its line and sends nothing; the `enter` that sends is another key, typed in the line.
+    if (ask.type === 'approve' && ((key === 'enter' && whyAsked(ask)) || key === 'w')) return input('why');
     if (key === 'enter' && (ask.type === 'approve' || ask.type === 'task' || ask.proposal)) return { ui, send: acceptOf(ask) };
     if (key === 'a') return input('answer');
     if (key === 'e' && ask.proposal) return input('edit', ask.proposal.answer);

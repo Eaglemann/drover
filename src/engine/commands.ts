@@ -120,11 +120,14 @@ export async function applySetup(
 /**
  * The one way to create a ticket that already has its config (a one-off loop, a review): added and started in one step, as the human's
  * act, and waiting for a slot like any other. Refused, as starting any ticket is, while the engine has not read herdr. A key that is
- * invalid or exists is refused, the second by name; `vet` may then refuse the config, by throwing; nothing is written before both.
+ * invalid or exists (also in another case: `keyTaken`) is refused, the second by name; `vet` may then refuse the config, by throwing; nothing is written before both.
  * `fill` writes what the ticket's folder must hold before the ticket can run (a loop's scope): when it throws, the folder is removed and
  * there is no ticket. A folder that is there for a key no ticket has is what a daemon that died between the folder and the row left: it
  * is removed first, when it is a folder of its own in drover's tickets directory (not a link, not a file), so the key is not lost for good.
  */
+/** The key of a ticket that is `key` in any case, when there is one: on a volume that folds case the two would share one folder. */
+export const keyTaken = (repo: Repo, key: string): string | undefined => repo.ticketRows().find(t => t.key.toLowerCase() === key.toLowerCase())?.key;
+
 export async function openTicket(core: Core, o: {
   key: string; project: string; title: string; body: string; kind: TicketKind; config: ProjectConfig; dry: boolean;
   vet?: (config: ProjectConfig) => void | Promise<void>; fill?: (key: string) => void;
@@ -133,6 +136,8 @@ export async function openTicket(core: Core, o: {
   if (notReconciled(core)) throw new EngineError('bad_state', 'drover has not finished starting; herdr could not be read yet');
   if (!validKey(o.key)) throw new EngineError('invalid_key', `invalid ticket key: ${o.key}`);
   if (repo.getTicket(o.key)) throw new EngineError('duplicate_ticket', `ticket ${o.key} already exists`);
+  const folded = keyTaken(repo, o.key); // one folder on a volume that folds case
+  if (folded !== undefined) throw new EngineError('duplicate_ticket', `a ticket whose key differs only by case exists: ${folded}`);
   await o.vet?.(o.config);
   if (ownDir(ticketDir(o.key))) rmSync(ticketDir(o.key), { recursive: true });
   createTicketFolder(o.key, o.title, o.body);

@@ -26,7 +26,7 @@ import { ticketUsage } from './budget';
 import type { Core } from './core';
 import { message } from './errors';
 import { keepFile, readKept } from './folder';
-import { MAX_RAISED, panelDropped, panelFindings } from './panel';
+import { MAX_RAISED, panelDropped, panelFindings, panelWithout } from './panel';
 import { ruleWords } from './rules';
 import { shownProof } from './stage-panel';
 import { WHY_KINDS } from './why';
@@ -56,8 +56,11 @@ function cut(text: string, max: number): string {
   const chars = [...plain(text)];
   return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : chars.join('');
 }
-/** `text` cleaned, cut, and with no double quote. */
-const bare = (text: unknown, max = MAX_EVIDENCE_LINE): string => cut(String(text).replaceAll('"', "'"), max);
+/**
+ * `text` cleaned, cut, with no double quote, and with nothing a Markdown viewer would render or fetch: `<` and `>` are `‹` and `›`
+ * (no HTML: a `<details>` would fold away what follows, an `<img>` be fetched), and a `](` is parted (no link, no image).
+ */
+const bare = (text: unknown, max = MAX_EVIDENCE_LINE): string => cut(String(text).replaceAll('"', "'").replaceAll('<', '‹').replaceAll('>', '›').replaceAll('](', '] ('), max);
 /** `text` as the file shows what an agent wrote, a title or a note: between double quotes, with none of its own. */
 const quoted = (text: unknown, max = MAX_EVIDENCE_LINE): string => `"${bare(text, max)}"`;
 
@@ -137,7 +140,7 @@ function panelLines(ticket: Ticket, run: StageRun, stage: Stage | undefined, atG
   const dropped = panelDropped(ticket, run); // per reviewer, as the run's last settle kept it: an earlier settle's count says nothing of these findings
   const back = run.state === 'rejected' ? `sent back to ${bare(stage?.onReject ?? run.stageId, MAX_NAME)}` : 'not sent back';
   let raised = 0; // in the order the pr gate lists them (panel.ts `raiseText`), which shows the first `MAX_RAISED`
-  return Object.entries(panelFindings(ticket, run)).flatMap(([persona, all]) => {
+  return [...Object.entries(panelFindings(ticket, run)).flatMap(([persona, all]) => {
     const count = (severity: Finding['severity']): number => all.filter(f => f.severity === severity).length;
     const became = (f: Finding): string => (f.severity === 'blocking' ? back : atGate && raised++ < MAX_RAISED ? `listed at the ${stage?.panel ? bare(run.stageId, MAX_NAME) : 'pr'} gate` : 'not listed at a gate');
     const shown = all.filter(f => f.severity === 'blocking' || f.severity === 'raise').map(f => ({ f, became: became(f) })); // all of them: the count goes past what is listed here
@@ -146,7 +149,7 @@ function panelLines(ticket: Ticket, run: StageRun, stage: Stage | undefined, atG
       ...listed(shown, ({ f, became }) => [`${f.severity} ${bare(f.repo, MAX_NAME)}:${quoted(f.file, MAX_PATH)}:${Number(f.line)} ${quoted(f.text)}: ${became}`]),
       ...(Object.hasOwn(dropped, persona) ? [`dropped: ${Number(dropped[persona])}`] : []),
     ];
-  });
+  }), ...panelWithout(ticket, run).map(persona => `panel ${bare(persona, MAX_NAME)}: did not finish; passed without it`)]; // waived by the human: it has no findings
 }
 
 /** One run: its heading, then what was checked in it; `said`: the log lines of the run. */
@@ -158,7 +161,8 @@ function runLines(repo: Repo, ticket: Ticket, run: StageRun, said: LogEntry[], a
   try {
     proof = shownProof(ticket, run);
   } catch { /* a record that cannot be read: the run's own */ }
-  const who = stage?.owner === 'human' ? 'human' : run.persona === null ? 'drover' : bare(run.persona, MAX_NAME);
+  // A `remember` run has no persona of its own: the Keeper agent seated on it wrote the notes.
+  const who = stage?.owner === 'human' ? 'human' : run.persona !== null ? bare(run.persona, MAX_NAME) : stage?.keeper !== undefined ? bare(stage.keeper, MAX_NAME) : 'drover';
   return [
     `### ${String(run.n).padStart(2, '0')}-${bare(run.stageId, MAX_NAME)}: ${run.state}, proof ${proof ?? 'none'}, ${who}, round ${run.round}, ${tokens}`,
     ...loggedLines(said.filter(e => e.action.startsWith('check.') || e.action.startsWith('script.'))),
@@ -252,7 +256,12 @@ function approvalLines(asks: Ask[]): string[] {
 /** What drover did in the vault for the ticket, from the log (read for display only): each note written with its commit, each revert, each restore. */
 function vaultLines(repo: Repo, key: string): string[] {
   const said = repo.logFor(key).filter(e => e.action === 'vault.write' || e.action === 'vault.revert' || e.action === 'vault.restore');
-  const lines = said.map(e => `${e.action.slice('vault.'.length)}: ${bare(e.reason ?? '', MAX_EVIDENCE_LINE)}`);
+  // A written note's line is `<path> <commit>`: the path is Keeper's choice, so it stands between quotes; the commit, and a revert's or a restore's whole line, are drover's.
+  const words = (e: LogEntry): string => {
+    const [reason, at] = [e.reason ?? '', (e.reason ?? '').lastIndexOf(' ')];
+    return e.action === 'vault.write' && at > 0 ? `${quoted(reason.slice(0, at))} ${bare(reason.slice(at + 1), MAX_NAME)}` : bare(reason, MAX_EVIDENCE_LINE);
+  };
+  const lines = said.map(e => `${e.action.slice('vault.'.length)}: ${words(e)}`);
   return !lines.length ? ['no vault write'] : lines.length > MAX_LISTED ? [...lines.slice(0, MAX_LISTED), `and ${lines.length - MAX_LISTED} more`] : lines;
 }
 

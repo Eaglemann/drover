@@ -6,6 +6,7 @@ import { parse, stringify } from 'yaml';
 import { seatHandlers } from '../../src/daemon/seats';
 import { loadProject } from '../../src/config/project';
 import { type CheckRunner, runCheck as realRunCheck } from '../../src/engine/check';
+import { Engine } from '../../src/engine/engine';
 import { openReview, prepareReview } from '../../src/engine/prreview';
 import { evidenceText } from '../../src/engine/evidence';
 import { LINTERS, NOT_REGULAR, RULES_LIMIT_MS, RULES_MOVED, RULES_MOVED_BODY, RULES_UNREAD, ruleCommand, rulesFile, rulesHold, rulesLine } from '../../src/engine/rules';
@@ -887,4 +888,127 @@ test('a linter that prints 10 MiB leaves its last 64 KiB', async () => { // Revi
   expect(r).toMatchObject({ code: 1, timedOut: false });
   expect(Buffer.byteLength(r.output)).toBe(65536);
   expect(r.output).toEndWith('xxxEND\n');
+});
+
+// ---- The final fix wave of plan 5
+
+const HUMAN = { id: 'triage', owner: 'human', instructions: 'prompts/manual-test.md' };
+const NOT_LOOKED = 'not run: the linter programs were not looked at when this ticket started';
+
+test('a flow whose first stage is the human\'s still gets its look at the linter programs, at the first agent\'s launch', async () => { // D-I1, H1
+  const env = await begin({ stages: [HUMAN, BUILD] });
+  expect(runOf(env, 'triage')).toMatchObject({ n: 1, persona: null });
+  await answer(env.engine, env.repo, 'S-1', 'pass'); // the human's stage: build is run 2
+  await env.engine.idle();
+  ruleFile(env.api);
+  expect(runOf(env)).toMatchObject({ n: 2, state: 'working' });
+  await done(env);
+  expect(linterCalls(env.runCheck)).toHaveLength(1);
+  expect(openAsk(env.repo, 'S-1').body).toContain('Architecture rules: api: dependency-cruiser passed');
+  expect(openAsk(env.repo, 'S-1').body).not.toContain(NOT_LOOKED);
+});
+
+test('a setup that fails once and is retried still gets the ticket its look at the linter programs', async () => { // D-I1, H2
+  const base = checks();
+  let failed = false;
+  const runCheck: ScriptedChecks = Object.assign(((command, cwd, ms, pgid) => {
+    if (!command.endsWith("setup.sh'")) return base(command, cwd, ms, pgid);
+    if (failed) linter(cwd);
+    const code = failed ? 0 : 1;
+    failed = true;
+    return { result: Promise.resolve({ code, output: code ? 'npm ERR! network' : '', timedOut: false }), kill() {} };
+  }) as CheckRunner, { calls: base.calls });
+  const made = await setup({ stages: [BUILD], repos: { api: 'repos/api' }, setup: 'scripts/setup.sh' }, runCheck);
+  made.git.holds = async (co, _tree, paths) => paths.filter(p => lstatSync(join(co.path, p), { throwIfNoEntry: false }) !== undefined);
+  await made.engine.addTicket({ project: 'shop', key: 'S-1', title: 'Ticket S-1', body: 'Body' });
+  await made.engine.startTicket('S-1');
+  await made.engine.idle();
+  const env = { ...made, runCheck, api: made.repo.worktreesFor('S-1')[0]!.path } as unknown as Env;
+  expect(ticketOf(env).state).toBe('failed');
+  await env.engine.answerAsk(env.repo.openAsks().find(a => a.kind === 'failed')!.id, { answer: 'retry' });
+  await env.engine.idle();
+  ruleFile(env.api);
+  expect(runOf(env)).toMatchObject({ n: 2, state: 'working' });
+  await done(env);
+  expect(linterCalls(runCheck)).toHaveLength(1);
+  expect(openAsk(env.repo, 'S-1').body).toContain('Architecture rules: api: dependency-cruiser passed');
+});
+
+test('a ticket whose earlier run has a base and no look (an older daemon started it) still gets none', async () => { // D-I1: the case the rule was written for
+  const env = await begin({ stages: [BUILD, { ...BUILD, id: 'polish' }] });
+  rmSync(join(ticketDir('S-1'), 'rules', 'programs.json'));
+  ruleFile(env.api);
+  await done(env);
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.engine.idle();
+  env.git.edit(env.api, [{ path: 'src/b.ts', status: 'M', sha: 'b1' }]);
+  await done(env);
+  expect(existsSync(join(ticketDir('S-1'), 'rules', 'programs.json'))).toBe(false);
+  expect(openAsk(env.repo, 'S-1').body).toContain(`Architecture rules: api: dependency-cruiser ${NOT_LOOKED}`);
+});
+
+const PR = { id: 'pr', owner: 'planner', prompt: 'prompts/pr.md', gate: 'human' };
+
+test('a gate whose own run has no rules record shows the latest earlier run\'s line: a linter that vanished is said at the pr gate', async () => { // D-I2
+  const env = await begin({ stages: [{ ...BUILD, gate: undefined }, PR] });
+  ruleFile(env.api);
+  rmSync(join(env.api, DEPCRUISE)); // the agent removes the program, in a folder git ignores: no diff, no ask
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M', sha: 'a1' }]);
+  await done(env); // build, ungated
+  expect(linterCalls(env.runCheck)).toEqual([]);
+  const pr = runOf(env, 'pr');
+  writeFileSync(join(runDirOf(pr), 'pr.md'), 'S-1: what changed\n');
+  await done(env);
+  const gate = openAsk(env.repo, 'S-1');
+  expect(gate).toMatchObject({ kind: 'gate', title: 'pr ready' });
+  expect(gate.body).toContain('Architecture rules (build): api: dependency-cruiser is not installed in the worktree (not run)');
+});
+
+test('the pr gate of a ticket whose build passed its rules says so, and one with no rule file anywhere says nothing', async () => { // D-I2
+  const env = await begin({ stages: [{ ...BUILD, gate: undefined }, PR] });
+  ruleFile(env.api);
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M', sha: 'a1' }]);
+  await done(env);
+  writeFileSync(join(runDirOf(runOf(env, 'pr')), 'pr.md'), 'S-1: what changed\n');
+  await done(env);
+  expect(openAsk(env.repo, 'S-1').body).toContain('Architecture rules (build): api: dependency-cruiser passed');
+  const plain = await begin({ stages: [{ ...BUILD, gate: undefined }, PR] });
+  plain.git.edit(plain.api, [{ path: 'src/a.ts', status: 'M', sha: 'a1' }]);
+  await done(plain);
+  writeFileSync(join(runDirOf(runOf(plain, 'pr')), 'pr.md'), 'S-1: what changed\n');
+  await done(plain);
+  expect(openAsk(plain.repo, 'S-1').body).not.toContain('Architecture rules');
+});
+
+test('a daemon that dies twice while one report\'s linter runs starts it a third time: only a job that ran through counts toward the stop', async () => { // E11
+  const base = checks();
+  let hang = 2;
+  const runCheck: ScriptedChecks = Object.assign(((command, cwd, ms, pgid) => {
+    if (!/depcruise/.test(command) || hang-- <= 0) return base(command, cwd, ms, pgid);
+    base.calls.push({ command, cwd } as never);
+    return { result: new Promise(() => {}), kill() {} }; // the daemon dies while it runs
+  }) as CheckRunner, { calls: base.calls });
+  const env = await begin({ runCheck });
+  ruleFile(env.api);
+  void env.engine.agentDone({ runId: runOf(env).id }, { status: 'pass', summary: 'built' }).catch(() => {}); // never answered: that daemon dies
+  let engine = env.engine;
+  const started = async (n: number): Promise<void> => { // the daemon looks at its checking run again, until the linter was started `n` times
+    for (let j = 0; j < 100 && linterCalls(runCheck).length < n; j++) {
+      env.clock.t += 1000;
+      void engine.tick().catch(() => {});
+      await new Promise(r => setTimeout(r, 10));
+    }
+    expect(linterCalls(runCheck)).toHaveLength(n);
+  };
+  for (let i = 1; i <= 2; i++) {
+    await started(i);
+    expect(runOf(env).state).toBe('checking');
+    engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: withSetup(runCheck, () => {}), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: env.pr, git: env.git });
+    await engine.reconcile();
+  }
+  await started(3);
+  await engine.idle();
+  expect(linterCalls(runCheck)).toHaveLength(3);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate' }); // not `the worktree changed while its architecture rules ran`: it did not
+  expect(openAsk(env.repo, 'S-1').body).toContain('Architecture rules: api: dependency-cruiser passed');
 });

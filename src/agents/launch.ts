@@ -211,7 +211,8 @@ function secretPaths(i: LaunchInput): { deny: string[]; allow: string[] } {
 /**
  * What a keeper seat may not write in the vault it keeps, as sandbox paths (`deny`) and as paths for Edit rules (`edit`): every `.git`
  * (a repository inside would bring its own hooks and filters), a file named `HEAD` (with it a folder passes for a git directory) and
- * a `.gitignore` (it decides what drover's commit and check see), the names an agent's program loads, the secret-named files, and what
+ * a `.gitignore` (it decides what drover's commit and check see), every dot file and dot folder (where the owner's own tools keep what
+ * they run), the names an agent's program loads, the secret-named files, and what
  * its owner has uncommitted. Neither list reads a name that holds more than plain characters as that name: such a path is denied to the
  * sandbox by its nearest folder with a plain path (the vault itself at worst) and is in no Edit rule; the hook's policy holds it exactly.
  */
@@ -224,8 +225,8 @@ function vaultDenials(i: LaunchInput): { deny: string[]; edit: string[] } {
   const anywhere = [...names.map(n => `${vault}/**/${n}`), ...SECRETS.filter(p => p.startsWith('**/')).map(p => `${vault}/${p}`)];
   const top = [...denyable(names.map(n => `${vault}/${n}`)), ...loadedPaths([vault])];
   return {
-    deny: [...new Set([`${vault}/.git`, `${vault}/**/.git`, ...anywhere, ...top, ...denyable(dirty.map(plainUp))])],
-    edit: [`${vault}/.git/**`, `${vault}/**/.git/**`, ...anywhere, ...names.map(n => `${vault}/${n}`), ...[...loadedPaths([vault], 'darwin'), ...dirty.filter(path => PLAIN.test(path))].flatMap(path => [path, `${path}/**`])],
+    deny: [...new Set([`${vault}/.git`, `${vault}/**/.git`, `${vault}/.*`, `${vault}/**/.*`, ...anywhere, ...top, ...denyable(dirty.map(plainUp))])],
+    edit: [`${vault}/.git/**`, `${vault}/**/.git/**`, ...[`${vault}/.*`, `${vault}/**/.*`].flatMap(path => [path, `${path}/**`]), ...anywhere, ...names.map(n => `${vault}/${n}`), ...[...loadedPaths([vault], 'darwin'), ...dirty.filter(path => PLAIN.test(path))].flatMap(path => [path, `${path}/**`])],
   };
 }
 
@@ -240,6 +241,8 @@ function claude(i: LaunchInput, writable: boolean): Launch {
   const secrets = secretPaths(i);
   const worktrees = i.worktrees.map(w => w.path);
   const kept = vaultDenials(i);
+  // The ticket's `vault/` folder names what the vault's owner has uncommitted: read by the keeper seat (the launch with a vault) and no other agent.
+  const unkept = i.vault === undefined ? [`${i.ticketDir}/vault`] : [];
   // Under test no agent reads the owner's real vault: the last read denial, a string that is never resolved (config/vault.ts).
   const guarded = underTest() ? [realVault()] : [];
   const rule = (tool: string, path: string): string => `${tool}(/${path})`; // `//`: an absolute path in a Read or Edit rule
@@ -253,7 +256,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
       deny: [
         'WebFetch', 'WebSearch', 'mcp__*',
         ...['human.key', 'drover.db*', 'daemon.log', 'claude-home/**', 'codex-home/**'].map(f => rule('Read', `${state}/${f}`)),
-        rule('Read', `${i.ticketDir}/scopes/**`), rule('Read', `${i.ticketDir}/diffs/**`), rule('Read', `${i.home}/.claude/**`), rule('Read', `${i.home}/.codex/**`), ...seats.map(dir => rule('Read', `${dir}/**`)),
+        rule('Read', `${i.ticketDir}/scopes/**`), rule('Read', `${i.ticketDir}/diffs/**`), ...unkept.map(dir => rule('Read', `${dir}/**`)), rule('Read', `${i.home}/.claude/**`), rule('Read', `${i.home}/.codex/**`), ...seats.map(dir => rule('Read', `${dir}/**`)),
         ...secrets.deny.map(p => rule('Read', p)), ...guarded.map(p => rule('Read', p)),
         rule('Edit', `${state}/human.key`), rule('Edit', `${state}/drover.db*`), rule('Edit', `${state}/runs/**`), rule('Edit', `${state}/supervisor/**`), rule('Edit', `${state}/seats/**`), rule('Edit', `${state}/claude-home/**`), rule('Edit', `${state}/codex-home/**`),
         ...TICKET_FILES.map(f => rule('Edit', `${state}/tickets/*/${f}`)),
@@ -272,7 +275,7 @@ function claude(i: LaunchInput, writable: boolean): Launch {
         // git there would read a git directory, a config and its programs, of the agent's own. Codex's sandbox refuses that write by
         // itself in every writable root (0.145, probed with `codex sandbox`), and has no list to add to.
         denyWrite: [...(writable ? [] : worktrees), ...worktrees.map(w => `${w}/.git`), ...i.gitDirs, ...i.loaded, ...kept.deny],
-        denyRead: [state, `${i.ticketDir}/scopes`, `${i.ticketDir}/diffs`, `${i.home}/.claude`, `${i.home}/.codex`, ...i.others, ...seats, ...secrets.deny, ...guarded],
+        denyRead: [state, `${i.ticketDir}/scopes`, `${i.ticketDir}/diffs`, ...unkept, `${i.home}/.claude`, `${i.home}/.codex`, ...i.others, ...seats, ...secrets.deny, ...guarded],
         // The narrower path wins: this run's control directory and this ticket's folder, inside the state directory.
         allowRead: [i.ctl, i.ticketDir, ...secrets.allow],
       },

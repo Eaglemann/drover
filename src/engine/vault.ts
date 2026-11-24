@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { vaultPathProblem, vaultTempProblem } from '../config/vault';
 import { seatCtl, stateDir } from '../paths';
-import { real } from '../policy/actions';
+import { inside, real } from '../policy/actions';
 import { neverAuto } from '../policy/never';
 import type { ProjectConfig } from '../types';
 import { ownDir, readKept, validKey } from './folder';
@@ -69,6 +69,7 @@ export const SKIP = {
   empty: 'the vault has no commit yet', detached: 'the vault is on no branch', midway: 'the vault is in the middle of a merge, a rebase, a cherry-pick, a revert, a bisect or an am',
   unsafe: 'the vault\'s git config names a program drover does not know as safe', tooDirty: 'the vault has more than 500 uncommitted paths',
   sparse: 'the vault is a sparse checkout with more than 500 paths left out or uncommitted',
+  included: 'the vault\'s git config includes a file inside the vault', filtered: 'the vault runs its files through a git filter, which drover does not run',
 } as const;
 
 /**
@@ -76,7 +77,8 @@ export const SKIP = {
  * those paths are the owner's for the run). Else why not, a fixed text. The path is judged as a string first (`vaultPathProblem`: under
  * test the real vault is refused there, before any file or git call); then the folder, its `.git` (a directory of its own: the git
  * directory is named, never found through a pointer), a branch with a commit, nothing half done, a git config held to the allow-list
- * with the vault itself as a tree an agent writes, and the bound on the dirty set.
+ * with the vault itself as a tree an agent writes, no config file of it inside the vault's own tree, no clean filter, and the bound on
+ * the dirty set.
  */
 export async function vaultReady(deps: { git: GitReader }, config: ProjectConfig): Promise<{ co: Checkout; branch: string; head: string; dirty: string[] } | { skip: string }> {
   const path = config.vault?.path;
@@ -92,6 +94,13 @@ export async function vaultReady(deps: { git: GitReader }, config: ProjectConfig
   if (facts.branch === null || facts.branch.startsWith('refs/')) return { skip: SKIP.detached }; // a head that names something outside `refs/heads/` is on no branch
   if (deps.git.midway(co)) return { skip: SKIP.midway };
   if (await unsafeConfig(deps.git, 'vault', co, { trusted: config.trustedGitPrograms ?? [], trees: [path] }) !== null) return { skip: SKIP.unsafe };
+  // A config file inside the vault's tree is one Keeper could write, and the owner's own git reads it there with no safe setting.
+  const sources = await deps.git.configSources(co);
+  if (!sources) return { skip: SKIP.unread };
+  const [top, gitDir] = [real(path), real(co.gitDir)];
+  if (sources.files.map(real).some(file => inside(top, file) && !inside(gitDir, file))) return { skip: SKIP.included };
+  // drover's git runs no filter: a note committed in a vault that cleans its files (git-crypt, git-lfs) would be stored as written.
+  if (sources.cleans.length) return { skip: SKIP.filtered };
   const listed = await deps.git.dirty(co);
   const unlisted = await deps.git.unlisted(co);
   if (!listed || !unlisted) return { skip: SKIP.unread };
@@ -208,12 +217,23 @@ const IGNORE_FILE = 'a .gitignore: what the vault ignores is its owner\'s to say
 /** git takes a folder that holds a file of this name (with `objects/` and `refs/`) for a repository, and reads its `config`: no note is called that. */
 const HEAD_FILE = 'a file named HEAD: a git directory may be forming';
 
-/** The hits of a commit's paths, each with no line: a link, a submodule, a path inside a `.git` folder, and whatever `never` names. */
+/** A dot folder is where an editor, a host or a tool of the vault's owner keeps what it runs (`.obsidian`, `.github`, `.vscode`). */
+const DOT_PATH = 'a dot path: Keeper writes notes only';
+
+/**
+ * The hits of a commit's paths, each with no line: a link, a submodule, a path inside a `.git` folder, whatever `never` names, a path
+ * with a part that starts with a dot (said once, when none of the others names it), and each secret pattern the path itself matches.
+ */
 export function pathHits(changes: Change[], never: (rel: string) => string | null): Hit[] {
-  return changes.flatMap(c => [
-    c.link !== undefined ? 'a link' : null, c.gitlink ? 'a submodule' : null, /(^|\/)\.git(\/|$)/i.test(c.path) ? 'inside a .git folder' : null,
-    /(^|\/)HEAD$/i.test(c.path) ? HEAD_FILE : null, /(^|\/)\.gitignore$/i.test(c.path) ? IGNORE_FILE : null, never(c.path),
-  ].filter((what): what is string => what !== null).map(what => ({ path: c.path, line: null, what })));
+  return changes.flatMap(c => {
+    const named = [
+      c.link !== undefined ? 'a link' : null, c.gitlink ? 'a submodule' : null, /(^|\/)\.git(\/|$)/i.test(c.path) ? 'inside a .git folder' : null,
+      /(^|\/)HEAD$/i.test(c.path) ? HEAD_FILE : null, /(^|\/)\.gitignore$/i.test(c.path) ? IGNORE_FILE : null, never(c.path),
+    ].filter((what): what is string => what !== null);
+    const dot = !named.length && c.path.split('/').some(part => part.startsWith('.')) ? [DOT_PATH] : [];
+    const secrets = SECRET_PATTERNS.filter(p => pieces(c.path).some(part => p.re.test(part))).map(p => `${p.name} in the file's name`);
+    return [...named, ...dot, ...secrets].map(what => ({ path: c.path, line: null, what }));
+  });
 }
 
 /**

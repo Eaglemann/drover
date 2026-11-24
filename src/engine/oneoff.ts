@@ -4,7 +4,7 @@ import { READ_ONLY } from '../config/persona';
 import { widenProblem, writeApproved } from '../policy/scope';
 import type { Repo } from '../store/repo';
 import type { ProjectConfig, Stage, Ticket } from '../types';
-import { openTicket } from './commands';
+import { keyTaken, openTicket } from './commands';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
 
@@ -95,7 +95,8 @@ export async function startLoop(core: Core, i: LoopInput, vet?: (config: Project
   const { project, config } = loopPlan(repo, i);
   await vet?.(config);
   await requireSafeRepos(core.deps.git, config, knownTrees(core.deps.repo, config));
-  const n = Number(repo.getMeta('loop_seq') ?? 0) + 1;
+  let n = Number(repo.getMeta('loop_seq') ?? 0) + 1;
+  for (let taken = keyTaken(repo, `LOOP-${n}`); taken !== undefined && taken !== `LOOP-${n}`; taken = keyTaken(repo, `LOOP-${n}`)) n++; // a number held in another case is skipped
   const title = [...i.goal.split('\n').find(line => line.trim() !== '')!.trim()].slice(0, 80).join('');
   try {
     return await openTicket(core, {

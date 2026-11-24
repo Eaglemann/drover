@@ -10,8 +10,8 @@ import { plain } from '../../src/cli/format';
 import { seatHandlers } from '../../src/daemon/seats';
 import { takeOver } from '../../src/engine/control';
 import { evidenceFile, evidenceText } from '../../src/engine/evidence';
-import { settlers } from '../../src/engine/seats';
-import { BAD_OUTPUT, keepOutputs, MAX_OUTPUT, outputsDir, STAGE_OUTPUTS } from '../../src/engine/stage-panel';
+import { agentsLive, panelsOwed, settlers } from '../../src/engine/seats';
+import { BAD_OUTPUT, keepOutputs, MAX_OUTPUT, outputsDir, reviewedOutputs, STAGE_OUTPUTS } from '../../src/engine/stage-panel';
 import { seatDir, stateDir, ticketDir } from '../../src/paths';
 import type { Finding, Seat, StageRun, Ticket } from '../../src/types';
 import { answer, checks, feedbackPath, lastPrompt, liveRun, openAsk, ownHome, runDirOf, type ScriptedChecks, setup, teardown, withSettler, writeDefaultScope } from './helpers';
@@ -732,4 +732,38 @@ test('a reviewer of a stage\'s own panel is told of the copy it reviews, not of 
   await reportSpec(env);
   expect(lastPrompt(env.herdr)).toContain('This stage\'s own output, kept by drover, is in');
   expect(lastPrompt(env.herdr)).not.toContain('approved at the spec gate');
+  // C1 (final fix wave): with a spec approved before, a second spec run's reviewer is still told only of the copy it reviews
+  const first = specRun(env);
+  await review(env, 'readiness');
+  await answer(env.engine, env.repo, 'S-1', 'approve'); // the first spec gate: its kept copy is an approved one from now on
+  await env.engine.idle();
+  expect(reviewedOutputs(ticketOf(env), env.repo.runsFor('S-1')).map(r => r.path)).toEqual([join(outputsDir(ticketOf(env), first), 'spec.md')]); // what any other seat would be pointed at
+  await env.engine.moveTicket('S-1', 'spec');
+  await env.engine.idle();
+  const second = await reportSpec(env);
+  expect(second.id).not.toBe(first.id);
+  const typed = lastPrompt(env.herdr);
+  expect(typed).toContain(`This stage's own output, kept by drover, is in ${outputsDir(ticketOf(env), second)}`);
+  expect(typed).not.toContain(outputsDir(ticketOf(env), first));
+  expect(typed).not.toContain('approved at the spec gate');
+});
+
+// ---- The final fix wave of plan 5
+
+test('a stage panel whose reviewers wait on a held kind holds one agent slot, its run\'s, not two', async () => { // E5
+  const env = await specEnv({ top: { limits: { max_agents: 2, max_active_tickets: 3 } }, personas: {
+    comprehension: '---\nagent: claude\ncan: [read_code, comment, reject_stage]\n---\nYou read.\n', readiness: '---\nagent: claude\ncan: [read_code, comment, reject_stage]\n---\nYou ask.\n',
+  } });
+  const { repo, clock } = env;
+  repo.setHold({ kind: 'claude', since: clock.now(), resetsAt: clock.now() + 3_600_000, probeAt: null, asked: false }); // the reviewers' kind is at its plan limit
+  await reportSpec(env);
+  expect(repo.seatsForRun(specRun(env).id).map(s => s.state)).toEqual(['queued', 'queued']);
+  expect(specRun(env)).toMatchObject({ state: 'checking', persona: 'planner' });
+  expect(agentsLive(repo, 'shop')).toBe(1); // S-1's run, which its reviewers will sit on
+  expect(panelsOwed(repo, 'shop', 'S-2')).toBe(0);
+  // so a second ticket's fake planner takes the other slot
+  await start(env, 'S-2');
+  await env.engine.idle();
+  expect(repo.getTicket('S-2')).toMatchObject({ state: 'active' });
+  expect(repo.liveRuns().find(r => r.ticket === 'S-2')).toMatchObject({ stageId: 'spec', state: 'working' });
 });

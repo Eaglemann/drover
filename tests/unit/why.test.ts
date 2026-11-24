@@ -11,8 +11,14 @@ test.each([
 test('only approving a grant, a diff or a budget ask needs a reason', () => {
   expect(WHY_KINDS).toEqual(['grant', 'diff', 'budget']);
   expect(MAX_WHY).toBe(300);
-  for (const kind of WHY_KINDS) expect(needsWhy({ type: 'approve', kind }, 'approve')).toBe(true);
-  for (const [kind, answer] of [['diff', 'reject'], ['diff', 'look again'], ['gate', 'approve'], ['vault', 'approve'], ['reviewer', 'approve']] as const) expect(needsWhy({ type: 'approve', kind }, answer)).toBe(false);
+  for (const kind of WHY_KINDS) expect(needsWhy({ type: 'approve', kind, subject: null }, 'approve')).toBe(true);
+  for (const [kind, answer] of [['diff', 'reject'], ['diff', 'look again'], ['gate', 'approve'], ['vault', 'approve'], ['reviewer', 'approve']] as const) expect(needsWhy({ type: 'approve', kind, subject: null }, answer)).toBe(false);
+});
+
+test('approving a vault ask that restores a reverted write needs a reason; a look-only vault ask and a reject do not', () => { // V-M10
+  expect(needsWhy({ type: 'approve', kind: 'vault', subject: 'a'.repeat(40) }, 'approve')).toBe(true);
+  expect(needsWhy({ type: 'approve', kind: 'vault', subject: 'a'.repeat(40) }, 'reject')).toBe(false);
+  expect(needsWhy({ type: 'approve', kind: 'vault', subject: null }, 'approve')).toBe(false);
 });
 
 test('the two refusals are fixed texts', () => {

@@ -1,6 +1,6 @@
 /**
  * The reason on an approval (addendum section 7): one cleaned line a human gives with `approve`, kept on the ask. Approving a grant, a
- * diff finding or a budget needs one; a gate takes one or none. It is the human's own text and is still never typed into a pane: it
+ * diff finding, a budget or the restore of a reverted vault write needs one; a gate takes one or none. It is the human's own text and is still never typed into a pane: it
  * reaches an agent only inside a file the daemon writes.
  */
 import { plain } from '../cli/format';
@@ -17,6 +17,6 @@ export function cleanWhy(text: string): string | null {
   return line === '' || [...line].length > MAX_WHY ? null : line;
 }
 
-/** Whether `answer` to `ask` must come with a reason. */
-export const needsWhy = (ask: Pick<Ask, 'type' | 'kind'>, answer: string): boolean =>
-  ask.type === 'approve' && answer === 'approve' && WHY_KINDS.includes(ask.kind);
+/** Whether `answer` to `ask` must come with a reason: approving one of `WHY_KINDS`, or a `vault` ask that restores a write drover reverted (the one with a subject). */
+export const needsWhy = (ask: Pick<Ask, 'type' | 'kind' | 'subject'>, answer: string): boolean =>
+  ask.type === 'approve' && answer === 'approve' && (WHY_KINDS.includes(ask.kind) || (ask.kind === 'vault' && ask.subject !== null));

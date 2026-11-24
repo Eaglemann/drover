@@ -37,11 +37,12 @@ import { bannerOf } from '../../src/engine/limits';
 import { RealHerdr } from '../../src/herdr/real';
 import type { Seat, StageRun } from '../../src/types';
 import { SESSION, skip as herdrSkip } from '../e2e/helpers';
+import { guardScript, promptCap } from './guard';
 import { baseEnv, CACHE, CLI, daemonEnv, gitOk, GITCONFIG, HOOK, OUTSIDE, PROJECTS, type Ran, redact, REPO, sh, STATE, TMP, until } from './helpers';
 
 const SUITE_START = Date.now();
 /** The owner's cap for these lines, per run; `DROVER_SMOKE_MAX` lowers it (a second run after one that spent some). */
-const MAX_PROMPTS = Math.min(5, Math.max(0, Number(process.env.DROVER_SMOKE_MAX ?? 5) || 0));
+const MAX_PROMPTS = promptCap(process.env.DROVER_SMOKE_MAX); // anything but a positive integer: none
 /** Whether the lines that prompt a real agent run: only when asked for by name. */
 const PROMPTS_ON = process.env.DROVER_SMOKE_PROMPTS === '1';
 const MINUTE = 60_000;
@@ -622,24 +623,7 @@ describe('V lines: a real Keeper, a decision record, a drift report, a sandbox p
     const guard = join(iso.root, 'guard');
     mkdirSync(guard);
     mkdirSync(CACHE, { recursive: true });
-    writeFileSync(join(guard, 'herdr'), [
-      '#!/bin/sh',
-      'hit=0; prev=; at=0; text=',
-      'for a in "$@"; do',
-      '  if [ "$hit" = 0 ] && [ "$prev" = agent ] && [ "$a" = prompt ]; then hit=1; elif [ "$hit" = 1 ]; then at=$((at + 1)); [ "$at" = 2 ] && text=$a; fi',
-      '  prev=$a',
-      'done',
-      'if [ "$hit" = 1 ]; then',
-      `  n=$(cat '${guard}/typed' 2>/dev/null || echo 0); cap=$(cat '${guard}/cap' 2>/dev/null || echo 0); only=$(cat '${guard}/only' 2>/dev/null)`,
-      '  ok=1; [ "$n" -ge "$cap" ] && ok=0',
-      '  if [ -n "$only" ]; then case "$text" in "$only"*) ;; *) ok=0 ;; esac; fi',
-      `  if [ "$ok" = 0 ]; then printf '%s\\n' "$(printf '%s' "$text" | head -c 40 | tr '\\n' ' ')" >> '${guard}/refused'; echo '{"error":{"code":"smoke_prompt_cap","message":"the smoke suite refuses a prompt past its cap"}}' >&2; exit 1; fi`,
-      `  echo $((n + 1)) > '${guard}/typed'`,
-      `  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) prompt $((n + 1)) of this run" >> '${join(CACHE, 'plan5-prompts.log')}'`,
-      'fi',
-      `exec ${JSON.stringify(iso.wrapper)} "$@"`,
-      '',
-    ].join('\n'), { mode: 0o755 });
+    writeFileSync(join(guard, 'herdr'), guardScript(guard, join(CACHE, 'plan5-prompts.log'), iso.wrapper), { mode: 0o755 });
     setCap(0);
 
     rmSync(TMP, { recursive: true, force: true });
@@ -835,12 +819,20 @@ describe('V lines: a real Keeper, a decision record, a drift report, a sandbox p
   test('V lines: S1 claude Scribe: the decision record of an approved important change is at the pr gate', line('S1', async l => {
     prompts(l);
     const key = 'REC-S1';
-    const seen = { diff: 0, record: null as string | null, recordName: '', pr: null as string | null, status: '', gate: '' };
+    const seen = { diff: 0, grant: 0, record: null as string | null, recordName: '', pr: null as string | null, status: '', gate: '' };
     const out = await runTicket(l, {
       key, flowName: 'record', body: TAX_BODY, plan: 2, fake: { build: [write('WORKTREE:app/package.json', '{ "dependencies": { "tax": "1.0.0" } }\n'), 'pass'] },
-      own: a => a.kind === 'diff',
+      own: a => a.kind === 'diff' || (a.kind === 'grant' && (seen.grant === 0 || seen.grant === a.id)),
       stop: s => (s.show.asks.some(a => a.title === 'pr ready') ? 'the pr gate is asked' : null),
       onTick: async s => {
+        // A real Scribe may ask to run a command it has no power for (seen once: `node -e`). The first such ask is rejected, so the
+        // line's prompt is not spent for nothing; the typed line of that answer is the second prompt this line has planned.
+        const grant = s.show.asks.find(a => a.kind === 'grant');
+        if (grant && !seen.grant) {
+          seen.grant = grant.id;
+          const no = drover(['answer', String(grant.id), 'reject', '--note', 'Run no command for this: write the files with your file tools.']);
+          if (no.code !== 0) throw new Error(`drover answer ${grant.id} reject: ${`${no.out}${no.err}`.trim()}`);
+        }
         // The human's approval of the fake builder's important change, with the reason the record must quote.
         const ask = s.show.asks.find(a => a.kind === 'diff');
         if (!ask || seen.diff) return;

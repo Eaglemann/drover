@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { KEEP_ENV, runGroup } from './check';
 import { ownDir } from './folder';
@@ -191,6 +191,16 @@ export interface GitReader {
    * committer drover's fixed identity, and a message of drover's own form (`DROVER_MESSAGE`). Null for any other commit, and when git fails.
    */
   droverCommit(co: Checkout, sha: string): Promise<{ parent: string; message: string } | null>;
+  /**
+   * The commits that are in the head's history and not in `from`'s, newest first, at most 1000: each with whether it is one drover made
+   * (as `droverCommit` judges), its first parent and its whole message. Null when git fails or `from` is no commit id.
+   */
+  /**
+   * Where git reads the config from at `co`, as absolute paths: every file an entry comes from, and every file an `include.path` or
+   * `includeIf.<condition>.path` entry names, taken or not. And the keys `filter.<name>.clean` whose value is not empty. A plain read.
+   */
+  configSources(co: Checkout): Promise<{ files: string[]; cleans: string[] } | null>;
+  commitsSince(co: Checkout, from: string): Promise<{ sha: string; parent: string; drover: boolean; message: string }[] | null>;
 }
 
 const TIMEOUT_MS = 30_000;
@@ -1076,6 +1086,30 @@ export const realGit: GitReader = {
   async droverCommit(co, sha) {
     const git = await inVault(co);
     return git && droverCommit(git, sha);
+  },
+
+  // Each entry is `<origin>\0<key>\n<value>\0`; an origin that is no file (the command line, a blob) names no path.
+  async configSources(co) {
+    const r = await run(co, ['config', '--list', '--show-origin', '-z'], { plain: true });
+    if (r.code !== 0) return null;
+    const parts = r.out.toString('utf8').split('\0');
+    const files = new Set<string>();
+    const clean = new Map<string, string>(); // the last value of a key is the one git uses
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const [origin, entry] = [parts[i]!, parts[i + 1]!];
+      const [key, value] = entry.includes('\n') ? [entry.slice(0, entry.indexOf('\n')), entry.slice(entry.indexOf('\n') + 1)] : [entry, ''];
+      const from = origin.startsWith('file:') ? resolve(co.path, origin.slice('file:'.length)) : null;
+      if (from !== null) files.add(from);
+      if (/^include(if\..*)?\.path$/i.test(key) && value !== '') files.add(value.startsWith('~/') ? join(homedir(), value.slice(2)) : resolve(from === null ? co.path : dirname(from), value));
+      if (/^filter\..*\.clean$/i.test(key)) clean.set(key, value);
+    }
+    return { files: [...files], cleans: [...clean].filter(([, value]) => value.trim() !== '').map(([key]) => key) };
+  },
+
+  async commitsSince(co, from) {
+    const git = OBJECT_ID.test(from) ? await inVault(co) : null;
+    const all = git && await commitsIn(git, ['-n', '1000', ...revs(`${from}..HEAD`)]);
+    return all ? all.map(c => ({ sha: c.sha, parent: c.parents[0] ?? '', message: c.message, drover: c.drover && c.parents.length === 1 && DROVER_MESSAGE.test(c.message) })) : null;
   },
 
   /*

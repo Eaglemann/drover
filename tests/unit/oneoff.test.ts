@@ -377,3 +377,27 @@ test('a loop whose persona edits code is audited before its condition is checked
   expect(reader.repo.getRun(read.id)!.audit).toBeNull();
   expect(reader.repo.logFor('LOOP-1').filter(e => e.action.startsWith('audit.'))).toEqual([]);
 });
+
+// ---- The final fix wave of plan 5 (D-M6): a key that differs from a ticket's only by case is one folder on a volume that folds case
+
+test('openTicket refuses a key that differs from a ticket\'s only by case, by name, and touches nothing of that ticket', async () => {
+  const { engine, repo } = await setup();
+  await engine.addTicket({ project: 'shop', key: 's-1', title: 'The human\'s', body: 'Body' });
+  const before = readFileSync(join(ticketDir('s-1'), 'ticket.md'), 'utf8');
+  const { config } = await loop(engine, withUntil);
+  let vetted = 0;
+  await expect(engine.op(core => openTicket(core, { key: 'S-1', project: 'shop', title: 'T', body: 'B', kind: 'review', config: config!, dry: false, vet: () => void vetted++ })))
+    .rejects.toMatchObject({ code: 'duplicate_ticket', message: 'a ticket whose key differs only by case exists: s-1' });
+  expect(vetted).toBe(0);
+  expect(readFileSync(join(ticketDir('s-1'), 'ticket.md'), 'utf8')).toBe(before);
+  expect(repo.listTickets().map(t => t.key).sort()).toEqual(['LOOP-1', 's-1']);
+});
+
+test('a loop skips the number a ticket of the human\'s holds in another case', async () => {
+  const { engine, repo } = await setup();
+  await engine.addTicket({ project: 'shop', key: 'loop-1', title: 'The human\'s', body: 'Body' });
+  expect(await loop(engine, withUntil)).toMatchObject({ key: 'LOOP-2' });
+  expect(repo.getMeta('loop_seq')).toBe('2');
+  expect(readFileSync(join(ticketDir('loop-1'), 'ticket.md'), 'utf8')).toContain('The human\'s');
+  expect(await loop(engine, withUntil)).toMatchObject({ key: 'LOOP-3' });
+});

@@ -384,6 +384,20 @@ test.each([['needed for the tax lib', 'Why: Needed for the TAX lib.'], ['Complia
     await expect(env.engine.agentDone({ runId: env.run.id }, { status: 'pass', summary: 'written' })).rejects.toMatchObject({ code: 'pr_reason', message: PR_HOLDS_REASON });
   });
 
+// D-M1 (final fix wave): the comparison is on letters and digits alone, so markup put between a reason's words does not hide it.
+test.each([['bold', 'needed for the **tax** lib'], ['a quote', '> needed for the\n> tax lib'], ['a comment', 'needed for the<!-- --> tax lib'], ['code and dashes', '`needed`-for-the_tax (lib)'],
+  ['other punctuation', 'Needed, for: the "tax" lib!']])('a reason marked up with %s is still found in pr.md', async (_n, text) => {
+  const env = await atPr({ important: [change('api', 'needed for the tax lib')], prText: `Adds the tax library.\n\n${text}` });
+  await expect(env.engine.agentDone({ runId: env.run.id }, { status: 'pass', summary: 'written' })).rejects.toMatchObject({ code: 'pr_reason', message: PR_HOLDS_REASON });
+});
+
+test.each([['....ok......................', 'It is ok to merge.'], ['a - b - c - d', 'see a b for c']])('a reason that is short once its marks are gone (%p) is not looked for', async (reason, text) => {
+  const env = await atPr({ important: [change('api', reason)], prText: text });
+  wrote(env, RECORD, `S-1: ${reason}`);
+  await done(env);
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate' });
+});
+
 test('the policy a pr run is judged by after its stage is the one its hook had', async () => {
   const env = await atPr();
   wrote(env, RECORD, GOOD);
