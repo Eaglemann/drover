@@ -26,8 +26,9 @@ import { ticketUsage } from './budget';
 import type { Core } from './core';
 import { message } from './errors';
 import { keepFile, readKept } from './folder';
-import { MAX_RAISED, panelFindings } from './panel';
+import { MAX_RAISED, panelDropped, panelFindings } from './panel';
 import { ruleWords } from './rules';
+import { shownProof } from './stage-panel';
 import { WHY_KINDS } from './why';
 
 export const MAX_EVIDENCE = 512 * 1024;
@@ -132,12 +133,8 @@ function loggedLines(said: LogEntry[]): string[] {
  * A panel run's reviewers: each one's tally, its blocking and `raise` findings with what became of each, and how many were dropped. `atGate`: a pr gate listed this run's findings.
  * The same for a run of a stage with a panel of its own (stage-panel.ts), whose `raise` findings its own gate lists.
  */
-function panelLines(ticket: Ticket, run: StageRun, stage: Stage | undefined, said: LogEntry[], atGate: boolean): string[] {
-  const dropped = new Map<string, number>(); // per reviewer, as its last `panel.drop` line says
-  for (const e of said) {
-    const m = e.action === 'panel.drop' ? /^(.*): (\d+) dropped$/.exec(e.reason ?? '') : null;
-    if (m) dropped.set(m[1]!, Number(m[2]));
-  }
+function panelLines(ticket: Ticket, run: StageRun, stage: Stage | undefined, atGate: boolean): string[] {
+  const dropped = panelDropped(ticket, run); // per reviewer, as the run's last settle kept it: an earlier settle's count says nothing of these findings
   const back = run.state === 'rejected' ? `sent back to ${bare(stage?.onReject ?? run.stageId, MAX_NAME)}` : 'not sent back';
   let raised = 0; // in the order the pr gate lists them (panel.ts `raiseText`), which shows the first `MAX_RAISED`
   return Object.entries(panelFindings(ticket, run)).flatMap(([persona, all]) => {
@@ -147,7 +144,7 @@ function panelLines(ticket: Ticket, run: StageRun, stage: Stage | undefined, sai
     return [
       `panel ${bare(persona, MAX_NAME)}: ${count('blocking')} blocking, ${count('raise')} to raise, ${count('nit')} nits`,
       ...listed(shown, ({ f, became }) => [`${f.severity} ${bare(f.repo, MAX_NAME)}:${quoted(f.file, MAX_PATH)}:${Number(f.line)} ${quoted(f.text)}: ${became}`]),
-      ...(dropped.has(persona) ? [`dropped: ${dropped.get(persona)}`] : []),
+      ...(Object.hasOwn(dropped, persona) ? [`dropped: ${Number(dropped[persona])}`] : []),
     ];
   });
 }
@@ -157,14 +154,18 @@ function runLines(repo: Repo, ticket: Ticket, run: StageRun, said: LogEntry[], a
   const stage = ticket.config?.stages.find(s => s.id === run.stageId);
   const used = [run, ...repo.seatsForRun(run.id)].flatMap(x => (x.tokens === null ? [] : [x.tokens])); // a panel's or a judge's seats count for their run
   const tokens = used.length ? `${tokenCount(used.reduce((sum, n) => sum + n, 0))} tokens` : 'tokens unknown';
+  let proof = run.proof; // while its stage's panel decides the run has none: what it earned is in the panel's record (stage-panel.ts)
+  try {
+    proof = shownProof(ticket, run);
+  } catch { /* a record that cannot be read: the run's own */ }
   const who = stage?.owner === 'human' ? 'human' : run.persona === null ? 'drover' : bare(run.persona, MAX_NAME);
   return [
-    `### ${String(run.n).padStart(2, '0')}-${bare(run.stageId, MAX_NAME)}: ${run.state}, proof ${run.proof ?? 'none'}, ${who}, round ${run.round}, ${tokens}`,
+    `### ${String(run.n).padStart(2, '0')}-${bare(run.stageId, MAX_NAME)}: ${run.state}, proof ${proof ?? 'none'}, ${who}, round ${run.round}, ${tokens}`,
     ...loggedLines(said.filter(e => e.action.startsWith('check.') || e.action.startsWith('script.'))),
     ...readable(() => ruleWords(ticket, run).map(([name, words]) => `rules ${bare(name, MAX_NAME)}: ${words}`), [`rules: ${UNREAD}`]), // the daemon's own record of the run's linters (rules.ts)
     ...(said.some(e => e.action === 'audit.pass') ? traceLines(ticket, run) : []),
     ...loggedLines(said.filter(e => e.action.startsWith('judge.'))),
-    ...readable(() => panelLines(ticket, run, stage, said, atGate), [`panel: ${UNREAD}`]),
+    ...readable(() => panelLines(ticket, run, stage, atGate), [`panel: ${UNREAD}`]),
   ];
 }
 

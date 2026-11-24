@@ -1,4 +1,4 @@
-Implement the approved spec. It is spec.md in the ticket folder, in the newest stage directory whose name ends in -spec.
+Implement the approved spec. It is spec.md in the ticket folder: under outputs/, in the newest directory whose name ends in -spec, when there is one (the copy its reviewers read and you approved), otherwise in the newest stage directory whose name ends in -spec.
 Work on the ticket branch in the worktree for each repo you change.
 Write tests for the acceptance criteria and run them.
 Do not commit; drover commits the stage's changes when the stage passes.

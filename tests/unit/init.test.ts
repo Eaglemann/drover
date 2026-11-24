@@ -345,3 +345,11 @@ test('the template ships the two spec reviewers as the spec stage\'s panel', asy
   expect(TEMPLATE_FILES).toContain('prompts/spec-review.md');
   expect(template('drover.yaml')).toMatch(/^#   panel +.*\n(#  .*\n)*#   panel_prompt +/m); // the stage-key comment names both
 });
+
+test('the template\'s later stages are pointed at the spec the panel read, kept under outputs/', () => { // Task 10 fix round 1, F2
+  const template = (f: string): string => readFileSync(join(import.meta.dir, '../../src/init/template', f), 'utf8');
+  const KEPT = 'spec.md in the ticket folder: under outputs/, in the newest directory whose name ends in -spec, when there is one (the copy its reviewers read and you approved), otherwise in the newest stage directory whose name ends in -spec';
+  expect(template('prompts/build.md').split('\n')[0]).toBe(`Implement the approved spec. It is ${KEPT}.`);
+  expect(template('prompts/review.md').split('\n')[1]).toBe(`For a ticket of this project, the approved spec is ${KEPT}: review against it and its acceptance criteria.`);
+  expect(template('prompts/manual-test.md')).toContain('each acceptance criterion in the approved spec.md (in the ticket folder under outputs/, in the newest directory whose name ends in -spec)');
+});

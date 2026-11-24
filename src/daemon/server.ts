@@ -23,6 +23,7 @@ import { accept, setAuto } from '../engine/proposals';
 import { notesDraft } from '../engine/reject-notes';
 import type { Engine } from '../engine/engine';
 import { runTrees, treeNow } from '../engine/stage-diff';
+import { shownProof } from '../engine/stage-panel';
 import { boardView, inboxRows, otherFlow, stats } from '../engine/views';
 import { orderedWorktrees, rootPane } from '../engine/worktrees';
 import { type HerdrDriver, HerdrError } from '../herdr/driver';
@@ -327,7 +328,7 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
         kind: ticket.kind,
         prs: repo.prsFor(ticket.key),
         seats: repo.seatsForTicket(ticket.key),
-        runs: repo.runsFor(ticket.key).map(r => ({ ...r, artifact: artifactOf(ticket.key, r) })),
+        runs: repo.runsFor(ticket.key).map(r => ({ ...r, proof: shownProof(ticket, r), artifact: artifactOf(ticket.key, r) })), // a run whose panel decides: the proof it earned (stage-panel.ts)
         asks: repo.openAsks().filter(a => a.ticket === ticket.key),
         worktrees: repo.worktreesFor(ticket.key),
       };

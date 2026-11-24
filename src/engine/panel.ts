@@ -377,6 +377,26 @@ export function panelFindings(ticket: Ticket, run: StageRun): Record<string, Fin
   return out;
 }
 
+/** What the run's panel was last settled with, from the daemon's record of it (`panelVerdict` writes it whole at every settle); nothing for a run that has none. */
+function settledOf(ticket: Ticket, run: StageRun): Settled {
+  const kept = readKept(settledFile(ticket, run));
+  return kept === undefined ? { without: [], dropped: {} } : JSON.parse(kept);
+}
+
+/** Per reviewer, how many of its findings the run's last settle dropped for pointing nowhere (the evidence file). */
+export const panelDropped = (ticket: Ticket, run: StageRun): Record<string, number> =>
+  Object.fromEntries(Object.entries(settledOf(ticket, run).dropped).map(([persona, d]) => [persona, d.all]));
+
+/** Where the run's panel passed short, one fixed sentence each, for a gate: each reviewer it passed without, and per reviewer the findings dropped for pointing nowhere. */
+export function shortfalls(ticket: Ticket, run: StageRun): string[] {
+  const settled = settledOf(ticket, run);
+  return [
+    ...settled.without.map(persona => plain(`The review panel passed without reviewer ${persona}: it did not finish, and you approved that.`)),
+    ...Object.entries(settled.dropped).map(([persona, d]) =>
+      plain(`${d.all} finding(s) of reviewer ${persona} pointed at no file and line and were dropped${d.blocking ? `, ${d.blocking} of them blocking` : ''}.`)),
+  ];
+}
+
 /**
  * What the pr gate shows of the ticket's latest passed panel: each reviewer it passed without, each
  * reviewer whose findings were dropped for pointing nowhere (how many, and how many of those were
@@ -387,13 +407,7 @@ export function panelFindings(ticket: Ticket, run: StageRun): Record<string, Fin
 export function raiseText(repo: Repo, ticket: Ticket): string {
   const run = repo.runsFor(ticket.key).findLast(r => r.state === 'passed' && ticket.config!.stages.find(s => s.id === r.stageId)?.owners !== undefined);
   if (!run) return '';
-  const kept = readKept(settledFile(ticket, run));
-  const settled: Settled = kept === undefined ? { without: [], dropped: {} } : JSON.parse(kept);
-  const said = [
-    ...settled.without.map(persona => `The review panel passed without reviewer ${persona}: it did not finish, and you approved that.`),
-    ...Object.entries(settled.dropped).map(([persona, d]) =>
-      `${d.all} finding(s) of reviewer ${persona} pointed at no file and line and were dropped${d.blocking ? `, ${d.blocking} of them blocking` : ''}.`),
-  ];
+  const said = shortfalls(ticket, run);
   const lines = Object.entries(panelFindings(ticket, run)).flatMap(([persona, list]) =>
     list.filter(f => f.severity === 'raise').map(f => plain(`${persona}: ${f.repo}:${f.file}:${f.line}: ${[...f.text].slice(0, MAX_SHOWN).join('')}`)));
   const more = lines.length > MAX_RAISED ? [`and ${lines.length - MAX_RAISED} more in ${runPath(ticket.key, run.n, run.stageId)}`] : [];

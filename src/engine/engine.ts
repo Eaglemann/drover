@@ -31,6 +31,7 @@ import { rulesBeforeSetup } from './rules';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
 import { supervise } from './supervisor';
 import { approval, carried, closeAwaited, closeWaitOver, recordBase, resumeCommit } from './stage-diff';
+import { keepOutputs } from './stage-panel';
 import { runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
@@ -201,6 +202,7 @@ export class Engine {
       vetReport(this.core, ticket, run, r); // so is this
       if (r.status === 'pass') await audit(this.core, ticket, run, stage); // and an audited stage's pass before its agent audited itself
       if (r.status === 'pass' && stage.id === 'pr') await holdPr(this.core, ticket, run); // and a pr stage without its text; what is kept is what its gate shows
+      if (r.status === 'pass') keepOutputs(ticket, run, stage); // last of what can refuse: a stage with a panel keeps what its reviewers will read (stage-panel.ts)
       if (scope) holdSpec(ticket, run, scope);
       agentReported(this.core, run.id); // the report holds: a limited ticket's agent is not limited (limits.ts)
       const actor: Actor = `persona:${run.persona}`;

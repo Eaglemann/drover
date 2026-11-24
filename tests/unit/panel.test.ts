@@ -860,3 +860,14 @@ test('one line counter bounds worktree and output findings together', () => {
   expect(checkFindings(wts, [...inTree, staged()], lineCounter(), outputs)).toEqual({ kept: inTree, dropped: 1 });
   expect(checkFindings(wts, [staged(), ...inTree], lineCounter(), outputs)).toEqual({ kept: [staged(), ...inTree.slice(0, 3)], dropped: 1 });
 });
+
+// Fix round 1, F5: `@stage` is among the repos of a stage's own panel only, also where a reviewer's file is read at its `done`.
+test('a reviewer of a panel stage that names the repo @stage has its done refused', async () => {
+  const env = await atPanel();
+  const seat = working(env, 'skeptic');
+  writeFileSync(join(seatDir('S-1', seat.id), 'findings.skeptic.json'), JSON.stringify([{ severity: 'nit', repo: '@stage', file: 'spec.md', line: 1, text: 'x' }]));
+  let thrown: unknown;
+  await env.engine.op(core => seatDone(core, seat.id, 'ok')).catch(e => void (thrown = e));
+  expect(thrown).toMatchObject({ code: 'bad_findings', message: 'finding 1: repo must be one of the ticket\'s repos (it may be left out only when there is one)' });
+  expect(env.repo.getSeat(seat.id)!.state).toBe('working');
+});

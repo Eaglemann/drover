@@ -7,7 +7,7 @@ import { type CheckOutcome, checkSteps } from './loop';
 import { judging, conditionMet } from './judging';
 import { failedRound } from './rounds';
 import { checkedTrees, forgetClose, forgetStale } from './stage-diff';
-import { paneled } from './stage-panel';
+import { forgetPanel, paneled } from './stage-panel';
 import { runTo } from './transitions';
 import { pointerChanged } from './worktrees';
 
@@ -28,6 +28,7 @@ export async function afterReportedPass(core: Core, ticket: Ticket, run: StageRu
   const { repo, clock } = core.deps;
   forgetClose(core, run.id); // a pane meant to go for an earlier pass's commit is not meant to go for this one
   forgetStale(ticket, run); // nor is a stale re-check of an earlier pass counted towards this one's stop
+  forgetPanel(ticket, run); // nor the panel of an earlier report, and the changes around it (stage-panel.ts)
   runTo(repo, run.id, 'checking', { summary, proof: null, limited: 0 });
   if (!stage.check) return conditionMet(core, ticket, run, stage, 'reported', summary);
   waitsOf(core).set(run.id, clock.now());

@@ -22,6 +22,7 @@ import { buildPrompt } from './prompt';
 import { resumable, resumedLine, resumeFallback } from './resume';
 import { runTo } from './transitions';
 import { orderedWorktrees } from './worktrees';
+import { reviewedOutputs } from './stage-panel';
 
 /**
  * What Claude Code 2.1 prints in its trust dialog, with every space and line break taken out: herdr
@@ -173,7 +174,7 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
       if (why === TRUST_REFUSED) throw new Error(`${TRUST_REFUSED}: run CLAUDE_CONFIG_DIR=${quote(agentHomes().claude)} claude in ${own ? o.dir : o.worktrees[0]!.path} once and accept it, then retry`);
       if (why) throw new Error(why);
       const text = resumed ? resumedLine({ cli: cliPath(run.id), runDir: o.dir, feedbackFile: fed })
-        : buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: o.dir, worktreesFile: o.worktreesFile, cli: cliPath(run.id), feedbackFile: fed, inRunDir: own });
+        : buildPrompt({ persona, stagePrompt, ticketDir: ticketDir(ticket.key), runDir: o.dir, worktreesFile: o.worktreesFile, cli: cliPath(run.id), feedbackFile: fed, inRunDir: own, reviewed: reviewedOutputs(at.ticket, repo.runsFor(ticket.key)) });
       // Once the resumed line went out (now, or after a dialog that held it back): the self-audit state and the kept rounds go on with the
       // session, and so does the time of its last try after a limit (limits.ts).
       const carry = resumed && (() => {
