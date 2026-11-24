@@ -12,6 +12,7 @@ import type { Ask, Grant } from '../types';
 import { insertAsk, logApplied } from './asks';
 import type { Core } from './core';
 import { ticketTo } from './transitions';
+import { hasOpenAsk } from './recovery'; // a cycle: used only when called
 
 /** What a grant's `detail` holds: the ask to raise for it (`title`, `body`), and for a `file` grant what to widen. */
 export interface GrantDetail { title?: string; body?: string; repo?: string; path?: string; category?: string }
@@ -61,7 +62,7 @@ export function raiseGrant(core: Core, runId: number, grantId: number, title: st
   const ticket = core.ticket(run.ticket);
   const why = !LIVE_RUN_STATES.includes(run.state) ? 'its run has ended'
     : run.state === 'checking' && run.paneId === null ? 'its agent\'s pane was closed for its commit'
-    : repo.openAsks().some(a => a.ticket === ticket.key) ? 'the ticket has an open ask'
+    : hasOpenAsk(repo, ticket.key) ? 'the ticket has an open ask'
     : ticket.state !== 'active' && ticket.state !== 'paused' ? `the ticket is ${ticket.state}` : null;
   if (why) {
     repo.updateGrant(grant.id, { state: 'rejected' });

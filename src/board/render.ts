@@ -118,20 +118,26 @@ function boardLines(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols
   for (let i = from; i < from + depth; i++) {
     lines.push(`|${columns.map(c => {
       const t = c.tickets[i];
-      const cell = fit(t ? ` ${t.key} ${t.mark}` : '', w);
+      const cell = fit(t ? ` ${t.key}${t.vaultFailed ? ' v!' : ''} ${t.mark}` : '', w); // `v!`: its latest remember run failed (the vault was not written)
       return ui.focus === 'board' && t !== undefined && t.key === ticketKey ? REVERSE + cell + RESET : cell;
     }).join('')}${rest}|`);
   }
   return lines;
 }
 
+/** `vault: <reason>` when the ticket's latest `remember` run failed: its fixed reason, the run's summary. */
+function vaultLine(runs: { stageId: string; state: string; summary: string | null }[]): string[] {
+  const last = runs.findLast(r => r.stageId === 'remember');
+  return last?.state === 'failed' ? [`vault: ${plain(last.summary ?? '')}`] : [];
+}
+
 /**
  * A row under the columns, of the tickets of a flow that is not the default one or of the reviews: its name, then each of `items` as
  * `<key> <mark> (<stage>)`, the selected one in reverse video. When the items up to the selected one do not fit, the row starts at the selected one.
  */
-function rowLine(name: string, items: { key: string; mark: string; stageId: string }[], ui: Ui, ticketKey: string | undefined, cols: number): string {
+function rowLine(name: string, items: { key: string; mark: string; stageId: string; vaultFailed?: boolean }[], ui: Ui, ticketKey: string | undefined, cols: number): string {
   const label = plain(` ${name}  `);
-  const cells = items.map(r => plain(`${r.key} ${r.mark} (${r.stageId})`));
+  const cells = items.map(r => plain(`${r.key}${r.vaultFailed ? ' v!' : ''} ${r.mark} (${r.stageId})`));
   const at = ui.focus === 'board' ? items.findIndex(r => r.key === ticketKey) : -1;
   const room = cols - 2 - Bun.stringWidth(label);
   const lead = (from: number) => cells.slice(from, Math.max(at, 0)).map(c => `${c}  `).join('');
@@ -227,6 +233,7 @@ function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { 
       `${t.key}  ${t.title}`,
       `${t.state}  ${t.stageId ?? '-'}${t.takenOver ? '  taken over' : ''}${t.kind === 'ticket' ? '' : `  ${t.kind}`}`,
       ...(ticket?.held ? [`waits: ${ticket.held}`] : []),
+      ...vaultLine(d.show.runs),
       tokensLine(d.show),
       ...(d.show.prs.length ? ['pull requests:', ...d.show.prs.map(prLine)] : []),
       'runs:',

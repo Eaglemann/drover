@@ -73,6 +73,8 @@ export function loopPlan(repo: Pick<Repo, 'listProjects' | 'getProject'>, i: Loo
   const { name, config } = having[0]!;
   const persona = (name: string) => (Object.hasOwn(config.personas, name) ? config.personas[name]! : undefined);
   if (!persona(i.persona)) refuse(`unknown persona ${i.persona}`);
+  // The vault's keeper works from a seat of the `remember` stage and nowhere else (config/project.ts `noVault`).
+  if (persona(i.persona)!.can.includes('write_vault')) refuse(`persona ${i.persona} holds write_vault, which only a remember stage's owner may hold`);
   if (i.judge !== undefined) {
     // The rules of a stage's judge (config/project.ts): it reads and nothing else, as an agent drover can hold to a directory of its own.
     const judge = persona(i.judge) ?? refuse(`unknown judge persona ${i.judge}`);

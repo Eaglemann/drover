@@ -928,7 +928,7 @@ test('ticket show --evidence prints the evidence, cleaned', async () => { // pla
   expect(Object.keys(JSON.parse((await run('ticket', 'show', 'SHOP-1', '--evidence', '--json')).out))).toEqual(['evidence']);
   expect(Object.keys(JSON.parse((await run('ticket', 'show', 'SHOP-1', '--json')).out))).not.toContain('evidence');
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
-  expect(PROTOCOL).toBe(10);
+  expect(PROTOCOL).toBeGreaterThanOrEqual(9); // `evidence` came with 9
 });
 
 test('ticket show prints an answer that has no pull requests or seats in it', () => {

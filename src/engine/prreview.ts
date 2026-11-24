@@ -96,10 +96,15 @@ export function sizeAndRisk(pr: PrState, askFirst: Record<string, string[]>): {
 export function reviewConfig(config: ProjectConfig, repo: string): ProjectConfig {
   const review = config.review!;
   const stage = (s: Pick<Stage, 'id'> & Partial<Stage>): Stage => ({ maxAttempts: 3, timeoutMin: 60, selfAudit: false, ...s });
-  const stages = [stage({ id: 'review', owners: review.owners, prompt: review.prompt, maxAttempts: 1 }), stage({ id: 'brief', owner: review.brief, prompt: review.briefPrompt }), stage({ id: 'read', owner: 'human' })];
+  // With a vault and `review.remember`: Keeper after the brief was read (remember.ts), from a seat. That persona alone keeps `write_vault`.
+  const keeper = config.vault !== undefined ? review.remember : undefined;
+  const stages = [
+    stage({ id: 'review', owners: review.owners, prompt: review.prompt, maxAttempts: 1 }), stage({ id: 'brief', owner: review.brief, prompt: review.briefPrompt }), stage({ id: 'read', owner: 'human' }),
+    ...(keeper === undefined ? [] : [stage({ id: 'remember', keeper, maxAttempts: 1, timeoutMin: 20 })]),
+  ];
   return {
     ...config, repos: { [repo]: config.repos[repo]! }, branch: 'drover/review/{key}', setup: undefined, review: undefined, stages, flows: { review: stages }, defaultFlow: 'review',
-    personas: Object.fromEntries(Object.entries(config.personas).map(([name, p]) => [name, { ...p, can: ['read_code'] }])),
+    personas: Object.fromEntries(Object.entries(config.personas).map(([name, p]) => [name, { ...p, can: name === keeper ? ['read_code', 'write_vault'] : ['read_code'] }])),
   };
 }
 

@@ -32,7 +32,7 @@ test('no engine file reads the log to decide', () => {
     for (const m of text.matchAll(/import \{([^}]*)\} from '\.\/evidence'/g)) expect(m[1]!.trim()).toBe('writeEvidence');
   }
   const evidence = readFileSync('src/engine/evidence.ts', 'utf8');
-  expect(evidence.match(/logFor\(|lastLogId\(|\bFROM\s+log\b/gi)).toEqual(['logFor(']);
+  expect(evidence.match(/logFor\(|lastLogId\(|\bFROM\s+log\b/gi)).toEqual(['logFor(', 'logFor(']); // the stage runs' lines, and the vault's (plan 5, Task 9)
   expect(evidence).not.toMatch(/\b(runTo|ticketTo|seatTo|insertAsk|updateRun|updateTicket|answerAsk|markAsk|atomically)\(/); // it changes nothing in the store
 });
 

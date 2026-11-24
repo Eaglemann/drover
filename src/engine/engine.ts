@@ -25,6 +25,7 @@ import { holdPr } from './pr';
 import { sameHead } from './prreview';
 import { knownTrees, requireSafeRepos, unsafeRepos } from './repo-config';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
+import { nextStage } from './remember';
 import { stopStage } from './rounds';
 import { rulesBeforeSetup } from './rules';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
@@ -582,8 +583,7 @@ export class Engine {
   }
 
   private async advance(ticket: Ticket, stage: Stage): Promise<void> {
-    const stages = ticket.config!.stages;
-    const next = stages[stages.findIndex(s => s.id === stage.id) + 1];
+    const next = nextStage(this.deps.repo, ticket, stage);
     if (next) return this.startStage(ticket, next);
     ticketTo(this.deps.repo, ticket.key, 'done');
     this.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.done' });

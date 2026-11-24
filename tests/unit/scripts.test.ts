@@ -335,7 +335,3 @@ test('a pass that throws after the script of a gated stage still marks the gate\
   expect(repo.getAsk(gate.id)!.appliedAt).not.toBeNull();
 });
 
-test('a remember stage has no run yet: it fails at its start with a fixed text', async () => {
-  const stage = { id: 'remember', keeper: 'keeper', maxAttempts: 1, timeoutMin: 20, selfAudit: false };
-  await expect(startOwnerless({} as Core, {} as never, {} as never, stage)).rejects.toThrow('remember arrives with Task 9');
-});

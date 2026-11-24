@@ -1,11 +1,14 @@
+import { join } from 'node:path';
 import { cliPath, seatCli, seatDir, turnCli, turnDir } from '../agents/channel';
 import { overBudget } from '../engine/budget';
 import { runPath } from '../engine/folder';
 import { recordRepos } from '../engine/records';
+import { vaultAt } from '../engine/vault';
 import { orderedWorktrees } from '../engine/worktrees';
 import { stateDir, ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Persona, Seat, StageRun, SupervisorRun, Ticket } from '../types';
+import { real } from './actions';
 import type { RunPolicy } from './evaluate';
 import { readApproved } from './scope';
 
@@ -78,4 +81,19 @@ export function seatPolicy(repo: Repo, ticket: Ticket, seat: Seat): RunPolicy {
     fence: {}, askFirst: {}, approved: [], neverAutoExtra: config.neverAuto, grants: [],
     overBudget: overBudget(repo, ticket) || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'budget'),
   };
+}
+
+/** The daemon-written list of what a vault's owner has uncommitted, which the ticket's Keeper may read (engine/remember.ts writes it). */
+export const dirtyList = (key: string): string => join(ticketDir(key), 'vault', 'dirty.json');
+
+/**
+ * The policy of a keeper seat (chosen by the seat's role, daemon/seats.ts, never by what a persona's file says): a seat's, with
+ * `write_vault`, the vault as it was found ready when the seat started, and what its owner had uncommitted then, each path as written
+ * and as it really leads. A keeper seat whose agent was never started has nothing kept, and gets a reading seat's policy.
+ */
+export function keeperPolicy(repo: Repo, ticket: Ticket, seat: Seat): RunPolicy {
+  const at = vaultAt(seat.id);
+  if (!at) return seatPolicy(repo, ticket, seat);
+  const paths = at.dirty.flatMap(d => [join(at.path, d), real(join(at.path, d.replace(/\/+$/, '')))]);
+  return { ...seatPolicy(repo, ticket, seat), can: ['read_code', 'write_vault'], vault: at.path, vaultDirty: { paths, file: dirtyList(ticket.key) } };
 }

@@ -34,7 +34,8 @@
  * counted per persona across seats: `findings` writes them as `findings.<persona>.json` and reports `done`,
  * `verdict` writes `verdict.json` and reports, `done` only reports, `hang` does nothing, and a `write`
  * (into the seat's directory) is followed at once by the next step. With no step left a reviewer writes
- * no findings (`[]`) and a judge the dry run's verdict (`DRY_VERDICT`), and reports.
+ * no findings (`[]`) and a judge the dry run's verdict (`DRY_VERDICT`), and reports. A keeper seat (its `context` names the `vault`)
+ * may also be scripted to write `VAULT:<path>` there and `WORKTREE:<repo>/<path>`; with no step left it only reports.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -69,6 +70,7 @@ const SEAT = '@seat';
 const DRY_VERDICT = { met: true, reasons: 'dry run', evidence: [{ output: 'dry run' }] };
 
 const WORKTREE = 'WORKTREE:';
+const VAULT = 'VAULT:';
 const CALL_TIMEOUT_MS = 30_000;
 
 const readJson = (file: string): Record<string, any> => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {});
@@ -99,11 +101,15 @@ export function takeStep(ticketDir: string, stageId: string): void {
   renameSync(tmp, file);
 }
 
-/** `WORKTREE:<repo>/<path>` inside that repo's worktree, anything else inside the run directory, symlinks followed. */
-function target(ctx: Pick<FakeContext, 'runDir' | 'worktrees'>, file: string): string {
+/** `WORKTREE:<repo>/<path>` inside that repo's worktree, `VAULT:<path>` inside the vault a keeper seat's context names, anything else inside the run directory, symlinks followed. */
+function target(ctx: Pick<FakeContext, 'runDir' | 'worktrees'> & { vault?: string }, file: string): string {
   let base = ctx.runDir;
   let rel = file;
-  if (file.startsWith(WORKTREE)) {
+  if (file.startsWith(VAULT)) {
+    if (ctx.vault === undefined) throw new Error(`cannot write ${file}: this agent has no vault`);
+    base = ctx.vault;
+    rel = file.slice(VAULT.length);
+  } else if (file.startsWith(WORKTREE)) {
     const [repo = '', ...rest] = file.slice(WORKTREE.length).split('/');
     const wt = ctx.worktrees.find(w => w.repo === repo);
     if (!wt) throw new Error(`cannot write ${file}: no worktree for repo ${repo}`);
@@ -125,8 +131,15 @@ function target(ctx: Pick<FakeContext, 'runDir' | 'worktrees'>, file: string): s
   return path;
 }
 
-/** What `target` takes for a seat, which writes in its own directory only. */
-const within = (dir: string): Pick<FakeContext, 'runDir' | 'worktrees'> => ({ runDir: dir, worktrees: [] });
+/**
+ * What `target` takes for a seat, which writes in its own directory only. A keeper seat (its context names a `vault`) may also be
+ * scripted to write there, and in a worktree of the list the daemon wrote (`WORKTREE:`): what its real counterpart's sandbox
+ * refuses, and the daemon's look at the worktrees after the seat is there to see.
+ */
+function within(dir: string, vault?: string, worktreesFile?: string): Pick<FakeContext, 'runDir' | 'worktrees'> & { vault?: string } {
+  const listed = vault === undefined || worktreesFile === undefined || !existsSync(worktreesFile) ? [] : readFileSync(worktreesFile, 'utf8').split('\n').filter(Boolean);
+  return { runDir: dir, vault, worktrees: listed.map(line => ({ repo: line.slice(0, line.indexOf(':')), path: line.slice(line.indexOf(':') + 1) })) };
+}
 
 /** The spec stage's scope, unless a `write` step made one: the whole of each worktree, no important change. */
 function writeScope(ctx: FakeContext): void {
@@ -196,7 +209,7 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
     takeStep(ticketDir, SUPERVISOR);
   };
   const review = async () => {
-    const { role, persona, seatDir, ticketDir } = await call('context', {}) as { role: 'reviewer' | 'judge'; persona: string; seatDir: string; ticketDir: string };
+    const { role, persona, seatDir, ticketDir, vault, worktreesFile } = await call('context', {}) as { role: 'reviewer' | 'judge' | 'keeper'; persona: string; seatDir: string; ticketDir: string; vault?: string; worktreesFile?: string };
     const key = `${SEAT}/${persona}`;
     /** Writes `value` as `name` in the seat's directory, when given, counts the step, and reports: the daemon closes the seat's pane while it carries `done` out, so nothing after the call may be needed. */
     const report = async (name?: string, value?: unknown) => {
@@ -212,13 +225,13 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
       if (step === 'hang') {
         print('hanging');
         takeStep(ticketDir, key);
-      } else if (step === undefined) await (role === 'judge' ? report('verdict.json', DRY_VERDICT) : report(`findings.${persona}.json`, []));
+      } else if (step === undefined) await (role === 'keeper' ? report() : role === 'judge' ? report('verdict.json', DRY_VERDICT) : report(`findings.${persona}.json`, []));
       else if (step === 'done') await report();
       else if (typeof step === 'object' && step && 'findings' in step) await report(`findings.${persona}.json`, step.findings);
       else if (typeof step === 'object' && step && 'verdict' in step) await report('verdict.json', step.verdict);
       else if (typeof step === 'object' && step && 'write' in step) {
         try {
-          const file = target(within(seatDir), step.write.file);
+          const file = target(within(seatDir, role === 'keeper' ? vault : undefined, worktreesFile), step.write.file);
           mkdirSync(dirname(file), { recursive: true });
           writeFileSync(file, step.write.text);
           print(`wrote ${file}`);

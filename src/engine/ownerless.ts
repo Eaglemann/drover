@@ -1,12 +1,13 @@
 import type { Stage, StageRun, Ticket } from '../types';
 import type { Core } from './core';
 import { startPanel } from './panel';
+import { startRemember } from './remember';
 import { startScript } from './scripts';
 import { startWatch } from './watch';
 
 /*
  * A stage run with no persona that is no human's stage: a script-only stage, a panel (panel.ts), the watch
- * (watch.ts). It has no pane, so nothing about it is read from herdr: it is never interrupted or started
+ * (watch.ts), the vault's keeping (remember.ts). It has no pane, so nothing about it is read from herdr: it is never interrupted or started
  * again for lack of one (recovery.ts, control.ts `resume`).
  */
 
@@ -24,6 +25,6 @@ export const needsAgent = (stage: Stage): boolean => stage.owners !== undefined 
 export async function startOwnerless(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Promise<void> {
   if (stage.owners !== undefined) return startPanel(core, ticket, run, stage);
   if (stage.id === 'watch') return startWatch(core, ticket, run, stage);
-  if (stage.id === 'remember') throw new Error('remember arrives with Task 9');
+  if (stage.id === 'remember') return startRemember(core, ticket, run, stage);
   return startScript(core, ticket, run, stage);
 }

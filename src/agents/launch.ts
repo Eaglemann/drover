@@ -55,6 +55,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync
 import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
+import { realVault, underTest, vaultTempProblem } from '../config/vault';
 import { readRegular, writeAtomic } from '../engine/folder';
 import type { GitReader } from '../engine/git';
 import { seatCtl, seatIdOf, stateDir, turnCtl, turnIdOf, UUID } from '../paths';
@@ -77,9 +78,11 @@ export const HOOK = resolve(import.meta.dir, 'hook.ts');
  * worktree (a supervisor turn, a reviewer's or a judge's seat: it may write no worktree, whatever its kind).
  * `seats`: the ticket's other seat directories, read-denied to a seat (each reviewer finds by itself).
  * `session`: the agent's own earlier session to go on in (engine/resume.ts), a UUID: it adds the resume argument and changes nothing else.
+ * `vault`: for a keeper seat alone (engine/seat-launch.ts passes it by the seat's role), the knowledge vault, the second place it may
+ * write; `vaultDirty`: what the vault's owner had uncommitted when the seat started, as absolute paths, which it may not.
  */
 export interface LaunchInput {
-  persona: Persona; runDir: string; ctl: string; stateDir: string; ticketDir: string; home: string; agentHome: string; inRunDir?: boolean; seats?: string[]; session?: string;
+  persona: Persona; runDir: string; ctl: string; stateDir: string; ticketDir: string; home: string; agentHome: string; inRunDir?: boolean; seats?: string[]; session?: string; vault?: string; vaultDirty?: string[];
   worktrees: Pick<Worktree, 'repo' | 'path'>[]; gitDirs: string[]; mains: string[]; others: string[]; loaded: string[]; features: string[]; envNames: string[]; bun: string; hook: string;
 }
 /** `env`: set on the agent's pane before the agent starts. */
@@ -93,7 +96,7 @@ const WRITES: Power[] = ['edit_code', 'edit_docs', 'run_tests'];
  */
 const READ_BY_GIT = ['**/.gitconfig'];
 /** What the daemon keeps in a ticket folder; no file tool may change them (the run directories beside them are the agents'). A test reads the names the source joins to a ticket folder and holds this list to them. */
-export const TICKET_FILES = ['scope.json', 'repos.json', 'worktrees.txt', 'setup.sh', 'notes/**', 'scopes/**', 'results/**', 'feedback/**', 'diffs/**', 'asks/**', 'scripts/**', 'briefs/**', 'brief.md', 'traces/**', 'reject.human.json', 'pr/**', 'kept/**', 'panels/**', 'pending-feedback.md', 'ticket.md', 'evidence.md', 'rules/**'];
+export const TICKET_FILES = ['scope.json', 'repos.json', 'worktrees.txt', 'setup.sh', 'notes/**', 'scopes/**', 'results/**', 'feedback/**', 'diffs/**', 'asks/**', 'scripts/**', 'briefs/**', 'brief.md', 'traces/**', 'reject.human.json', 'pr/**', 'kept/**', 'panels/**', 'pending-feedback.md', 'ticket.md', 'evidence.md', 'rules/**', 'vault/**'];
 /**
  * At the top of each worktree, never written by a sandboxed command: what an agent's program loads
  * when it starts, and what the shell of a new pane (direnv, mise, asdf, nvm, a `.env` autoloader)
@@ -109,7 +112,11 @@ export const LOADED = ['.codex', '.agents', '.claude', '.cursor', '.opencode', '
  * diff check and that file check are what cover a name that does not exist yet there.
  */
 export const loadedPaths = (worktrees: string[], platform: string = process.platform, exists: (path: string) => boolean = existsSync): string[] =>
-  worktrees.flatMap(w => LOADED.map(name => `${w}/${name}`)).filter(path => platform === 'darwin' || exists(path));
+  denyable(worktrees.flatMap(w => LOADED.map(name => `${w}/${name}`)), platform, exists);
+/** The paths of `paths` a Claude Code sandbox is given as write denials: on macOS all of them, elsewhere those that exist (a denial of a missing path leaves a file there). */
+export function denyable(paths: string[], platform: string = process.platform, exists: (path: string) => boolean = existsSync): string[] {
+  return paths.filter(path => platform === 'darwin' || exists(path));
+}
 /** The Codex features left on: its shell tool and its hooks. Every other feature its list shows on is switched off. */
 export const KEPT_FEATURES = ['shell_tool', 'hooks'];
 /**
@@ -201,16 +208,40 @@ function secretPaths(i: LaunchInput): { deny: string[]; allow: string[] } {
   return { deny: [...new Set(deny)], allow };
 }
 
+/**
+ * What a keeper seat may not write in the vault it keeps, as sandbox paths (`deny`) and as paths for Edit rules (`edit`): every `.git`
+ * (a repository inside would bring its own hooks and filters), a file named `HEAD` (with it a folder passes for a git directory) and
+ * a `.gitignore` (it decides what drover's commit and check see), the names an agent's program loads, the secret-named files, and what
+ * its owner has uncommitted. Neither list reads a name that holds more than plain characters as that name: such a path is denied to the
+ * sandbox by its nearest folder with a plain path (the vault itself at worst) and is in no Edit rule; the hook's policy holds it exactly.
+ */
+function vaultDenials(i: LaunchInput): { deny: string[]; edit: string[] } {
+  const vault = i.vault;
+  if (vault === undefined) return { deny: [], edit: [] };
+  const plainUp = (path: string): string => (PLAIN.test(path) || path === vault ? path : plainUp(dirname(path)));
+  const dirty = (i.vaultDirty ?? []).map(path => path.replace(/\/+$/, ''));
+  const names = ['HEAD', '.gitignore'];
+  const anywhere = [...names.map(n => `${vault}/**/${n}`), ...SECRETS.filter(p => p.startsWith('**/')).map(p => `${vault}/${p}`)];
+  const top = [...denyable(names.map(n => `${vault}/${n}`)), ...loadedPaths([vault])];
+  return {
+    deny: [...new Set([`${vault}/.git`, `${vault}/**/.git`, ...anywhere, ...top, ...denyable(dirty.map(plainUp))])],
+    edit: [`${vault}/.git/**`, `${vault}/**/.git/**`, ...anywhere, ...names.map(n => `${vault}/${n}`), ...[...loadedPaths([vault], 'darwin'), ...dirty.filter(path => PLAIN.test(path))].flatMap(path => [path, `${path}/**`])],
+  };
+}
+
 function claude(i: LaunchInput, writable: boolean): Launch {
   const state = i.stateDir;
   const seats = i.seats ?? [];
-  const odd = oddPath([...knownPaths(i), i.runDir, i.ctl, i.ticketDir, ...i.worktrees.map(w => w.path), ...i.gitDirs, ...i.loaded, ...seats]);
+  const odd = oddPath([...knownPaths(i), i.runDir, i.ctl, i.ticketDir, ...i.worktrees.map(w => w.path), ...i.gitDirs, ...i.loaded, ...seats, ...(i.vault === undefined ? [] : [i.vault])]);
   if (odd !== undefined) throw new Error(ODD(odd));
   // Left out of the read denials it could not be written into, that worktree would be readable: refused, as `ticket start` refuses it.
   const other = oddPath(i.others);
   if (other !== undefined) throw new Error(OTHER(other));
   const secrets = secretPaths(i);
   const worktrees = i.worktrees.map(w => w.path);
+  const kept = vaultDenials(i);
+  // Under test no agent reads the owner's real vault: the last read denial, a string that is never resolved (config/vault.ts).
+  const guarded = underTest() ? [realVault()] : [];
   const rule = (tool: string, path: string): string => `${tool}(/${path})`; // `//`: an absolute path in a Read or Edit rule
   const hook = [{ matcher: '*', hooks: [{ type: 'command', command: '/usr/bin/env', args: hookArgv(i.runDir, i.ctl, 'claude', { bun: i.bun, hook: i.hook }).slice(1), timeout: 15, onFailure: 'block' }] }];
   const settings = {
@@ -223,10 +254,10 @@ function claude(i: LaunchInput, writable: boolean): Launch {
         'WebFetch', 'WebSearch', 'mcp__*',
         ...['human.key', 'drover.db*', 'daemon.log', 'claude-home/**', 'codex-home/**'].map(f => rule('Read', `${state}/${f}`)),
         rule('Read', `${i.ticketDir}/scopes/**`), rule('Read', `${i.ticketDir}/diffs/**`), rule('Read', `${i.home}/.claude/**`), rule('Read', `${i.home}/.codex/**`), ...seats.map(dir => rule('Read', `${dir}/**`)),
-        ...secrets.deny.map(p => rule('Read', p)),
+        ...secrets.deny.map(p => rule('Read', p)), ...guarded.map(p => rule('Read', p)),
         rule('Edit', `${state}/human.key`), rule('Edit', `${state}/drover.db*`), rule('Edit', `${state}/runs/**`), rule('Edit', `${state}/supervisor/**`), rule('Edit', `${state}/seats/**`), rule('Edit', `${state}/claude-home/**`), rule('Edit', `${state}/codex-home/**`),
         ...TICKET_FILES.map(f => rule('Edit', `${state}/tickets/*/${f}`)),
-        ...worktrees.map(w => rule('Edit', `${w}/.git`)),
+        ...worktrees.map(w => rule('Edit', `${w}/.git`)), ...kept.edit.map(p => rule('Edit', p)),
         // The checked findings a panel keeps in its run directory, read again at the pr gate (panel.ts). Not for a seat: a reviewer's own file has that name.
         ...(seatIdOf(i.runDir) === null ? [rule('Edit', `${state}/tickets/*/*/findings.*.json`)] : []),
       ],
@@ -236,12 +267,12 @@ function claude(i: LaunchInput, writable: boolean): Launch {
       enableWeakerNestedSandbox: false, enableWeakerNetworkIsolation: false,
       filesystem: {
         disabled: false,
-        allowWrite: [i.runDir, ...(writable ? worktrees : [])],
+        allowWrite: [i.runDir, ...(writable ? worktrees : []), ...(i.vault === undefined ? [] : [i.vault])],
         // Each worktree's `.git`: the file that names its git directory. Rewritten by a command an agent starts (a test, a build), any plain
         // git there would read a git directory, a config and its programs, of the agent's own. Codex's sandbox refuses that write by
         // itself in every writable root (0.145, probed with `codex sandbox`), and has no list to add to.
-        denyWrite: [...(writable ? [] : worktrees), ...worktrees.map(w => `${w}/.git`), ...i.gitDirs, ...i.loaded],
-        denyRead: [state, `${i.ticketDir}/scopes`, `${i.ticketDir}/diffs`, `${i.home}/.claude`, `${i.home}/.codex`, ...i.others, ...seats, ...secrets.deny],
+        denyWrite: [...(writable ? [] : worktrees), ...worktrees.map(w => `${w}/.git`), ...i.gitDirs, ...i.loaded, ...kept.deny],
+        denyRead: [state, `${i.ticketDir}/scopes`, `${i.ticketDir}/diffs`, `${i.home}/.claude`, `${i.home}/.codex`, ...i.others, ...seats, ...secrets.deny, ...guarded],
         // The narrower path wins: this run's control directory and this ticket's folder, inside the state directory.
         allowRead: [i.ctl, i.ticketDir, ...secrets.allow],
       },
@@ -307,6 +338,9 @@ function vetSession(session: string | undefined): void {
 
 /** The arguments, environment and files for one agent of `persona`, started in `cwd`, the first worktree. `opencode` and `cursor` get none (read-only personas only: persona.ts). */
 export function launch(input: LaunchInput): Launch {
+  // Under test a vault lies under a temp root, or nothing is launched on it: judged as a string (config/vault.ts), whatever the seat's start already found.
+  const problem = input.vault === undefined ? null : vaultTempProblem(input.vault);
+  if (problem !== null) throw new Error(problem);
   vetSession(input.session);
   const writable = input.persona.can.some(p => WRITES.includes(p));
   if (input.persona.agent === 'claude') return claude(input, writable);
@@ -561,9 +595,18 @@ const NO_CODEX_LOGIN = (home: string): string => `codex is not logged in for dro
  * `seats`: the ticket's other seat directories, for a seat (`LaunchInput`). `session`: as `LaunchInput`'s; one that is no UUID is refused
  * before a home is made or a file written.
  */
+/** A keeper seat's vault by its real path, and its owner's uncommitted paths (given from the vault's top) under it. Judged as a string first: under test nothing asks the disk about a vault outside the temp roots. */
+function vaultOf(o: { vault?: string; vaultDirty?: string[] }): Pick<LaunchInput, 'vault' | 'vaultDirty'> {
+  if (o.vault === undefined) return {};
+  const problem = vaultTempProblem(o.vault);
+  if (problem !== null) throw new Error(problem);
+  const vault = realpathSync(o.vault);
+  return { vault, vaultDirty: (o.vaultDirty ?? []).map(rel => join(vault, rel)) };
+}
+
 export async function prepareLaunch(o: {
   persona: Persona; ctl: string; runDir: string; ticketDir: string; worktrees: Worktree[]; mains: Record<string, string>; others: string[]; git: GitReader; features: string[];
-  inRunDir?: boolean; seats?: string[]; session?: string;
+  inRunDir?: boolean; seats?: string[]; session?: string; vault?: string; vaultDirty?: string[];
 }): Promise<Launch & { removed: string[] }> {
   vetSession(o.session);
   const kind = o.persona.agent;
@@ -587,7 +630,7 @@ export async function prepareLaunch(o: {
     for (const dir of [own, ...(common === null ? [] : [common])]) gitDirs.push(existsSync(dir) ? realpathSync(dir) : dir);
   }
   const made = launch({
-    persona: o.persona, inRunDir: o.inRunDir, session: o.session, runDir: realpathSync(o.runDir), ctl: realpathSync(o.ctl), stateDir: realpathSync(stateDir()), ticketDir: realpathSync(o.ticketDir),
+    persona: o.persona, inRunDir: o.inRunDir, session: o.session, ...vaultOf(o), runDir: realpathSync(o.runDir), ctl: realpathSync(o.ctl), stateDir: realpathSync(stateDir()), ticketDir: realpathSync(o.ticketDir),
     home: realpathSync(homedir()), agentHome: kind === 'codex' ? realpathSync(homes.codex) : kind === 'claude' ? realpathSync(homes.claude) : '',
     worktrees, gitDirs: [...new Set(gitDirs)], loaded: loadedPaths(worktrees.map(w => w.path)),
     mains: Object.values(o.mains).map(m => realpathSync(m)), others: o.others.flatMap(p => (existsSync(p) ? [realpathSync(p)] : [])),

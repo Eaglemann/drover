@@ -10,7 +10,7 @@ import { plain } from '../cli/format';
 
 export type Mark = '*' | '^' | '~' | '=' | '!' | 'z' | ' ';
 /** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended; `held`: the limit hold a queued ticket waits for, else null. */
-export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number; held: string | null }
+export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number; held: string | null; vaultFailed: boolean }
 /** A review of someone else's pull request, in the row under the columns; `url`: the pull request's link, '' when none is stored. */
 export interface BoardReview { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; url: string }
 export interface BoardAsk {
@@ -81,7 +81,7 @@ export function columnsOf(p: BoardProject): { id: string; tickets: BoardTicket[]
 }
 
 /** A review as the keys take it: a ticket whose one pull request is the one it reviews. */
-const reviewTicket = ({ url, ...r }: BoardReview): BoardTicket => ({ ...r, prs: url ? [url] : [], seats: 0, held: null });
+const reviewTicket = ({ url, ...r }: BoardReview): BoardTicket => ({ ...r, prs: url ? [url] : [], seats: 0, held: null, vaultFailed: false });
 
 /** The order the board's rows run in: column by column, each top to bottom, then the row of each other flow, then the reviews. */
 export const boardOrder = (p: BoardProject): BoardTicket[] => [...columnsOf(p).flatMap(c => c.tickets), ...p.flows.flatMap(f => f.tickets), ...p.reviews.map(reviewTicket)];

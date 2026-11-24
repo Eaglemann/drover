@@ -2,11 +2,11 @@ import { randomBytes } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { vaultPathProblem, vaultTempProblem } from '../config/vault';
-import { stateDir } from '../paths';
+import { seatCtl, stateDir } from '../paths';
 import { real } from '../policy/actions';
 import { neverAuto } from '../policy/never';
 import type { ProjectConfig } from '../types';
-import { ownDir, validKey } from './folder';
+import { ownDir, readKept, validKey } from './folder';
 import type { Change, Checkout, GitReader, IgnoredFile } from './git';
 import { unsafeConfig } from './repo-config';
 
@@ -50,8 +50,9 @@ export const SECRET_PATTERNS: { name: string; re: RegExp }[] = [
   { name: 'slack token', re: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
   { name: 'api key', re: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
   { name: 'jwt', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
-  // a name that ends a longer one (`DB_PASSWORD`, `client_secret`) or goes on (`secret_access_key`), bare or between quotes
-  { name: 'assigned secret', re: /(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key|private[_-]?key)(?:[_-][A-Za-z0-9]{1,20}){0,3}["']?\s*[:=]\s*["']?[^\s"']{12,}/i },
+  // a name that ends a longer one (`DB_PASSWORD`, `client_secret`) or goes on by one of five endings (`secret_access_key`, `api_key_secret`), bare or between quotes;
+  // and not a value that plainly points elsewhere: a variable, an environment read, a path, a URL (one with a password is its own pattern), a call
+  { name: 'assigned secret', re: /(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key|private[_-]?key)(?:[_-](?:access[_-]key|key|token|secret|password))?["']?\s*[:=]\s*["']?(?!\$|process\.env\b|os\.environ\b|~\/|\.{0,2}\/|[a-z][a-z0-9+.-]{0,30}:\/\/|[A-Za-z_][A-Za-z0-9_.]{0,80}\()[^\s"']{12,}/i },
   { name: 'url with a password', re: /\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@]+:[^\s:\/@]{6,}@/i },
   { name: 'stripe key', re: /\b[sr]k_live_[A-Za-z0-9]{16,}/ },
   { name: 'google api key', re: /\bAIza[A-Za-z0-9_-]{35}/ },
@@ -67,6 +68,7 @@ export const SKIP = {
   gone: 'the vault folder is not there', notRepo: 'the vault is not the top of a git repository', unread: 'git could not read the vault',
   empty: 'the vault has no commit yet', detached: 'the vault is on no branch', midway: 'the vault is in the middle of a merge, a rebase, a cherry-pick, a revert, a bisect or an am',
   unsafe: 'the vault\'s git config names a program drover does not know as safe', tooDirty: 'the vault has more than 500 uncommitted paths',
+  sparse: 'the vault is a sparse checkout with more than 500 paths left out or uncommitted',
 } as const;
 
 /**
@@ -94,8 +96,23 @@ export async function vaultReady(deps: { git: GitReader }, config: ProjectConfig
   const unlisted = await deps.git.unlisted(co);
   if (!listed || !unlisted) return { skip: SKIP.unread };
   const dirty = [...new Set([...listed, ...unlisted])].sort();
-  if (dirty.length > MAX_DIRTY) return { skip: SKIP.tooDirty };
+  // In a sparse checkout every path left out is marked skip-worktree, and so is on the list: said as what it is.
+  if (dirty.length > MAX_DIRTY) return { skip: lstatSync(join(co.gitDir, 'info', 'sparse-checkout'), { throwIfNoEntry: false }) ? SKIP.sparse : SKIP.tooDirty };
   return { co, branch: facts.branch, head: facts.head, dirty };
+}
+
+/**
+ * What the daemon keeps of the vault when a Keeper seat is about to start, in the seat's control directory, which no agent reaches
+ * (remember.ts `beforeKeeper`): the checkout it was found ready at, what its owner had uncommitted there (`dirty`, as `vaultReady`
+ * gives it), its ignored files (null: not compared), the trees of the ticket's worktrees (null: not taken), and the whole message
+ * of the commit to come, by which the daemon knows that commit again.
+ */
+export interface VaultAt { path: string; branch: string; head: string; dirty: string[]; ignored: IgnoredFile[] | null; trees: string | null; message: string }
+export const vaultAtFile = (seatId: number): string => join(seatCtl(seatId), 'vault.json');
+/** `VaultAt` of the seat; undefined for a seat whose agent was never started. */
+export function vaultAt(seatId: number): VaultAt | undefined {
+  const kept = readKept(vaultAtFile(seatId));
+  return kept === undefined ? undefined : JSON.parse(kept) as VaultAt;
 }
 
 /** The paths of `now` that are not in `before`: what a seat changed, given the dirty set at its start and the one after it. */
@@ -186,6 +203,8 @@ function scan(diff: string, names: string[]): { hits: Hit[]; files: number } {
  */
 export const scanDiff = (diff: string, names: string[]): Hit[] => scan(diff, names).hits;
 
+/** A `.gitignore` an agent wrote changes what git lists, and so what this check and the look at ignored paths see. */
+const IGNORE_FILE = 'a .gitignore: what the vault ignores is its owner\'s to say';
 /** git takes a folder that holds a file of this name (with `objects/` and `refs/`) for a repository, and reads its `config`: no note is called that. */
 const HEAD_FILE = 'a file named HEAD: a git directory may be forming';
 
@@ -193,7 +212,7 @@ const HEAD_FILE = 'a file named HEAD: a git directory may be forming';
 export function pathHits(changes: Change[], never: (rel: string) => string | null): Hit[] {
   return changes.flatMap(c => [
     c.link !== undefined ? 'a link' : null, c.gitlink ? 'a submodule' : null, /(^|\/)\.git(\/|$)/i.test(c.path) ? 'inside a .git folder' : null,
-    /(^|\/)HEAD$/i.test(c.path) ? HEAD_FILE : null, never(c.path),
+    /(^|\/)HEAD$/i.test(c.path) ? HEAD_FILE : null, /(^|\/)\.gitignore$/i.test(c.path) ? IGNORE_FILE : null, never(c.path),
   ].filter((what): what is string => what !== null).map(what => ({ path: c.path, line: null, what })));
 }
 

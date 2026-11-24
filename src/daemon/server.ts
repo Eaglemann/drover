@@ -31,6 +31,7 @@ import { parsePrUrl } from '../pr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { ProjectConfig, StageRun, Ticket } from '../types';
 import { MAX_LINE, PROTOCOL, type Request, type Response } from './protocol';
+import { vaultWarnings } from '../engine/remember';
 
 /** `probe`: what the preflight asks of this machine; the installed programs when left out. */
 export interface ServerDeps { engine: Engine; repo: Repo; herdr: HerdrDriver; key: string; onStop?: () => void; probe?: Probe }
@@ -271,7 +272,9 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
       let offers: string[] = [];
       // The project is added by now: an offer that cannot be made is left out, never a failed `project add`.
       try { offers = onboardOffers(c); } catch (e) { console.error('drover: the onboarding offers could not be made:', e); }
-      return { name: c.name, path: c.root, warnings: [...usageWarnings(c), ...await engine.repoWarnings(c.root)], offers };
+      let vault: string[] = [];
+      try { vault = await engine.op(core => vaultWarnings(core.deps, c)); } catch (e) { console.error('drover: the vault could not be looked at:', e); }
+      return { name: c.name, path: c.root, warnings: [...usageWarnings(c), ...await engine.repoWarnings(c.root), ...vault], offers };
     },
     // The onboarding ticket of one repo (onboard.ts): added as `ticket.add` adds one, in the project's default flow, and not started.
     'project.onboard': async p => {

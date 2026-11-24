@@ -150,10 +150,10 @@ test('branch, setup, vault, script, goal and review are checked for shape', () =
   expect(one({ review: { owners: ['ghost'] } })).toMatch(/review.owners: unknown persona ghost/);
   expect(one({ review: { prompt: 5, brief: [], brief_prompt: {}, remember: 1 } })).toMatch(/review.prompt must be a string[\s\S]*review.brief must be a string[\s\S]*review.brief_prompt must be a string[\s\S]*review.remember must be a string/);
   const ok = loadProject(kept({
-    vault: { path: '~/v', mcp: 'tolaria' },
+    vault: { path: join(tmpdir(), 'v'), mcp: 'tolaria' }, // under a temp root: under test no other place is a vault (config/vault.ts `vaultTempProblem`)
     review: { owners: ['skeptic'], prompt: 'prompts/review.md', brief: 'planner', brief_prompt: 'prompts/review.md', remember: 'keeper' },
   }));
-  expect(ok.vault).toEqual({ path: join(process.env.HOME!, 'v'), mcp: 'tolaria' });
+  expect(ok.vault).toEqual({ path: join(tmpdir(), 'v'), mcp: 'tolaria' });
 });
 
 test('setup must be a regular file inside the project and its contents are snapshotted', () => {

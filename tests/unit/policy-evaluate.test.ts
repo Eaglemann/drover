@@ -4,7 +4,8 @@ import { homedir } from 'node:os';
 import { join, relative } from 'node:path';
 import { type Action, actionKey, actionsOf, MAX_COMMAND, realNearest } from '../../src/policy/actions';
 import { TICKET_FILES } from '../../src/agents/launch';
-import { evaluate, evaluateAll, isRecord, type Verdict } from '../../src/policy/evaluate';
+import { realVault } from '../../src/config/vault';
+import { evaluate, evaluateAll, GUARDED, isRecord, VAULT_DIRTY, type Verdict } from '../../src/policy/evaluate';
 import { layout } from './helpers-policy';
 
 const l = layout();
@@ -1165,5 +1166,98 @@ test('a record that is a symlink, or lies behind one, is judged by where it lead
     expect(call('claude', 'Write', { file_path: `${r.wt}/docs/decisions/x/../../../S-1.md`, content: '' }, p, r.wt)).toMatchObject({ decision: 'deny' });
   } finally {
     r.remove();
+  }
+});
+
+// ---- plan 5, Task 9: the vault, a keeper seat's one place to write beside its own directory ----
+const vault = join(root, 'the-vault');
+const seatRun = join(ticketDir, 'seat-3');
+const dirtyFile = join(ticketDir, 'vault/dirty.json');
+for (const f of ['AGENTS.md', 'notes/a.md', 'mine.md', 'projects/shop.md', '.git/config', 'sub/.git/config']) l.file(join(vault, f));
+for (const f of [join(seatRun, 'x.txt'), dirtyFile, join(ticketDir, 'brief.md')]) l.file(f);
+const keeper = (over: Partial<Parameters<typeof policy>[0]> = {}) => policy({
+  can: ['read_code', 'write_vault'], cwd: seatRun, runDir: seatRun, fence: {}, askFirst: {}, vault, vaultDirty: { paths: [], file: dirtyFile }, ...over,
+});
+
+test.each([
+  ['notes/a.md', 'allow'], ['projects/shop/status.md', 'allow'], ['notes/new/deep.md', 'allow'],
+  ['.git/hooks/pre-commit', 'deny'], ['.git/config', 'deny'], ['sub/.git/config', 'deny'], ['new/.GIT/config', 'deny'], ['AGENTS.md', 'deny'], ['CLAUDE.md', 'deny'], ['.claude/settings.json', 'deny'], ['.env', 'deny'], ['keys/id_rsa', 'deny'],
+  ['notes/HEAD', 'deny'], ['notes/x/head', 'deny'], ['Head', 'deny'],
+  ['.gitignore', 'deny'], ['notes/q/.gitignore', 'deny'], ['notes/.GitIgnore', 'deny'], ['notes/gitignore.md', 'allow'], ['notes/HEAD.md', 'allow'],
+])('a keeper seat\'s write of <vault>/%s is %s', (rel, decision) => {
+  expect(evaluate(keeper(), { kind: 'write', path: join(vault, rel) })).toMatchObject({ decision });
+  expect(call('claude', 'Write', { file_path: join(vault, rel), content: 'x' }, keeper(), seatRun)).toMatchObject({ decision });
+});
+
+test('a keeper seat writes nowhere else, and nobody else writes the vault', () => {
+  for (const path of [vault, join(root, 'x.md'), join(wt, 'src/a.ts'), join(ticketDir, 'evidence.md'), dirtyFile, join(outsideDir, 'f.txt')]) {
+    expect(evaluate(keeper(), { kind: 'write', path })).toMatchObject({ decision: 'deny' });
+  }
+  expect(evaluate(keeper(), { kind: 'write', path: join(seatRun, 'scratch.md') })).toMatchObject({ decision: 'allow' });
+  // a seat that only reads, a builder, and a persona given the power's name without the vault (the access is the seat's role, not the word)
+  for (const p of [policy({ can: ['read_code'], cwd: seatRun, runDir: seatRun }), policy(), policy({ can: ['read_code', 'write_vault'] }), policy({ can: ['read_code'], vault })]) {
+    expect(evaluate(p, { kind: 'write', path: join(vault, 'notes/a.md') })).toMatchObject({ decision: 'deny' });
+  }
+  symlinkSync('/etc/hosts', join(vault, 'out.md'));
+  expect(evaluate(keeper(), { kind: 'write', path: join(vault, 'out.md') })).toMatchObject({ decision: 'deny' });
+  symlinkSync(outsideDir, join(vault, 'away'));
+  expect(evaluate(keeper(), { kind: 'write', path: join(vault, 'away/f.txt') })).toMatchObject({ decision: 'deny' });
+});
+
+test('a note its owner has uncommitted is a hard denial with the fixed text, for a file tool and for a command', () => {
+  const p = keeper({ vaultDirty: { paths: [join(vault, 'mine.md'), join(vault, 'projects/shop.md'), join(vault, 'inner/')], file: dirtyFile } });
+  const fixed: Verdict = { decision: 'deny', reason: 'hard', message: VAULT_DIRTY(dirtyFile) };
+  expect(VAULT_DIRTY('/t/vault/dirty.json')).toBe('This note has changes of its owner\'s that are not committed yet, so it cannot be written in this run. The notes this holds for are listed in /t/vault/dirty.json. Write a new note, or leave it.');
+  expect(evaluate(p, { kind: 'write', path: join(vault, 'projects/shop.md') })).toEqual(fixed);
+  expect(call('claude', 'Edit', { file_path: join(vault, 'mine.md') }, p, seatRun)).toEqual(fixed);
+  expect(evaluate(p, shell(`echo x >> ${join(vault, 'mine.md')}`))).toEqual(fixed);
+  expect(evaluate(p, { kind: 'write', path: join(vault, 'inner/deep/x.md') })).toEqual(fixed); // a repository inside, listed as a folder: all of it
+  expect(evaluate(p, { kind: 'write', path: join(vault, 'notes/a.md') })).toMatchObject({ decision: 'allow' });
+  expect(evaluate(p, { kind: 'read', path: dirtyFile })).toMatchObject({ decision: 'allow' });
+  expect(evaluate(p, { kind: 'read', path: join(vault, 'mine.md') })).toMatchObject({ decision: 'allow' });
+  expect(evaluate(p, { kind: 'write', path: dirtyFile })).toMatchObject({ decision: 'deny', reason: 'hard' });
+  // another case of its name, another unicode form of it, and a link in the vault that leads to it
+  expect(evaluate(p, { kind: 'write', path: join(vault, 'MINE.md') })).toEqual(fixed);
+  const q = keeper({ vaultDirty: { paths: [join(vault, 'café.md')], file: dirtyFile } });
+  expect(evaluate(q, { kind: 'write', path: join(vault, 'café.md') })).toEqual(fixed);
+  symlinkSync(join(vault, 'mine.md'), join(vault, 'alias.md'));
+  expect(evaluate(p, { kind: 'write', path: join(vault, 'alias.md') })).toEqual(fixed);
+});
+
+test('a command of a keeper seat cannot reach the vault\'s .git, a file named HEAD or a .gitignore', () => {
+  for (const c of [`echo x > ${join(vault, '.git/hooks/pre-commit')}`, `cp ${join(seatRun, 'x.txt')} ${join(vault, 'sub/.git/config')}`, `echo x > ${join(vault, 'notes/HEAD')}`, `echo HEAD > ${join(vault, 'notes/q/.gitignore')}`, `cp ${join(seatRun, 'x.txt')} ${join(vault, '.GITIGNORE')}`]) {
+    expect(evaluate(keeper(), shell(c))).toMatchObject({ decision: 'deny', reason: 'hard' });
+  }
+});
+
+test('Keeper may read the review\'s brief.md and the vault folder of its ticket, and write neither', () => {
+  for (const path of [join(ticketDir, 'brief.md'), dirtyFile, join(ticketDir, 'vault/written.json')]) {
+    expect(evaluate(keeper(), { kind: 'read', path })).toMatchObject({ decision: 'allow' });
+    expect(evaluate(keeper(), { kind: 'write', path })).toMatchObject({ decision: 'deny', reason: 'hard' });
+  }
+  expect(evaluate(policy(), { kind: 'read', path: join(ticketDir, 'brief.md') })).toMatchObject({ decision: 'allow' });
+});
+
+test('under test the hook refuses the guarded folder to every agent kind, Codex included', () => {
+  const stand = join(root, 'stand-in'); // never made: the rule compares strings and asks the disk nothing
+  for (const p of [policy({ agent: 'codex', can: ['read_code'] }), policy(), keeper()]) {
+    for (const kind of ['read', 'write'] as const) {
+      for (const path of [stand, join(stand, 'notes/a.md'), join(stand.toUpperCase(), 'notes/a.md'), `${stand}/x/../notes/a.md`]) {
+        expect(evaluate({ ...p, guarded: stand }, { kind, path })).toEqual({ decision: 'deny', reason: 'hard', message: GUARDED });
+      }
+    }
+    expect(evaluate({ ...p, guarded: stand }, shell(`cat ${stand}/notes/a.md`))).toEqual({ decision: 'deny', reason: 'hard', message: GUARDED });
+    expect(evaluate({ ...p, guarded: stand }, { kind: 'read', path: `${stand}-other/a.md` })).not.toMatchObject({ message: GUARDED });
+  }
+  expect(existsSync(stand)).toBe(false);
+  // left out, the guarded folder is the real vault: named here only as a string, from the function that spells it
+  expect(evaluate(policy(), { kind: 'read', path: join(realVault(), 'x.md') })).toEqual({ decision: 'deny', reason: 'hard', message: GUARDED });
+  const mode = [process.env.NODE_ENV, process.env.DROVER_TEST];
+  try {
+    delete process.env.NODE_ENV; delete process.env.DROVER_TEST; // outside a test the rule is not there
+    expect(evaluate({ ...policy(), guarded: stand }, { kind: 'read', path: join(stand, 'a.md') })).not.toMatchObject({ message: GUARDED });
+  } finally {
+    [process.env.NODE_ENV, process.env.DROVER_TEST] = mode as [string, string];
+    if (mode[1] === undefined) delete process.env.DROVER_TEST;
   }
 });

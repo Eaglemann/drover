@@ -241,6 +241,13 @@ function approvalLines(asks: Ask[]): string[] {
   return lines.length ? lines : [NONE];
 }
 
+/** What drover did in the vault for the ticket, from the log (read for display only): each note written with its commit, each revert, each restore. */
+function vaultLines(repo: Repo, key: string): string[] {
+  const said = repo.logFor(key).filter(e => e.action === 'vault.write' || e.action === 'vault.revert' || e.action === 'vault.restore');
+  const lines = said.map(e => `${e.action.slice('vault.'.length)}: ${bare(e.reason ?? '', MAX_EVIDENCE_LINE)}`);
+  return !lines.length ? ['no vault write'] : lines.length > MAX_LISTED ? [...lines.slice(0, MAX_LISTED), `and ${lines.length - MAX_LISTED} more`] : lines;
+}
+
 /** The evidence of the ticket as it is at `now`, from the store and the daemon's kept files; writes nothing. */
 export function evidenceText(repo: Repo, ticket: Ticket, now: number): string {
   const usage = ticketUsage(repo, ticket.key);
@@ -261,7 +268,7 @@ export function evidenceText(repo: Repo, ticket: Ticket, now: number): string {
     '',
     '## Stage runs',
   ];
-  const tail = ['', '## Important changes and fence', ...readable(() => scopeLines(ticket.key), [UNREAD]), '', '## Vault', 'no vault write'];
+  const tail = ['', '## Important changes and fence', ...readable(() => scopeLines(ticket.key), [UNREAD]), '', '## Vault', ...vaultLines(repo, ticket.key)];
   // The runs get what the rest leaves, less the cut line and a last `and <n> more`.
   const text = `${[...head, ...runSection(repo, ticket, asks, MAX_EVIDENCE - size(head) - size(tail) - size([EVIDENCE_CUT]) - 32), ...tail].join('\n')}\n`;
   if (Buffer.byteLength(text) <= MAX_EVIDENCE) return text;

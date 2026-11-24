@@ -884,8 +884,8 @@ test('ask.notes opens an editor on the ask\'s notes file beside the board, and a
   expect(existsSync(join(stateDirOf(), 'tickets', 'SHOP-1', 'reject.human.json'))).toBe(false);
 });
 
-test('the socket protocol is at the version whose project.add answers offers', () => {
-  expect(PROTOCOL).toBe(10);
+test('the socket protocol is at the version whose board tickets carry vaultFailed', () => { // 10: project.add answers offers; 11: plan 5, Task 9
+  expect(PROTOCOL).toBe(11);
 });
 
 test('project.add answers the offers, and project.onboard adds a ticket that is not started', async () => {

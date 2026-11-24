@@ -5,7 +5,7 @@ import { parse } from 'yaml';
 import type { ProjectConfig, ReviewConfig, Stage } from '../types';
 import { stateDir } from '../paths';
 import { ConfigError, parsePersona, READ_ONLY, SUPERVISOR_POWERS } from './persona';
-import { vaultPathProblem } from './vault';
+import { vaultPathProblem, vaultTempProblem } from './vault';
 
 export { ConfigError, parsePersona };
 
@@ -146,7 +146,7 @@ export function loadProject(rootArg: string): ProjectConfig {
       else {
         const path = expand(raw.vault.path, root);
         vault = { ...raw.vault, path };
-        const problem = vaultPathProblem(path, { root, repos: Object.values(repos), state: stateDir() });
+        const problem = vaultTempProblem(path) ?? vaultPathProblem(path, { root, repos: Object.values(repos), state: stateDir() }); // under test: its spelling first, before anything asks where it leads
         if (problem) problems.push(problem);
       }
       if (raw.vault.mcp !== undefined && typeof raw.vault.mcp !== 'string') problems.push('vault.mcp must be a string');

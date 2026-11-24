@@ -37,6 +37,7 @@
  * 2000 files, is denied before the work is done.
  */
 import { basename, dirname, join, resolve } from 'node:path';
+import { realVault, underTest } from '../config/vault';
 import { seatIdOf, turnIdOf } from '../paths';
 import type { AgentKind, Power } from '../types';
 import { type Action, actionKey, findUnder, inside, kindOf, looksInto, lookups, MAX_COMMAND, Over, patchActions, real, realNearest, realPaths } from './actions';
@@ -78,6 +79,18 @@ export interface RunPolicy {
    * outside the fence.
    */
   records?: { key: string; repos: string[] };
+  /**
+   * A keeper seat's (run-policy.ts `keeperPolicy`, chosen by the seat's role): the knowledge vault, a real path. A file strictly inside it may be
+   * written when the policy also holds `write_vault`; the never-auto rules know it as one more tree (its agent files, its secret-named files).
+   */
+  vault?: string;
+  /**
+   * What the vault's owner had uncommitted when the seat started, as real paths (a path that ends in `/`: everything under it), and the
+   * daemon-written file that lists them for the agent. A write of one is a hard denial (`VAULT_DIRTY`), by a file tool or a command.
+   */
+  vaultDirty?: { paths: string[]; file: string };
+  /** Under test (`underTest`): the folder no agent's call may name, the real vault unless a test passes a stand-in. Compared as a string, never looked at. */
+  guarded?: string;
 }
 
 export type Verdict =
@@ -93,9 +106,15 @@ const tidy = (entry: string): string => entry.replace(/^\.\/+/, '').replace(/\/+
 /** `entry` of a fence is `path` or a folder containing it. */
 const covers = (entry: string, path: string): boolean => inside(tidy(entry), path);
 const POINTER = "The .git file of a worktree is drover's own: it names that worktree's git directory. The action is denied.";
+export const GUARDED = 'Under test the real vault is neither read nor written. The action is denied.';
+export const VAULT_DIRTY = (file: string): string =>
+  `This note has changes of its owner's that are not committed yet, so it cannot be written in this run. The notes this holds for are listed in ${file}. Write a new note, or leave it.`;
+const VAULT_GIT = 'The vault\'s .git folders are never written by an agent: drover commits what you wrote. The action is denied.';
+const VAULT_HEAD = 'No file named HEAD is written in the vault: git takes a folder that holds one for a repository. Give the note another name.';
+const VAULT_IGNORE = 'What the vault\'s git ignores is its owner\'s to say: no .gitignore is written there by an agent. The action is denied.';
 const REVIEWED = 'Your work is being reviewed: nothing may be read, changed or run until its verdict is in. Stop and wait; you will be told.';
-const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt', 'reject.human.json', 'evidence.md'];
-const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks', 'traces'];
+const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt', 'reject.human.json', 'evidence.md', 'brief.md'];
+const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks', 'traces', 'vault'];
 const FILE_FLAGS = ['--summary-file', '--body-file', '--artifact'];
 
 /** Whether `text` spells one of `dirs` out, other than as the start of one of `except`. Case is ignored; option letters may be glued on in front. */
@@ -147,7 +166,7 @@ function bounded(p: RunPolicy, fn: () => Verdict): Verdict {
   }
 }
 
-const roots = (p: RunPolicy): string[] => [p.stateDir, p.ticketDir, p.runDir, p.projectRoot, p.cwd, ...p.worktrees.map(w => w.path)];
+const roots = (p: RunPolicy): string[] => [p.stateDir, p.ticketDir, p.runDir, p.projectRoot, p.cwd, ...p.worktrees.map(w => w.path), ...(p.vault === undefined ? [] : [p.vault])];
 /** What the agent is told when a name filter outside the simple grammar made a search of secret files the widest it could be. */
 export const UNREAD_FILTER = 'secrets: name pattern not readable by drover. Use letters, digits, `. _ - / @ + ( ) =`, `*`, `{a,b}`, no spaces, at most 16 path parts and 4 star-only parts; or narrow `path`';
 const COMMITS = 'drover commits this stage\'s changes itself when the stage passes: do not stage or commit with git (git add, git commit).';
@@ -163,6 +182,12 @@ export function evaluate(p: RunPolicy, a: Action): Verdict {
 }
 
 function judge(p: RunPolicy, a: Action): Verdict {
+  // Under test, the folder tests stay out of: judged first and as text alone (tidied, case folded), so that nothing below asks the disk about it.
+  if (underTest()) {
+    const guard = fold(resolve(p.guarded ?? realVault()));
+    if ((a.kind === 'read' || a.kind === 'write') && typeof a.path === 'string' && inside(guard, fold(resolve(p.cwd, a.path)))) return hard(GUARDED);
+    if (a.kind === 'shell' && typeof a.command === 'string' && fold(a.command).includes(guard)) return hard(GUARDED);
+  }
   if (a.kind === 'shell' && (typeof a.command !== 'string' || a.command.length > MAX_COMMAND || a.command.includes('\0'))) {
     return hard('drover does not judge a command of this size or shape.');
   }
@@ -175,7 +200,21 @@ function judge(p: RunPolicy, a: Action): Verdict {
   // a call may name the folder it runs in (Codex `workdir`): that is then where its relative paths start, judged like a `cd` below
   const cwd = real(a.kind === 'shell' && a.cwd !== undefined ? a.cwd : p.cwd);
   const worktrees = p.worktrees.map(w => ({ repo: w.repo, path: real(w.path) }));
-  const never = { cwd, worktrees: worktrees.map(w => w.path), runDir: run, projectRoot: p.projectRoot, extra: p.neverAutoExtra, secretFiles: p.secretFiles, searchIgnores: p.searchIgnores, ticketDir: ticket };
+  const vault = p.vault === undefined ? null : real(p.vault);
+  /**
+   * What no write reaches inside the vault, by a file tool or a command, before any other rule of it: a path its owner has uncommitted
+   * (compared folded: another case or unicode form of a name is the same note on most disks), a `.git` folder at any depth, a file
+   * named `HEAD` (with it a folder can pass for a git directory) and a `.gitignore` (it would hide files from drover's commit and check). Null for a path that is not in the vault, and for one none of these names.
+   */
+  const vaultDenied = (path: string): Verdict | null => {
+    if (vault === null || path === vault || !inside(vault, path)) return null;
+    const at = fold(path);
+    if (p.vaultDirty?.paths.some(d => inside(fold(d).replace(/\/+$/, ''), at))) return hard(VAULT_DIRTY(p.vaultDirty.file));
+    if (at.split('/').includes('.git')) return hard(VAULT_GIT);
+    const name = fold(basename(path));
+    return name === 'head' ? hard(VAULT_HEAD) : name === '.gitignore' ? hard(VAULT_IGNORE) : null;
+  };
+  const never = { cwd, worktrees: [...worktrees.map(w => w.path), ...(vault === null ? [] : [vault])], runDir: run, projectRoot: p.projectRoot, extra: p.neverAutoExtra, secretFiles: p.secretFiles, searchIgnores: p.searchIgnores, ticketDir: ticket };
   const ownRun = dirname(run) === ticket ? /^(\d+)-/.exec(basename(run)) : null;
   // A supervisor turn's directory (`sup-<n>`), or a seat's (`seat-<n>`): it may read every stage run directory of its ticket.
   const turn = dirname(run) === ticket && (turnIdOf(run) !== null || seatIdOf(run) !== null);
@@ -214,6 +253,8 @@ function judge(p: RunPolicy, a: Action): Verdict {
   /** Steps 6 to 9 for a write of the real path `path`, under the grant key `key`; `subject` is what a title shows. `remove`: it takes the path away. */
   const judgeWrite = (path: string, key: string, subject: string, whole = false, remove = false, restores = false): Verdict => {
     const worktree = worktreeOf(path, whole);
+    // The vault, for the seat that keeps it: a file strictly inside it (what it may not write there was refused before this: `vaultDenied`, the never-auto rules).
+    if (!worktree && vault !== null && p.can.includes('write_vault') && path !== vault && inside(vault, path) && !whole && !remove) return { decision: 'allow' };
     if (!worktree) return { decision: 'deny', reason: 'fence', key, title: `edit outside the worktrees: ${path}`, repo: null, path };
     const rel = path.slice(worktree.path.length + 1) || '.';
     const { repo } = worktree;
@@ -241,6 +282,8 @@ function judge(p: RunPolicy, a: Action): Verdict {
   const judgeFile = (file: Extract<Action, { kind: 'read' | 'write' }>, path: string): Verdict => {
     // A file tool is not held by the shell's sandbox: no path under a second name for the disk, and none whose start drover cannot place.
     if (!looksInto(path)) return hard(UNPLACED(path, worktrees[0]?.path ?? cwd));
+    const kept = file.kind === 'write' ? vaultDenied(path) : null;
+    if (kept) return kept;
     // git runs what a `.git` folder's config names, wherever the folder lies: a file tool makes or changes none, the run directory included
     if (file.kind === 'write' && fold(path).split('/').includes('.git')) return hard(`drover does not let a file tool write inside a .git folder: ${path.slice(0, 80)}`);
     const mine = ownFiles(path, file.kind === 'write', file.kind === 'read' && (file.search !== undefined || file.names !== undefined || file.wide === true || file.list === true));
@@ -329,6 +372,8 @@ function judge(p: RunPolicy, a: Action): Verdict {
       if (mine === 'allow' && !inside(run, globBase(q) ?? q) && (parsed.unread || c.redirected.includes(q) || !(c.cls === 'read' || c.copied.includes(q)))) return own(q);
     }
   }
+  const kept = parsed.commands.flatMap(c => c.writes).map(t => vaultDenied(t.path)).find(v => v !== null);
+  if (kept) return kept;
   // `echo <state>/*`, `test -r <state>/human.key`: text to those programs, but the shell lists the names and the test tells what is there
   const peeked = parsed.commands.flatMap(c => c.mentioned).find(q => ownFiles(q, false, false) === 'deny');
   if (peeked !== undefined) return own(peeked);

@@ -42,7 +42,7 @@ $ drover project add my-shop
 error: could not start the drover daemon: error: herdr is not running (start it with: herdr) (see <state directory>/daemon.log)
 ```
 
-Create a project folder. `init` writes two flows (`feature`, the default one this walkthrough runs, and a shorter `bug`; see [Flows](#flows)), eight personas and the prompts: a planner, a builder, a panel of four reviewers (security, skeptic, standards, coverage), a scribe for the pull request's text and for review briefs, and a dispatcher as the supervisor. It does not contact the daemon.
+Create a project folder. `init` writes two flows (`feature`, the default one this walkthrough runs, and a shorter `bug`; see [Flows](#flows)), nine personas and the prompts: a planner, a builder, a panel of four reviewers (security, skeptic, standards, coverage), a scribe for the pull request's text and for review briefs, a dispatcher as the supervisor, and a keeper for your knowledge vault, which no stage uses until you add a `vault:` block (see [The vault](#the-vault)). It does not contact the daemon.
 
 ```
 $ drover init my-shop
@@ -883,7 +883,8 @@ The version is read from the `claude` or `codex` the daemon finds on its `PATH`;
 - `comment`: write findings in the stage-run directory.
 - `reject_stage`: end the stage with `reject`.
 - `restart_agent`, `pause_ticket`: used only by the supervisor persona (see The supervisor).
-- `write_vault`, `nudge_agent`: accepted in a persona file; nothing uses them yet.
+- `write_vault`: held by the persona a `remember` stage names, and by no other (see The vault). It goes with `read_code` and `comment` only.
+- `nudge_agent`: accepted in a persona file; nothing uses it yet.
 
 `opencode` and `cursor` personas may hold only `read_code`, `comment` and `reject_stage`: drover has no hook into them and gives them no sandbox, so it cannot stop an action of theirs before it happens. Their token use is unknown and their `model` and `effort` are not passed on. In this version `codex` personas are held to the same three powers: Codex runs drover's hook as a command line given to your shell (the shell your account is set to, with `-c`; `$SHELL -lc` in a case its source names), a path a real session has now shown reaching drover's hook with nothing read first, but no Codex agent that edits has run under drover yet, so drover does not let one edit. drover keeps that shell from reading any start file before its hook: the command line's first word is drover's `/usr/bin/env` by its absolute path, which no exported shell function can stand in for, and a Codex agent's pane is given `ZDOTDIR` set to an empty folder of drover's that nobody may write (zsh reads its start files from there, so neither yours nor anyone's are read, in the pane's shell either), and `BASH_ENV`, `ENV`, `SHELLOPTS` and `PS4` set empty. That holds for zsh only, so a ticket with a Codex stage does not start unless both your account's shell and the shell herdr starts the pane with are zsh. herdr starts a pane with the `SHELL` its server was started with, which drover cannot read: it checks the `SHELL` the drover daemon was started with in its place, so a herdr server started with another shell is not caught. Start both with zsh: bash and sh obey `BASH_ENV`, `SHELLOPTS` and `PS4`, and read start files (`~/.bash_profile`, `~/.bashrc`, `~/.profile` and the direnv or mise hooks they load) that can set them again and run code before drover's hook, which nothing drover sets on the pane can undo. Make zsh your login shell (`chsh -s /bin/zsh`) and start herdr's server and the daemon with `SHELL` set to it, or give the stage to a `claude` persona. So in a Codex agent's pane zsh runs none of your start files: `codex` must be on the `PATH` herdr's server was started with (or the system's), not only on one your `~/.zshrc` builds, and direnv, mise or nvm hooks you load there do not run in that pane. The pane also gets `CODEX_EXEC_SERVER_URL` and the other `CODEX_EXEC_SERVER_*` variables Codex reads set empty, which Codex takes as unset: one of them set would have Codex run commands on a remote exec server, outside drover's sandbox.
 
@@ -958,20 +959,58 @@ For stronger containment there are microVM sandboxes (OpenShell, Docker Sandboxe
 
 The stage's commit has the same exposure as a check. Your repository's commit hooks run in the daemon, outside any sandbox, on code an agent edited, and what a hook goes on to run (`npm test`, a `lint-staged` entry in `package.json`, a script of the project) is that code. What a hook adds to the commit is committed by git as usual; drover logs that the commit differs from what it judged (`commit.differs`) and judges the difference at once: you are asked when it needs your approval. drover asks you before the commit when a stage changed a hook file itself, but it cannot tell what your hooks execute. While it compares a stage's changes, before any commit, the daemon runs git so that nothing the repository's config or the worktree names is started: no hook, no filter, no file-system monitor, no external diff.
 
-## The vault: what the check finds, and what a revert costs
+**Keeper and the vault.** Keeper can read the worktrees and the whole vault (but for secret-named files, by name). What it writes is checked after it is committed, by a fixed list of patterns: a note Keeper wrote is in the vault's git history even after a revert. What it writes at a path the vault ignores is not committed and not checked; you are asked to look at it. Off macOS, Claude Code's sandbox is given a write denial only for paths that exist (a denial of a missing path would leave an empty file there), and a path of yours whose name holds more than plain characters is denied to the sandbox by its folder and held exactly by the hook alone; a file named `HEAD` or `.gitignore` in another case than those two spellings is held by the hook and by the check of the commit, not by the sandbox. Under test (`DROVER_TEST=1`, `NODE_ENV=test`) the hook refuses every agent, Codex included, a path in the default vault folder; a shell command that hides the path still reads, as with every file.
 
-This describes the git layer vault keeping stands on (`src/engine/vault.ts`); the `remember` stage that uses it is listed under "Not built yet" until it lands.
+## The vault
+
+A knowledge vault is a folder of notes that is a git repository of its own. With a `vault:` block and a `remember` stage, a persona named Keeper writes down, after each ticket, what is worth knowing later: you read it afterwards, nothing waits for you.
+
+```yaml
+vault:
+  path: ~/path/to/your/vault   # outside this project, its repos and drover's state folder
+
+flows:
+  feature:
+    # ...
+    - {id: pr, owner: scribe, prompt: prompts/pr.md, gate: human}
+    - {id: remember, owner: keeper, prompt: prompts/remember.md}   # only right after pr
+    - {id: watch, on_reject: build}
+
+review:
+  # ...
+  remember: keeper   # after you have read a review's brief
+```
+
+**When it runs.** Each time the ticket passes its `pr` stage (so again after a round `watch` sent back), once more when `watch` ends the ticket (merged or closed: Keeper is then also given `notes/outcome.md`, drover's own line per pull request), and for a review of someone else's pull request once you marked the brief read. A dry run never writes to the vault, and a project without a `vault:` block skips the stage (`project add` says so).
+
+**Who writes.** Keeper is a seat, like a reviewer: its own pane and directory, no ask, no grant, one retry, the stage's `timeout` (20 minutes unless you set one), counted against `max_agents` and the ticket's tokens. It may be `claude` or `fake`. Only the persona a `remember` stage (or `review.remember`) names may hold `write_vault`, and it gets the vault because of that seat, not because of the word in its file: no loop, stage, panel or judge can be given it. Its sandbox may write its seat directory and the vault, nothing else; the worktrees stay read-only to it. One Keeper works in a vault at a time, across tickets and projects of this daemon.
+
+**What it may not write there,** in the sandbox and in the hook policy alike: any `.git` folder at any depth, a file named `HEAD` or `.gitignore` (any case, any depth: with the first a folder passes for a git directory, with the second files hide from the commit and its check), the names an agent's program loads (`AGENTS.md`, `CLAUDE.md`, `.claude/`, `.mcp.json` and the rest), secret-named files (`.env`, `*.pem`, `id_rsa*` and the rest), and every path you have uncommitted when its seat starts. What it must never write is in its prompt, word for word and not left to its judgement: secrets, credentials, client personal data, contract terms, the raw text of a ticket, code from someone else's pull request. It follows your vault's own `AGENTS.md` for note types and names, and is told to update a note before it creates one (`<ticket>/vault/written.json` lists what it wrote for the ticket before).
+
+**drover commits, not Keeper.** This departs from the spec, which has Keeper commit locally. An agent that can write a `.git` can leave a hook or a config program there that your own git later runs outside any sandbox; so Keeper writes note files and nothing of git, and the daemon commits them: exactly the paths Keeper changed, as `drover <drover@localhost>`, with the subject `drover: <ticket> notes (<after pr | outcome | review>)`, unsigned, with no hook, no filter and no config program of the vault started, and never pushed. Your vault's own commit conventions and hooks do not apply to these commits. `git log --author=drover` lists them, and each written note is in the ticket's log (`vault.write`, the path and the commit) and in its `evidence.md`.
+
+**What you have uncommitted is left exactly as it is.** Your staged, changed, deleted and untracked files are listed when Keeper's seat starts (paths only), are write-denied to Keeper for that run, are never in drover's commit, and your index is as it was afterwards. Keeper is given the list as a file and writes a new note instead. What you newly edit *while* Keeper runs cannot be told from Keeper's own writes: it is committed with them.
+
+**Then drover checks that one commit** (what it finds is listed below). A hit undoes the commit with a second commit and asks you, beside the ticket: an approve ask titled `<ticket>: a vault write was reverted`, with path, line and the pattern's name, never the text. `approve` restores the write (the revert is reverted) while none of those notes changed since; after that it is refused and you restore by hand with `git revert`. `reject` leaves it reverted. No reason is asked for. The ask can be answered in any state of the ticket, even a cancelled one, and nothing waits on it: not the ticket, not its budget ask, not a missing-worktree ask. There are three more asks of this kind that only want you to look, and that either answer closes: `Keeper wrote paths the vault ignores` (not committed, not checked, not removed: they are in the vault as Keeper left them), `a vault write was not checked` (below), and a hit whose commit could not be undone (it names the commit that is still there).
+
+**None of this holds a ticket.** A `remember` run that cannot go well ends `failed` with a fixed reason, the board marks the ticket `v!` and shows `vault: <reason>` in its detail, and the ticket goes on to its next stage; the outcome run tries again. The reasons: `the vault folder is not there`; `the vault is not the top of a git repository`; `git could not read the vault`; `the vault has no commit yet`; `the vault is on no branch`; `the vault is in the middle of a merge, a rebase, a cherry-pick, a revert, a bisect or an am` (finish it first); `the vault's git config names a program drover does not know as safe` (which setting is in the ticket's log, `vault.unsafe`; `trusted_git_programs` lifts it); `the vault has more than 500 uncommitted paths`; `the vault is a sparse checkout with more than 500 paths left out or uncommitted`; `vault.path is not an absolute path` (a ticket started before the path was checked); `the ticket is at its token budget`; `<kind> is at its plan limit`; `Keeper did not finish` (timed out twice, lost its pane, was paused or cancelled); `a vault write was reverted`; `the vault commit was refused` (git refused it: Keeper's files stay in the vault, uncommitted, and are yours from then on); `a worktree changed while Keeper ran` (the daemon compares the worktrees' trees before and after the seat). The vault's git config is looked at when a Keeper seat starts, not when the ticket starts. Whatever Keeper wrote before it stopped is committed and checked all the same, also for a ticket you cancelled.
+
+`project add` warns when the vault is not ready (with the reason), when it has no `AGENTS.md`, when a flow has a `remember` stage and the project no vault, and that `vault.mcp` is not used: Keeper reads the vault's files with its file tools, and no MCP server is started for it.
+
+### What the check finds, and what a revert costs
 
 **The scan is a tripwire, not a guarantee.** After the daemon commits what Keeper wrote, it reads the added lines of that one commit against a fixed list of patterns, and the commit's paths against a fixed list of names. It finds:
 
 - a private key header (`-----BEGIN ... PRIVATE KEY-----`, a PGP private key block too);
 - an AWS access key id (`AKIA...`, `ASIA...`), a GitHub token (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), a Slack token (`xoxb-` and its kin), a key that starts with `sk-`, a Stripe live key (`sk_live_`, `rk_live_`), a Google API key (`AIza...`), a GitLab token (`glpat-`), an npm token (`npm_`), a JWT;
 - an `Authorization` line with `Bearer` or `Basic`;
-- a name that holds `password`, `passwd`, `secret`, `token`, `api_key` or `private_key` (also as the end of a longer name such as `DB_PASSWORD` or `client_secret`, and between quotes), followed by `:` or `=` and at least 12 characters with no space;
+- a name that is `password`, `passwd`, `secret`, `token`, `api_key` or `private_key`, also as the end of a longer name (`DB_PASSWORD`, `client_secret`), with one of the endings `_key`, `_access_key`, `_token`, `_secret`, `_password` after it (`secret_access_key`), and between quotes; followed by `:` or `=` and at least 12 characters with no space. Not when the value plainly points elsewhere: it starts with `$`, `process.env`, `os.environ`, `~/`, `/`, `./`, `../`, a URL's `scheme://`, or is a call (`bcrypt(...)`);
 - a URL with a password in it (`scheme://user:password@`, the password at least 6 characters);
-- by its path: a link, a submodule, anything inside a `.git` folder, a file named `HEAD` (a git directory may be forming), a secret-named file (`.env`, `id_rsa`, `*.pem` and the rest of the never-auto list), an agent or config file (`AGENTS.md`, `.claude/`, `.gitattributes` and the rest).
+- by its path: a link, a submodule, anything inside a `.git` folder, a file named `HEAD` (a git directory may be forming), a `.gitignore` (it decides what this check sees), a secret-named file (`.env`, `id_rsa`, `*.pem` and the rest of the never-auto list), an agent or config file (`AGENTS.md`, `.claude/`, `.gitattributes` and the rest).
 
-It does **not** find: a secret that is encoded (base64, hex), split over two lines or by an invisible character, shorter than the lengths above, written with a space in it or in a sentence ("the password is ..."), a vendor's token whose prefix is not on the list, a key body without its header, a card number, or personal data of any kind. In a line longer than 2048 characters a single credential longer than 1024 characters can be missed. A commit of more than 200 files or 2 MiB of diff is not scanned: it counts as a hit. What Keeper writes at a path the vault's `.gitignore` covers is never committed and never scanned.
+It does **not** find: a secret that is encoded (base64, hex), split over two lines or by an invisible character, shorter than the lengths above, written with a space in it or in a sentence ("the password is ..."), a vendor's token whose prefix is not on the list, a key body without its header, a card number, or personal data of any kind. In a line longer than 2048 characters a single credential longer than 1024 characters can be missed. A commit of more than 200 files or 2 MiB of diff is not scanned: it counts as a hit. What Keeper writes at a path the vault's `.gitignore` covers is never committed and never scanned; you are asked to look at it. (Which ignored files changed is told by their size and time: a tripwire too.)
+
+It still **hits on lines that are no secret**, and each such hit undoes the whole commit and asks you: a placeholder of 12 or more characters (`password: <ask-the-owner>`), a value that is a name and not a secret (`secret: congratulations-everyone`, `token: see-the-vault-item-1234`). Approve restores the write. The other way round, a real secret whose text starts like a reference (a base64 value that begins with `/`, say) passes.
 
 **What a revert costs.** A hit is undone by a new commit of the same paths. Three things to know:
 
@@ -979,11 +1018,11 @@ It does **not** find: a secret that is encoded (base64, hex), split over two lin
 - The revert first looks whether any of the commit's paths changed since (in a later commit, in the index, on disk) and refuses when one did. Between that look and its own `git rm` and `git restore` nothing locks the vault: an uncommitted edit of one of those paths made in those few tens of milliseconds is overwritten.
 - The text that was a hit stays in the vault's git history, in the undone commit.
 
-drover knows its own vault commits by their author (`drover <drover@localhost>`) and a line in their message (`drover-run: <ticket> <run> <nonce>`); it never scans or undoes a commit that lacks either, so a commit of yours or of a note app that lands in the same moment is left alone. Paths you have uncommitted when Keeper starts are yours for that run: your staged, changed, deleted and untracked files, files marked skip-worktree or assume-unchanged, and everything inside a submodule.
+drover knows its own vault commits by their author (`drover <drover@localhost>`) and a line in their message (`drover-run: <ticket> <run> <nonce>`); it never scans or undoes a commit that lacks either, so a commit of yours or of a note app that lands in the same moment is left alone. When drover cannot find its own commit again (you or an app amended or rebased it in that moment), **Keeper's commit stays in the vault's history unchecked**: it is logged (`vault.unchecked`), the run fails, and you are asked to look (`a vault write was not checked`). Paths you have uncommitted when Keeper starts are yours for that run: your staged, changed, deleted and untracked files, files marked skip-worktree or assume-unchanged, and everything inside a submodule. That holds because Keeper is denied writing them, in its sandbox and by the hook; drover's commit never holds them either.
 
 ## Not built yet
 
-- Vault keeping
+- `vault.mcp`: parsed and warned about, not started. Keeper searches the vault with its file tools.
 
 ## Development
 

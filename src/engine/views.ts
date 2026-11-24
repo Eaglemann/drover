@@ -9,12 +9,13 @@ import type { Ask, Proof, Proposal, ProjectConfig, Ticket, TicketState } from '.
 import { supervisorCap, supervisorOver, supervisorUsage } from './budget';
 import { heldReason, limitsView } from './limits';
 import { agentsLive } from './seats';
+import { rememberFailed } from './remember';
 
 /** `*` agent working, `^` waiting on you, `~` watching its pull requests, `=` paused, `!` failed (spec section 11's legend); `z` limited: its agent's plan limit is hit (limits.ts). */
 export type Mark = '*' | '^' | '~' | '=' | '!' | 'z' | ' ';
 export interface InboxRow extends Ask { mark: '^' | '!'; stageId: string | null; proposal: Pick<Proposal, 'id' | 'answer' | 'source' | 'sourceOk'> | null }
 /** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended; `held`: the hold a queued ticket's next agent waits for (limits.ts), else null. */
-export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number; held: string | null }
+export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number; held: string | null; vaultFailed: boolean }
 export interface ProjectView {
   name: string; active: number; maxActive: number; agents: number; maxAgents: number; auto: boolean;
   supervisor: { persona: string | null; working: boolean; over: boolean; tokens: number | null; cap: number };
@@ -87,7 +88,7 @@ function projectView(repo: Repo, project: { name: string; auto: boolean; default
   };
   const row = (t: Ticket): BoardTicket => ({
     key: t.key, title: t.title, stageId: t.stageId ?? '', mark: ticketMark(repo, t), takenOver: t.takenOver, auto: t.auto,
-    prs: repo.prsFor(t.key).flatMap(p => (p.state === 'open' && p.url !== null ? [p.url] : [])), seats: seats.filter(s => s.ticket === t.key).length, held: held(t),
+    prs: repo.prsFor(t.key).flatMap(p => (p.state === 'open' && p.url !== null ? [p.url] : [])), seats: seats.filter(s => s.ticket === t.key).length, held: held(t), vaultFailed: rememberFailed(repo, t.key) !== null,
   });
   const hit = limitsView(repo, now);
   return {

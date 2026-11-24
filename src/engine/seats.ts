@@ -27,6 +27,7 @@ import { heldFor, seatLimited, seatMarked } from './limits'; // a cycle: used on
 import { ours, present } from './ownership';
 import { settlers, vetters } from './seat-roles';
 import { hasOpenAsk } from './recovery';
+import { afterKeeper, beforeKeeper, keeperBusy, refuseKeeper } from './remember'; // a cycle: used only when called
 import { startRealSeat } from './seat-launch'; // a cycle: it ends and splits seats through this module
 import { treesNow } from './stage-diff';
 import { seatTo } from './transitions';
@@ -39,7 +40,7 @@ export const MAX_TRIES = 2;
 export { type Settler, settlers, type Vetter, vetters } from './seat-roles';
 
 const RETRIED: SeatOutcome[] = ['timed_out', 'interrupted', 'failed'];
-const ROLES: SeatRole[] = ['reviewer', 'judge'];
+const ROLES: SeatRole[] = ['reviewer', 'judge']; // seated again at a resume, and moved with a run's rounds. Not `keeper`: a resumed ticket gets no second Keeper
 const refusedClose = new WeakMap<Core, Set<number>>(); // per engine: seats whose pane close herdr refused, said once
 
 const keptFile = (seatId: number): string => join(seatCtl(seatId), 'kept.json');
@@ -133,13 +134,17 @@ async function agentGone(core: Core, seat: Seat, panes: PaneInfo[] | null): Prom
   }
 }
 
-/** The store's part of a seat's end: its outcome, the log line, and its one successor when it did not finish (`RETRIED`, below `MAX_TRIES`). */
-function finish(core: Core, seat: Seat, outcome: SeatOutcome, why: string): void {
+/**
+ * The store's part of a seat's end: its outcome, the log line, and its one successor when it did not finish (`RETRIED`, below
+ * `MAX_TRIES`), unless `successor` is false. A keeper seat's end, however it ended, starts the vault's work after it (remember.ts).
+ */
+function finish(core: Core, seat: Seat, outcome: SeatOutcome, why: string, successor = true): void {
   const { repo, clock } = core.deps;
   const who = `${seat.role} ${seat.persona}`;
   seatTo(repo, seat.id, 'ended', { outcome, endedAt: clock.now() });
   repo.log({ ticket: seat.ticket, actor: 'daemon', action: outcome === 'done' ? 'seat.done' : 'seat.end', reason: outcome === 'done' ? `${who}: ${why}`.slice(0, 300) : `${who}: ${outcome}: ${why}` });
-  if (!RETRIED.includes(outcome) || seat.try >= MAX_TRIES) return;
+  if (seat.role === 'keeper') afterKeeper(core, seat);
+  if (!successor || !RETRIED.includes(outcome) || seat.try >= MAX_TRIES) return;
   queue(core, seat, seat.persona, seat.try + 1);
   repo.log({ ticket: seat.ticket, actor: 'daemon', action: 'seat.retry', reason: `${who} try ${seat.try + 1}` });
 }
@@ -148,8 +153,8 @@ function finish(core: Core, seat: Seat, outcome: SeatOutcome, why: string): void
  * Ends the seat with `outcome`, logged with `why`, queues its successor when it is retried, and closes
  * its pane (`closeSeatPane`, with `panes`, a snapshot the caller has, else one is taken).
  */
-export async function endSeat(core: Core, seat: Seat, outcome: SeatOutcome, why: string, panes?: PaneInfo[] | null): Promise<void> {
-  finish(core, seat, outcome, why);
+export async function endSeat(core: Core, seat: Seat, outcome: SeatOutcome, why: string, panes?: PaneInfo[] | null, successor = true): Promise<void> {
+  finish(core, seat, outcome, why, successor);
   if (seat.paneId !== null) await closeSeatPane(core, seat, panes === undefined ? await core.snapshot() : panes);
 }
 
@@ -240,6 +245,10 @@ async function startSeat(core: Core, ticket: Ticket, seat: Seat, panes: PaneInfo
       keepFile(join(seatCtl(seat.id), 'trees.json'), trees ?? '');
       if (trees === null) throw new Error('the worktrees could not be read to seat the judge on');
     }
+    if (seat.role === 'keeper') { // the vault is looked at now, not when the ticket started; one that is not ready ends the seat for good
+      const why = await beforeKeeper(core, repo.getSeat(seat.id)!);
+      if (why !== null) return await endSeat(core, repo.getSeat(seat.id)!, 'failed', why, panes, false);
+    }
     const root = rootPane(core, ticket, panes);
     if (!fakeRun(ticket, seat.persona)) return await startRealSeat(core, ticket, repo.getRun(seat.runId)!, repo.getSeat(seat.id)!, root);
     await herdr.runInPane(await splitSeat(core, seat, root), core.deps.fakeAgentCommand(dir, seatCtl(seat.id)));
@@ -308,6 +317,11 @@ export async function seatsPass(core: Core): Promise<void> {
     await each(repo.liveSeats().filter(s => s.state === 'queued'), async seat => {
       const ticket = core.ticket(seat.ticket);
       if (ticket.state !== 'active') return;
+      if (seat.role === 'keeper') { // it never raises the budget ask and never waits on a held kind: either would hold its ticket
+        const why = refuseKeeper(core, seat);
+        if (why !== null) return endSeat(core, seat, 'failed', why, panes, false);
+        if (keeperBusy(core, seat)) return; // one Keeper in a vault at a time
+      }
       if (overBudget(repo, ticket)) {
         if (!hasOpenAsk(repo, ticket.key)) await raiseBudget(core, ticket.key);
         return;

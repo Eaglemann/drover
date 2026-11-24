@@ -33,6 +33,7 @@ test.each<[Partial<LoopInput>, RegExp]>([
   [{ judge: 'minimalist' }, /read_code, comment, reject_stage/], [{ judge: 'nobody' }, /unknown judge persona nobody/], [{ judge: 'reader' }, /runs opencode/],
   [{ until: 'true', paths: ['../x'] }, /paths/], [{ until: 'true', paths: ['/etc'] }, /paths/], [{ until: 'true', paths: [] }, /paths/], [{ until: 'true', paths: ['src', 'a\u0007'] }, /paths/],
   [{ until: 'true', repo: 'nope' }, /repo/], [{ until: 'true', project: 'nope' }, /project/],
+  [{ until: 'true', persona: 'keeper' }, /persona keeper holds write_vault, which only a remember stage's owner may hold/], [{ judge: 'keeper' }, /read_code, comment, reject_stage/], // plan 5, Task 9: no loop runs the vault's keeper
 ])('%j is refused and nothing is created', async (over, re) => {
   const { engine, repo, projectRoot } = await setup();
   writeFileSync(`${projectRoot}/personas/reader.md`, OPENCODE_READER);

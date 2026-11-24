@@ -222,6 +222,10 @@ export async function seatLimited(core: Core, seat: Seat): Promise<boolean> {
   const found = await sighted(core, kind, `s${seat.id}`, seat.startedAt, (panes && ours(repo, core.foreign, seat.ticket, seat.paneId, panes)) ?? undefined, run.limited > 0);
   if (!found) return false;
   await endSeat(core, seat, 'limited', `${kind}: ${resetText(found.resetsAt)}, from ${found.from}`, panes);
+  if (seat.role === 'keeper') { // it gets no successor and parks nothing: its run fails and its ticket goes on (remember.ts)
+    if (billed(ticket.config!, kind)) holdKind(core, kind, found.resetsAt, ticket.config!.limits.limitProbeMin);
+    return true;
+  }
   repo.insertSeat({
     ticket: seat.ticket, runId: seat.runId, role: seat.role, persona: seat.persona, try: seat.try, round: seat.round, paneId: null, terminalId: null, state: 'queued', outcome: null,
     transcript: null, tokens: null, cacheTokens: null, startedAt: null, endedAt: null,

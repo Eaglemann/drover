@@ -4,7 +4,8 @@ import type { Engine } from '../engine/engine';
 import { EngineError, message } from '../engine/errors';
 import { endSeat, seatDone } from '../engine/seats';
 import { seatDir, ticketDir } from '../paths';
-import { seatPolicy } from '../policy/run-policy';
+import { vaultAt } from '../engine/vault';
+import { keeperPolicy, seatPolicy } from '../policy/run-policy';
 import type { Repo } from '../store/repo';
 import type { Seat } from '../types';
 import { type Decision, FOREIGN_DENIED, foreignRecord, type HookDeps, judgeCall, keepTranscript, screen, UNJUDGED, UNREADABLE } from './agents';
@@ -53,7 +54,8 @@ export async function decideSeat(deps: HookDeps, called: Seat, params: Params): 
     }).catch(e => console.error(`drover: ending ${label} failed: ${message(e)}`));
     return denied(`${s.misfit}. The action is denied.`, label, s.source);
   }
-  const policy = seatPolicy(repo, at.ticket, at.seat);
+  // By the seat's role, never by what its persona's file says: only a keeper seat is given the vault (`keeperPolicy`).
+  const policy = at.seat.role === 'keeper' ? keeperPolicy(repo, at.ticket, at.seat) : seatPolicy(repo, at.ticket, at.seat);
   // The judge keeps its workers per caller, by a number: a run's is its id, a turn's its id negated, a seat's its id and a half.
   const judged = await judgeCall(deps, at.seat.id + 0.5, s, policy, at.ticket, at.seat.transcript);
   const now = live();
@@ -71,7 +73,7 @@ export async function decideSeat(deps: HookDeps, called: Seat, params: Params): 
   const v = judged.verdict;
   if (v.decision === 'allow') return { decision: 'allow' };
   const why = v.reason === 'hard' ? v.message : v.reason === 'ask_first' ? `${v.category}: ${v.path}` : v.title;
-  return denied(`a ${called.role} may only read files and run ${policy.cli} done; ${why}`, v.reason === 'hard' ? s.tool : v.key, v.reason);
+  return denied(`a ${called.role} may only read files${called.role === 'keeper' ? ', write notes in the vault' : ''} and run ${policy.cli} done; ${why}`, v.reason === 'hard' ? s.tool : v.key, v.reason);
 }
 
 /**
@@ -101,7 +103,7 @@ export function seatHandlers(engine: Engine, repo: Repo, judge?: Judge): Partial
     },
     context: seat => ({
       ticket: seat.ticket, role: seat.role, persona: seat.persona, seatDir: seatDir(seat.ticket, seat.id), ticketDir: ticketDir(seat.ticket),
-      worktreesFile: join(ticketDir(seat.ticket), 'worktrees.txt'),
+      worktreesFile: join(ticketDir(seat.ticket), 'worktrees.txt'), ...(seat.role === 'keeper' ? { vault: vaultAt(seat.id)?.path } : {}),
     }),
   };
 }

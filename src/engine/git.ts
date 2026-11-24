@@ -208,6 +208,8 @@ const NOT_PATHS = 'these are not paths drover commits';
 const NOT_READY = 'the repository is not on its branch, has no commit yet or is in the middle of something';
 const NOT_MESSAGE = 'this is not a message drover commits with';
 const OWNERS = 'one of the paths is its owner\'s: staged, or uncommitted before the seat';
+/** `commitPaths`: git made the commit and drover could not find it again. It is in the repository, and nobody checked it. */
+export const UNREAD_BACK = 'the commit was made, but could not be read back';
 const NOT_REVERTED = 'nothing was reverted: the commit is not one drover made here, or its paths changed since';
 /**
  * The whole message of a commit drover makes in a repository like the vault: a subject, an empty line, and the line that names the
@@ -506,33 +508,46 @@ function namesOnly(co: Checkout, paths: string[]): boolean {
 
 type InVault = NonNullable<Awaited<ReturnType<typeof inVault>>>;
 
-/** The commits `range` names, newest first, each with what tells a commit of drover's from any other: its parents, who made it, its whole message. */
+/**
+ * The commits `range` names, newest first, each with what tells a commit of drover's from any other: its parents, who made it, its whole
+ * message. Read as UTF-8 whatever the owner's log encoding is, every field ended by a NUL, which no name and no message can hold: a
+ * message cannot pass for a record.
+ */
 async function commitsIn(git: InVault, range: string[]): Promise<{ sha: string; parents: string[]; drover: boolean; message: string }[] | null> {
-  const out = await printed(git(['log', '--no-show-signature', '--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e', ...range]));
+  const out = await printed(git(['log', '--no-show-signature', '--encoding=UTF-8', '-z', '--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce%x00%B', ...range]));
   if (out === null) return null;
-  return out.split('\x1e').map(record => record.replace(/^\n+/, '').split('\x1f')).filter(f => f.length === 7).map(([sha, parents, an, ae, cn, ce, body]) => ({
-    sha: sha!, parents: parents!.split(' ').filter(Boolean), message: body!.replace(/\n+$/, ''),
-    drover: an === KEEPER.GIT_AUTHOR_NAME && ae === KEEPER.GIT_AUTHOR_EMAIL && cn === KEEPER.GIT_COMMITTER_NAME && ce === KEEPER.GIT_COMMITTER_EMAIL,
-  }));
+  const fields = out.split('\0');
+  const commits: { sha: string; parents: string[]; drover: boolean; message: string }[] = [];
+  for (let i = 0; i + 7 <= fields.length; i += 7) {
+    const [sha, parents, an, ae, cn, ce, body] = fields.slice(i, i + 7) as [string, string, string, string, string, string, string];
+    commits.push({
+      sha, parents: parents.split(' ').filter(Boolean), message: body.replace(/\n+$/, ''),
+      drover: an === KEEPER.GIT_AUTHOR_NAME && ae === KEEPER.GIT_AUTHOR_EMAIL && cn === KEEPER.GIT_COMMITTER_NAME && ce === KEEPER.GIT_COMMITTER_EMAIL,
+    });
+  }
+  return commits;
 }
 
-/** `GitReader.droverCommit`. */
+/** `GitReader.droverCommit`. The record read must be the one asked for. */
 async function droverCommit(git: InVault, sha: string): Promise<{ parent: string; message: string } | null> {
   const [c] = OBJECT_ID.test(sha) ? await commitsIn(git, ['-1', ...revs(sha)]) ?? [] : [];
-  return c && c.drover && c.parents.length === 1 && DROVER_MESSAGE.test(c.message) ? { parent: c.parents[0]!, message: c.message } : null;
+  return c && c.sha === sha && c.drover && c.parents.length === 1 && DROVER_MESSAGE.test(c.message) ? { parent: c.parents[0]!, message: c.message } : null;
 }
 
 /**
  * `git commit --only` of `paths`: git builds the commit from the head and those paths alone, so whatever else is staged stays staged
  * and is not in it. As drover (`KEEPER`), unsigned, the message kept byte for byte; `--no-verify` and the safe settings between them
  * leave no hook. `refused` when git refused. The commit made is then looked for among the commits new since `before` (the head as it
- * was): drover's identity and exactly this message. The head itself is never taken for it: its owner, or an app, may have committed
+ * was): drover's identity and exactly this message, the oldest such. The head itself is never taken for it: its owner, or an app, may have committed
  * in between. `unread` when it is not found.
  */
 async function commitOnly(git: InVault, before: string, paths: string[], message: string): Promise<{ sha: string; parent: string } | 'refused' | 'unread'> {
   const made = await git(['commit', '-q', '--only', '--no-verify', '--no-gpg-sign', '--cleanup=verbatim', '-m', message, ...FROM_STDIN], { stdin: nul(paths), env: KEEPER });
   if (made.code !== 0) return 'refused';
-  const ours = (await commitsIn(git, ['-n', '20', ...revs(`${before}..HEAD`)]))?.find(c => c.drover && c.message === message && c.parents.length === 1);
+  // Every commit since `before` that holds the message's run line, however many its owner made meanwhile; of those that are drover's
+  // with exactly this message, the oldest: the line's nonce was made just before the commit, so a copy of it can only come after.
+  const line = message.slice(message.lastIndexOf('\n') + 1);
+  const ours = (await commitsIn(git, ['--fixed-strings', `--grep=${line}`, ...revs(`${before}..HEAD`)]))?.findLast(c => c.drover && c.message === message && c.parents.length === 1);
   return ours ? { sha: ours.sha, parent: ours.parents[0]! } : 'unread';
 }
 
@@ -986,7 +1001,7 @@ export const realGit: GitReader = {
       }
       const sha = (await text(co, ['rev-parse', '-q', '--verify', 'HEAD^{commit}']))?.trim();
       const made = (await text(co, ['rev-parse', '-q', '--verify', 'HEAD^{tree}']))?.trim();
-      if (!sha || !made) return refused('the commit was made, but could not be read back');
+      if (!sha || !made) return refused(UNREAD_BACK);
       return made === commits ? { ok: true, sha, tree: commits } : { ok: true, sha, tree: commits, committed: made }; // a hook changed what was committed
     } finally {
       rmSync(indexFile, { force: true });
@@ -1084,7 +1099,7 @@ export const realGit: GitReader = {
     const unstage = (): Ran => git(['reset', '-q', ...FROM_STDIN], { stdin }); // a path reset: it unstages them and touches no file
     if ((await git(['add', '-A', ...FROM_STDIN], { stdin })).code !== 0) return (await unstage(), refused('the paths could not be staged'));
     const made = await commitOnly(git, before, paths, message);
-    if (made === 'unread') return refused('the commit was made, but could not be read back');
+    if (made === 'unread') return refused(UNREAD_BACK);
     return made === 'refused' ? (await unstage(), refused('git refused the commit')) : { ok: true, ...made };
   },
 

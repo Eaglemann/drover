@@ -27,6 +27,7 @@ import { type Judge, type Judged, JUDGE_DEADLINE_MS } from './judge';
 import type { SeatHandler } from './seats';
 import { bad, BadParams, optStr, type Params, str } from './server';
 import type { TurnHandler } from './turns';
+import { hasOpenAsk } from '../engine/recovery';
 
 const oneOf = <T extends string>(p: Params, name: string, values: readonly T[]): T =>
   (values as readonly unknown[]).includes(p[name]) ? p[name] as T : bad(name, `one of ${values.join(', ')}`);
@@ -295,7 +296,7 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     return { decision: 'allow' };
   }
   if (v.reason === 'hard') return denied(v.message, tool, 'hard');
-  if ((ticket.state !== 'active' && ticket.state !== 'limited' && !ticket.takenOver) || repo.openAsks().some(a => a.ticket === ticket.key) || unraised(repo, run.id).length) return denied(WAIT, v.key, v.reason);
+  if ((ticket.state !== 'active' && ticket.state !== 'limited' && !ticket.takenOver) || hasOpenAsk(repo, ticket.key) || unraised(repo, run.id).length) return denied(WAIT, v.key, v.reason);
   const insert = (kind: 'once' | 'file', detail: GrantDetail) =>
     repo.insertGrant({ ticket: ticket.key, runId: run.id, kind, key: v.key, detail: JSON.stringify(detail), state: 'pending', askId: null });
 

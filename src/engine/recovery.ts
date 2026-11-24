@@ -26,6 +26,7 @@ import { answerPr, recoverPrs } from './pr';
 import { answerDiff, closeAwaited, PANE_LOST, resumeCommit } from './stage-diff';
 import { discardPendingFeedback, park, pendingFeedback, slotFree } from './schedule';
 import { answerScript, scriptUnsure } from './scripts';
+import { recoverKeepers } from './remember';
 import { reconcileSeats } from './seats';
 import { reconcileTurns } from './supervisor';
 import { runTo, ticketTo } from './transitions';
@@ -82,7 +83,8 @@ export const reconcilePending = (core: Core): boolean => reconcileDue(core) !== 
  */
 interface Seen { panes: PaneInfo[]; first: boolean; cause: 'start' | 'reconnect' }
 
-export const hasOpenAsk = (repo: Repo, key: string): boolean => repo.openAsks().some(a => a.ticket === key);
+/** Whether the ticket waits on an ask. One of kind `vault` is beside the ticket (remember.ts): nothing waits on it. */
+export const hasOpenAsk = (repo: Repo, key: string): boolean => repo.openAsks().some(a => a.ticket === key && a.kind !== 'vault');
 
 const log = (core: Core, key: string, action: string, reason: string): void =>
   core.deps.repo.log({ ticket: key, actor: 'daemon', action, reason });
@@ -106,6 +108,7 @@ export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'star
   reconnects.delete(core);
   // First: each seat at work ends, and its retry is queued (seats.ts), so no ticket is parked for a slot one of them held.
   if (cause === 'start') await reconcileSeats(core, snapshot);
+  if (cause === 'start') recoverKeepers(core); // a vault commit an earlier daemon made and did not check is checked (remember.ts)
   for (const { key } of repo.ticketRows()) {
     try {
       await reconcileTicket(core, key, seen);
@@ -384,7 +387,8 @@ async function continueTicket(core: Core, ticket: Ticket, sentence?: string): Pr
   const { repo } = core.deps;
   const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
   const last = repo.runsFor(ticket.key).at(-1);
-  if (last?.stageId === stage.id && last.state === 'passed') {
+  // (A `remember` run that failed holds nothing: the ticket goes on from it as from a pass.)
+  if (last?.stageId === stage.id && (last.state === 'passed' || (stage.id === 'remember' && last.state === 'failed'))) {
     discardPendingFeedback(ticket.key); // a pass carries no feedback forward
     log(core, ticket.key, 'recover.advance', `${stage.id} passed`);
     if (last.paneId) await closePane(core, ticket.key, last.paneId);

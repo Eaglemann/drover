@@ -10,6 +10,7 @@ import { loadProject } from '../../src/config/project';
 import { finishTicket } from '../../src/engine/control';
 import { type Change, realGit } from '../../src/engine/git';
 import { startLoop } from '../../src/engine/oneoff';
+import { tempVault } from './helpers-vault';
 import { BRIEF_MAX, finalBrief, openReview, prepareReview, reviewConfig, sizeAndRisk, unsafeFiles } from '../../src/engine/prreview';
 import { seatDir, stateDir, ticketDir } from '../../src/paths';
 import { PrError, type PrState } from '../../src/pr/driver';
@@ -678,4 +679,25 @@ test('finalBrief puts drover\'s checked list first, cleaned and bounded', () => 
   expect(lines.slice(1, 51).every(l => /^(blocking|raise) /.test(l))).toBe(true);
   expect(lines.slice(51, 55)).toEqual(['and 11 more in the findings files', '2 nits', '', '## The reviewer\'s brief']);
   expect(text.match(/^## The reviewer's brief$/gm)).toHaveLength(1);
+});
+
+// ---- plan 5, Task 9: Keeper after the brief is read ----
+
+test('a review with a vault and review.remember runs Keeper after the brief is read, with write_vault for that persona alone', () => {
+  const vault = tempVault();
+  const config = loadProject(tempProject({ review: { ...REVIEW, remember: 'keeper' }, vault: { path: vault } }));
+  const c = reviewConfig(config, 'api');
+  expect(c.stages.map(s => s.id)).toEqual(['review', 'brief', 'read', 'remember']);
+  expect(c.stages.at(-1)).toMatchObject({ id: 'remember', keeper: 'keeper', timeoutMin: 20, maxAttempts: 1 });
+  expect(c.stages.at(-1)!.owner).toBeUndefined();
+  expect(c.flows.review).toEqual(c.stages);
+  expect(c.personas.keeper!.can).toEqual(['read_code', 'write_vault']);
+  expect(Object.entries(c.personas).filter(([name]) => name !== 'keeper').map(([, p]) => p.can)).toEqual(Object.keys(config.personas).filter(n => n !== 'keeper').map(() => ['read_code']));
+  expect(c.vault).toEqual({ path: vault });
+  // without a vault block, or without review.remember: the three stages, and nobody holds the power
+  for (const over of [{ review: { ...REVIEW, remember: 'keeper' } }, { review: REVIEW, vault: { path: vault } }]) {
+    const plain = reviewConfig(loadProject(tempProject(over)), 'api');
+    expect(plain.stages.map(s => s.id)).toEqual(['review', 'brief', 'read']);
+    expect(Object.values(plain.personas).some(p => p.can.includes('write_vault'))).toBe(false);
+  }
 });

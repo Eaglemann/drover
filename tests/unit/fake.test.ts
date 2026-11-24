@@ -666,3 +666,46 @@ test('before a pass of the pr stage the fake agent writes a record in each repo 
   await drive(none, []);
   expect(existsSync(join(none.worktrees[0]!.path, 'docs'))).toBe(false);
 });
+
+test('a fake keeper writes under VAULT: and reports done', async () => { // plan 5, Task 9
+  const dir = temp();
+  const vault = join(temp('drover-fake-vault-'), 'v'); // a plain temp folder: the fake agent writes files and runs no git
+  const wt = join(temp('drover-fake-wt-'), 'api');
+  mkdirSync(vault);
+  mkdirSync(wt);
+  writeFileSync(join(dir, 'worktrees.txt'), `api:${wt}\n`);
+  writeFileSync(join(dir, 'fake.json'), JSON.stringify({ '@seat': { keeper: [
+    { write: { file: 'VAULT:notes/x.md', text: 'x' } }, { write: { file: 'VAULT:../x', text: 'out' } }, { write: { file: 'WORKTREE:api/a.txt', text: 'w' } }, { write: { file: 'own.txt', text: 'o' } }, 'done',
+  ] } }));
+  const seat = join(dir, 'seat-7');
+  mkdirSync(seat);
+  const calls: string[] = [];
+  const printed: string[] = [];
+  const drive = (role: string, more: object) => runFake({
+    call: async method => (calls.push(method), method === 'context' ? { ticket: 'S-1', role, persona: 'keeper', seatDir: seat, ticketDir: dir, worktreesFile: join(dir, 'worktrees.txt'), ...more } : { ok: true }),
+    lines: [], print: line => printed.push(line), seat: true,
+  });
+  await drive('keeper', { vault });
+  expect(readFileSync(join(vault, 'notes/x.md'), 'utf8')).toBe('x');
+  expect(existsSync(join(vault, '..', 'x'))).toBe(false);
+  expect(printed.some(l => l.startsWith('error: cannot write VAULT:../x'))).toBe(true);
+  expect(readFileSync(join(wt, 'a.txt'), 'utf8')).toBe('w'); // what a real Keeper's sandbox refuses: the daemon's look at the worktrees is what this is for
+  expect(readFileSync(join(seat, 'own.txt'), 'utf8')).toBe('o');
+  expect(calls).toEqual(['context', 'done']);
+  expect(readdirSync(seat)).toEqual(['own.txt']); // a keeper's done writes no findings file
+  // with no step left a keeper seat reports done and writes nothing
+  calls.length = 0;
+  await drive('keeper', { vault });
+  expect(calls).toEqual(['context', 'done']);
+  expect(readdirSync(seat)).toEqual(['own.txt']);
+  // a seat that is no keeper has no vault and no worktree to write: both are refused and printed
+  writeFileSync(join(dir, 'fake.json'), JSON.stringify({ '@seat': { skeptic: [{ write: { file: 'VAULT:notes/y.md', text: 'y' } }, { write: { file: 'WORKTREE:api/b.txt', text: 'w' } }, 'done'] } }));
+  printed.length = 0;
+  await runFake({
+    call: async method => (method === 'context' ? { ticket: 'S-1', role: 'reviewer', persona: 'skeptic', seatDir: seat, ticketDir: dir, worktreesFile: join(dir, 'worktrees.txt') } : { ok: true }),
+    lines: [], print: line => printed.push(line), seat: true,
+  });
+  expect(existsSync(join(vault, 'notes/y.md'))).toBe(false);
+  expect(existsSync(join(wt, 'b.txt'))).toBe(false);
+  expect(printed.filter(l => l.startsWith('error: cannot write'))).toHaveLength(2);
+});

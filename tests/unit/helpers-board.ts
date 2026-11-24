@@ -3,7 +3,7 @@ import type { BoardAsk, BoardProject, BoardReview, BoardTicket, BoardView, Ui } 
 export const ui = (extra: Partial<Ui> = {}): Ui => ({ project: 0, focus: 'board', row: 0, mode: 'list', status: null, ...extra });
 
 export const ticket = (key: string, stageId: string, mark: BoardTicket['mark'], extra: Partial<BoardTicket> = {}): BoardTicket =>
-  ({ key, title: `Title ${key}`, stageId, mark, takenOver: false, auto: null, prs: [], seats: 0, held: null, ...extra });
+  ({ key, title: `Title ${key}`, stageId, mark, takenOver: false, auto: null, prs: [], seats: 0, held: null, vaultFailed: false, ...extra });
 
 export const review = (key: string, stageId: string, mark: BoardReview['mark'], url = `https://github.com/acme/api/pull/${key.split('-').at(-1)}`): BoardReview =>
   ({ key, title: `Title ${key}`, stageId, mark, url, takenOver: false, auto: null });

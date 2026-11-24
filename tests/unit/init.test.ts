@@ -11,8 +11,8 @@ import { seatDir, ticketDir } from '../../src/paths';
 import { answer, openAsk, passAudited, setup, teardown, writeDefaultScope, writePrText } from './helpers';
 
 const FILES = ['drover.yaml', 'personas/planner.md', 'personas/minimalist.md', 'personas/skeptic.md', 'personas/dispatcher.md',
-  'personas/security.md', 'personas/standards.md', 'personas/coverage.md', 'personas/scribe.md',
-  'prompts/intake.md', 'prompts/spec.md', 'prompts/build.md', 'prompts/review.md', 'prompts/manual-test.md', 'prompts/pr.md', 'prompts/review-brief.md'];
+  'personas/security.md', 'personas/standards.md', 'personas/coverage.md', 'personas/scribe.md', 'personas/keeper.md',
+  'prompts/intake.md', 'prompts/spec.md', 'prompts/build.md', 'prompts/review.md', 'prompts/manual-test.md', 'prompts/pr.md', 'prompts/review-brief.md', 'prompts/remember.md'];
 
 const dirs: string[] = [];
 const saved = process.env.DROVER_STATE_DIR;
@@ -73,7 +73,7 @@ test('the written project loads once it has one repo', async () => {
   addRepo(dir);
   const p = loadProject(dir);
   expect(p.stages.map(s => s.id)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr', 'watch']);
-  expect(Object.keys(p.personas).sort()).toEqual(['coverage', 'dispatcher', 'minimalist', 'planner', 'scribe', 'security', 'skeptic', 'standards']);
+  expect(Object.keys(p.personas).sort()).toEqual(['coverage', 'dispatcher', 'keeper', 'minimalist', 'planner', 'scribe', 'security', 'skeptic', 'standards']);
   expect(p.personas.skeptic!.agent).toBe('codex');
   expect(p.stages.find(s => s.id === 'build')!.maxAttempts).toBe(3);
 });
@@ -304,4 +304,18 @@ test('a dry run of the template goes through the panel, the skipped push and not
   } finally {
     teardown();
   }
+});
+
+test('the template ships keeper and its prompt, and names the vault block in a comment', () => { // plan 5, Task 9
+  const template = (f: string): string => readFileSync(join(import.meta.dir, '../../src/init/template', f), 'utf8');
+  const keeper = parsePersona('keeper', template('personas/keeper.md'));
+  expect(keeper).toMatchObject({ agent: 'claude', model: 'haiku', can: ['read_code', 'write_vault'] });
+  expect(template('prompts/remember.md')).toContain('Never write: secrets, credentials, client personal data, contract terms, the raw text of a ticket, or code from someone else\'s pull request.');
+  expect(template('prompts/remember.md')).toMatch(/update an existing note before you create a new one/i);
+  const yaml = template('drover.yaml');
+  expect(yaml).toMatch(/^# vault:\n#   path: ~\/path\/to\/your\/vault\b/m);
+  expect(yaml.match(/^ {4}# - \{id: remember, owner: keeper, prompt: prompts\/remember\.md\}/gm)).toHaveLength(2); // after pr, in both flows
+  expect(yaml).toMatch(/^ {2}# remember: keeper\b/m);
+  expect(TEMPLATE_FILES).toContain('personas/keeper.md');
+  expect(TEMPLATE_FILES).toContain('prompts/remember.md');
 });

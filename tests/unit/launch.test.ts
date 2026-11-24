@@ -4,7 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { cliPath, codexHookCommand, codexHookFile, ctlDir, hookArgv, hookScript, turnCtl, turnDir } from '../../src/agents/channel';
-import { agentHomes, codexLogin, KEPT_FEATURES, kindsOf, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, prepareLaunch, type Probe, realProbe, TICKET_FILES, TOOL_ENV } from '../../src/agents/launch';
+import { agentHomes, codexLogin, denyable, KEPT_FEATURES, kindsOf, launch, type LaunchInput, loadedPaths, MISPLACED, noStartFiles, preflight, prepareHomes, prepareLaunch, type Probe, realProbe, TICKET_FILES, TOOL_ENV } from '../../src/agents/launch';
 import { parsePersona } from '../../src/config/persona';
 import { loadProject } from '../../src/config/project';
 import { agentHandlers, ASTRAY, decide, REWRAPPED } from '../../src/daemon/agents';
@@ -12,6 +12,7 @@ import { startJudge } from '../../src/daemon/judge';
 import { agentFileDrift, CC_WRITES } from '../../src/engine/agent-files';
 import { Engine } from '../../src/engine/engine';
 import { NOT_READY, PANE_TO_CLOSE, TRUST_REFUSED } from '../../src/engine/launching';
+import { realVault, TEST_TEMP, TEST_VAULT } from '../../src/config/vault';
 import { type GitReader, realGit } from '../../src/engine/git';
 import { stateDir, ticketDir } from '../../src/paths';
 import { secretsOf } from '../../src/daemon/secrets';
@@ -95,7 +96,8 @@ test('claude, builder: every flag, the environment and every settings key', () =
     ...home.flatMap(p => [`/h/${p.slice(3)}`, `/h/${p}`]),
     '/proc/*/environ', '/proc/*/task/*/environ',
   ])];
-  expect(fs.denyRead.slice(own.length).sort()).toEqual([...secrets].sort()); // in the policy's order, a brace list's alternatives in any
+  expect(fs.denyRead.at(-1)).toBe(realVault()); // plan 5, Task 9: under test the real vault is the last read denial, a string
+  expect(fs.denyRead.slice(own.length, -1).sort()).toEqual([...secrets].sort()); // in the policy's order, a brace list's alternatives in any
   expect(new Set(fs.denyRead).size).toBe(fs.denyRead.length);
   for (const sample of ['/w/api/**/.env', '/w/api/**/.env.*', '/w/web/**/*.pem', '/m/api/**/.env', '/m/web/**/*.key', '/w/api/**/.npmrc', '/w/api/**/*.tfvars', '/w/api/**/*.kdbx', '/w/api/**/secrets.json',
     '/w/web/**/secrets.yaml', '/h/.ssh/**', '/h/**/.ssh/**', '/h/.aws/credentials', '/h/.config/gh/**', '/h/.netrc', '/h/.claude.json', '/h/.codex/auth.json', '/w/api/**/.gitconfig']) {
@@ -116,13 +118,13 @@ test('claude, builder: every flag, the environment and every settings key', () =
   expect(s.permissions.deny).toEqual([
     'WebFetch', 'WebSearch', 'mcp__*',
     'Read(//s/human.key)', 'Read(//s/drover.db*)', 'Read(//s/daemon.log)', 'Read(//s/claude-home/**)', 'Read(//s/codex-home/**)', 'Read(//s/tickets/S-1/scopes/**)', 'Read(//s/tickets/S-1/diffs/**)', 'Read(//h/.claude/**)', 'Read(//h/.codex/**)',
-    ...fs.denyRead.slice(own.length).map((p: string) => `Read(/${p})`), // the same paths, in the same order
+    ...fs.denyRead.slice(own.length).map((p: string) => `Read(/${p})`), // the same paths, in the same order (the real vault last, under test)
     'Edit(//s/human.key)', 'Edit(//s/drover.db*)', 'Edit(//s/runs/**)', 'Edit(//s/supervisor/**)', 'Edit(//s/seats/**)', 'Edit(//s/claude-home/**)', 'Edit(//s/codex-home/**)', // EN-F3.3
     'Edit(//s/tickets/*/scope.json)', 'Edit(//s/tickets/*/repos.json)', 'Edit(//s/tickets/*/worktrees.txt)', 'Edit(//s/tickets/*/setup.sh)', 'Edit(//s/tickets/*/notes/**)',
     'Edit(//s/tickets/*/scopes/**)', 'Edit(//s/tickets/*/results/**)', 'Edit(//s/tickets/*/feedback/**)', 'Edit(//s/tickets/*/diffs/**)', 'Edit(//s/tickets/*/asks/**)', 'Edit(//s/tickets/*/scripts/**)',
     'Edit(//s/tickets/*/briefs/**)', 'Edit(//s/tickets/*/brief.md)', 'Edit(//s/tickets/*/traces/**)', 'Edit(//s/tickets/*/reject.human.json)',
     'Edit(//s/tickets/*/pr/**)', 'Edit(//s/tickets/*/kept/**)', 'Edit(//s/tickets/*/panels/**)', 'Edit(//s/tickets/*/pending-feedback.md)', // P-F3, S-M2
-    'Edit(//s/tickets/*/ticket.md)', 'Edit(//s/tickets/*/evidence.md)', 'Edit(//s/tickets/*/rules/**)', 'Edit(//w/api/.git)', 'Edit(//w/web/.git)', 'Edit(//s/tickets/*/*/findings.*.json)', // EN-F3.1, EN-F3.2: the ticket's own text, and a panel's checked findings in its run directory
+    'Edit(//s/tickets/*/ticket.md)', 'Edit(//s/tickets/*/evidence.md)', 'Edit(//s/tickets/*/rules/**)', 'Edit(//s/tickets/*/vault/**)', 'Edit(//w/api/.git)', 'Edit(//w/web/.git)', 'Edit(//s/tickets/*/*/findings.*.json)', // EN-F3.1, EN-F3.2: the ticket's own text, and a panel's checked findings in its run directory
   ]);
   // No Read rule covers the run's own control directory: its `drover` command lies there.
   expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(//s/runs'))).toEqual([]);
@@ -1784,4 +1786,70 @@ test('a seat\'s launch has no Edit rule on findings files, a stage run\'s has', 
   const rule = 'Edit(//s/tickets/*/*/findings.*.json)';
   expect(JSON.parse(launch(input('claude')).files[0]!.text).permissions.deny).toContain(rule);
   expect(JSON.parse(launch({ ...input('claude'), runDir: '/s/tickets/S-1/seat-4', ctl: '/s/seats/4' }).files[0]!.text).permissions.deny).not.toContain(rule);
+});
+
+// ---- plan 5, Task 9: a keeper seat's launch, and the real vault under test ----
+
+const KEEPER: Power[] = ['read_code', 'write_vault'];
+const VAULT = '/tmp/kv'; // a string under a temp root: under test no launch takes a vault anywhere else
+const keeperInput = (more: Partial<LaunchInput> = {}): LaunchInput => ({ ...base, runDir: '/s/tickets/S-1/seat-3', ctl: '/s/seats/3', inRunDir: true, vault: VAULT, persona: persona('claude', KEEPER), ...more });
+
+test('a keeper launch may write its seat directory and the vault, and nothing of the vault that git or an agent loads', () => {
+  const l = launch(keeperInput());
+  const s = JSON.parse(l.files[0]!.text);
+  expect(l.cwd).toBe('/s/tickets/S-1/seat-3');
+  expect(s.sandbox.filesystem.allowWrite).toEqual(['/s/tickets/S-1/seat-3', VAULT]);
+  const kept = [`${VAULT}/.git`, `${VAULT}/**/.git`, `${VAULT}/HEAD`, `${VAULT}/**/HEAD`, `${VAULT}/.gitignore`, `${VAULT}/**/.gitignore`, `${VAULT}/AGENTS.md`, `${VAULT}/CLAUDE.md`, `${VAULT}/.claude`, `${VAULT}/.mcp.json`, `${VAULT}/**/.env`, `${VAULT}/**/*.pem`, `${VAULT}/**/id_rsa*`];
+  for (const p of [...kept, '/w/api', '/w/web', '/w/api/.git', ...GIT_DIRS]) expect(s.sandbox.filesystem.denyWrite).toContain(p);
+  for (const rule of [`Edit(/${VAULT}/.git/**)`, `Edit(/${VAULT}/**/.git/**)`, `Edit(/${VAULT}/**/HEAD)`, `Edit(/${VAULT}/HEAD)`, `Edit(/${VAULT}/**/.gitignore)`, `Edit(/${VAULT}/AGENTS.md)`, `Edit(/${VAULT}/.claude/**)`, `Edit(/${VAULT}/**/.env)`]) {
+    expect(s.permissions.deny).toContain(rule);
+  }
+  // a seat that only reads, and a builder, get nothing of it: the vault is in no list of theirs
+  for (const i of [{ ...keeperInput(), vault: undefined, persona: persona('claude', READER) }, { ...base, persona: persona('claude', BUILDER) }]) {
+    expect(launch(i).files[0]!.text).not.toContain(VAULT);
+  }
+  // the power's name alone opens nothing: without the launch's `vault` (which only a keeper seat's start passes) a persona holding it writes its directory
+  expect(settingsOf({ ...keeperInput(), vault: undefined }).sandbox.filesystem.allowWrite).toEqual(['/s/tickets/S-1/seat-3']);
+});
+
+test('what the vault\'s owner has uncommitted is write-denied to a keeper launch; off macOS only what exists', () => {
+  const dirty = [`${VAULT}/mine.md`, `${VAULT}/deleted.md`, `${VAULT}/notes/What? (draft).md`, `${VAULT}/odd[1].md`, `${VAULT}/inner`];
+  const s = settingsOf(keeperInput({ vaultDirty: dirty }));
+  // a name the lists cannot hold as it is (they read `?`, `[`, `(` as more than letters) is denied to the sandbox by its nearest plain folder, the vault itself at worst
+  if (process.platform === 'darwin') for (const p of [`${VAULT}/mine.md`, `${VAULT}/deleted.md`, `${VAULT}/notes`, VAULT, `${VAULT}/inner`]) expect(s.sandbox.filesystem.denyWrite).toContain(p);
+  expect(s.sandbox.filesystem.denyWrite.filter((p: string) => /[?[(]/.test(p))).toEqual([]);
+  for (const rule of [`Edit(/${VAULT}/mine.md)`, `Edit(/${VAULT}/inner)`, `Edit(/${VAULT}/inner/**)`]) expect(s.permissions.deny).toContain(rule);
+  expect(s.permissions.deny.filter((r: string) => /[?[]/.test(r))).toEqual([]); // the hook holds those, exactly
+  const exists = (p: string) => p === `${VAULT}/mine.md`;
+  expect(denyable(dirty.slice(0, 2), 'linux', exists)).toEqual([`${VAULT}/mine.md`]);
+  expect(denyable(dirty.slice(0, 2), 'darwin', () => false)).toEqual(dirty.slice(0, 2));
+});
+
+test('under test every Claude Code launch read-denies the real vault, as its last entry, and a Codex launch has nothing to deny it with', () => {
+  const other = '/s/tickets/S-1/seat-4';
+  for (const i of [input('claude'), { ...input('claude'), inRunDir: true }, { ...input('claude'), inRunDir: true, seats: [other] }, keeperInput()]) {
+    const s = settingsOf(i);
+    expect(s.sandbox.filesystem.denyRead.at(-1)).toBe(realVault());
+    expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(')).at(-1)).toBe(`Read(/${realVault()})`);
+  }
+  expect(JSON.stringify(launch(input('codex')))).not.toContain(realVault()); // no key of Codex's launch denies a read; the hook's rule is its one denial
+  const mode = [process.env.NODE_ENV, process.env.DROVER_TEST];
+  try {
+    delete process.env.NODE_ENV; delete process.env.DROVER_TEST; // outside a test no launch names it
+    expect(launch(input('claude')).files[0]!.text).not.toContain(realVault());
+  } finally {
+    if (mode[0] !== undefined) process.env.NODE_ENV = mode[0];
+    if (mode[1] !== undefined) process.env.DROVER_TEST = mode[1];
+  }
+});
+
+test('under test a keeper launch refuses the real vault and a vault outside the temp roots, as strings', () => {
+  expect(() => launch(keeperInput({ vault: realVault() }))).toThrow(TEST_VAULT);
+  expect(() => launch(keeperInput({ vault: '/nonexistent-home/papers/notes' }))).toThrow(TEST_TEMP);
+  expect(() => launch(keeperInput({ vault: '/tmp/k*v' }))).toThrow(/holds a character other than/);
+});
+
+test('the vault folder of a ticket is on the Edit deny list', () => {
+  expect(TICKET_FILES).toContain('vault/**');
+  expect(settingsOf({ ...base, persona: persona('claude', BUILDER) }).permissions.deny).toContain('Edit(//s/tickets/*/vault/**)');
 });

@@ -86,17 +86,22 @@ export function vaultPathProblem(
   return vaultTreesProblem(path, [`${c.state}-worktrees`], folds);
 }
 
+/** Where a test's vault may lie: the temp roots of macOS and of Linux, a fixed list. What `TMPDIR` says is no part of it. */
+const TEMP_ROOTS = process.platform === 'darwin' ? ['/tmp', '/private/tmp', '/var/folders', '/private/var/folders'] : ['/tmp', '/var/tmp'];
+
 /**
- * Under test (`underTest`), why the absolute `path` may not be used as a vault, or null: a test's vault lies under the OS temp
- * directory (`os.tmpdir()`, and `/tmp`), by its spelling and by where it really leads. This holds whatever home folder the process
- * believes it has (a process started with another `HOME` does not know the account's own, so `realVault` cannot name the real vault
- * there). A path spelled outside the temp directory is refused on its spelling alone, with no file call on it: `TEST_VAULT` when it
- * is the real vault as far as this process can tell, else `TEST_TEMP`. Outside a test: null, always.
+ * Under test (`underTest`), why the absolute `path` may not be used as a vault, or null: a test's vault lies under one of the fixed
+ * temp roots (`TEMP_ROOTS`), or under `os.tmpdir()` when that itself lies under one, by its spelling and by where it really leads. This
+ * holds whatever home folder and whatever temp directory the process believes it has (under Bun both follow the environment). A path
+ * spelled outside is refused on its spelling alone, with no file call on it: `TEST_VAULT` when it is the real vault as far as this
+ * process can tell, else `TEST_TEMP`. Outside a test: null, always.
  */
 export function vaultTempProblem(path: string): string | null {
   if (!underTest()) return null;
-  const temp = [tmpdir(), '/tmp'].map(root => resolve(root));
-  const roots = [...new Set([...temp, ...temp.map(lead)])]; // as spelled and as they really are (`/var` and `/tmp` are links on macOS)
+  const fixed = TEMP_ROOTS.map(root => resolve(root));
+  const inFixed = (at: string): boolean => fixed.some(root => within(root, at) && root !== at);
+  const own = resolve(tmpdir());
+  const roots = [...new Set([...fixed, ...fixed.map(lead), ...(inFixed(own) ? [own, lead(own)] : [])])]; // as spelled and as they really are
   const under = (at: string): boolean => roots.some(root => within(root, at) && root !== at);
   const spelled = resolve(path);
   if (!under(spelled)) return touch(fold(resolve(realVault())), fold(spelled)) ? TEST_VAULT : TEST_TEMP;

@@ -22,6 +22,7 @@ import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery'
 import { hasOpenAsk, interrupt, notReconciled, paneLost } from './recovery';
 import { deferAnswer, keepFeedback, pendingFeedback, slotFree } from './schedule';
 import { answerScript } from './scripts';
+import { answerVault } from './remember'; // a cycle: used only when called
 import { restamp } from './seats';
 import { runTo, ticketTo } from './transitions';
 import { BAD_WHY, cleanWhy, needsWhy, WHY_REQUIRED } from './why';
@@ -319,25 +320,27 @@ async function recordAnswer(core: Core, askId: number, a: { answer: string; note
   if (a.notes !== undefined && !rejects) throw new EngineError('bad_answer', 'notes go with a reject of a gate or of a human stage');
   if (a.notes !== undefined && Buffer.byteLength(a.notes) > MAX_NOTES_BYTES) throw new EngineError('bad_answer', `notes are at most ${MAX_NOTES_BYTES / 1024} KiB`);
   // A missing-worktree ask must never become unanswerable: any state but the ended ones will do.
-  const allowed = kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed']
+  // A vault ask is beside its ticket (remember.ts): answerable whatever the ticket's state, also while a worktree of it is missing, and it changes neither.
+  const allowed = kind === 'vault' ? [ticket.state] : kind === 'missing_worktree' ? ['waiting_human', 'paused', 'queued', 'active', 'failed']
     : kind === 'failed' ? ['failed'] : kind === 'grant' ? ['waiting_human', 'paused']
     : kind === 'budget' ? ['waiting_human', 'paused', 'queued'] // a budget ask stays open while its ticket waits for a slot
     : kind === 'note' ? ['done'] // a finished loop's note (control.ts `finishTicket`): its ticket has ended
     : kind === 'pr' && ticket.state === 'watching' ? ['watching'] : ['waiting_human']; // the watch asks while its ticket goes on watching (watch.ts)
   if (!allowed.includes(ticket.state)) throw new EngineError('bad_state', `ticket ${ticket.key} is ${ticket.state}, not ${allowed[0]}`);
-  const runless = kind === 'missing_worktree' || kind === 'failed' || kind === 'note' || (kind === 'budget' && ask.runId === null); // a stage held before it started
+  const runless = kind === 'vault' || kind === 'missing_worktree' || kind === 'failed' || kind === 'note' || (kind === 'budget' && ask.runId === null); // a stage held before it started
   if (!runless && !run) throw new EngineError('bad_ask', `ask ${ask.id} has no run and cannot be answered`);
   // An answer to one of these goes to its run, which must still be open: one that ended (it failed) can act on nothing.
   if (run && RUN_BOUND.includes(kind) && ![...LIVE_RUN_STATES, 'waiting_gate'].includes(run.state)) {
     throw new EngineError('bad_state', `ask ${ask.id} is about run ${run.id}, which has ended (${run.state}): its answer would go nowhere`);
   }
-  if (kind !== 'missing_worktree' && missingWorktreeOpen(repo, ticket.key)) {
+  if (kind !== 'missing_worktree' && kind !== 'vault' && missingWorktreeOpen(repo, ticket.key)) {
     throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   }
   const stage = run && core.stage(ticket, run.stageId);
   if (kind === 'stopped_stage' && a.answer === 'take over') await paneToTake(core, ticket); // a refused take over records nothing
   const note = a.note ?? null;
   const open = repo.proposalFor(ask.id);
+  if (kind === 'vault') await answerVault(core, ticket, { ...ask, answer: a.answer, note }); // carried out before it is recorded: a restore that is refused leaves the ask open
   const unread = rejects && takeNotes(core, ticket, ask.id, a.notes); // before the answer is recorded: a daemon that stops in between has lost no note
   if (unread) a.warn?.(unread);
   repo.atomically(() => {

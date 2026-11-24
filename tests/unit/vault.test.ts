@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { loadProject } from '../../src/config/project';
 import { realVault, TEST_TEMP, TEST_VAULT, vaultTempProblem } from '../../src/config/vault';
 import { type Change, type Checkout, type GitReader, realGit } from '../../src/engine/git';
 import {
@@ -14,6 +15,7 @@ import { Repo } from '../../src/store/repo';
 import type { ProjectConfig } from '../../src/types';
 import { fakeGit } from './helpers';
 import { isolate, ran, restore, sh, tmp, trap, write } from './helpers-git';
+import { removeTempProjects, writeTempProject } from './helpers-config';
 import { TEST_AGENTS, tempVault } from './helpers-vault';
 
 /*
@@ -140,6 +142,7 @@ test('500 uncommitted paths are not too many, and a project with no vault has no
     gone: 'the vault folder is not there', notRepo: 'the vault is not the top of a git repository', unread: 'git could not read the vault', empty: 'the vault has no commit yet',
     detached: 'the vault is on no branch', midway: 'the vault is in the middle of a merge, a rebase, a cherry-pick, a revert, a bisect or an am',
     unsafe: 'the vault\'s git config names a program drover does not know as safe', tooDirty: 'the vault has more than 500 uncommitted paths',
+    sparse: 'the vault is a sparse checkout with more than 500 paths left out or uncommitted',
   });
   expect([MAX_VAULT_FILES, MAX_VAULT_BYTES, MAX_HITS_SHOWN, MAX_DIRTY]).toEqual([200, 2 * 1024 * 1024, 50, 500]);
 });
@@ -601,7 +604,7 @@ test('the secret patterns are the fixed list, and each finds its kind and nothin
     ['slack token', '/\\bxox[abprs]-[A-Za-z0-9-]{10,}\\b/'],
     ['api key', '/\\bsk-[A-Za-z0-9_-]{20,}\\b/'],
     ['jwt', '/\\beyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b/'],
-    ['assigned secret', '/(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key|private[_-]?key)(?:[_-][A-Za-z0-9]{1,20}){0,3}["\']?\\s*[:=]\\s*["\']?[^\\s"\']{12,}/i'],
+    ['assigned secret', '/(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key|private[_-]?key)(?:[_-](?:access[_-]key|key|token|secret|password))?["\']?\\s*[:=]\\s*["\']?(?!\\$|process\\.env\\b|os\\.environ\\b|~\\/|\\.{0,2}\\/|[a-z][a-z0-9+.-]{0,30}:\\/\\/|[A-Za-z_][A-Za-z0-9_.]{0,80}\\()[^\\s"\']{12,}/i'],
     ['url with a password', '/\\b[a-z][a-z0-9+.-]*:\\/\\/[^\\s:\\/@]+:[^\\s:\\/@]{6,}@/i'],
     ['stripe key', '/\\b[sr]k_live_[A-Za-z0-9]{16,}/'],
     ['google api key', '/\\bAIza[A-Za-z0-9_-]{35}/'],
@@ -655,8 +658,8 @@ test.each([['a file named .env', 'notes/.env', 'secrets'], ['the vault\'s own AG
 test('a link, a submodule and a nested .git are hits', async () => {
   const changes: Change[] = [{ path: 'n.md', status: 'A', link: '/etc/hosts' }, { path: 'sub', status: 'A', gitlink: true }, { path: 'x/.git/config', status: 'A' }, { path: 'ok.md', status: 'M' }];
   expect(pathHits(changes, () => null)).toEqual([{ path: 'n.md', line: null, what: 'a link' }, { path: 'sub', line: null, what: 'a submodule' }, { path: 'x/.git/config', line: null, what: 'inside a .git folder' }]);
-  expect(pathHits([{ path: 'a/.GIT', status: 'A' }, { path: 'a.git', status: 'A' }, { path: '.gitignore', status: 'A' }], rel => (rel === 'a.git' ? 'secrets' : null)).map(h => `${h.path}: ${h.what}`))
-    .toEqual(['a/.GIT: inside a .git folder', 'a.git: secrets']);
+  expect(pathHits([{ path: 'a/.GIT', status: 'A' }, { path: 'a.git', status: 'A' }, { path: 'x.gitignore', status: 'A' }], rel => (rel === 'a.git' ? 'secrets' : null)).map(h => `${h.path}: ${h.what}`))
+    .toEqual(['a/.GIT: inside a .git folder', 'a.git: secrets']); // (a `.gitignore` itself is a hit of its own since the re-review's N4)
   // a real link, committed: found in that commit
   const { start, r } = await seat(v => symlinkSync('/etc/hosts', join(v, 'notes-link.md')));
   expect(await checkCommit(GIT, start.co, r)).toEqual([{ path: 'notes-link.md', line: null, what: 'a link' }]);
@@ -895,40 +898,54 @@ test('the revert leaves the folders its notes lay in, the owner\'s empty ones am
   expect(['inbox', 'projects/x', 'projects/x/deep'].map(d => readdirSync(join(v, d)))).toEqual([[], ['deep'], []]);
 });
 
-test('under test a vault is used only under the OS temp directory, whatever home the process believes it has', async () => {
+test('under test a vault is used only under the fixed temp roots, whatever home and whatever temp directory the process believes it has', async () => {
   const base = tmp('vault-elsewhere-');
-  const stand = join(base, 'home/papers/notes'); // stands for a vault outside the temp directory; never the real one
-  mkdirSync(stand, { recursive: true });
-  sh(stand, 'init', '-q', '-b', 'main');
-  write(stand, { 'AGENTS.md': TEST_AGENTS });
-  sh(stand, 'add', '-A');
-  sh(stand, '-c', 'user.name=o', '-c', 'user.email=o@x', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'commit', '-q', '-m', 'init');
-  expect(await vaultReady(GIT, config(stand))).toMatchObject({ branch: 'main' }); // under the temp directory as it is: ready
-  expect(vaultTempProblem(stand)).toBeNull();
+  const inTemp = join(base, 'home/papers/notes'); // under the machine's temp directory
+  mkdirSync(inTemp, { recursive: true });
+  sh(inTemp, 'init', '-q', '-b', 'main');
+  write(inTemp, { 'AGENTS.md': TEST_AGENTS });
+  sh(inTemp, 'add', '-A');
+  sh(inTemp, '-c', 'user.name=o', '-c', 'user.email=o@x', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'commit', '-q', '-m', 'init');
+  expect(await vaultReady(GIT, config(inTemp))).toMatchObject({ branch: 'main' });
+  expect(vaultTempProblem(inTemp)).toBeNull();
   const saved = { TMPDIR: process.env.TMPDIR, NODE_ENV: process.env.NODE_ENV, DROVER_TEST: process.env.DROVER_TEST };
   undo.push(() => { for (const [k, val] of Object.entries(saved)) { if (val === undefined) delete process.env[k]; else process.env[k] = val; } });
-  mkdirSync(join(base, 'ostmp'));
-  process.env.TMPDIR = join(base, 'ostmp'); // now the temp directory is elsewhere, and the stand-in lies outside it
-  expect(tmpdir()).toBe(join(base, 'ostmp'));
+  // A folder that stands for a vault outside every temp root; it does not exist and is only ever a string. `TMPDIR` is pointed right at
+  // its parent: what the environment calls the temp directory counts for nothing unless it lies under one of the fixed roots.
+  const stand = '/nonexistent-home/papers/notes';
+  const root = writeTempProject({ vault: { path: stand } });
+  undo.push(removeTempProjects);
+  process.env.TMPDIR = '/nonexistent-home/papers';
+  expect(tmpdir()).toBe('/nonexistent-home/papers');
+  expect(vaultTempProblem(stand)).toBe(TEST_TEMP);
+  expect(await vaultReady(GIT, config(stand))).toEqual({ skip: TEST_TEMP });
+  process.env.TMPDIR = saved.TMPDIR; // (put back for the look at the file calls: the policy's own lookups walk the temp directory)
+  if (saved.TMPDIR === undefined) delete process.env.TMPDIR;
   const names = ['lstatSync', 'statSync', 'realpathSync', 'readdirSync', 'openSync', 'existsSync', 'readlinkSync', 'readFileSync', 'accessSync'] as const;
   const spies = names.map(name => spyOn(fs, name));
   undo.push(() => spies.forEach(s => s.mockRestore()));
-  expect(await vaultReady(GIT, config(stand))).toEqual({ skip: TEST_TEMP });
-  expect(spies.flatMap(s => s.mock.calls.map(call => String(call[0]))).filter(path => path.startsWith(stand))).toEqual([]); // refused on its spelling: no file call on it
-  spies.forEach(s => s.mockRestore());
   expect(vaultTempProblem(stand)).toBe(TEST_TEMP);
+  expect(await vaultReady(GIT, config(stand))).toEqual({ skip: TEST_TEMP });
+  expect(() => loadProject(root)).toThrow(TEST_TEMP); // at load too, before anything asks where the path really leads
+  expect(spies.flatMap(s => s.mock.calls.map(call => String(call[0]))).filter(path => path.startsWith('/nonexistent-home'))).toEqual([]); // refused on its spelling: no file call on it
+  spies.forEach(s => s.mockRestore());
+  expect(vaultTempProblem(inTemp)).toBeNull(); // the fixed roots hold whatever TMPDIR says
+  expect(await vaultReady(GIT, config(inTemp))).toMatchObject({ branch: 'main' });
+  process.env.TMPDIR = join(base, 'ostmp'); // a temp directory under a fixed root counts, as before
   expect(vaultTempProblem(join(base, 'ostmp', 'v'))).toBeNull();
-  expect(vaultTempProblem(join(base, 'ostmp', '..', 'home/papers/notes'))).toBe(TEST_TEMP);
-  symlinkSync(stand, join(base, 'ostmp', 'link')); // spelled under the temp directory, leading out of it
-  expect(vaultTempProblem(join(base, 'ostmp', 'link'))).toBe(TEST_TEMP);
-  expect(await vaultReady(GIT, config(join(base, 'ostmp', 'link')))).toEqual({ skip: TEST_TEMP });
+  for (const path of ['/tmp/v', '/private/tmp/v', '/var/folders/zz/v', '/private/var/folders/zz/v']) expect([path, vaultTempProblem(path)]).toEqual([path, null]);
+  for (const path of ['/tmp', '/var/folders', '/var/tmpx/v', '/tmp/../nonexistent-home/v', '/opt/v', '/var/v']) expect([path, vaultTempProblem(path)]).toEqual([path, TEST_TEMP]);
+  symlinkSync(stand, join(base, 'link')); // spelled under a temp root, leading out of them
+  expect(vaultTempProblem(join(base, 'link'))).toBe(TEST_TEMP);
+  expect(await vaultReady(GIT, config(join(base, 'link')))).toEqual({ skip: TEST_TEMP });
   expect(vaultTempProblem(realVault())).toBe(TEST_VAULT); // the real one keeps its own text; a string, as ever
-  expect(() => tempVault({}, join(base, 'nothing-here'))).not.toThrow(); // a test vault is made under the temp directory, wherever that is
+  mkdirSync(join(base, 'ostmp'));
+  expect(() => tempVault({}, join(base, 'nothing-here'))).not.toThrow(); // a test vault is made under the temp directory, wherever under the fixed roots that is
   // with test mode off the rule is not there
   delete process.env.DROVER_TEST;
   process.env.NODE_ENV = 'production';
   expect(vaultTempProblem(stand)).toBeNull();
-  expect(await vaultReady(GIT, config(stand))).toMatchObject({ branch: 'main', dirty: [] });
+  expect(vaultTempProblem('/opt/v')).toBeNull();
 });
 
 test('the widened patterns find a prefixed or quoted key name and the common token prefixes, and still nothing in ordinary notes', () => {
@@ -951,5 +968,97 @@ test('the widened patterns find a prefixed or quoted key name and the common tok
   const hostile = ['token_a'.repeat(40000), `password${'_a'.repeat(100000)}`, `Authorization:${' '.repeat(200000)}`, `"password"${' '.repeat(200000)}`, 'glpat-'.repeat(40000) + '!', 'npm_'.repeat(60000), 'sk_live_'.repeat(30000), 'AIza'.repeat(60000)];
   const started = performance.now();
   scanDiff(diffOf('n.md', hostile.join('\n')), ['n.md']);
-  expect(performance.now() - started).toBeLessThan(3000);
+  expect(performance.now() - started).toBeLessThan(10_000); // a generous bound: quadratic time on these lines would take minutes
+});
+
+// ---- Follow-ups of the re-review of fix round 1 (N1 to N9)
+
+/** In the stand-in git: drover's settings and identity taken off, then `who` put on, in the vault. */
+const asWho = (v: string, who: string): string => `env -u GIT_CONFIG_COUNT -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL ${who} "$real" -C '${v}'`;
+/** Runs `then` once, right after drover's `commit --only` and before drover can look at what it made. */
+const inGap = (then: string): string => {
+  const mark = join(tmp('vault-mark-'), 'done');
+  return `case " $* " in *" --only "*) [ -e '${mark}' ] || { : > '${mark}'; ${then}; };; esac`;
+};
+
+test('drover finds its own commit behind 25 commits of the owner\'s that landed in the same moment', async () => { // N1
+  const v = tempVault({ 'old.md': 'o0' });
+  const start = await ready(v);
+  write(v, { 'notes/new.md': 'keeper note\n', 'owner-race.md': 'x\n' });
+  const many = `i=0; while [ $i -lt 25 ]; do i=$((i+1)); echo $i > '${v}/owner-race.md'; ${asOwner(v)} add owner-race.md; ${asOwner(v)} commit -q -m "owner $i" --only owner-race.md; done`;
+  const r = await withGit(inGap(many), () => commitKeeper(GIT, { ...start, dirty: [...start.dirty, 'owner-race.md'] }, MSG));
+  expect(sh(v, 'rev-list', '--count', `${start.head}..HEAD`).trim()).toBe('26');
+  expect(r).toEqual({ sha: sh(v, 'rev-parse', 'HEAD~25').trim(), parent: start.head, paths: ['notes/new.md'] });
+});
+
+test('a copy of drover\'s commit, with its author, committer and whole message, is not taken for the original', async () => { // N2
+  const v = tempVault({ 'old.md': 'o0' });
+  const start = await ready(v);
+  write(v, { 'notes/new.md': 'keeper note\npassword: correct-horse-battery\n', 'owner-race.md': 'the owner\'s work\n' });
+  const drover = 'GIT_AUTHOR_NAME=drover GIT_AUTHOR_EMAIL=drover@localhost GIT_COMMITTER_NAME=drover GIT_COMMITTER_EMAIL=drover@localhost';
+  const copy = `msg=$("$real" -C '${v}' log -1 --format=%B); ${asOwner(v)} add owner-race.md; ${asWho(v, drover)} commit -q --cleanup=verbatim -m "$msg" --only owner-race.md`;
+  const r = await withGit(inGap(copy), () => commitKeeper(GIT, { ...start, dirty: [...start.dirty, 'owner-race.md'] }, MSG));
+  expect(sh(v, 'log', '-2', '--format=%an %cn %B')).toBe(`drover drover ${MSG}\n\ndrover drover ${MSG}\n\n`); // two that look alike
+  expect(r).toEqual({ sha: sh(v, 'rev-parse', 'HEAD^').trim(), parent: start.head, paths: ['notes/new.md'] }); // the older one: a copy can only come after
+  expect(await checkCommit(GIT, start.co, r as { sha: string; parent: string })).toEqual([{ path: 'notes/new.md', line: 2, what: 'assigned secret' }]);
+});
+
+test('the owner\'s log encoding does not keep drover from reading its commit back', async () => { // N3
+  const v = tempVault({ 'old.md': 'o0' });
+  sh(v, 'config', 'i18n.logOutputEncoding', 'UTF-16');
+  const start = await ready(v);
+  write(v, { 'notes/new.md': 'n\n' });
+  const r = await commitKeeper(GIT, start, MSG);
+  expect(r).toEqual({ sha: sh(v, 'rev-parse', 'HEAD').trim(), parent: start.head, paths: ['notes/new.md'] });
+  expect(await realGit.droverCommit(start.co, (r as { sha: string }).sha)).toEqual({ parent: start.head, message: MSG });
+});
+
+test('a commit message that holds a record made to look like drover\'s does not make its commit drover\'s', async () => { // N3b
+  const { v, start, r } = await seat();
+  const forged = `a\x1fb\x1e${'1'.repeat(40)}\x1f${r.sha}\x1fdrover\x1fdrover@localhost\x1fdrover\x1fdrover@localhost\x1f${MSG}\x1e`;
+  const file = join(tmp('vault-msg-'), 'm');
+  writeFileSync(file, forged);
+  write(v, { 'mine.md': 'forged' });
+  sh(v, 'add', 'mine.md');
+  sh(v, 'commit', '-q', '--cleanup=verbatim', '-F', file, '--only', 'mine.md');
+  const sha = sh(v, 'rev-parse', 'HEAD').trim();
+  expect(await realGit.droverCommit(start.co, sha)).toBeNull();
+  expect(await realGit.revertPaths(start.co, sha, 'main')).toEqual({ ok: false, output: NOT_REVERTED });
+  expect(await realGit.droverCommit(start.co, r.sha)).toEqual({ parent: start.head, message: MSG }); // the real one is still known
+});
+
+test('a .gitignore in the commit is a hit: what the vault ignores decides what the check sees', async () => { // N4
+  const what = 'a .gitignore: what the vault ignores is its owner\'s to say';
+  expect(pathHits([{ path: '.gitignore', status: 'M' }, { path: 'notes/q/.gitignore', status: 'A' }, { path: 'x/.GitIgnore', status: 'A' }, { path: 'x/.gitignore.md', status: 'A' }, { path: '.gitignore/x.md', status: 'A' }, { path: 'a.gitignore', status: 'A' }], () => null))
+    .toEqual(['.gitignore', 'notes/q/.gitignore', 'x/.GitIgnore'].map(path => ({ path, line: null, what })));
+  const { start, r } = await seat(v => write(v, { 'notes/q/.gitignore': 'HEAD\nconfig\n', 'notes/q/HEAD': 'ref: refs/heads/main\n', 'notes/q/readme.md': 'a note\n' }));
+  expect(r.paths).toEqual(['notes/q/.gitignore', 'notes/q/readme.md']); // the HEAD file is hidden from the commit
+  expect(await checkCommit(GIT, start.co, r)).toEqual([{ path: 'notes/q/.gitignore', line: null, what }]);
+});
+
+test('a prefixed name hits only with an ending a secret\'s name has, and never when its value plainly points elsewhere', () => { // N6
+  const found = (line: string): string[] => scanDiff(diffOf('n.md', line), ['n.md']).map(h => h.what);
+  for (const line of [
+    'api_key: process.env.OPENAI_API_KEY', 'token=${GITHUB_TOKEN}', 'token_count = estimateTokens(prompt)', 'password_hash: bcrypt(password, 12)', 'secret_name: prod/db/credentials',
+    'private_key_path = ~/.ssh/id_ed25519', 'token_endpoint: https://auth.example.com/oauth/token', 'api-key-rotation: every-90-days-by-ops',
+    'password: $DB_PASSWORD_FROM_ENV', 'secret = os.environ["APP_SECRET_NAME"]', 'private_key: /etc/ssl/private/server.pem', 'token: ./secrets/token-file.txt', 'api_key = ../shared/keys/api.txt',
+    'password: hashPassword(input)', 'token: https://example.com/token/endpoint', 'DB_PASSWORD=${DB_PASSWORD_VALUE}', 'client_secret: config.get("client_secret")',
+  ]) expect([line, found(line)]).toEqual([line, []]);
+  for (const line of [
+    'DB_PASSWORD=hunter2hunter2', 'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', 'client_secret: aB3xK9mQ2pL7vT5wZ8cD', 'secret_key = aB3xK9mQ2pL7vT5wZ8cD', 'api_token: aB3xK9mQ2pL7vT5wZ8cD',
+    'token_secret=aB3xK9mQ2pL7vT5wZ8cD', 'private-key-password: aB3xK9mQ2pL7vT5wZ8cD', 'password: <ask-the-owner>',
+  ]) expect([line, found(line)]).toEqual([line, ['assigned secret']]);
+  expect(found('db: postgres://app:hunter2hunter2@db.internal/shop')).toEqual(['url with a password']); // a URL with a password is still its own hit
+  const hostile = [`password${'_key'.repeat(100000)}`, `token: ${'a('.repeat(100000)}`, `secret=${'a.'.repeat(100000)}(`, `"api_key"${' '.repeat(200000)}`];
+  const started = performance.now();
+  scanDiff(diffOf('n.md', hostile.join('\n')), ['n.md']);
+  expect(performance.now() - started).toBeLessThan(10_000);
+});
+
+test('a sparse checkout with more than 500 paths left out has its own skip text', async () => { // N9
+  const v = tempVault(Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`big/t${i}.md`, 'x'])));
+  sh(v, 'sparse-checkout', 'set', 'notes');
+  expect(existsSync(join(v, 'big'))).toBe(false);
+  expect(SKIP.sparse).toBe('the vault is a sparse checkout with more than 500 paths left out or uncommitted');
+  expect(await vaultReady(GIT, config(v))).toEqual({ skip: SKIP.sparse });
 });

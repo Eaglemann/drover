@@ -23,6 +23,12 @@ limits:
 #   - "nbstripout"             # relative hooks folder) and that you vouch for. Without this, `ticket start` refuses such a repo and
 #                              # prints the line to add. A listed program that loads code from the folder it runs in can run an agent's files.
 
+# Your knowledge vault: a folder of notes that is a git repository of its own, outside this project and its repos. With it, and a
+# `remember` stage in a flow, the keeper persona writes notes there after a ticket's pull request is opened and again when it ends;
+# drover commits them (as drover <drover@localhost>, never pushed) and checks each commit. See README, The vault.
+# vault:
+#   path: ~/path/to/your/vault
+
 # resume: false   # default true: a stage that starts again after its pane went goes on in its agent's own session (Claude Code only so far)
 
 # The persona that drafts answers to your inbox (personas/dispatcher.md); it reads, it never edits.
@@ -48,7 +54,7 @@ supervisor: dispatcher
 #   timeout       minutes of agent work per round (default 60)
 #   self_audit    true or false: before the stage's condition is checked, its agent looks at its own work once more and maps the
 #                 acceptance criteria to evidence. Default: true for a stage whose persona holds edit_code (here: build), else false
-# Three stage ids have a fixed meaning: `spec` (its gate approves the scope), `pr` and `watch` (below).
+# Four stage ids have a fixed meaning: `spec` (its gate approves the scope), `pr`, `remember` and `watch` (below).
 flows:
   feature:
     - id: intake
@@ -86,6 +92,9 @@ flows:
       prompt: prompts/pr.md
       gate: human
 
+    # With a `vault:` block above: keeper writes the vault's notes for the ticket here, and once more when watch ends it.
+    # - {id: remember, owner: keeper, prompt: prompts/remember.md}
+
     # drover's own stage: it reads the ticket's pull requests every minute until they are merged or closed. Failing
     # checks or a new comment send the ticket back to on_reject; it passes the pr gate again before anything is pushed.
     - id: watch
@@ -108,6 +117,8 @@ flows:
       prompt: prompts/pr.md
       gate: human
 
+    # - {id: remember, owner: keeper, prompt: prompts/remember.md}   # with a `vault:` block: the vault's notes, as in the flow above
+
     - id: watch
       on_reject: build
 
@@ -121,3 +132,4 @@ review:
   prompt: prompts/review.md                          # what each reviewer is told
   brief: scribe                                      # the persona that writes the brief
   brief_prompt: prompts/review-brief.md
+  # remember: keeper                                 # with a `vault:` block: keeper writes the vault's notes once you have read the brief

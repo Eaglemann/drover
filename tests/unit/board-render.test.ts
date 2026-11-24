@@ -429,3 +429,17 @@ test('the key hints name w, and at 60 columns the lines still fit', () => {
   expect(long.at(-2)).toBe('  a reason is at most 300 characters; shorten it, then enter'.padEnd(60));
   expect(render(view, ui({ focus: 'inbox', mode: { input: 'why', text: 'x'.repeat(300) } }), 60, 20).at(-2)).toBe('  type your reason, then enter; esc leaves the ask open'.padEnd(60));
 });
+
+test('a ticket whose remember failed shows v! and the reason in its detail', () => { // plan 5, Task 9
+  const v = sketch();
+  v.projects[0]!.tickets.push(ticket('S-1', 'watch', ' ', { vaultFailed: true }), ticket('S-2', 'build', '*'));
+  const lines = render(v, ui(), 100, 24);
+  expect(lines.some(l => l.includes('S-1 v!'))).toBe(true);
+  expect(lines.some(l => l.includes('S-2 v!'))).toBe(false);
+  expect(lines.every(l => width(l) === 100)).toBe(true);
+  const run = (stageId: string, state: string, summary: string | null) => ({ id: 1, ticket: 'S-1', stageId, n: 1, round: 1, persona: null, state, proof: null, summary, artifact: null });
+  const row = boardOrder(v.projects[0]!).findIndex(t => t.key === 'S-1');
+  const shown = (runs: unknown[]) => render(v, ui({ row, mode: 'detail' }), 100, 30, { show: { ticket: { key: 'S-1', title: 'T', state: 'watching', stageId: 'watch', kind: 'ticket' }, runs, tokens: null, cacheTokens: null, budget: null, prs: [], seats: [] }, log: [] } as never);
+  expect(shown([run('remember', 'failed', 'a vault write was reverted'), run('watch', 'working', null)]).some(l => l.includes('vault: a vault write was reverted'))).toBe(true);
+  expect(shown([run('remember', 'failed', 'x'), run('watch', 'passed', null), run('remember', 'passed', 'nothing to write')]).some(l => l.includes('vault: '))).toBe(false); // the latest one decides
+});
