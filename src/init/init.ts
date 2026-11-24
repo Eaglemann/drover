@@ -5,7 +5,9 @@ const TEMPLATE = join(import.meta.dir, 'template');
 
 export const TEMPLATE_FILES = ['drover.yaml', 'personas/planner.md', 'personas/minimalist.md', 'personas/skeptic.md', 'personas/dispatcher.md',
   'personas/security.md', 'personas/standards.md', 'personas/coverage.md', 'personas/scribe.md', 'personas/keeper.md',
-  'prompts/intake.md', 'prompts/spec.md', 'prompts/build.md', 'prompts/review.md', 'prompts/manual-test.md', 'prompts/pr.md', 'prompts/review-brief.md', 'prompts/remember.md'];
+  'personas/comprehension.md', 'personas/readiness.md',
+  'prompts/intake.md', 'prompts/spec.md', 'prompts/build.md', 'prompts/review.md', 'prompts/manual-test.md', 'prompts/pr.md', 'prompts/review-brief.md', 'prompts/remember.md',
+  'prompts/spec-review.md'];
 
 export class InitRefused extends Error {}
 

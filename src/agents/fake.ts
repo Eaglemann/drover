@@ -13,7 +13,7 @@
  * on the next line. How many steps each stage has taken is kept in the folder `fake.state` beside it, one file per stage, supervisor or seat persona, so a
  * later run of the same stage carries on where the last stopped. A `write` step is followed at once
  * by the next step; a write that is refused or fails is reported as a reject. Before a pass of stage
- * `spec` it writes the stage's `scope.json` (`writeScope`), before a pass of stage `pr` its `pr.md` (`writePrText`) and the decision records it is asked for (`writeRecords`),
+ * `spec` it writes the stage's `scope.json` (`writeScope`) and its `spec.md` (`writeSpec`), before a pass of stage `pr` its `pr.md` (`writePrText`) and the decision records it is asked for (`writeRecords`),
  * before a pass of the `brief` stage of a review (a ticket of kind `review`) its `brief.md` (`writeBrief`).
  *
  * A pass the daemon refuses as `audit_required` (a stage with the self-audit on, engine/audit.ts) is answered as the checklist asks:
@@ -148,6 +148,12 @@ function writeScope(ctx: FakeContext): void {
   writeFileSync(file, JSON.stringify({ fence: Object.fromEntries(ctx.worktrees.map(w => [w.repo, ['.']])), important: [] }));
 }
 
+/** The spec stage's `spec.md`, unless a `write` step made one: a fixed text. A spec stage with a panel is refused its pass without the file (engine/stage-panel.ts). */
+function writeSpec(ctx: FakeContext): void {
+  const file = join(ctx.runDir, 'spec.md');
+  if (!existsSync(file)) writeFileSync(file, '# Spec\n\nA dry run\'s spec: nothing is specified.\n');
+}
+
 /** The pr stage's pull request text, unless a `write` step made one. */
 function writePrText(ctx: FakeContext): void {
   const file = join(ctx.runDir, 'pr.md');
@@ -267,6 +273,7 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
       const step = peekStep(ticketDir, stageId);
       if (step === 'pass' || step === 'reject') {
         if (step === 'pass' && stageId === 'spec') writeScope(ctx);
+        if (step === 'pass' && stageId === 'spec') writeSpec(ctx);
         if (step === 'pass' && stageId === 'pr') writePrText(ctx);
         if (step === 'pass' && stageId === 'pr') writeRecords(ctx);
         if (step === 'pass' && stageId === 'brief' && ctx.kind === 'review') writeBrief(ctx);

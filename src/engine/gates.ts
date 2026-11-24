@@ -21,6 +21,7 @@ import { prText } from './pr';
 import { recordsLine } from './records';
 import { touchedText } from './reject-notes';
 import { rulesLine } from './rules';
+import { stageRaised } from './stage-panel';
 import { orderedWorktrees } from './worktrees';
 
 /** What a spec pass keeps: its own scope, and, once its gate is raised, what the ticket keeps of the scope approved before it. */
@@ -102,7 +103,7 @@ export function approveSpec(ticket: Ticket, run: StageRun, gated: boolean, reaso
  * PR gate every important change approved in the ticket, then what the review panel raised (`raiseText`,
  * panel.ts), then what would be pushed where and the pull request's title and body, as kept at the report (`prText`). After the important
  * changes the PR gate names the ticket's decision records (`recordsLine`, records.ts), and any gate says what became of the repo's dependency linter (`rulesLine`, rules.ts) and which of the human's anchored reject notes are on files
- * touched since (`touchedText`, reject-notes.ts).
+ * touched since (`touchedText`, reject-notes.ts). A stage with a panel of its own shows what that panel raised (`stageRaised`, stage-panel.ts).
  */
 export function gateBody(repo: Repo, ticket: Ticket, run: StageRun, stage: Stage, summary: string): string {
   const parts: string[] = [];
@@ -111,6 +112,8 @@ export function gateBody(repo: Repo, ticket: Ticket, run: StageRun, stage: Stage
     parts.push(scopeText(h.scope));
     if (h.kept) parts.push(keptText(h.kept));
   }
+  const raised = stageRaised(ticket, run); // what the stage's own panel raised, after the scope (stage-panel.ts)
+  if (raised !== null) parts.push(raised);
   if (stage.id === 'pr') parts.push(importantText((readApproved(ticket.key)?.important ?? []).filter(i => i.approved)));
   const records = recordsLine(ticket, run);
   if (records !== null) parts.push(records);

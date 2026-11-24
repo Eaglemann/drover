@@ -15,6 +15,8 @@ export interface Stage {
   id: string; owner?: string; owners?: string[]; keeper?: string; prompt?: string; instructions?: string; script?: string;
   check?: Record<string, string>; goal?: string; judge?: string; gate?: 'human';
   onReject?: string; maxAttempts: number; timeoutMin: number; selfAudit: boolean;
+  /** Read-only reviewers of the stage's own output, seated before its gate, and what they are told (engine/stage-panel.ts). */
+  panel?: string[]; panelPrompt?: string;
 }
 export interface ReviewConfig { owners: string[]; prompt?: string; brief: string; briefPrompt?: string; remember?: string }
 export type Billing = 'subscription' | 'api';

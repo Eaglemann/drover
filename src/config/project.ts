@@ -12,7 +12,7 @@ export { ConfigError, parsePersona };
 const TOP_KEYS = ['name', 'repos', 'branch', 'limits', 'setup', 'never_auto', 'ask_first', 'supervisor',
   'stages', 'flows', 'default_flow', 'resume', 'review', 'vault', 'trusted_git_programs', 'drift'];
 const STAGE_KEYS = ['id', 'owner', 'owners', 'prompt', 'instructions', 'script', 'check', 'goal', 'judge',
-  'gate', 'on_reject', 'max_attempts', 'timeout', 'self_audit'];
+  'gate', 'on_reject', 'max_attempts', 'timeout', 'self_audit', 'panel', 'panel_prompt'];
 /** The agents drover can hold to a directory of their own: a reviewer, a judge or a brief writer runs one of them. */
 export const SEAT_AGENTS = ['claude', 'codex', 'fake'];
 /** The agents that may keep the vault: no Codex agent that writes has run under drover yet (`CODEX_MAY_WRITE`). */
@@ -254,6 +254,22 @@ export function loadProject(rootArg: string): ProjectConfig {
           if (['check', 'goal', 'judge', 'script'].some(k => s[k] !== undefined)) say(`${label}: owners cannot be combined with check, goal, judge or script`);
         }
       }
+      // A panel before the stage's gate (addendum 9.2): read-only reviewers of what a persona's gated stage made.
+      if (s.panel !== undefined) {
+        if (!isPanel(s.panel)) say(`${label}: panel must list 1 to 8 different personas`);
+        else for (const o of s.panel) {
+          if (!has(personas, o)) say(`${label}: unknown persona ${o}`);
+          readOnly(`${prefix}${label}: panel`, o);
+          seatAgent(`${prefix}${label}: panel`, o);
+          noVault(`${prefix}${label}: panel`, o);
+        }
+        if (s.owner === undefined || s.owner === 'human' || s.gate !== 'human') say(`${label}: panel needs a persona owner and gate: human`);
+        if (['owners', 'goal', 'judge'].some(k => s[k] !== undefined)) say(`${label}: panel cannot be combined with owners, goal or judge`);
+      }
+      if (s.panel_prompt !== undefined) {
+        if (s.panel === undefined) say(`${label}: panel_prompt needs panel`);
+        else snapshotFile(`${prefix}${label}: panel_prompt`, s.panel_prompt);
+      }
       if (s.judge !== undefined && !has(personas, s.judge)) say(`${label}: unknown judge persona ${s.judge}`);
       readOnly(`${prefix}${label}: judge`, s.judge);
       seatAgent(`${prefix}${label}: judge`, s.judge);
@@ -299,6 +315,7 @@ export function loadProject(rootArg: string): ProjectConfig {
       stages.push({
         id: s.id, owner: s.owner, owners: s.owners, prompt: s.prompt, instructions: s.instructions,
         script: s.script, check: s.check, goal: s.goal, judge: s.judge, gate: s.gate, onReject: s.on_reject,
+        panel: s.panel, panelPrompt: s.panel_prompt,
         maxAttempts: s.max_attempts ?? 3, timeoutMin: s.timeout ?? 60,
         // A persona that edits code audits its own work before `done`, unless the stage says otherwise.
         selfAudit: s.self_audit ?? (has(personas, s.owner) && personas[s.owner]!.can.includes('edit_code')),

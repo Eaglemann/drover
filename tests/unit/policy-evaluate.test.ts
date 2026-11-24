@@ -1261,3 +1261,30 @@ test('under test the hook refuses the guarded folder to every agent kind, Codex 
     if (mode[1] === undefined) delete process.env.DROVER_TEST;
   }
 });
+
+// plan 5, Task 10: a stage's kept outputs and its panel's checked findings (`<ticket>/outputs/<NN-stage>/`).
+test('the outputs folder is readable by the ticket\'s agents and written by none', () => {
+  expect(TICKET_FILES).toContain('outputs/**');
+  const spec = join(ticketDir, 'outputs', '02-spec', 'spec.md');
+  const findings = join(ticketDir, 'outputs', '02-spec', 'findings.readiness.json');
+  l.file(spec, 'the spec\n');
+  l.file(findings, '[]\n');
+  const seat = join(ticketDir, 'seat-3');
+  mkdirSync(seat, { recursive: true });
+  // A reviewer seat (it reads, and writes in its own directory), the stage's next agent, and a builder with every power and a grant.
+  const readers = [policy({ can: ['read_code'], runDir: seat, cwd: seat }), policy({ can: ['read_code', 'edit_docs', 'comment', 'reject_stage'] }), policy({ can: ['read_code', 'edit_code', 'edit_docs', 'run_tests', 'commit'], grants: [`write:${spec}`] })];
+  for (const p of readers) {
+    for (const at of [spec, findings, unreal(spec)]) {
+      expect(call('claude', 'Read', { file_path: at }, p, p.cwd)).toMatchObject({ decision: 'allow' });
+      expect(evaluate(p, shell(`cat ${at}`))).toMatchObject({ decision: 'allow' });
+      expect(call('claude', 'Edit', { file_path: at }, p, p.cwd)).toMatchObject({ decision: 'deny', reason: 'hard', message: expect.stringContaining("drover's own files are not yours to touch") });
+      expect(call('claude', 'Write', { file_path: at, content: '' }, p, p.cwd)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      expect(call('codex', 'apply_patch', { command: `*** Begin Patch\n*** Update File: ${at}\n*** End Patch` }, p, p.cwd)).toMatchObject({ decision: 'deny', reason: 'hard' });
+      for (const c of [`echo x > ${at}`, `rm ${at}`, `mv ${at} ${at}.old`, `ln -sf /etc/hosts ${at}`]) expect(evaluate(p, shell(c))).toMatchObject({ decision: 'deny', reason: 'hard' });
+    }
+    expect(call('claude', 'Write', { file_path: join(ticketDir, 'outputs', '03-other', 'spec.md'), content: '' }, p, p.cwd)).toMatchObject({ decision: 'deny', reason: 'hard' });
+  }
+  expect(evaluate(readers[0]!, { kind: 'write', path: join(seat, 'findings.readiness.json') }).decision).toBe('allow'); // its own file, in its own directory
+  expect(call('claude', 'Read', { file_path: join(stateDir, 'tickets', 'OTHER', 'outputs', '02-spec', 'spec.md') }, readers[0]!, seat)).toMatchObject({ decision: 'deny' }); // another ticket's
+  expect(readers[0]!.runDir).toBe(seat);
+});

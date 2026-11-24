@@ -283,7 +283,7 @@ export async function seatDone(core: Core, seatId: number, summary: string): Pro
  *   stopped on its plan's limit, `limited` (`seatLimited`, limits.ts: no retry is used, and its ticket waits);
  * - queued seats start, lowest id first, each while its ticket is active and under its token budget and
  *   its project has an agent slot (`agentsLive`; a judge does not count the run it judges, which is
- *   `checking` while its judge is wanted: it takes that run's slot), and its agent's kind is not held for a plan limit (limits.ts). A ticket at its budget with no
+ *   `checking` while its judge is wanted: it takes that run's slot, and so does a reviewer of a stage's own panel, stage-panel.ts), and its agent's kind is not held for a plan limit (limits.ts). A ticket at its budget with no
  *   open ask raises the budget ask (`raiseBudget`): its approval lets the next pass start them. A
  *   successor queued by a failed start waits for the next pass;
  * - each live run without proof, of an active ticket, whose seats of its present round have all ended
@@ -326,7 +326,9 @@ export async function seatsPass(core: Core): Promise<void> {
         if (!hasOpenAsk(repo, ticket.key)) await raiseBudget(core, ticket.key);
         return;
       }
-      if (!panes || heldFor(core, ticket, seat.persona) !== null || agentsLive(repo, ticket.project, seat.role === 'judge' ? seat.runId : undefined) >= ticket.config!.limits.maxAgents) return;
+      // A judge, and a reviewer of a stage's own panel, sit on a persona's run that is `checking` while they are wanted: they take its slot.
+      const own = seat.role === 'judge' || (seat.role === 'reviewer' && ticket.config!.stages.find(s => s.id === repo.getRun(seat.runId)?.stageId)?.panel !== undefined);
+      if (!panes || heldFor(core, ticket, seat.persona) !== null || agentsLive(repo, ticket.project, own ? seat.runId : undefined) >= ticket.config!.limits.maxAgents) return;
       await startSeat(core, ticket, seat, panes);
     });
   }

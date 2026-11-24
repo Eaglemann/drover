@@ -1003,6 +1003,7 @@ test('no daemon code creates or writes in a run directory once its agent may exi
     'agents/channel.ts: if (text !== undefined || (over && bound)) rmSync(`${request}.json`, { force: true }); // the daemon removes nothing here',
     'agents/channel.ts: writeFileSync(`${request}.tmp`, sent);',
     "agents/fake.ts: if (!existsSync(file)) writeFileSync(file, 'fake brief');",
+    "agents/fake.ts: if (!existsSync(file)) writeFileSync(file, '# Spec\\n\\nA dry run\\'s spec: nothing is specified.\\n');", // its spec.md (plan 5, Task 10)
     "agents/fake.ts: if (!existsSync(file)) writeFileSync(file, 'fake pull request text');",
     "agents/fake.ts: writeFileSync(file, JSON.stringify({ fence: Object.fromEntries(ctx.worktrees.map(w => [w.repo, ['.']])), important: [] }));",
     "agents/fake.ts: writeFileSync(join(ctx.runDir, 'audit.txt'), 'fake audit');",
@@ -1012,7 +1013,7 @@ test('no daemon code creates or writes in a run directory once its agent may exi
     'agents/channel.ts: mkdirSync(requestDir(runDir), { recursive: true });',
     'engine/folder.ts: mkdirSync(dir, { recursive: true });',
     // A review panel's run has no agent of its own, so its directory is never an agent's: the daemon writes the checked findings there (panel.ts).
-    'engine/panel.ts: keepFile(findingsFile(dir, persona), `${JSON.stringify(kept, null, 2)}\\n`);',
+    'engine/panel.ts: const found = panelVerdict(core, ticket, run, stage, stage.owners!, (persona, checked) => keepFile(findingsFile(dir, persona), checked));',
   ].sort());
   // `runDir` (which creates) is called once, by `startStage`, before the run's agent exists; everything else takes `runPath`.
   const calls: string[] = [];

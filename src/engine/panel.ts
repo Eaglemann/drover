@@ -36,6 +36,7 @@ import { park, slotFree } from './schedule';
 import { type Settler, settlers, type Vetter, vetters } from './seat-roles';
 import { current, keptOf, MAX_TRIES, openSeats } from './seats';
 import { diffCheck, recordBase, runTrees } from './stage-diff';
+import { OUTPUT_REPO, outputsDir, settleStagePanel } from './stage-panel'; // a cycle: used only when called
 import { runTo, seatTo, ticketTo } from './transitions';
 import { orderedWorktrees } from './worktrees';
 
@@ -44,7 +45,7 @@ export const MAX_FINDINGS_BYTES = 256 * 1024;
 
 const MAX_TEXT = 2000;
 export const MAX_RAISED = 50; // `raise` findings a pr gate lists (`raiseText`)
-const MAX_SHOWN = 300;
+export const MAX_SHOWN = 300;
 const SEVERITIES: unknown[] = ['blocking', 'raise', 'nit'];
 const CONTROL = /(?!\n)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u; // what `plain` cleans, but a line feed
 const MAX_UNCHECKED = 20; // dropped blocking findings an ask names
@@ -55,12 +56,12 @@ const UNCHECKED = '/unchecked';
 const SHAPE = `the findings file must hold a JSON array of at most ${MAX_FINDINGS} findings`;
 
 const bad = (what: string): EngineError => new EngineError('bad_findings', what);
-const findingsFile = (dir: string, persona: string): string => join(dir, `findings.${persona}.json`);
+export const findingsFile = (dir: string, persona: string): string => join(dir, `findings.${persona}.json`);
 
 /**
  * The findings in `text`, a reviewer's file: a JSON array of at most `MAX_FINDINGS` objects, each with a
  * `severity`, a `file` relative to its repo's worktree with no `..` segment, a `line` from 1, a `text` of
- * 1 to 2000 characters and a `repo` of `repos` (it may be left out when there is one); `file` and `text`
+ * 1 to 2000 characters and a `repo` of `repos` (it may be left out when there is one, `OUTPUT_REPO` not counted); `file` and `text`
  * hold no control character other than a line feed, so the checked copy the next agent reads is clean. Anything else is
  * `bad_findings`, with a text that names the entry and the field and nothing the file holds.
  */
@@ -76,7 +77,8 @@ export function parseFindings(text: string, repos: string[]): Finding[] {
     if (!f || typeof f !== 'object' || Array.isArray(f)) throw bad(`finding ${i + 1} must be an object`);
     const no = (field: string, rule: string): EngineError => bad(`finding ${i + 1}: ${field} must be ${rule}`);
     const { severity, file, line, text: said } = f;
-    const repo = f.repo === undefined && repos.length === 1 ? repos[0] : f.repo;
+    const own = repos.filter(r => r !== OUTPUT_REPO);
+    const repo = f.repo === undefined && own.length === 1 ? own[0] : f.repo;
     if (!SEVERITIES.includes(severity)) throw no('severity', 'blocking, raise or nit');
     if (typeof file !== 'string' || file === '' || isAbsolute(file) || file.split(/[\\/]/).includes('..')) throw no('file', 'a path relative to its repo\'s worktree, with no .. segment');
     if (!Number.isSafeInteger(line) || line < 1) throw no('line', 'a positive integer');
@@ -93,21 +95,31 @@ export function parseFindings(text: string, repos: string[]): Finding[] {
  * its repo's worktree, of at most `MAX_LINED` bytes, with at least `line` lines. The rest are dropped and counted, and so is one whose
  * file would take what this check reads over `MAX_LINED_TOTAL` (folder.ts `lineCounter`: each file is read once). `lines`: the counter
  * of a check made in several calls (a verdict's evidence), so that its bound and its one read per file hold across them.
+ * `outputs`: a stage panel's (stage-panel.ts). A finding whose repo is `OUTPUT_REPO` points at the stage's kept output: its file is
+ * exactly one of `outputs.files`, by its real path inside `outputs.dir`, under the same counter and bounds. Without `outputs` nothing has that repo.
  */
-export function checkFindings(worktrees: Worktree[], list: Finding[], lines = lineCounter()): { kept: Finding[]; dropped: number } {
+export function checkFindings(worktrees: Worktree[], list: Finding[], lines = lineCounter(), outputs?: Outputs): { kept: Finding[]; dropped: number } {
   const kept = list.filter(f => {
-    const wt = worktrees.find(w => w.repo === f.repo);
-    const path = wt ? realInside(f.file, wt.path, [wt.path]) : null;
+    const path = pointsAt(worktrees, f, outputs);
     return path !== null && f.line <= (lines(path) ?? 0);
   });
   return { kept, dropped: list.length - kept.length };
 }
 
-/** Why `checkFindings` dropped `f`, as a fixed text; `lines`: the counter of that check. */
-function whyDropped(worktrees: Worktree[], f: Finding, lines: (path: string) => number | null): string {
+/** A stage's kept output files, by name, and the folder the daemon keeps them in. */
+export interface Outputs { dir: string; files: string[] }
+
+/** The real path of the file `f` names, inside its repo's worktree or, for `OUTPUT_REPO`, among the kept outputs; null when there is none. */
+function pointsAt(worktrees: Worktree[], f: Finding, outputs?: Outputs): string | null {
+  if (f.repo === OUTPUT_REPO) return outputs?.files.includes(f.file) ? realInside(f.file, outputs.dir, [outputs.dir]) : null;
   const wt = worktrees.find(w => w.repo === f.repo);
-  const path = wt ? realInside(f.file, wt.path, [wt.path]) : null;
-  if (path === null) return 'no such file in the worktree';
+  return wt ? realInside(f.file, wt.path, [wt.path]) : null;
+}
+
+/** Why `checkFindings` dropped `f`, as a fixed text; `lines`: the counter of that check. */
+function whyDropped(worktrees: Worktree[], f: Finding, lines: (path: string) => number | null, outputs?: Outputs): string {
+  const path = pointsAt(worktrees, f, outputs);
+  if (path === null) return f.repo === OUTPUT_REPO ? 'no such file in the stage\'s kept output' : 'no such file in the worktree';
   if (lines(path) === null) return `more than ${MAX_LINED_TOTAL / MIB} MiB to read in one check`;
   const st = lstatSync(path, { throwIfNoEntry: false });
   return !st?.isFile() ? 'not a regular file' : st.size > MAX_LINED ? `the file is larger than ${MAX_LINED / MIB} MiB` : 'the file has no such line';
@@ -123,7 +135,9 @@ export const vetFindings: Vetter = (core, ticket, seat) => {
   const dir = seatDir(ticket.key, seat.id);
   const text = ownDir(dir) ? readRegular(findingsFile(dir, seat.persona), MAX_FINDINGS_BYTES) : null;
   if (text === null) throw bad(`findings.${seat.persona}.json in the seat's directory must be a regular file of at most ${MAX_FINDINGS_BYTES / 1024} KiB`);
-  return JSON.stringify(parseFindings(text, orderedWorktrees(core.deps.repo, ticket).map(w => w.repo)));
+  // A stage panel's reviewer may also point at the stage's kept output (stage-panel.ts).
+  const staged = ticket.config!.stages.find(s => s.id === core.deps.repo.getRun(seat.runId)?.stageId)?.panel !== undefined;
+  return JSON.stringify(parseFindings(text, [...orderedWorktrees(core.deps.repo, ticket).map(w => w.repo), ...(staged ? [OUTPUT_REPO] : [])]));
 };
 
 const baseNote = (ticket: Ticket, run: StageRun): string => join(ticketDir(ticket.key), 'notes', `${String(run.n).padStart(2, '0')}-review-base.txt`);
@@ -176,7 +190,7 @@ export async function startPanel(core: Core, ticket: Ticket, run: StageRun, stag
 interface Settled { without: string[]; dropped: Record<string, { all: number; blocking: number }> }
 const settledFile = (ticket: Ticket, run: StageRun): string => join(ticketDir(ticket.key), 'panels', `${basename(runPath(ticket.key, run.n, run.stageId))}.json`);
 
-const tally = (all: Finding[]): string => {
+export const tally = (all: Finding[]): string => {
   const count = (severity: Finding['severity']): number => all.filter(f => f.severity === severity).length;
   return `${count('blocking')} blocking, ${count('raise')} to raise, ${count('nit')} nits`;
 };
@@ -197,11 +211,30 @@ export const settlePanel: Settler = async (core, run) => {
   const ticket = core.ticket(run.ticket);
   const stage = core.stage(ticket, run.stageId);
   if (run.state !== 'working') return;
-  const seats = stage.owners!.map(persona => ({ persona, seat: current(repo, run, 'reviewer', persona)[0] }));
-  const unfinished = seats.find(s => s.seat?.outcome !== 'done' && s.seat?.outcome !== 'waived');
-  if (unfinished) return askReviewer(core, ticket, run, stage, unfinished.persona);
+  const dir = runPath(ticket.key, run.n, run.stageId); // a panel's run has no agent of its own: its directory is the daemon's to write
+  const found = panelVerdict(core, ticket, run, stage, stage.owners!, (persona, checked) => keepFile(findingsFile(dir, persona), checked));
+  if (!found) return;
+  runTo(repo, run.id, 'checking', { summary: found.verdict, proof: found.proof }); // first: `applyDiff` discards the diff of a `working` run
+  diffCheck(core, ticket, repo.getRun(run.id)!, stage, found.proof, found.verdict);
+};
 
-  const dir = runPath(ticket.key, run.n, run.stageId);
+/**
+ * What the run's reviewers (`personas`, each one's latest seat of the run's round) found, for `settlePanel` and for a stage's own panel
+ * (stage-panel.ts `settleStagePanel`): the checked findings, each reviewer's handed to `keepChecked` as the text of its file (the caller
+ * writes it where no agent of the ticket writes), their tally, logged, and the proof they give. Null when the human was asked instead and nothing is decided: about a reviewer that did not
+ * finish, or about blocking findings the check dropped. `outputs`: a stage panel's kept outputs, which its findings may point at.
+ */
+export function panelVerdict(
+  core: Core, ticket: Ticket, run: StageRun, stage: Stage, personas: string[], keepChecked: (persona: string, text: string) => void, outputs?: Outputs,
+): { all: Finding[]; verdict: string; proof: Proof } | null {
+  const { repo } = core.deps;
+  const seats = personas.map(persona => ({ persona, seat: current(repo, run, 'reviewer', persona)[0] }));
+  const unfinished = seats.find(s => s.seat?.outcome !== 'done' && s.seat?.outcome !== 'waived');
+  if (unfinished) {
+    askReviewer(core, ticket, run, stage, unfinished.persona);
+    return null;
+  }
+
   const worktrees = orderedWorktrees(repo, ticket);
   const all: Finding[] = [];
   const unchecked: string[] = []; // each blocking finding that was dropped, as its ask shows it
@@ -215,14 +248,14 @@ export const settlePanel: Settler = async (core, run) => {
     if (text === undefined) throw new Error(`the findings kept for reviewer ${persona} are gone: the panel has no verdict`);
     const list: Finding[] = JSON.parse(text);
     const lines = lineCounter();
-    const { kept, dropped } = checkFindings(worktrees, list, lines);
-    keepFile(findingsFile(dir, persona), `${JSON.stringify(kept, null, 2)}\n`);
+    const { kept, dropped } = checkFindings(worktrees, list, lines, outputs);
+    keepChecked(persona, `${JSON.stringify(kept, null, 2)}\n`);
     if (dropped) {
       const blocking = (of: Finding[]): number => of.filter(f => f.severity === 'blocking').length;
       settled.dropped[persona] = { all: dropped, blocking: blocking(list) - blocking(kept) };
       repo.log({ ticket: ticket.key, actor: 'daemon', action: 'panel.drop', reason: `${persona}: ${dropped} dropped` });
       unchecked.push(...list.filter(f => f.severity === 'blocking' && !kept.includes(f))
-        .map(f => plain(`${persona}: ${f.repo}:${[...f.file].slice(0, MAX_PATH_SHOWN).join('')}:${f.line}: ${whyDropped(worktrees, f, lines)}`)));
+        .map(f => plain(`${persona}: ${f.repo}:${[...f.file].slice(0, MAX_PATH_SHOWN).join('')}:${f.line}: ${whyDropped(worktrees, f, lines, outputs)}`)));
     }
     all.push(...kept);
   }
@@ -232,15 +265,17 @@ export const settlePanel: Settler = async (core, run) => {
   // of exactly that ask, the run's latest answer, lets it: the subject holds what the ask named, so a finding dropped since asks again.
   const last = repo.lastAnsweredAsk(run.id);
   const shown = `${UNCHECKED} ${createHash('sha256').update(unchecked.join('\n')).digest('hex')}`;
-  if (unchecked.length && !(last?.kind === 'reviewer' && last.subject === shown && last.answer === 'approve')) return askUnchecked(core, ticket, run, stage, unchecked, settled, shown);
+  if (unchecked.length && !(last?.kind === 'reviewer' && last.subject === shown && last.answer === 'approve')) {
+    askUnchecked(core, ticket, run, stage, unchecked, settled, shown);
+    return null;
+  }
   const verdict = tally(all);
   // `judged` is the reviewers' word about findings that were checked. With a blocking finding passed over on the human's word, as with
   // every reviewer waived, nobody judged that: `reported`.
   const proof: Proof = settled.without.length === seats.length || unchecked.length ? 'reported' : 'judged';
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'panel.verdict', reason: verdict });
-  runTo(repo, run.id, 'checking', { summary: verdict, proof }); // first: `applyDiff` discards the diff of a `working` run
-  diffCheck(core, ticket, repo.getRun(run.id)!, stage, proof, verdict);
-};
+  return { all, verdict, proof };
+}
 
 /**
  * Once a panel run's diff was read and accepted (stage-diff.ts `applyDiff`: nothing changed while it ran,
@@ -327,11 +362,15 @@ export function answerReviewer(core: Core, ticket: Ticket, run: StageRun, ask: A
   });
 }
 
-/** The checked findings of a panel run, by reviewer, as the daemon wrote them to its run directory; a reviewer the panel settled without has none. */
+/**
+ * The checked findings of a panel run, by reviewer, as the daemon wrote them to its run directory; a reviewer the panel settled without has none.
+ * For a run of a stage with a panel of its own, those of that panel, from where the daemon keeps them (`outputsDir`).
+ */
 export function panelFindings(ticket: Ticket, run: StageRun): Record<string, Finding[]> {
-  const dir = runPath(ticket.key, run.n, run.stageId);
+  const stage = ticket.config!.stages.find(s => s.id === run.stageId);
+  const dir = stage?.panel ? outputsDir(ticket, run) : runPath(ticket.key, run.n, run.stageId);
   const out: Record<string, Finding[]> = {};
-  for (const persona of ticket.config!.stages.find(s => s.id === run.stageId)?.owners ?? []) {
+  for (const persona of stage?.owners ?? stage?.panel ?? []) {
     const text = readKept(findingsFile(dir, persona));
     if (text !== undefined) out[persona] = JSON.parse(text);
   }
@@ -361,5 +400,6 @@ export function raiseText(repo: Repo, ticket: Ticket): string {
   return [...said, ...(lines.length ? ['Raised by the review panel:', ...lines.slice(0, MAX_RAISED), ...more] : [])].join('\n');
 }
 
-settlers.reviewer = settlePanel;
+// A stage with a panel of its own has its reviewers on its agent's run; a panel stage (`owners`) on a run of its own.
+settlers.reviewer = (core, run) => (core.stage(core.ticket(run.ticket), run.stageId).panel ? settleStagePanel(core, run) : settlePanel(core, run));
 vetters.reviewer = vetFindings;

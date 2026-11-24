@@ -709,3 +709,43 @@ test('a fake keeper writes under VAULT: and reports done', async () => { // plan
   expect(existsSync(join(wt, 'b.txt'))).toBe(false);
   expect(printed.filter(l => l.startsWith('error: cannot write'))).toHaveLength(2);
 });
+
+// plan 5, Task 10: a spec stage with a panel refuses a pass without spec.md, so the fake planner writes one, as it writes scope.json.
+test('the fake agent writes spec.md before a pass of a spec stage, and a dry run of the template gets past done', async () => {
+  const ctx = { ...context(), stageId: 'spec' };
+  const { calls } = await drive(ctx, []);
+  const text = readFileSync(join(ctx.runDir, 'spec.md'), 'utf8');
+  expect(text.split('\n').filter(Boolean).length).toBeGreaterThanOrEqual(1);
+  expect(existsSync(join(ctx.runDir, 'scope.json'))).toBe(true); // beside its scope
+  expect(calls).toEqual([{ method: 'done', params: { status: 'pass', summary: 'fake pass' } }]);
+  const own = { ...context({ spec: [{ write: { file: 'spec.md', text: 'my own spec\n' } }, 'pass'] }), stageId: 'spec' };
+  await drive(own, []);
+  expect(readFileSync(join(own.runDir, 'spec.md'), 'utf8')).toBe('my own spec\n'); // unless a write step made one
+  for (const other of [context(), { ...context({ spec: ['reject'] }), stageId: 'spec' }]) { // only there, and only before a pass
+    await drive(other, []);
+    expect(existsSync(join(other.runDir, 'spec.md'))).toBe(false);
+  }
+  // As the daemon starts it, on a spec stage with a panel, the shape of the template's: its `done` is taken and its reviewers are seated.
+  const env = await setup({ repos: { api: 'repos/api' }, stages: [{ id: 'spec', owner: 'planner', prompt: 'prompts/spec.md', gate: 'human', panel: ['comprehension', 'readiness'], panel_prompt: 'prompts/spec-review.md' }] });
+  const { engine, repo } = env;
+  await engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'T', body: 'B' });
+  await engine.startTicket('SHOP-1', { dry: true });
+  const run = liveRun(repo);
+  const channel = startAgentChannel(repo, agentHandlers(engine, repo), 5);
+  const agent = Bun.spawn(['/bin/sh', '-c', fakeAgentCommand(runDir('SHOP-1', run.n, run.stageId), ctlDir(run.id))], {
+    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: { PATH: process.env.PATH ?? '' }, cwd: temp(),
+  });
+  try {
+    for (let i = 0; i < 400 && repo.seatsForRun(run.id).length < 2; i++) await Bun.sleep(25);
+    agent.stdin.end();
+    await Promise.race([agent.exited, Bun.sleep(5000)]);
+  } finally {
+    await channel.stop();
+    agent.kill();
+    await agent.exited;
+  }
+  expect(await new Response(agent.stdout).text()).toBe('drover fake agent: started\ndrover fake agent: done: pass\n');
+  expect(repo.getRun(run.id)!.state).toBe('checking');
+  expect(repo.seatsForRun(run.id).map(s => [s.role, s.persona])).toEqual([['reviewer', 'comprehension'], ['reviewer', 'readiness']]);
+  expect(readFileSync(join(ticketDir('SHOP-1'), 'outputs', '01-spec', 'spec.md'), 'utf8')).toBe(readFileSync(join(runDir('SHOP-1', run.n, run.stageId), 'spec.md'), 'utf8'));
+}, 20_000);

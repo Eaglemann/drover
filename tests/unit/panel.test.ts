@@ -1,18 +1,20 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { seatHandlers } from '../../src/daemon/seats';
 import { Engine } from '../../src/engine/engine';
-import { MAX_LINED, runPath } from '../../src/engine/folder';
-import { panelFindings, raiseText } from '../../src/engine/panel';
+import { lineCounter, MAX_LINED, MAX_LINED_TOTAL, runPath } from '../../src/engine/folder';
+import { checkFindings, panelFindings, parseFindings, raiseText } from '../../src/engine/panel';
+import { OUTPUT_REPO } from '../../src/engine/stage-panel';
 import { takeOver } from '../../src/engine/control';
 import { keptOf, seatDone } from '../../src/engine/seats';
 import { runTrees } from '../../src/engine/stage-diff';
 import { seatCtl, seatDir, ticketDir } from '../../src/paths';
 import { policyFor } from '../../src/policy/run-policy';
 import { FakePr } from '../../src/pr/fake';
-import type { Finding, Seat, StageRun } from '../../src/types';
+import type { Finding, Seat, StageRun, Worktree } from '../../src/types';
 import { answer, checks, edited, fakeGit, feedbackPath, lastPrompt, openAsk, setup, teardown, writePrText } from './helpers';
 
 afterEach(teardown);
@@ -798,4 +800,63 @@ test('a panel that was paused while its diff was read reads it again at the resu
   await engine.idle();
   expect(reviewRun(env)).toMatchObject({ state: 'passed', proof: 'judged' });
   expect(repo.seatsForRun(reviewRun(env).id)).toHaveLength(2);
+});
+
+// ---- plan 5, Task 10: a finding may point at the stage's own kept output (addendum 9.2) ----
+
+const temps: string[] = [];
+afterEach(() => {
+  for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+/** A worktree `api` and a kept output folder `outputs/02-spec` holding `spec.md` of 12 lines, both in one temp folder. */
+function kept(): { wts: Worktree[]; outputs: { dir: string; files: string[] } } {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'drover-outputs-')));
+  temps.push(root);
+  const dir = join(root, 'ticket', 'outputs', '02-spec');
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(join(root, 'api'));
+  writeFileSync(join(dir, 'spec.md'), 'line\n'.repeat(12));
+  writeFileSync(join(dir, 'findings.readiness.json'), '[]\n');
+  writeFileSync(join(root, 'ticket', 'scope.json'), '{}\n');
+  writeFileSync(join(root, 'ticket', 'ticket.md'), '# T\n');
+  return { wts: [{ ticket: 'S-1', repo: 'api', path: join(root, 'api'), workspaceId: 'w1', rootPaneId: 'w1:p1', branch: 'feat/x', setupDone: false, kept: false }], outputs: { dir, files: ['spec.md'] } };
+}
+const staged = (over: Partial<Finding> = {}): Finding => ({ severity: 'blocking', repo: '@stage', file: 'spec.md', line: 3, text: 'AC-2 names no observable result', ...over });
+
+test('a finding anchored to the stage\'s kept output is kept by the same line rule as a worktree\'s', () => {
+  const { wts, outputs } = kept();
+  expect(OUTPUT_REPO).toBe('@stage');
+  expect(checkFindings(wts, [staged()], lineCounter(), outputs)).toEqual({ kept: [staged()], dropped: 0 });
+  expect(checkFindings(wts, [staged({ line: 12 })], lineCounter(), outputs).dropped).toBe(0);
+  expect(checkFindings(wts, [staged({ line: 13 })], lineCounter(), outputs).dropped).toBe(1);
+  expect(checkFindings(wts, [staged()]).dropped).toBe(1); // a panel that has no outputs: nothing has that repo
+  // Among a ticket's repos for a stage panel only; without a repo it is still the ticket's one repo.
+  expect(parseFindings(JSON.stringify([staged()]), ['api', OUTPUT_REPO])).toEqual([staged()]);
+  expect(parseFindings('[{"severity":"nit","file":"a.txt","line":1,"text":"x"}]', ['api', OUTPUT_REPO])[0]!.repo).toBe('api');
+});
+
+test.each([['another file of the folder', 'findings.readiness.json'], ['a path out of it', 'sub/../../../ticket.md'], ['scope.json', '../../scope.json'], ['a symlink named spec.md', 'spec.md']])('an @stage finding at %s is dropped', (name, file) => {
+  const { wts, outputs } = kept();
+  if (name === 'a symlink named spec.md') {
+    rmSync(join(outputs.dir, 'spec.md'));
+    symlinkSync('/etc/hosts', join(outputs.dir, 'spec.md'));
+  }
+  // A `..` segment never gets as far as the check: the findings file is refused at its `done`.
+  if (file.includes('..')) expect(() => parseFindings(JSON.stringify([staged({ file })]), ['api', OUTPUT_REPO])).toThrow(expect.objectContaining({ code: 'bad_findings' }));
+  expect(checkFindings(wts, [staged({ file, line: 1 })], lineCounter(), outputs)).toEqual({ kept: [], dropped: 1 });
+  expect(checkFindings(wts, [staged({ file, line: 1 })], lineCounter(), { ...outputs, files: ['spec.md', 'sub/../../../ticket.md', '../../scope.json'] }).kept.filter(f => f.file.includes('..'))).toEqual([]); // by its real path too
+});
+
+test('an @stage finding in an ordinary panel, which has no outputs, is refused at parse', () => {
+  expect(() => parseFindings(JSON.stringify([{ severity: 'nit', repo: '@stage', file: 'spec.md', line: 1, text: 'x' }]), ['api', 'web'])).toThrow(expect.objectContaining({ code: 'bad_findings' }));
+});
+
+test('one line counter bounds worktree and output findings together', () => {
+  const { wts, outputs } = kept();
+  for (let i = 0; i < 4; i++) writeFileSync(join(wts[0]!.path, `f${i}.txt`), 'x\n'.repeat(MAX_LINED / 2)); // 32 MiB in all: the whole of what one check reads
+  const inTree = [0, 1, 2, 3].map(i => finding('nit', 'x', { file: `f${i}.txt` }));
+  expect(4 * MAX_LINED).toBe(MAX_LINED_TOTAL);
+  expect(checkFindings(wts, [...inTree, staged()], lineCounter(), outputs)).toEqual({ kept: inTree, dropped: 1 });
+  expect(checkFindings(wts, [staged(), ...inTree], lineCounter(), outputs)).toEqual({ kept: [staged(), ...inTree.slice(0, 3)], dropped: 1 });
 });

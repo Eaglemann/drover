@@ -128,7 +128,10 @@ function loggedLines(said: LogEntry[]): string[] {
   }), l => [l]);
 }
 
-/** A panel run's reviewers: each one's tally, its blocking and `raise` findings with what became of each, and how many were dropped. `atGate`: a pr gate listed this run's findings. */
+/**
+ * A panel run's reviewers: each one's tally, its blocking and `raise` findings with what became of each, and how many were dropped. `atGate`: a pr gate listed this run's findings.
+ * The same for a run of a stage with a panel of its own (stage-panel.ts), whose `raise` findings its own gate lists.
+ */
 function panelLines(ticket: Ticket, run: StageRun, stage: Stage | undefined, said: LogEntry[], atGate: boolean): string[] {
   const dropped = new Map<string, number>(); // per reviewer, as its last `panel.drop` line says
   for (const e of said) {
@@ -139,7 +142,7 @@ function panelLines(ticket: Ticket, run: StageRun, stage: Stage | undefined, sai
   let raised = 0; // in the order the pr gate lists them (panel.ts `raiseText`), which shows the first `MAX_RAISED`
   return Object.entries(panelFindings(ticket, run)).flatMap(([persona, all]) => {
     const count = (severity: Finding['severity']): number => all.filter(f => f.severity === severity).length;
-    const became = (f: Finding): string => (f.severity === 'blocking' ? back : atGate && raised++ < MAX_RAISED ? 'listed at the pr gate' : 'not listed at a gate');
+    const became = (f: Finding): string => (f.severity === 'blocking' ? back : atGate && raised++ < MAX_RAISED ? `listed at the ${stage?.panel ? bare(run.stageId, MAX_NAME) : 'pr'} gate` : 'not listed at a gate');
     const shown = all.filter(f => f.severity === 'blocking' || f.severity === 'raise').map(f => ({ f, became: became(f) })); // all of them: the count goes past what is listed here
     return [
       `panel ${bare(persona, MAX_NAME)}: ${count('blocking')} blocking, ${count('raise')} to raise, ${count('nit')} nits`,
@@ -165,7 +168,10 @@ function runLines(repo: Repo, ticket: Ticket, run: StageRun, said: LogEntry[], a
   ];
 }
 
-/** The panel runs whose findings a pr gate listed, by their `n`: for each gate raised on a `pr` run, the latest panel run that had passed before it. */
+/**
+ * The panel runs whose findings a pr gate listed, by their `n`: for each gate raised on a `pr` run, the latest panel run that had passed before it.
+ * And each run of a stage with a panel of its own that a gate was raised on: that gate listed its panel's findings.
+ */
 function listedAtGate(ticket: Ticket, runs: StageRun[], asks: Ask[]): Set<number> {
   const panel = (r: StageRun): boolean => r.state === 'passed' && ticket.config?.stages.find(s => s.id === r.stageId)?.owners !== undefined;
   const out = new Set<number>();
@@ -173,6 +179,7 @@ function listedAtGate(ticket: Ticket, runs: StageRun[], asks: Ask[]): Set<number
     const at = runs.find(r => r.id === a.runId);
     const shown = at?.stageId === 'pr' ? runs.findLast(r => r.n < at.n && panel(r)) : undefined;
     if (shown) out.add(shown.n);
+    if (at && ticket.config?.stages.find(s => s.id === at.stageId)?.panel) out.add(at.n);
   }
   return out;
 }

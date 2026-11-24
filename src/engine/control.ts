@@ -13,6 +13,7 @@ import { markPrune } from './kept';
 import { isOwnerless, startOwnerless } from './ownerless';
 import { ours } from './ownership';
 import { keepBrief } from './prreview'; // a cycle (prreview.ts reaches this file through commands.ts): used only when called
+import { keepOutputs } from './stage-panel'; // a cycle: used only when called
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
 import { cancelSeats, closeSeatPane, reseat, restamp } from './seats'; // a cycle, as with supervisor.ts below
@@ -63,13 +64,15 @@ export function recordResult(core: Core, ticket: Ticket, run: StageRun, r: { sta
  * `reject_stage`, or an artifact whose real path is not inside the run directory or one of the
  * ticket's worktrees (a relative path is taken from the run directory). The artifact is then kept
  * for its result, in place of the one an earlier `done` of the run named. A pass of a review's `brief`
- * stage is refused without its `brief.md`, whose text is kept as read here (prreview.ts `keepBrief`).
+ * stage is refused without its `brief.md`, whose text is kept as read here (prreview.ts `keepBrief`), and a pass of a stage with a
+ * panel of its own without the stage's output files, kept the same way (stage-panel.ts `keepOutputs`).
  */
 export function vetReport(core: Core, ticket: Ticket, run: StageRun, r: { status: 'pass' | 'reject'; artifact?: string }): void {
   if (r.status === 'reject' && !ticket.config!.personas[run.persona!]?.can.includes('reject_stage')) {
     throw new EngineError('not_permitted', `persona ${run.persona} may not reject a stage; pass, or ask a human`);
   }
   if (ticket.kind === 'review' && run.stageId === 'brief' && r.status === 'pass') keepBrief(ticket, run);
+  if (r.status === 'pass') keepOutputs(ticket, run, core.stage(ticket, run.stageId)); // a stage with a panel: what its reviewers will read (stage-panel.ts)
   const dir = runPath(ticket.key, run.n, run.stageId);
   const roots = [dir, ...core.deps.repo.worktreesFor(ticket.key).map(w => w.path)];
   const artifact = r.artifact === undefined ? undefined : realInside(r.artifact, dir, roots);

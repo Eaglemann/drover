@@ -8,11 +8,13 @@ import { loadProject } from '../../src/config/project';
 import { seatHandlers } from '../../src/daemon/seats';
 import { projectName, TEMPLATE_FILES } from '../../src/init/init';
 import { seatDir, ticketDir } from '../../src/paths';
-import { answer, openAsk, passAudited, setup, teardown, writeDefaultScope, writePrText } from './helpers';
+import { answer, openAsk, passAudited, runDirOf, setup, teardown, writeDefaultScope, writePrText } from './helpers';
 
 const FILES = ['drover.yaml', 'personas/planner.md', 'personas/minimalist.md', 'personas/skeptic.md', 'personas/dispatcher.md',
   'personas/security.md', 'personas/standards.md', 'personas/coverage.md', 'personas/scribe.md', 'personas/keeper.md',
-  'prompts/intake.md', 'prompts/spec.md', 'prompts/build.md', 'prompts/review.md', 'prompts/manual-test.md', 'prompts/pr.md', 'prompts/review-brief.md', 'prompts/remember.md'];
+  'personas/comprehension.md', 'personas/readiness.md',
+  'prompts/intake.md', 'prompts/spec.md', 'prompts/build.md', 'prompts/review.md', 'prompts/manual-test.md', 'prompts/pr.md', 'prompts/review-brief.md', 'prompts/remember.md',
+  'prompts/spec-review.md'];
 
 const dirs: string[] = [];
 const saved = process.env.DROVER_STATE_DIR;
@@ -73,7 +75,7 @@ test('the written project loads once it has one repo', async () => {
   addRepo(dir);
   const p = loadProject(dir);
   expect(p.stages.map(s => s.id)).toEqual(['intake', 'spec', 'build', 'review', 'test', 'pr', 'watch']);
-  expect(Object.keys(p.personas).sort()).toEqual(['coverage', 'dispatcher', 'keeper', 'minimalist', 'planner', 'scribe', 'security', 'skeptic', 'standards']);
+  expect(Object.keys(p.personas).sort()).toEqual(['comprehension', 'coverage', 'dispatcher', 'keeper', 'minimalist', 'planner', 'readiness', 'scribe', 'security', 'skeptic', 'standards']);
   expect(p.personas.skeptic!.agent).toBe('codex');
   expect(p.stages.find(s => s.id === 'build')!.maxAttempts).toBe(3);
 });
@@ -277,12 +279,13 @@ test('a dry run of the template goes through the panel, the skipped push and not
       }
       expect(ticket.state).toBe('active');
       const live = env.repo.liveRuns().find(r => r.ticket === 'DEMO-1')!;
-      if (live.persona === null) { // the panel: each reviewer writes no finding and reports, as drover's fake agent does
-        const seat = env.repo.liveSeats().find(s => s.state === 'working')!;
+      const seat = env.repo.liveSeats().find(s => s.state === 'working');
+      if (seat) { // a panel, the review stage's or the spec stage's own: each reviewer writes no finding and reports, as drover's fake agent does
         writeFileSync(join(seatDir(seat.ticket, seat.id), `findings.${seat.persona}.json`), '[]');
         await seatHandlers(env.engine, env.repo).done!(seat, { summary: 'fake done' });
       } else {
         if (live.stageId === 'spec') writeDefaultScope(live);
+        if (live.stageId === 'spec') writeFileSync(join(runDirOf(live), 'spec.md'), '# Spec\n'); // as drover's fake agent does: the stage's panel reads it
         if (live.stageId === 'pr') writePrText(live);
         await passAudited(env); // the template's build stage audits itself: the report comes twice, as drover's fake agent sends it
       }
@@ -293,9 +296,9 @@ test('a dry run of the template goes through the panel, the skipped push and not
     expect(readdirSync(join(ticketDir('DEMO-1'), 'traces'))).toEqual(['03-build.json']); // one kept trace
     expect(asks).toEqual(['approve spec ready', 'task test to do', 'approve pr ready']);
     expect(env.repo.runsFor('DEMO-1').map(r => `${r.stageId} ${r.state} ${r.proof}`)).toEqual([
-      'intake passed reported', 'spec passed reported', 'build passed reported', 'review passed judged', 'test passed verified', 'pr passed reported', 'watch passed reported',
+      'intake passed reported', 'spec passed judged', 'build passed reported', 'review passed judged', 'test passed verified', 'pr passed reported', 'watch passed reported',
     ]);
-    expect(env.repo.seatsForTicket('DEMO-1').map(s => `${s.persona} ${s.outcome}`)).toEqual(['security done', 'skeptic done', 'standards done', 'coverage done']);
+    expect(env.repo.seatsForTicket('DEMO-1').map(s => `${s.persona} ${s.outcome}`)).toEqual(['comprehension done', 'readiness done', 'security done', 'skeptic done', 'standards done', 'coverage done']); // the spec's two reviewers before its gate, then the review panel
     expect(env.pr.calls.filter(c => c.method === 'push' || c.method === 'createDraft')).toEqual([]); // a dry run pushes nothing
     expect(env.repo.logFor('DEMO-1').filter(e => e.action === 'pr.skip').map(e => e.reason)).toEqual(['dry run']);
     expect(env.repo.logFor('DEMO-1').filter(e => e.action === 'stage.commit')).toEqual([]); // no persona of the template's pr stage commits
@@ -318,4 +321,27 @@ test('the template ships keeper and its prompt, and names the vault block in a c
   expect(yaml).toMatch(/^ {2}# remember: keeper\b/m);
   expect(TEMPLATE_FILES).toContain('personas/keeper.md');
   expect(TEMPLATE_FILES).toContain('prompts/remember.md');
+});
+
+test('the template ships the two spec reviewers as the spec stage\'s panel', async () => { // plan 5, Task 10 (addendum 9.2)
+  const template = (f: string): string => readFileSync(join(import.meta.dir, '../../src/init/template', f), 'utf8');
+  for (const p of ['comprehension', 'readiness']) {
+    expect(parsePersona(p, template(`personas/${p}.md`))).toMatchObject({ agent: 'claude', can: ['read_code', 'comment', 'reject_stage'] });
+    expect(parsePersona(p, template(`personas/${p}.md`)).can).toEqual(['read_code', 'comment', 'reject_stage']);
+    expect(TEMPLATE_FILES).toContain(`personas/${p}.md`);
+  }
+  // Each its lens, as the addendum words it.
+  expect(template('personas/comprehension.md')).toMatch(/newcomer.*no prior context.*terms.*never defined.*steps.*missing.*references.*cannot find/is);
+  expect(template('personas/readiness.md')).toMatch(/built as written.*interfaces.*named.*not specified.*acceptance criteria.*no test or command could check.*decisions.*leaves to the builder/is);
+  const dir = tmp();
+  await run('init', dir);
+  addRepo(dir); // drover init into a temp folder, one repo added to its drover.yaml
+  const c = loadProject(dir);
+  expect(c.flows.feature!.find(s => s.id === 'spec')).toMatchObject({ panel: ['comprehension', 'readiness'], panelPrompt: 'prompts/spec-review.md', gate: 'human' });
+  expect(c.flows.feature!.some(s => s.id === 'spec-review')).toBe(false);
+  expect(c.prompts['prompts/spec-review.md']).toBe(template('prompts/spec-review.md'));
+  expect(template('prompts/spec-review.md')).toContain('repo "@stage", file "spec.md"');
+  expect(template('prompts/spec-review.md').trim()).toBe('Review the spec, not code: it is spec.md, kept by drover where your instructions say. Anchor a finding at the line of spec.md it is about (repo "@stage", file "spec.md"), or at a file and line of a repo when the gap is there. Use blocking only for a gap that would make two builders build different things, or that leaves a criterion nobody could check; raise for what the human should decide at the gate; nit for the rest.');
+  expect(TEMPLATE_FILES).toContain('prompts/spec-review.md');
+  expect(template('drover.yaml')).toMatch(/^#   panel +.*\n(#  .*\n)*#   panel_prompt +/m); // the stage-key comment names both
 });

@@ -114,7 +114,7 @@ const VAULT_HEAD = 'No file named HEAD is written in the vault: git takes a fold
 const VAULT_IGNORE = 'What the vault\'s git ignores is its owner\'s to say: no .gitignore is written there by an agent. The action is denied.';
 const REVIEWED = 'Your work is being reviewed: nothing may be read, changed or run until its verdict is in. Stop and wait; you will be told.';
 const TICKET_FILES = ['ticket.md', 'scope.json', 'repos.json', 'worktrees.txt', 'reject.human.json', 'evidence.md', 'brief.md'];
-const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks', 'traces', 'vault'];
+const TICKET_FOLDERS = ['notes', 'feedback', 'results', 'asks', 'traces', 'vault', 'outputs'];
 const FILE_FLAGS = ['--summary-file', '--body-file', '--artifact'];
 
 /** Whether `text` spells one of `dirs` out, other than as the start of one of `except`. Case is ignored; option letters may be glued on in front. */

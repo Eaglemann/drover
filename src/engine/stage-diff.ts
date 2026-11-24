@@ -45,6 +45,7 @@ import { markTouched } from './reject-notes';
 import { recordsBase, recordsHold } from './records';
 import { stopStage } from './rounds';
 import { rulesBase, rulesHold, rulesReported } from './rules';
+import { stagePanelHolds } from './stage-panel';
 import { runTo, ticketTo } from './transitions';
 import { gitEntry, isGitEntry, neverCtx, watchedFiles as look } from './watched';
 import { orderedWorktrees } from './worktrees';
@@ -520,6 +521,7 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
     if (await recordsHold(core, ticket, run, stage)) return; // a pr run's decision records, for the important changes a human approved (records.ts)
     if (await panelRejects(core, ticket, run, stage)) return; // a panel's blocking verdict is applied only now, on a diff that was read and accepted (panel.ts)
     if (await judgeHolds(core, ticket, run, stage)) return; // and so is a judge's: a judged stage goes on only on its kept verdict of met (judging.ts)
+    if (await stagePanelHolds(core, ticket, run, stage)) return; // a stage's own panel reads what was judged before its gate is asked (stage-panel.ts)
     const proof = run.proof ?? 'reported';
     const summary = run.summary ?? '';
     // A gate's approval is for the trees that were judged and shown then. It stands while the run has not worked again (`approval`) and

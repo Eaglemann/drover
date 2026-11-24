@@ -153,6 +153,36 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
     });
   }, 180_000);
 
+  // Plan 5, Task 10. Budget: to the gate 60 s, the second panel and its gate 60 s, to done 60 s.
+  test('a spec\'s own panel reads the kept spec before its gate: a blocking finding sends it back, a raise is shown at the gate', async () => {
+    const SPEC = { id: 'spec', owner: 'planner', prompt: 'prompts/spec.md', gate: 'human', panel: ['comprehension', 'readiness'], panel_prompt: 'prompts/spec-review.md' };
+    const w = await world({ overrides: { stages: [SPEC, BUILD] } });
+    await w.run(async () => {
+      const at = (severity: string, line: number, text: string) => ({ severity, repo: '@stage', file: 'spec.md', line, text });
+      // The fake planner writes its own three-line spec.md, both times; readiness blocks the first and raises on the second.
+      const own = { write: { file: 'spec.md', text: 'one\ntwo\nthree\n' } };
+      const spec = [own, 'pass', own, 'pass'];
+      await w.add('S-1', { spec, '@seat': { readiness: [{ findings: [at('blocking', 3, 'no criterion can be checked')] }, { findings: [at('raise', 2, 'say who owns the queue'), at('nit', 99, 'points nowhere')] }] } });
+      const gate = await w.whenAsked('S-1', 'spec ready', 120_000);
+      expect(gate.body).toContain('Raised by this stage\'s reviewers:\nreadiness: @stage:spec.md:2 say who owns the queue\n');
+      const { runs, seats } = await w.show('S-1');
+      expect(runs.map(r => [r.stageId, r.state, r.proof])).toEqual([['spec', 'rejected', null], ['spec', 'waiting_gate', 'judged']]);
+      expect(seats.map(s => [s.role, s.persona, s.outcome])).toEqual([
+        ['reviewer', 'comprehension', 'done'], ['reviewer', 'readiness', 'done'], ['reviewer', 'comprehension', 'done'], ['reviewer', 'readiness', 'done'],
+      ]);
+      const kept = join(w.state, 'tickets', 'S-1', 'outputs');
+      expect(readFileSync(join(kept, '01-spec', 'spec.md'), 'utf8')).toBe('one\ntwo\nthree\n');
+      expect(JSON.parse(readFileSync(join(kept, '01-spec', 'findings.readiness.json'), 'utf8'))).toEqual([at('blocking', 3, 'no criterion can be checked')]);
+      expect(JSON.parse(readFileSync(join(kept, '02-spec', 'findings.readiness.json'), 'utf8'))).toEqual([at('raise', 2, 'say who owns the queue')]); // the nit at line 99 was dropped
+      expect(readFileSync(join(w.state, 'tickets', 'S-1', 'feedback', '02-spec.md'), 'utf8')).toContain(join(kept, '01-spec', 'findings.readiness.json'));
+      expect((await w.logOf('S-1')).filter(l => l.action === 'stage.reject').map(l => l.actor)).toEqual(['daemon']);
+      await w.reply(gate.id, 'approve');
+      await until('S-1 to be done', async () => ((await stateOf(w, 'S-1')) === 'done' ? true : undefined));
+      const open = openPanes();
+      expect((await w.show('S-1')).seats.map(s => s.paneId).filter(p => p !== null && open.includes(p))).toEqual([]);
+    });
+  }, 240_000);
+
   // Budget: to done 90 s.
   test('drover loop --dry runs to its condition, leaves a note and pushes nothing', async () => {
     const w = await world({ remotes: true });

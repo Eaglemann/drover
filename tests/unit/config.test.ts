@@ -489,3 +489,35 @@ test('on_reject cannot name the remember stage', () => {
   expect(problemsOf(kept({ stages }))).toEqual(['stage after: on_reject cannot name remember: nothing is sent back to the stage that keeps the vault']);
   expect(problemsOf(kept(twoFlows(stages)))).toEqual(['flow bug: stage after: on_reject cannot name remember: nothing is sent back to the stage that keeps the vault']);
 });
+
+// ---- plan 5, Task 10: a panel before a stage's gate ----
+
+/** The fixture's stages with its spec stage changed by `over`. */
+const specWith = (over: Record<string, unknown>) => withStage('spec', s => ({ ...s, ...over }));
+
+test('a panel on a gated persona stage loads', () => {
+  expect(loadProject(project(specWith({ panel: ['comprehension', 'readiness'], panel_prompt: 'prompts/spec-review.md' }))).stages.find(s => s.id === 'spec'))
+    .toMatchObject({ panel: ['comprehension', 'readiness'], panelPrompt: 'prompts/spec-review.md', owner: 'planner', gate: 'human' });
+  expect(loadProject(project(specWith({ panel: ['comprehension'], panel_prompt: 'prompts/spec-review.md' }))).prompts['prompts/spec-review.md']).toBe('Review the spec, not code.\n'); // a ticket takes it with it
+  expect(loadProject(project({})).stages.find(s => s.id === 'spec')!.panel).toBeUndefined();
+});
+
+test.each<[Record<string, unknown>, string]>([
+  [{ panel: ['comprehension'], gate: undefined }, 'stage spec: panel needs a persona owner and gate: human'],
+  [{ panel: ['comprehension'], owner: 'human' }, 'stage spec: panel needs a persona owner and gate: human'],
+  [{ panel: ['comprehension'], judge: 'skeptic', goal: 'g' }, 'stage spec: panel cannot be combined with owners, goal or judge'],
+  [{ panel: [] }, 'stage spec: panel must list 1 to 8 different personas'],
+  [{ panel: ['comprehension', 'comprehension'] }, 'stage spec: panel must list 1 to 8 different personas'],
+  [{ panel: 'comprehension' }, 'stage spec: panel must list 1 to 8 different personas'],
+  [{ panel: ['ghost'] }, 'stage spec: unknown persona ghost'],
+  [{ panel: ['minimalist'] }, 'stage spec: panel: persona minimalist may hold only read_code, comment, reject_stage'],
+  [{ panel: ['cursor-reader'] }, 'stage spec: panel: persona cursor-reader runs cursor, which drover cannot hold to its own directory; use claude, codex or fake'],
+  [{ panel_prompt: 'prompts/spec-review.md' }, 'stage spec: panel_prompt needs panel'],
+  [{ panel: ['comprehension'], panel_prompt: 'prompts/none.md' }, 'stage spec: panel_prompt file prompts/none.md not found'],
+])('spec with %j is refused', (over, problem) => {
+  expect(problemsOf(project(specWith(over), 'cursor'))).toContain(problem);
+});
+
+test('a panel on a stage with owners is refused', () => {
+  expect(problemsOf(project(panel(['skeptic'], { panel: ['comprehension'], gate: 'human' })))).toContain('stage review: panel cannot be combined with owners, goal or judge');
+});

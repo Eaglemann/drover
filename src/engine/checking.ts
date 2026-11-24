@@ -7,6 +7,7 @@ import { type CheckOutcome, checkSteps } from './loop';
 import { judging, conditionMet } from './judging';
 import { failedRound } from './rounds';
 import { checkedTrees, forgetClose, forgetStale } from './stage-diff';
+import { paneled } from './stage-panel';
 import { runTo } from './transitions';
 import { pointerChanged } from './worktrees';
 
@@ -40,10 +41,11 @@ export async function afterReportedPass(core: Core, ticket: Ticket, run: StageRu
  * herdr's state is only a hint. One check per run at a time; the commands run outside the queue.
  * A check whose repos were all pruned has nothing to run: the stage's condition holds as reported.
  * A run that has its proof is past its check (or has none): its diff is checked (stage-diff.ts).
+ * While the stage's own panel reads (stage-panel.ts) nothing is evaluated: the run has no proof then, and its check is not run again for that.
  */
 export async function considerCheck(core: Core, ticket: Ticket, run: StageRun, stage: Stage, status: AgentStatus | undefined): Promise<void> {
   const { repo, clock } = core.deps;
-  if (core.hasCheck(run.id) || judging(core, run)) return;
+  if (core.hasCheck(run.id) || judging(core, run) || paneled(core, run, stage)) return;
   const moved = await pointerChanged(core.deps, ticket); // an agent-made `.git` in a worktree: nothing more runs (worktrees.ts)
   if (moved !== null) return core.failRun(ticket, run, new Error(moved));
   if (!stage.check || run.proof) return conditionMet(core, ticket, run, stage, run.proof ?? 'reported', run.summary ?? '');
