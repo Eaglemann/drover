@@ -174,7 +174,8 @@ export interface GitReader {
    * subject and the line that names the run, with its nonce). What else is staged stays staged and is not in the commit; no other file
    * is touched. Refused with nothing changed unless the paths and the message are such, `branch` is checked out with a commit, `midway`
    * is false, and none of the paths is its owner's: one with anything staged (an agent cannot stage), or one in `owners` (the dirty set
-   * from before the agent wrote; an entry ending in `/` covers what lies under it). A commit git refuses leaves the paths unstaged
+   * from before the agent wrote; an entry ending in `/` covers what lies under it), none is a `.gitattributes`, and git says of every
+   * one that no `filter` attribute applies to it (`check-attr`; these commands run no filter). A commit git refuses leaves the paths unstaged
    * again. The commit answered is the one found among the commits new since the head by drover's identity and this exact message,
    * never "the head": none found is a refusal, with the commit made.
    */
@@ -197,9 +198,10 @@ export interface GitReader {
    */
   /**
    * Where git reads the config from at `co`, as absolute paths: every file an entry comes from, and every file an `include.path` or
-   * `includeIf.<condition>.path` entry names, taken or not. And the keys `filter.<name>.clean` whose value is not empty. A plain read.
+   * `includeIf.<condition>.path` entry names, taken or not (`files`). And the files `core.attributesFile` and `core.excludesFile`
+   * name (`named`; a relative one from the checkout's top). A plain read.
    */
-  configSources(co: Checkout): Promise<{ files: string[]; cleans: string[] } | null>;
+  configSources(co: Checkout): Promise<{ files: string[]; named: string[] } | null>;
   commitsSince(co: Checkout, from: string): Promise<{ sha: string; parent: string; drover: boolean; message: string }[] | null>;
 }
 
@@ -220,6 +222,10 @@ const NOT_MESSAGE = 'this is not a message drover commits with';
 const OWNERS = 'one of the paths is its owner\'s: staged, or uncommitted before the seat';
 /** `commitPaths`: git made the commit and drover could not find it again. It is in the repository, and nobody checked it. */
 export const UNREAD_BACK = 'the commit was made, but could not be read back';
+/** `commitPaths`: a `filter` attribute applies to one of the paths. Nothing was staged. */
+export const FILTER_APPLIES = 'a git filter applies to these paths, and drover does not run filters';
+const FILTER_UNREAD = 'git could not say whether a filter applies to these paths';
+const ATTRIBUTES_FILE = 'a .gitattributes is among these paths: it decides which filters apply to the others';
 const NOT_REVERTED = 'nothing was reverted: the commit is not one drover made here, or its paths changed since';
 /**
  * The whole message of a commit drover makes in a repository like the vault: a subject, an empty line, and the line that names the
@@ -1094,16 +1100,17 @@ export const realGit: GitReader = {
     if (r.code !== 0) return null;
     const parts = r.out.toString('utf8').split('\0');
     const files = new Set<string>();
-    const clean = new Map<string, string>(); // the last value of a key is the one git uses
+    const named = new Map<string, string>(); // the last value of a key is the one git uses
+    const placed = (value: string, from: string): string => (value.startsWith('~/') ? join(homedir(), value.slice(2)) : resolve(from, value));
     for (let i = 0; i + 1 < parts.length; i += 2) {
       const [origin, entry] = [parts[i]!, parts[i + 1]!];
       const [key, value] = entry.includes('\n') ? [entry.slice(0, entry.indexOf('\n')), entry.slice(entry.indexOf('\n') + 1)] : [entry, ''];
       const from = origin.startsWith('file:') ? resolve(co.path, origin.slice('file:'.length)) : null;
       if (from !== null) files.add(from);
-      if (/^include(if\..*)?\.path$/i.test(key) && value !== '') files.add(value.startsWith('~/') ? join(homedir(), value.slice(2)) : resolve(from === null ? co.path : dirname(from), value));
-      if (/^filter\..*\.clean$/i.test(key)) clean.set(key, value);
+      if (/^include(if\..*)?\.path$/i.test(key) && value !== '') files.add(placed(value, from === null ? co.path : dirname(from)));
+      if (/^core\.(attributesfile|excludesfile)$/i.test(key)) named.set(key.toLowerCase(), value);
     }
-    return { files: [...files], cleans: [...clean].filter(([, value]) => value.trim() !== '').map(([key]) => key) };
+    return { files: [...files], named: [...named.values()].filter(value => value !== '').map(value => placed(value, co.path)) };
   },
 
   async commitsSince(co, from) {
@@ -1130,6 +1137,14 @@ export const realGit: GitReader = {
     const under = owners.filter(o => o.endsWith('/'));
     if (paths.some(p => theirs.has(p) || under.some(o => p.startsWith(o)))) return refused(OWNERS);
     const stdin = nul(paths);
+    // drover's git runs no filter, so a path a filter applies to would be stored as written (plain text in an encrypted repository):
+    // the whole commit is refused, by what git itself says of these very paths, and also when git cannot say. Which driver that is, and
+    // whether the config defines it, is not looked up. A `.gitattributes` among the paths could switch a filter off for the others.
+    if (paths.some(p => p.split('/').at(-1)!.toLowerCase() === '.gitattributes')) return refused(ATTRIBUTES_FILE);
+    const attrs = await printed(git(['check-attr', '-z', '--stdin', 'filter'], { stdin }));
+    const values = attrs === null ? null : list(attrs).filter((_field, i) => i % 3 === 2);
+    if (values === null || values.length !== paths.length) return refused(FILTER_UNREAD);
+    if (values.some(value => value !== 'unspecified' && value !== 'unset')) return refused(FILTER_APPLIES);
     const unstage = (): Ran => git(['reset', '-q', ...FROM_STDIN], { stdin }); // a path reset: it unstages them and touches no file
     if ((await git(['add', '-A', ...FROM_STDIN], { stdin })).code !== 0) return (await unstage(), refused('the paths could not be staged'));
     const made = await commitOnly(git, before, paths, message);

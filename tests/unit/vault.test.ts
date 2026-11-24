@@ -10,6 +10,7 @@ import {
   checkCommit, commitKeeper, type Hit, ignoredChanges, keeperPaths, MAX_DIRTY, MAX_HITS_SHOWN, MAX_VAULT_BYTES, MAX_VAULT_FILES, pathHits, scanDiff, SECRET_PATTERNS, SKIP,
   vaultMessage, vaultReady, vaultSubject,
 } from '../../src/engine/vault';
+import { neverAuto } from '../../src/policy/never';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
 import type { ProjectConfig } from '../../src/types';
@@ -143,8 +144,8 @@ test('500 uncommitted paths are not too many, and a project with no vault has no
     detached: 'the vault is on no branch', midway: 'the vault is in the middle of a merge, a rebase, a cherry-pick, a revert, a bisect or an am',
     unsafe: 'the vault\'s git config names a program drover does not know as safe', tooDirty: 'the vault has more than 500 uncommitted paths',
     sparse: 'the vault is a sparse checkout with more than 500 paths left out or uncommitted',
-    included: 'the vault\'s git config includes a file inside the vault', filtered: 'the vault runs its files through a git filter, which drover does not run',
-  });
+    included: 'the vault\'s git config includes a file inside the vault', named: 'the vault\'s git config names an attributes or excludes file inside the vault',
+  }); // (last touch: `filtered` is gone, a filter is asked about per path at the commit)
   expect([MAX_VAULT_FILES, MAX_VAULT_BYTES, MAX_HITS_SHOWN, MAX_DIRTY]).toEqual([200, 2 * 1024 * 1024, 50, 500]);
 });
 
@@ -211,7 +212,8 @@ test('nothing is pushed, fetched or changed about a remote', async () => {
 });
 
 test('no hook, no config hook, no monitor and no filter runs at the vault\'s commit, its revert, a refused commit or a look', async () => {
-  const v = tempVault({ 'a.md': 'a', '.gitattributes': '* filter=y\n' });
+  // (last touch: a path a filter applies to is no longer committed at all, so the filter is on a file of the owner's that every look must read: `f/x.md`)
+  const v = tempVault({ 'a.md': 'a', 'f/x.md': 'x', '.gitattributes': 'f/* filter=y\n' });
   const co = at(v);
   const marker = join(tmp('vault-mark-'), 'ran');
   const program = trap(join(tmp('vault-prog-'), 'program'), marker, 'cat');
@@ -219,9 +221,10 @@ test('no hook, no config hook, no monitor and no filter runs at the vault\'s com
   for (const [key, value] of [['hook.x.command', program], ['hook.x.event', 'post-commit'], ['core.fsmonitor', program], ['filter.y.clean', program], ['filter.y.required', 'true']]) sh(v, 'config', key!, value!);
   sh(v, 'config', '--add', 'hook.x.event', 'reference-transaction');
   for (const hook of ['post-commit', 'prepare-commit-msg', 'reference-transaction', 'post-index-change', 'pre-commit', 'commit-msg']) trap(join(v, '.git/hooks', hook), marker);
-  write(v, { 'a.md': 'a1', 'notes/n.md': 'n' });
+  write(v, { 'a.md': 'a1', 'notes/n.md': 'n', 'f/x.md': 'x1' });
   expect(ran(marker)).toBe(false);
-  expect(await realGit.dirty(co)).toEqual(['a.md', 'notes/n.md']);
+  expect(await realGit.dirty(co)).toEqual(['a.md', 'f/x.md', 'notes/n.md']);
+  expect(await realGit.commitPaths(co, ['a.md', 'f/x.md'], MSG, 'main')).toEqual({ ok: false, output: 'a git filter applies to these paths, and drover does not run filters' }); // asked of git, with no program started
   expect(await realGit.ignoredFiles(co)).toEqual([]);
   const made = await realGit.commitPaths(co, ['a.md', 'notes/n.md'], MSG, 'main');
   if (!made.ok) throw new Error(made.output);
@@ -651,9 +654,16 @@ test('a very long line is searched in bounded time and a secret anywhere in it i
 });
 
 test.each([['a file named .env', 'notes/.env', 'secrets'], ['the vault\'s own AGENTS.md', 'AGENTS.md', 'config'], ['a file under .claude', '.claude/settings.json', 'config'],
-  ['a key file', 'keys/id_rsa', 'secrets'], ['git attributes', 'notes/.gitattributes', 'config']])('a commit that holds %s is a hit by its path', async (_n, path, what) => {
+  ['a key file', 'keys/id_rsa', 'secrets']])('a commit that holds %s is a hit by its path', async (_n, path, what) => {
   const { start, r } = await seat(v => write(v, { [path]: 'ordinary text\n', 'prompts/note.md': 'a folder name the project config has is no config here\n' }));
   expect(await checkCommit(GIT, start.co, r)).toEqual([{ path, line: null, what }]);
+});
+
+// (last touch) A `.gitattributes` no longer reaches a commit of drover's (`commitPaths` refuses it); the check would still name it.
+test('git attributes are a hit by their path, were one ever in a commit', () => {
+  const top = '/v';
+  const ctx = { cwd: top, worktrees: [top], runDir: join(top, '.git'), projectRoot: join(top, '.git'), extra: [] };
+  expect(pathHits([{ path: 'notes/.gitattributes', status: 'A' }], rel => neverAuto({ kind: 'write', path: join(top, rel) }, ctx))).toEqual([{ path: 'notes/.gitattributes', line: null, what: 'config' }]);
 });
 
 test('a link, a submodule and a nested .git are hits', async () => {
@@ -1122,14 +1132,89 @@ test('an include of a file outside the vault, or inside its .git, is no reason t
   expect(await vaultReady(GIT, config(v))).toMatchObject({ branch: 'main' });
 });
 
-test('a vault whose files go through a clean filter is skipped, also when its program is trusted: drover would commit Keeper\'s notes unfiltered', async () => { // V-I4
+// ---- The last touch of plan 5: V-I4 narrowed. A filter is asked about per path, right before the commit, with `git check-attr`.
+
+const ROT = '/usr/bin/tr a-z n-za-m';
+const FILTERED = 'a git filter applies to these paths, and drover does not run filters';
+/** A ready vault (`files` committed by its owner, then `setUp`), Keeper's note written, and what `commitKeeper` answers. */
+async function filteredSeat(files: Record<string, string>, setUp: (v: string) => void, note = 'notes/a.md') {
+  const v = tempVault(files);
+  setUp(v);
+  const start = await vaultReady(GIT, { ...config(v), trustedGitPrograms: [ROT, '/usr/bin/true'] } as ProjectConfig);
+  if ('skip' in start) throw new Error(`the vault was skipped: ${start.skip}`);
+  write(v, { [note]: 'keeper text\n' });
+  return { v, r: await commitKeeper(GIT, start, MSG) };
+}
+const crypt = (v: string): void => void (sh(v, 'config', 'filter.crypt.clean', ROT), sh(v, 'config', 'filter.crypt.smudge', ROT));
+
+test('a filter driver in the config that no attribute gives to the notes is no reason to skip, and Keeper\'s note is committed as written', async () => { // a global `git lfs install`
+  const { v, r } = await filteredSeat({}, v => {
+    for (const [k, value] of [['clean', 'git-lfs clean -- %f'], ['smudge', 'git-lfs smudge -- %f'], ['process', 'git-lfs filter-process'], ['required', 'true']]) sh(v, 'config', `filter.lfs.${k}`, value!);
+  });
+  expect(r).toMatchObject({ paths: ['notes/a.md'] });
+  expect(sh(v, 'show', 'HEAD:notes/a.md')).toBe('keeper text\n');
+  expect(sh(v, 'status', '--porcelain')).toBe('');
+});
+
+test.each<[string, Record<string, string>, (v: string) => void]>([
+  ['a .gitattributes of the vault', { '.gitattributes': 'notes/*.md filter=crypt\n' }, crypt],
+  ['the repository\'s info/attributes', {}, v => { crypt(v); mkdirSync(join(v, '.git/info'), { recursive: true }); writeFileSync(join(v, '.git/info/attributes'), 'notes/*.md filter=crypt\n'); }],
+  ['a core.attributesFile outside the vault', {}, v => { crypt(v); const f = join(tmp('attrs-'), 'attributes'); writeFileSync(f, 'notes/*.md filter=crypt\n'); sh(v, 'config', 'core.attributesFile', f); }],
+  ['a driver that has a process and no clean', { '.gitattributes': 'notes/*.md filter=p\n' }, v => sh(v, 'config', 'filter.p.process', '/usr/bin/true')],
+  ['a driver the config does not even define', { '.gitattributes': 'notes/*.md filter=nowhere\n' }, () => {}],
+])('a note that %s gives a filter is not committed: the whole commit is refused, with nothing staged', async (_n, files, setUp) => {
+  const { v, r } = await filteredSeat(files, setUp);
+  write(v, { 'plain.txt': 'beside it, with no filter\n' }); // refused whole, never partly
+  const again = await commitKeeper(GIT, { co: at(v), branch: 'main', dirty: [] }, MSG);
+  expect(r).toEqual({ failed: FILTERED });
+  expect(again).toEqual({ failed: FILTERED });
+  expect(sh(v, 'rev-list', '--count', 'HEAD').trim()).toBe('1');
+  expect(staged(v)).toBe('');
+  expect(sh(v, 'status', '--porcelain')).toBe('?? notes/\n?? plain.txt\n');
+});
+
+test('a nested .gitattributes of the owner\'s that unsets the filter for notes/ lets the note be committed', async () => {
+  const { v, r } = await filteredSeat({ '.gitattributes': '*.md filter=crypt\n', 'notes/.gitattributes': '*.md -filter\n' }, crypt);
+  expect(r).toMatchObject({ paths: ['notes/a.md'] });
+  expect(sh(v, 'show', 'HEAD:notes/a.md')).toBe('keeper text\n');
+});
+
+test('a commit whose paths hold a .gitattributes is refused whole: it could switch a filter off for the notes beside it', async () => { // the state built by hand: Keeper is denied the name in three layers
+  const v = tempVault({ '.gitattributes': 'notes/*.md filter=crypt\n' });
+  crypt(v);
+  write(v, { 'notes/.gitattributes': '*.md -filter\n', 'notes/a.md': 'keeper text\n' });
+  for (const paths of [['notes/.gitattributes', 'notes/a.md'], ['notes/a.md', 'notes/.gitattributes']]) {
+    expect(await realGit.commitPaths(at(v), paths, MSG, 'main')).toEqual({ ok: false, output: 'a .gitattributes is among these paths: it decides which filters apply to the others' });
+  }
+  write(v, { 'x/.GitAttributes': 'x\n' });
+  expect(await realGit.commitPaths(at(v), ['x/.GitAttributes'], MSG, 'main')).toMatchObject({ ok: false, output: expect.stringContaining('.gitattributes') });
+  expect(sh(v, 'rev-list', '--count', 'HEAD').trim()).toBe('1');
+  expect(staged(v)).toBe('');
+});
+
+test('when git cannot say which attributes apply, nothing is committed', async () => { // fail closed
   const v = tempVault();
-  sh(v, 'config', 'filter.crypt.clean', '/usr/bin/tr a-z n-za-m');
-  sh(v, 'config', 'filter.crypt.smudge', '/usr/bin/tr a-z n-za-m');
-  expect(SKIP.filtered).toBe('the vault runs its files through a git filter, which drover does not run');
-  expect(await vaultReady(GIT, { ...config(v), trustedGitPrograms: ['/usr/bin/tr a-z n-za-m'] } as ProjectConfig)).toEqual({ skip: SKIP.filtered });
-  expect(await vaultReady(GIT, config(v))).toEqual({ skip: SKIP.unsafe }); // not trusted: said first, as before
-  sh(v, 'config', 'filter.crypt.clean', ''); // switched off: no filter
-  sh(v, 'config', '--unset', 'filter.crypt.smudge');
+  write(v, { 'notes/a.md': 'keeper text\n' });
+  const failing = 'case " $* " in *" check-attr "*) code=1 ;; esac';
+  expect(await withGit(failing, () => realGit.commitPaths(at(v), ['notes/a.md'], MSG, 'main'))).toEqual({ ok: false, output: 'git could not say whether a filter applies to these paths' });
+  expect(sh(v, 'rev-list', '--count', 'HEAD').trim()).toBe('1');
+  expect(staged(v)).toBe('');
+});
+
+test.each<[string, (v: string) => unknown]>([
+  ['core.attributesFile', v => sh(v, 'config', 'core.attributesFile', join(v, 'my.attributes'))],
+  ['core.attributesFile, relative', v => sh(v, 'config', 'core.attributesFile', 'shared/attributes')],
+  ['core.excludesFile', v => { write(v, { 'my.ignore': 'x\n' }); sh(v, 'config', 'core.excludesFile', join(v, 'my.ignore')); }],
+])('a vault whose git config names a %s inside the vault is skipped: Keeper could write it', async (_n, spoil) => { // V-N2, and condition 5
+  const v = tempVault();
+  spoil(v);
+  expect(SKIP.named).toBe('the vault\'s git config names an attributes or excludes file inside the vault');
+  expect(await vaultReady(GIT, config(v))).toEqual({ skip: SKIP.named });
+});
+
+test('an attributes or excludes file outside the vault, or inside its .git, is no reason to skip', async () => {
+  const v = tempVault();
+  sh(v, 'config', 'core.attributesFile', join(tmp('attrs-'), 'attributes'));
+  sh(v, 'config', 'core.excludesFile', join(v, '.git/info/my-exclude'));
   expect(await vaultReady(GIT, config(v))).toMatchObject({ branch: 'main' });
 });

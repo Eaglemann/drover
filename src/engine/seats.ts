@@ -311,7 +311,9 @@ export async function seatsPass(core: Core): Promise<void> {
     await each(left, async seat => {
       if (await closeSeatPane(core, seat, panes)) panes = await core.snapshot();
       // A pane that cannot be closed (herdr refuses, or cannot be read) does not hold the vault's work for good.
-      else if (seat.role === 'keeper' && repo.getSeat(seat.id)!.paneId !== null && core.deps.clock.now() - (seat.endedAt ?? 0) >= KEEPER_CLOSE_MS) afterKeeper(core, seat);
+      else if (seat.role === 'keeper' && repo.getSeat(seat.id)!.paneId !== null && core.deps.clock.now() - (seat.endedAt ?? 0) >= KEEPER_CLOSE_MS && afterKeeper(core, seat)) {
+        repo.log({ ticket: seat.ticket, actor: 'daemon', action: 'vault.pane_open', reason: `seat ${seat.id}: pane ${seat.paneId} could not be closed; the vault's work goes on` });
+      }
     });
     await each(live, async seat => {
       const why = endsWhy(core, seat, panes) ?? (await agentGone(core, seat, panes));

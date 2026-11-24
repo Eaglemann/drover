@@ -388,7 +388,7 @@ async function continueTicket(core: Core, ticket: Ticket, sentence?: string): Pr
   const stage = ticket.stageId === null ? ticket.config!.stages[0]! : core.stage(ticket, ticket.stageId);
   const last = repo.runsFor(ticket.key).at(-1);
   // (A `remember` run that failed holds nothing: the ticket goes on from it as from a pass.)
-  if (last?.stageId === stage.id && (last.state === 'passed' || (stage.id === 'remember' && last.state === 'failed'))) {
+  if (last?.stageId === stage.id && (last.state === 'passed' || (stage.keeper !== undefined && last.state === 'failed'))) {
     discardPendingFeedback(ticket.key); // a pass carries no feedback forward
     log(core, ticket.key, 'recover.advance', `${stage.id} passed`);
     if (last.paneId) await closePane(core, ticket.key, last.paneId);

@@ -69,7 +69,7 @@ export const SKIP = {
   empty: 'the vault has no commit yet', detached: 'the vault is on no branch', midway: 'the vault is in the middle of a merge, a rebase, a cherry-pick, a revert, a bisect or an am',
   unsafe: 'the vault\'s git config names a program drover does not know as safe', tooDirty: 'the vault has more than 500 uncommitted paths',
   sparse: 'the vault is a sparse checkout with more than 500 paths left out or uncommitted',
-  included: 'the vault\'s git config includes a file inside the vault', filtered: 'the vault runs its files through a git filter, which drover does not run',
+  included: 'the vault\'s git config includes a file inside the vault', named: 'the vault\'s git config names an attributes or excludes file inside the vault',
 } as const;
 
 /**
@@ -77,7 +77,7 @@ export const SKIP = {
  * those paths are the owner's for the run). Else why not, a fixed text. The path is judged as a string first (`vaultPathProblem`: under
  * test the real vault is refused there, before any file or git call); then the folder, its `.git` (a directory of its own: the git
  * directory is named, never found through a pointer), a branch with a commit, nothing half done, a git config held to the allow-list
- * with the vault itself as a tree an agent writes, no config file of it inside the vault's own tree, no clean filter, and the bound on
+ * with the vault itself as a tree an agent writes, no config, attributes or excludes file of it inside the vault's own tree, and the bound on
  * the dirty set.
  */
 export async function vaultReady(deps: { git: GitReader }, config: ProjectConfig): Promise<{ co: Checkout; branch: string; head: string; dirty: string[] } | { skip: string }> {
@@ -98,9 +98,11 @@ export async function vaultReady(deps: { git: GitReader }, config: ProjectConfig
   const sources = await deps.git.configSources(co);
   if (!sources) return { skip: SKIP.unread };
   const [top, gitDir] = [real(path), real(co.gitDir)];
-  if (sources.files.map(real).some(file => inside(top, file) && !inside(gitDir, file))) return { skip: SKIP.included };
-  // drover's git runs no filter: a note committed in a vault that cleans its files (git-crypt, git-lfs) would be stored as written.
-  if (sources.cleans.length) return { skip: SKIP.filtered };
+  const within = (file: string): boolean => inside(top, real(file)) && !inside(gitDir, real(file));
+  if (sources.files.some(within)) return { skip: SKIP.included };
+  // So is the file `core.attributesFile` names (it decides which filters apply to a note, which the commit asks git about) and the one
+  // `core.excludesFile` names (it decides what git ignores, as a `.gitignore` does).
+  if (sources.named.some(within)) return { skip: SKIP.named };
   const listed = await deps.git.dirty(co);
   const unlisted = await deps.git.unlisted(co);
   if (!listed || !unlisted) return { skip: SKIP.unread };

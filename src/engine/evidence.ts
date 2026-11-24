@@ -253,15 +253,17 @@ function approvalLines(asks: Ask[]): string[] {
   return lines.length ? lines : [NONE];
 }
 
+const COMMIT_ID = /^[0-9a-f]{40,64}$/;
 /** What drover did in the vault for the ticket, from the log (read for display only): each note written with its commit, each revert, each restore. */
 function vaultLines(repo: Repo, key: string): string[] {
   const said = repo.logFor(key).filter(e => e.action === 'vault.write' || e.action === 'vault.revert' || e.action === 'vault.restore');
   // A written note's line is `<path> <commit>`: the path is Keeper's choice, so it stands between quotes; the commit, and a revert's or a restore's whole line, are drover's.
   const words = (e: LogEntry): string => {
     const [reason, at] = [e.reason ?? '', (e.reason ?? '').lastIndexOf(' ')];
-    return e.action === 'vault.write' && at > 0 ? `${quoted(reason.slice(0, at))} ${bare(reason.slice(at + 1), MAX_NAME)}` : bare(reason, MAX_EVIDENCE_LINE);
+    return e.action === 'vault.write' && at > 0 && COMMIT_ID.test(reason.slice(at + 1)) ? `${quoted(reason.slice(0, at))} ${reason.slice(at + 1)}` : bare(reason, MAX_EVIDENCE_LINE);
   };
-  const lines = said.map(e => `${e.action.slice('vault.'.length)}: ${words(e)}`);
+  // Above the log's own bound of written notes its last entry is the count of the rest (`and <n> more`): drover's words, on a line of their own.
+  const lines = said.map(e => (e.action === 'vault.write' && /^and \d+ more$/.test(e.reason ?? '') ? e.reason! : `${e.action.slice('vault.'.length)}: ${words(e)}`));
   return !lines.length ? ['no vault write'] : lines.length > MAX_LISTED ? [...lines.slice(0, MAX_LISTED), `and ${lines.length - MAX_LISTED} more`] : lines;
 }
 

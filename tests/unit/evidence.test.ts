@@ -577,3 +577,11 @@ test('a reviewer the panel passed without has its line under its run', async () 
   const text = textOf(env);
   expect(text).toMatch(/### 02-review: passed, proof judged, drover, round 1, [^\n]*\npanel planner2: 0 blocking, 0 to raise, 0 nits\npanel skeptic: did not finish; passed without it\n/);
 });
+
+test('above 200 notes in one commit the log\'s count of the rest is a line of its own, not a quoted path', async () => { // last touch, D-N3
+  const env = await atPrGate();
+  env.repo.log({ ticket: 'S-1', actor: 'daemon', action: 'vault.write', reason: `notes/n199.md ${'a'.repeat(40)}` });
+  env.repo.log({ ticket: 'S-1', actor: 'daemon', action: 'vault.write', reason: 'and 12 more' });
+  env.repo.log({ ticket: 'S-1', actor: 'daemon', action: 'vault.write', reason: `and 12 ${'b'.repeat(40)}` }); // a note that is really named so
+  expect(textOf(env)).toContain(`## Vault\nwrite: "notes/n199.md" ${'a'.repeat(40)}\nand 12 more\nwrite: "and 12" ${'b'.repeat(40)}\n`);
+});

@@ -701,3 +701,11 @@ test('a review with a vault and review.remember runs Keeper after the brief is r
     expect(Object.values(plain.personas).some(p => p.can.includes('write_vault'))).toBe(false);
   }
 });
+
+// The last touch of plan 5 (D-N2): a key that clashes only by case is refused before anything of the pull request is fetched.
+test('a review whose key differs from a ticket\'s only by case is refused before the pull request is read', async () => {
+  const env = await reviewEnv();
+  await env.engine.addTicket({ project: 'shop', key: KEY.toUpperCase(), title: 'mine', body: '' });
+  await expect(env.review()).rejects.toMatchObject({ code: 'duplicate_ticket', message: `a ticket whose key differs only by case exists: ${KEY.toUpperCase()}` });
+  expect(env.driver()).toEqual([]); // no `gh`, no fetch, no branch
+});

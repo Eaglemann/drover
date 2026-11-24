@@ -421,7 +421,7 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
 }
 
 /** Whether the ticket's worktrees go when it is done: a one-off loop, a review, and a ticket that ended from its `watch` stage. */
-export const cleansAtEnd = (repo: Repo, ticket: Ticket): boolean => ticket.kind !== 'ticket' || repo.runsFor(ticket.key).findLast(r => r.stageId !== 'remember')?.stageId === 'watch'; // (the vault's keeping after it is not where it ended)
+export const cleansAtEnd = (repo: Repo, ticket: Ticket): boolean => ticket.kind !== 'ticket' || repo.runsFor(ticket.key).findLast(r => !(r.stageId === 'remember' && r.persona === null))?.stageId === 'watch'; // (the vault's keeping after it is not where it ended)
 
 /**
  * A ticket that is done: the panes its runs left are closed (`closeLeftPanes`). One that ended from

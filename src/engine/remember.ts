@@ -26,7 +26,7 @@ import type { Core } from './core';
 import { EngineError, message } from './errors';
 import { writeEvidence } from './evidence';
 import { keepFile, ownDir, readKept } from './folder';
-import { type Checkout, type GitReader, UNREAD_BACK } from './git';
+import { type Checkout, FILTER_APPLIES, type GitReader, UNREAD_BACK } from './git';
 import { heldFor, limitKind } from './limits';
 import { unsafeConfig } from './repo-config';
 import { type Settler, settlers, type Vetter, vetters } from './seat-roles';
@@ -44,8 +44,6 @@ export const FAILED = {
 } as const;
 /** A config snapshot from before a vault's path was checked at load can hold one that is not absolute: nothing is looked at there. */
 export const NOT_ABSOLUTE = 'vault.path is not an absolute path';
-/** Why a stage named `remember` that a snapshot holds as an agent stage (a ticket started before plan 5) is not started. */
-export const OLD_REMEMBER = 'this ticket was started before remember became drover\'s own stage, and its flow has an agent stage of that name, which drover does not run: move the ticket past it with drover ticket move, or cancel it';
 const BRANCH_MOVED = 'the vault is on another branch than when Keeper started';
 const AWAY = 'the daemon was away while Keeper worked';
 export const IGNORED_ASK = (key: string): string => `${key}: Keeper wrote paths the vault ignores`;
@@ -59,6 +57,8 @@ export const FOREIGN_ASK_BODY = 'The commits below landed in the vault while Kee
 export const STUCK_ASK = (sha: string): string => `drover committed what Keeper wrote to the vault, found the lines below, and could not revert that commit: the commit ${sha} is still in the vault. Nothing was pushed. Look at it; either answer closes this.`;
 export const UNCOMMITTED_ASK = (key: string): string => `${key}: Keeper's writes were not committed`;
 export const UNCOMMITTED_ASK_BODY = 'The paths below were created or changed in the vault while Keeper worked, and drover could not commit them. They were not checked for secrets and not removed: they are in the vault as they were left, uncommitted, and a later Keeper takes them for yours. Look at them; either answer closes this.';
+/** One more line of that ask's body when the commit was refused because a `filter` attribute applies to one of its paths (git.ts `FILTER_APPLIES`). */
+export const FILTER_LINE = 'A git filter applies to one of them (git-crypt, git-lfs or another), and drover runs no filter: commit them yourself, with your own git.';
 /** What the log says (`vault.uncommitted`) when the vault could not be listed after the seat: what Keeper left there is not known. */
 export const UNLISTED = 'the vault could not be listed';
 /** The ask of that case has a title and a body of its own: neither names a path or says that any was changed. */
@@ -80,11 +80,13 @@ const MAX_WRITES_LOGGED = 200;
  */
 export interface KeeperResult { vault: 'none' | 'written' | 'reverted' | 'failed'; reason: string | null; detail?: string; sha?: string; n?: number; ignored?: 'not compared'; left?: number; foreign?: number }
 /** What the vault's work found, outside the queue; applied inside it (`applyKeeper`). `stuck`: a commit with hits that could not be undone; `unchecked`: one nobody could check; `unlisted`: nothing was committed and what the seat left could not be listed. */
-interface Found { result: KeeperResult; writes: string[]; hits: Hit[]; ignored: string[]; revert?: string; stuck?: string; unchecked?: boolean; changed?: string[]; left?: string[]; unlisted?: boolean; foreign?: string[] }
+interface Found { result: KeeperResult; writes: string[]; hits: Hit[]; ignored: string[]; revert?: string; stuck?: string; unchecked?: boolean; changed?: string[]; left?: string[]; unlisted?: boolean; foreign?: string[]; filtered?: boolean }
 
 const resultFile = (seat: Pick<Seat, 'ticket' | 'id'>): string => join(ticketDir(seat.ticket), 'vault', `seat-${seat.id}.json`);
 const writtenFile = (key: string): string => join(ticketDir(key), 'vault', 'written.json');
 const stepFile = (seatId: number): string => join(seatCtl(seatId), 'vault-step');
+/** The store's mark of a seat whose vault work was applied and whose result could not be written. */
+const appliedMark = (seatId: number): string => `keeper_applied_${seatId}`;
 const parsed = <T>(file: string): T | undefined => {
   const text = readKept(file);
   return text === undefined ? undefined : JSON.parse(text) as T;
@@ -97,30 +99,37 @@ const keepResult = (seat: Pick<Seat, 'ticket' | 'id'>, result: KeeperResult): vo
 /** The notes drover committed for the ticket, each with the commit that last wrote it: what the next Keeper is told to update first. */
 export const vaultWrites = (key: string): { path: string; sha: string }[] => parsed<{ path: string; sha: string }[]>(writtenFile(key)) ?? [];
 
+/**
+ * Whether the run is one of drover's own `remember` stage: by that id and with no persona. A ticket started before plan 5 can hold an
+ * agent stage of that name in its snapshot (it has an owner and no `keeper`): that one is an ordinary stage, run once where it stands
+ * in its flow, and nothing of this file applies to it.
+ */
+export const keeps = (run: Pick<StageRun, 'stageId' | 'persona'>): boolean => run.stageId === 'remember' && run.persona === null;
+
 /** The summary of the ticket's latest `remember` run when it is `failed`, else null: what the board marks. */
 export function rememberFailed(repo: Repo, key: string): string | null {
-  const last = repo.runsFor(key).findLast(r => r.stageId === 'remember');
+  const last = repo.runsFor(key).findLast(keeps);
   return last?.state === 'failed' ? last.summary ?? FAILED.unfinished : null;
 }
 
 /** Why this run of the stage runs: after a review's brief was read, with the outcome once `watch` passed, else after `pr`. From the store's runs. */
 export function triggerOf(repo: Repo, ticket: Ticket, run: StageRun): Trigger {
   if (ticket.kind === 'review') return 'review';
-  const before = repo.runsFor(ticket.key).findLast(r => r.id < run.id && r.stageId !== 'remember');
+  const before = repo.runsFor(ticket.key).findLast(r => r.id < run.id && !keeps(r));
   return before?.stageId === 'watch' && before.state === 'passed' ? 'outcome' : 'after pr';
 }
 
 /**
- * The stage after `stage`, which has just passed (or, for `remember`, ended). After `watch`, in a flow with a `remember` stage: that
+ * The stage after `stage`, which has just passed (or, for `remember`, ended). After `watch`, in a flow with a `remember` stage of drover's own (one with a `keeper`): that
  * stage, once more, with the outcome. After a `remember` whose ticket's last run of another stage is a passed `watch`: none, the
  * ticket is done. Else the next of the list.
  */
 export function nextStage(repo: Repo, ticket: Ticket, stage: Stage): Stage | undefined {
   const stages = ticket.config!.stages;
-  const remember = stages.find(s => s.id === 'remember');
+  const remember = stages.find(s => s.id === 'remember' && s.keeper !== undefined);
   if (stage.id === 'watch' && remember) return remember;
-  const other = repo.runsFor(ticket.key).findLast(r => r.stageId !== 'remember');
-  if (stage.id === 'remember' && other?.stageId === 'watch' && other.state === 'passed') return undefined;
+  const other = repo.runsFor(ticket.key).findLast(r => !keeps(r));
+  if (stage.keeper !== undefined && other?.stageId === 'watch' && other.state === 'passed') return undefined;
   return stages[stages.findIndex(s => s.id === stage.id) + 1];
 }
 
@@ -205,17 +214,19 @@ export function refuseKeeper(core: Core, seat: Seat): string | null {
   const { repo, clock } = core.deps;
   const ticket = core.ticket(seat.ticket);
   const run = repo.getRun(seat.runId)!;
-  // How long it has waited: since its run started, or since the try before it ended. Behind other Keepers of the vault that is bounded only by them.
-  const since = Math.max(run.startedAt ?? 0, ...repo.seatsForRun(run.id).filter(s => s.id !== seat.id).map(s => s.endedAt ?? 0));
+  // How long it has waited, as this daemon process saw it: from the first pass that found it queued. The time a daemon was not running
+  // is not counted (nothing held the vault then), so a restart starts the count again.
+  const { queued } = memoryOf(core);
+  const since = queued.get(seat.id) ?? queued.set(seat.id, clock.now()).get(seat.id)!;
   const why = refusal(core, ticket, seat.persona) ?? (clock.now() - since >= core.stage(ticket, run.stageId).timeoutMin * 60_000 ? FAILED.waited : null);
   if (why !== null) keepResult(seat, { vault: 'none', reason: why });
   return why;
 }
 
 // seats whose vault work is not applied yet, by seat id, with their vault; the work in flight per vault; the seats this daemon process started
-interface Memory { pending: Map<number, string>; chains: Map<string, Promise<void>>; started: Set<number> }
+interface Memory { pending: Map<number, string>; chains: Map<string, Promise<void>>; started: Set<number>; queued: Map<number, number> } // `queued`: when this process first saw a keeper seat waiting
 const memories = new WeakMap<Core, Memory>();
-const memoryOf = (core: Core): Memory => memories.get(core) ?? memories.set(core, { pending: new Map(), chains: new Map(), started: new Set() }).get(core)!;
+const memoryOf = (core: Core): Memory => memories.get(core) ?? memories.set(core, { pending: new Map(), chains: new Map(), started: new Set(), queued: new Map() }).get(core)!;
 
 /** Whether another Keeper has the seat's vault: a keeper seat of any ticket that is starting or at work there, or one that ended and whose writes are not committed and checked yet. */
 export function keeperBusy(core: Core, seat: Seat): boolean {
@@ -268,7 +279,7 @@ export async function beforeKeeper(core: Core, seat: Seat): Promise<string | nul
 }
 
 /** The skips after which the vault is still a repository whose uncommitted paths can be listed: what Keeper left there is said. */
-const LISTABLE: string[] = [SKIP.midway, SKIP.detached, SKIP.tooDirty, SKIP.sparse, SKIP.included, SKIP.filtered];
+const LISTABLE: string[] = [SKIP.midway, SKIP.detached, SKIP.tooDirty, SKIP.sparse, SKIP.included, SKIP.named];
 
 /**
  * The paths uncommitted in the vault now that were not when the seat started: what it left there when nothing of it could be committed.
@@ -336,7 +347,7 @@ async function vaultWork(core: Core, seat: Seat, at: VaultAt): Promise<Found> {
   if (!step) {
     const made = await commitKeeper(core.deps, { co: ready.co, branch: at.branch, dirty: at.dirty }, at.message);
     if (made === 'none') return found;
-    if ('failed' in made) return made.failed === UNREAD_BACK ? { ...failed(FAILED.commit, made.failed), unchecked: true } : failed(FAILED.commit, made.failed, await leftBy(core, ticket, at, ready.co));
+    if ('failed' in made) return made.failed === UNREAD_BACK ? { ...failed(FAILED.commit, made.failed), unchecked: true } : { ...failed(FAILED.commit, made.failed, await leftBy(core, ticket, at, ready.co)), filtered: made.failed === FILTER_APPLIES };
     keep({ at: 'committed', sha: made.sha, parent: made.parent });
   }
   const { sha, parent } = step!;
@@ -395,7 +406,7 @@ async function applyKeeper(core: Core, seat: Seat, found: Found | null): Promise
       const lines = found.unlisted ? [UNLISTED] : capped(found.left!.map(plain), MAX_IGNORED_SHOWN);
       say(core, key, 'vault.uncommitted', lines.join(', '));
       if (found.unlisted) vaultAsk(core, key, UNLISTED_ASK(key), UNLISTED_ASK_BODY, null);
-      else vaultAsk(core, key, UNCOMMITTED_ASK(key), [UNCOMMITTED_ASK_BODY, ...lines].join('\n'), null);
+      else vaultAsk(core, key, UNCOMMITTED_ASK(key), [UNCOMMITTED_ASK_BODY, ...(found.filtered ? [FILTER_LINE] : []), ...lines].join('\n'), null);
     }
     if (found.revert !== undefined) {
       say(core, key, 'vault.revert', `${result.sha} reverted by ${found.revert}`);
@@ -420,6 +431,9 @@ async function applyKeeper(core: Core, seat: Seat, found: Found | null): Promise
     try { keepResult(seat, { vault: 'failed', reason: FAILED.unfinished, detail: message(e) }); } catch { /* the next daemon's start tries again (`recoverKeepers`) */ }
   } finally {
     memoryOf(core).pending.delete(seat.id); // whatever happened: the vault is not left busy
+    // No result could be kept (the ticket's folder cannot be written): said in the store, so that no later daemon's start does this
+    // seat's vault work, and raises its asks, once more.
+    if (keeperResult(seat) === undefined) core.deps.repo.setMeta(appliedMark(seat.id), '1');
     writeEvidence(core, key);
   }
 }
@@ -429,17 +443,19 @@ async function applyKeeper(core: Core, seat: Seat, found: Found | null): Promise
  * vault, and what it finds is applied in the queue. Not the run's job (`dropTimers` would end it with the run, which is exactly when a
  * cancelled ticket's Keeper needs it): its own, under a number no run and no seat's start has. A seat with a result already (it was
  * refused before it started) has none; a seat that never started has nothing in the vault, and its result says it did not finish.
+ * Returns whether the vault's work was started by this call.
  */
-export function afterKeeper(core: Core, seat: Seat): void {
+export function afterKeeper(core: Core, seat: Seat): boolean {
   const memory = memoryOf(core);
-  if (memory.pending.has(seat.id) || keeperResult(seat)) return;
+  if (memory.pending.has(seat.id) || keeperResult(seat) || core.deps.repo.getMeta(appliedMark(seat.id)) !== null) return false;
   const at = vaultAt(seat.id);
-  if (!at) return keepResult(seat, { vault: 'none', reason: FAILED.unfinished });
+  if (!at) return (keepResult(seat, { vault: 'none', reason: FAILED.unfinished }), false);
   memory.pending.set(seat.id, at.path);
   const outcome = (memory.chains.get(at.path) ?? Promise.resolve()).then(() => vaultWork(core, seat, at))
     .catch((e): Found => ({ result: { vault: 'failed', reason: FAILED.unfinished, detail: message(e) }, writes: [], hits: [], ignored: [] }));
   memory.chains.set(at.path, outcome.then(() => {}));
   core.startJob(-seat.id - 0.5, { outcome, kill() {} }, found => applyKeeper(core, seat, found));
+  return true;
 }
 
 /** At a daemon's start (recovery.ts): the vault work of every keeper seat that ended and has no result is started again, and goes on from what was kept. */

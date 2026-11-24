@@ -12,7 +12,7 @@ import { Engine } from '../../src/engine/engine';
 import { type GitReader, realGit, UNREAD_BACK } from '../../src/engine/git';
 import { hasOpenAsk } from '../../src/engine/recovery';
 import {
-  FAILED, FOREIGN_ASK_BODY, IGNORED_ASK_BODY, keeperBusy, keeperResult, MOVED_ON, nextStage, NOT_ABSOLUTE, OLD_REMEMBER, rememberFailed, SKIPPED, UNCHECKED_ASK_BODY, UNCOMMITTED_ASK_BODY, UNLISTED_ASK_BODY, UNWRITTEN_ASK_BODY, VAULT_ASK_BODY, vaultWarnings, vaultWrites,
+  FAILED, FILTER_LINE, FOREIGN_ASK_BODY, IGNORED_ASK_BODY, keeperBusy, keeperResult, MOVED_ON, nextStage, NOT_ABSOLUTE, rememberFailed, SKIPPED, UNCHECKED_ASK_BODY, UNCOMMITTED_ASK_BODY, UNLISTED_ASK_BODY, UNWRITTEN_ASK_BODY, VAULT_ASK_BODY, vaultWarnings, vaultWrites,
 } from '../../src/engine/remember';
 import { keeperPrompt } from '../../src/engine/seat-launch';
 import { seatDone } from '../../src/engine/seats';
@@ -619,7 +619,7 @@ test('nextStage', async () => {
   const run = repo.runsFor('S-1')[0]!;
   repo.insertRun({ ...run, stageId: 'watch', n: 2, state: 'passed' } as never);
   expect(nextStage(repo, t, stage('remember'))).toBeUndefined();
-  repo.insertRun({ ...run, stageId: 'remember', n: 3, state: 'failed' } as never);
+  repo.insertRun({ ...run, stageId: 'remember', n: 3, state: 'failed', persona: null } as never); // (last touch: drover's own remember run has no persona, and is known by that)
   expect(nextStage(repo, t, stage('remember'))).toBeUndefined(); // decided by the last run of another stage
   const plain = { ...t, config: { ...t.config!, stages: t.config!.stages.filter(s => s.id !== 'remember') } };
   expect(nextStage(repo, plain, stage('watch'))).toBeUndefined();
@@ -1190,9 +1190,13 @@ test('a Keeper pane that cannot be closed for a minute does not hold the vault\'
   await w.engine.tick();
   await w.engine.idle();
   expect(keeperResult(seat)).toBeUndefined();
+  expect(w.logged('vault.pane_open')).toEqual([]);
   w.clock.t += 61_000;
   await w.engine.tick();
   await w.engine.idle();
+  await w.engine.tick();
+  await w.engine.idle();
+  expect(w.logged('vault.pane_open')).toEqual([`seat ${seat.id}: pane ${seat.paneId} could not be closed; the vault's work goes on`]); // last touch, item 5: said once, with the pane
   expect(keeperResult(seat)).toMatchObject({ vault: 'written' });
   expect(w.remembers()[0]).toMatchObject({ state: 'passed' });
 });
@@ -1298,20 +1302,107 @@ test('a keeper seat that waits for the vault longer than the stage\'s timeout fa
   expect(w.keepers('S-1').map(s => [s.try, s.state])).toEqual([[1, 'ended'], [2, 'working']]);
 });
 
-test('a ticket from before plan 5 whose flow holds an agent stage named remember is refused at that stage with a fixed ask, never run as an agent stage', async () => { // E9
-  const w = await world();
+// (last touch, E-N1: this replaces the fix wave's fixed ask for that shape)
+test('a ticket from before plan 5 whose flow holds an agent stage named remember runs it as the agent stage it was, once, and ends done', async () => {
+  const w = await world({ vault: null, overrides: { limits: { tokens_per_ticket: 1_000_000 } } });
   await w.add();
   const ticket = w.repo.getTicket('S-1')!;
   // the snapshot as a daemon of plan 4 kept it: `remember` with an owner, as any agent stage
   w.repo.updateTicket('S-1', { config: { ...ticket.config!, stages: ticket.config!.stages.map(({ keeper, ...s }) => (s.id === 'remember' ? { ...s, owner: keeper } : s)) } });
   await w.toKeeper();
   await w.engine.idle();
-  expect(OLD_REMEMBER).toBe('this ticket was started before remember became drover\'s own stage, and its flow has an agent stage of that name, which drover does not run: move the ticket past it with drover ticket move, or cancel it');
-  expect(w.repo.runsFor('S-1').map(r => r.stageId)).toEqual(['build', 'pr']); // no run, no agent, no seat
+  const run = openRun(w.repo, 'S-1')!;
+  expect(run).toMatchObject({ stageId: 'remember', persona: 'keeper', state: 'working' }); // an agent's run in a pane, not a keeper seat
+  expect(run.paneId).not.toBeNull();
   expect(w.keepers()).toEqual([]);
-  expect(w.repo.getTicket('S-1')).toMatchObject({ state: 'failed' });
-  expect(w.repo.openAsks()).toMatchObject([{ kind: 'failed', body: expect.stringContaining(OLD_REMEMBER) }]);
-  await w.engine.moveTicket('S-1', 'watch'); // the way on
+  expect(rememberFailed(w.repo, 'S-1')).toBeNull();
+  // the ordinary budget ask, which drover's own remember stage never raises
+  w.repo.updateRun(run.id, { tokens: 10_000_000, cacheTokens: 0 });
+  await w.engine.checkBudget('S-1');
+  expect(w.repo.openAsks()).toMatchObject([{ kind: 'budget' }]);
+  await answer(w.engine, w.repo, 'S-1', 'approve');
+  w.repo.updateRun(run.id, { tokens: 0, cacheTokens: 0 });
+  await w.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' });
   await w.engine.idle();
-  expect(w.repo.getTicket('S-1')).toMatchObject({ stageId: 'watch' });
+  expect(w.repo.getTicket('S-1')).toMatchObject({ state: 'watching', stageId: 'watch' });
+  w.pr.prs[prUrl(w)]!.state = 'merged';
+  await poll(w);
+  await w.engine.idle();
+  expect(w.repo.runsFor('S-1').map(r => [r.stageId, r.state])).toEqual([['build', 'passed'], ['pr', 'passed'], ['remember', 'passed'], ['watch', 'passed']]); // not sent to it again after watch
+  expect(w.repo.getTicket('S-1')!.state).toBe('done');
+  expect(w.repo.worktreesFor('S-1')).toEqual([]); // and it ended from `watch`: its worktrees go
+  expect(w.repo.openAsks()).toEqual([]);
+});
+
+// ---- The last touch of plan 5
+
+test('a note a git filter applies to is not committed: the whole commit is refused and the paths are asked about, with the reason', async () => { // V-I4 narrowed
+  const ROT = '/usr/bin/tr a-z n-za-m';
+  const vault = tempVault({ '.gitattributes': 'secret/** filter=crypt\n' });
+  sh(vault, 'config', 'filter.crypt.clean', ROT);
+  sh(vault, 'config', 'filter.crypt.smudge', ROT);
+  const w = await atKeeper({ vault, overrides: { trusted_git_programs: [ROT] } });
+  write(vault, { 'secret/s.md': 'keeper text\n', 'notes/S-1.md': 'a note beside it\n' });
+  await w.done();
+  expect(droverCommits(vault)).toBe(''); // whole, never partly
+  expect(status(vault)).toBe('?? notes/\n?? secret/\n');
+  expect(w.remembers()[0]).toMatchObject({ state: 'failed', summary: FAILED.commit });
+  expect(FILTER_LINE).toBe('A git filter applies to one of them (git-crypt, git-lfs or another), and drover runs no filter: commit them yourself, with your own git.');
+  expect(uncommitted(w)).toMatchObject([{ body: `${UNCOMMITTED_ASK_BODY}\n${FILTER_LINE}\nnotes/S-1.md\nsecret/s.md` }]);
+  expect(w.repo.openAsks()).toHaveLength(1);
+  expect(w.repo.getTicket('S-1')!.stageId).toBe('watch');
+});
+
+test('a vault on a machine with git-lfs installed for every repository still gets its notes', async () => { // V-I4 narrowed: a driver no attribute gives to a note
+  const vault = tempVault();
+  for (const [k, value] of [['clean', 'git-lfs clean -- %f'], ['smudge', 'git-lfs smudge -- %f'], ['process', 'git-lfs filter-process'], ['required', 'true']]) sh(vault, 'config', `filter.lfs.${k}`, value!);
+  const w = await atKeeper({ vault });
+  write(vault, { 'notes/S-1.md': 'a note\n' });
+  await w.done();
+  expect(w.remembers()[0]).toMatchObject({ state: 'passed' });
+  expect(sh(vault, 'show', 'HEAD:notes/S-1.md')).toBe('a note\n');
+});
+
+test('a keeper seat whose result can never be kept is asked about once, not at every daemon start', async () => { // E-N2
+  const w = await atKeeper();
+  write(w.vault, { 'notes/a.md': 'a note\n' });
+  const dir = join(ticketDir('S-1'), 'vault');
+  chmodSync(dir, 0o555);
+  try {
+    for (let i = 0; i < 3; i++) {
+      const next = restarted(w);
+      await next.reconcile();
+      await next.idle();
+    }
+    expect(keeperResult(w.keepers()[0]!)).toBeUndefined();
+    expect(uncommitted(w)).toHaveLength(1);
+    expect(w.logged('vault.uncommitted')).toEqual(['notes/a.md']);
+  } finally {
+    chmodSync(dir, 0o755);
+  }
+});
+
+test('the time a daemon was not running is no time a queued Keeper waited', async () => { // E-N3
+  const w = await world();
+  await w.add('S-1');
+  await w.add('S-2');
+  await w.toKeeper('S-1');
+  await w.toKeeper('S-2');
+  expect(w.keeper('S-2')).toMatchObject({ state: 'queued' });
+  w.clock.t += 2 * 3_600_000; // the daemon is stopped for two hours: nothing held the vault meanwhile
+  const next = restarted(w);
+  await next.reconcile();
+  await next.idle();
+  expect(w.logged('remember.fail', 'S-2')).toEqual([]);
+  expect(w.keepers('S-2')).toMatchObject([{ state: 'working', try: 1 }]); // S-1's Keeper was interrupted, so the vault is free
+  // and under this daemon the limit counts as before
+  expect(w.keeper('S-1')).toMatchObject({ state: 'queued', try: 2 });
+  w.clock.t += 19 * 60_000;
+  await next.tick();
+  await next.idle();
+  expect(w.keeper('S-1')).toMatchObject({ state: 'queued' });
+  w.clock.t += 2 * 60_000;
+  await next.tick();
+  await next.idle();
+  expect(w.remembers('S-1')[0]).toMatchObject({ state: 'failed', summary: FAILED.waited });
 });

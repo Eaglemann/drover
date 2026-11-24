@@ -28,7 +28,7 @@ import { parsePrUrl, type PrDriver, PrError, type PrState, slugOf } from '../pr/
 import { MAX_COMMENTS } from '../pr/real';
 import type { Repo } from '../store/repo';
 import type { Finding, ProjectConfig, Stage, StageRun, Ticket } from '../types';
-import { openTicket } from './commands'; // a cycle (control.ts and asks.ts use this file): each uses the other's functions only when called
+import { keyTaken, openTicket } from './commands'; // a cycle (control.ts and asks.ts use this file): each uses the other's functions only when called
 import type { Core } from './core';
 import { EngineError } from './errors';
 import { keepFile, ownDir, readKept, readRegular, runPath, validKey } from './folder';
@@ -192,6 +192,8 @@ export async function prepareReview(deps: { repo: Repo; pr: PrDriver; git: GitRe
     const { key } = standing(repo, subject);
     if (!validKey(key)) throw new EngineError('invalid_key', `invalid ticket key: ${key}`);
     if (repo.getTicket(key)) throw new EngineError('duplicate_ticket', `ticket ${key} already exists`);
+    const folded = keyTaken(repo, key); // refused here, before anything is fetched, as `openTicket` would refuse it after
+    if (folded !== undefined) throw new EngineError('duplicate_ticket', `a ticket whose key differs only by case exists: ${folded}`);
     const runs = await git.checkoutRuns(found.main);
     const worktree = `a new worktree of ${found.repo}`;
     if (!runs) throw new EngineError('unsafe_checkout', `drover cannot tell whether ${worktree} would run a hook or a filter on the pull request's files: review it by hand`);

@@ -108,7 +108,7 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     // A commit made here by `commitPaths` or `revertPaths`, and no other.
     droverCommit: async (_co, sha) => (vaultMade.has(sha) ? { parent: made.get(sha)!.parents[0]!, message: vaultMade.get(sha)! } : null),
     commitsSince: async () => [],
-    configSources: async () => ({ files: [], cleans: [] }),
+    configSources: async () => ({ files: [], named: [] }),
     dirty: async co => (calls.push(`dirty ${co.path}`), [...git.dirtyNow]),
     ignoredFiles: async co => (calls.push(`ignoredFiles ${co.path}`), [...git.ignoredNow]),
     midway: co => (calls.push(`midway ${co.path}`), false),

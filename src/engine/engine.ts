@@ -25,7 +25,7 @@ import { holdPr } from './pr';
 import { sameHead } from './prreview';
 import { knownTrees, requireSafeRepos, unsafeRepos } from './repo-config';
 import { interrupt, notReconciled, reconcile, reconcileDue, reconcilePending } from './recovery';
-import { nextStage, OLD_REMEMBER } from './remember';
+import { nextStage } from './remember';
 import { stopStage } from './rounds';
 import { rulesBeforeSetup } from './rules';
 import { discardPendingFeedback, park, parkAtStage, schedule, slotFree } from './schedule';
@@ -369,7 +369,6 @@ export class Engine {
     const { repo, clock } = this.deps;
     let run: StageRun | undefined;
     try {
-      if (stage.id === 'remember' && stage.keeper === undefined) throw new Error(OLD_REMEMBER); // `remember` is ownerless by definition: never an agent's stage
       if (stage.owner !== 'human' && missingWorktreeOpen(repo, ticket.key)) return holdForWorktree(repo, ticket.key);
       if (holdForBudget(this.core, ticket, stage, feedback)) return; // a real agent's stage does not start at the cap
       if (needsAgent(stage) && (reconcilePending(this.core) || !slotFree(repo, ticket) || held(this.core, ticket, stage))) return parkAtStage(repo, ticket, stage.id, feedback);
