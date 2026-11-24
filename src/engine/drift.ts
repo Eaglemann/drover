@@ -35,11 +35,11 @@ const TASK_MAX = 64 * 1024; // of the report, in the task the human reads
 
 export interface DriftInput { project: string; repo?: string; persona?: string; dry?: boolean }
 
-/** Whether the repo's main checkout has a regular file `ARCHITECTURE.md` at its top or a folder `docs/decisions`; a link is neither, and what cannot be looked at is none. */
+/** Whether the repo's main checkout has a regular file `ARCHITECTURE.md` at its top or a folder `docs/decisions` in a folder `docs`; a link is neither (`docs` itself included), and what cannot be looked at is none. */
 function documented(main: string): boolean {
   try {
     return lstatSync(join(main, 'ARCHITECTURE.md'), { throwIfNoEntry: false })?.isFile() === true
-      || lstatSync(join(main, 'docs', 'decisions'), { throwIfNoEntry: false })?.isDirectory() === true;
+      || (lstatSync(join(main, 'docs'), { throwIfNoEntry: false })?.isDirectory() === true && lstatSync(join(main, 'docs', 'decisions'), { throwIfNoEntry: false })?.isDirectory() === true);
   } catch {
     return false;
   }
@@ -105,8 +105,14 @@ export function keepDrift(ticket: Ticket, run: StageRun): void {
   keepFile(kept(ticket), text);
 }
 
-/** A drift ticket's `read` stage (asks.ts `startHumanStage`): the kept report as the task, each line cleaned, cut at 64 KiB with the path of the whole. */
-export function driftTask(ticket: Ticket): { title: string; body: string } {
-  const text = (readKept(kept(ticket)) ?? NO_REPORT).trimEnd().split('\n').map(plain).join('\n');
-  return { title: `Drift report: ${ticket.project}`, body: text.length > TASK_MAX ? `${text.slice(0, TASK_MAX)}\n(cut: the whole report is in ${kept(ticket)})` : text };
+/**
+ * A drift ticket's `read` stage (asks.ts `startHumanStage`): the kept report as the task, each line cleaned, cut at 64 KiB with the path of
+ * the whole. The kept file is the latest report's, whatever became of its run: it is shown only when the ticket's last `drift` run passed.
+ * The cut never ends on half a character (a high surrogate without its low one), and its note is on a line of its own.
+ */
+export function driftTask(repo: Pick<Repo, 'runsFor'>, ticket: Ticket): { title: string; body: string } {
+  const passed = repo.runsFor(ticket.key).findLast(r => r.stageId === 'drift')?.state === 'passed';
+  const text = ((passed ? readKept(kept(ticket)) : undefined) ?? NO_REPORT).trimEnd().split('\n').map(plain).join('\n');
+  const body = text.length > TASK_MAX ? `${text.slice(0, TASK_MAX).replace(/[\uD800-\uDBFF]$/, '')}\n(cut: the whole report is in ${kept(ticket)})` : text;
+  return { title: `Drift report: ${ticket.project}`, body };
 }

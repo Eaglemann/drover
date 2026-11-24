@@ -1,12 +1,17 @@
-import { afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { afterAll, afterEach, beforeAll, expect, test } from 'bun:test';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { loadProject } from '../../src/config/project';
 import { openRun } from '../../src/engine/control';
 import { BAD_DRIFT, DRIFT_KEY, DRIFT_MAX, DRIFT_PROMPT, type DriftInput, driftPlan, NOTHING, startDrift } from '../../src/engine/drift';
 import { ticketDir } from '../../src/paths';
 import { inRunDir, policyFor } from '../../src/policy/run-policy';
 import { answer, checks, openAsk, runDirOf, setup, teardown } from './helpers';
+import { isolate, restore } from './helpers-git';
+import { tempVault } from './helpers-vault';
 
+beforeAll(() => void isolate()); // for the one temp vault (M5)
+afterAll(restore);
 afterEach(teardown);
 
 // drover drift (drift.ts): a read-only report as a ticket of kind `drift`, on the engine and MockHerdr. No fake agent runs under MockHerdr:
@@ -169,4 +174,81 @@ test('a drift ticket takes a ticket slot and its reader starts in its run direct
 test('a dry drift report is a dry ticket', async () => {
   const w = await world();
   expect(await w.drift({ dry: true })).toMatchObject({ key: 'DRIFT-1', dry: true });
+});
+
+// ---- Follow-ups of the Task 11 review (M1 to M3, M5, M6, M8)
+
+test('the cut never splits a character in two, and its note starts on a line of its own', async () => { // M1
+  const w = await world();
+  await w.drift();
+  await w.report(`${'a'.repeat(64 * 1024 - 1)}\u{1F600}${'b'.repeat(100)}\n`); // the 64 KiB cut falls between the two halves of the pair
+  expect(openAsk(w.repo, 'DRIFT-1').body).toBe(`${'a'.repeat(64 * 1024 - 1)}\n(cut: the whole report is in ${join(ticketDir('DRIFT-1'), 'drift.md')})`);
+});
+
+test('the read task shows the report only of a drift run that passed', async () => { // M2, and M8: the no-report text
+  const w = await world();
+  await w.drift();
+  await w.engine.moveTicket('DRIFT-1', 'read'); // before any report
+  expect(openAsk(w.repo, 'DRIFT-1')).toMatchObject({ kind: 'human_stage', title: 'Drift report: shop', body: '(no report was written)' });
+  await w.engine.moveTicket('DRIFT-1', 'drift');
+  await w.engine.idle();
+  w.git.edit(w.repo.worktreesFor('DRIFT-1')[0]!.path, [{ path: 'a.txt', status: 'M' }]);
+  await w.report('- FIRST RUN REPORT\n');
+  expect(readFileSync(join(ticketDir('DRIFT-1'), 'drift.md'), 'utf8')).toBe('- FIRST RUN REPORT\n'); // kept at the report, before the diff was looked at
+  await answer(w.engine, w.repo, 'DRIFT-1', 'reject');
+  expect(w.repo.runsFor('DRIFT-1').findLast(r => r.stageId === 'drift')!.state).not.toBe('passed');
+  await w.engine.moveTicket('DRIFT-1', 'read');
+  expect(openAsk(w.repo, 'DRIFT-1')).toMatchObject({ kind: 'human_stage', body: '(no report was written)' });
+});
+
+test('a docs that is a link is no document folder, wherever it leads', async () => { // M3
+  const { repo, projectRoot } = await world();
+  mkdirSync(join(projectRoot, 'elsewhere/decisions'), { recursive: true });
+  symlinkSync(join(projectRoot, 'elsewhere'), join(projectRoot, 'repos/web/docs'));
+  expect(driftPlan(repo, { project: 'shop' }).repos).toEqual(['api']);
+  expect(() => driftPlan(repo, { project: 'shop', repo: 'web' })).toThrow(expect.objectContaining({ code: 'nothing_to_compare' }));
+});
+
+test('a project with a setup, a review and a vault block gives its drift report none of them', async () => { // M5
+  const { repo, projectRoot } = await world();
+  writeFileSync(join(projectRoot, 'setup.sh'), 'true\n');
+  appendFileSync(join(projectRoot, 'drover.yaml'), `\nsetup: setup.sh\nreview:\n  owners: [skeptic]\n  brief: planner\nvault:\n  path: ${tempVault()}\n`);
+  expect(loadProject(projectRoot)).toMatchObject({ setup: 'setup.sh', review: { owners: ['skeptic'], brief: 'planner' }, vault: { path: expect.any(String) } });
+  const { config } = driftPlan(repo, { project: 'shop' });
+  expect(config.vault).toBeUndefined();
+  expect(config.review).toBeUndefined();
+  expect(config.setup).toBeUndefined();
+});
+
+test('a drift report is not started on a repo whose git config would start a program', async () => { // M6
+  const w = await world();
+  w.git.programs = async () => ({ hooksPath: null, fsmonitor: 'tools/watch', filters: [], others: [], hooks: [], signs: false });
+  await expect(w.drift()).rejects.toMatchObject({ code: 'unsafe_repo_config', message: expect.stringMatching(/^api: its git config sets core\.fsmonitor to a program drover does not know as safe \(tools\/watch\)\./) });
+  expect(w.repo.listTickets()).toEqual([]);
+  expect(existsSync(ticketDir('DRIFT-1'))).toBe(false);
+  expect(w.herdr.calls.filter(c => c.method === 'createWorktree')).toEqual([]);
+});
+
+test.each<[string, number, boolean]>([['256 KiB', DRIFT_MAX, true], ['256 KiB and one byte', DRIFT_MAX + 1, false]])('a drift.md of %s is at the bound', async (_n, size, taken) => { // M8
+  const w = await world();
+  await w.drift();
+  const run = openRun(w.repo, 'DRIFT-1')!;
+  writeFileSync(join(runDirOf(run), 'drift.md'), 'x'.repeat(size));
+  const done = w.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'x' });
+  if (!taken) return void await expect(done).rejects.toMatchObject({ code: 'bad_drift', message: BAD_DRIFT });
+  await done;
+  expect(readFileSync(join(ticketDir('DRIFT-1'), 'drift.md'), 'utf8')).toHaveLength(size);
+});
+
+test('a run directory that was replaced by a link is not read for its drift.md', async () => { // M8: ownDir
+  const w = await world();
+  await w.drift();
+  const run = openRun(w.repo, 'DRIFT-1')!;
+  const dir = runDirOf(run);
+  mkdirSync(join(w.projectRoot, 'elsewhere'));
+  writeFileSync(join(w.projectRoot, 'elsewhere/drift.md'), REPORT);
+  rmSync(dir, { recursive: true });
+  symlinkSync(join(w.projectRoot, 'elsewhere'), dir);
+  await expect(w.engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'x' })).rejects.toMatchObject({ code: 'bad_drift', message: BAD_DRIFT });
+  expect(existsSync(join(ticketDir('DRIFT-1'), 'drift.md'))).toBe(false);
 });

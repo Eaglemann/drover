@@ -54,8 +54,10 @@ export const UNCHECKED_ASK_BODY = 'drover committed what Keeper wrote to the vau
 export const STUCK_ASK = (sha: string): string => `drover committed what Keeper wrote to the vault, found the lines below, and could not revert that commit: the commit ${sha} is still in the vault. Nothing was pushed. Look at it; either answer closes this.`;
 export const UNCOMMITTED_ASK = (key: string): string => `${key}: Keeper's writes were not committed`;
 export const UNCOMMITTED_ASK_BODY = 'The paths below were created or changed in the vault while Keeper worked, and drover could not commit them. They were not checked for secrets and not removed: they are in the vault as they were left, uncommitted, and a later Keeper takes them for yours. Look at them; either answer closes this.';
-/** The one line of the uncommitted-writes ask when the vault could not be listed after the seat: what Keeper left there is not known. */
+/** What the log says (`vault.uncommitted`) when the vault could not be listed after the seat: what Keeper left there is not known. */
 export const UNLISTED = 'the vault could not be listed';
+/** The body of the uncommitted-writes ask in that case: it names no path and does not say that any was changed. */
+export const UNLISTED_ASK_BODY = 'drover could not list the vault after Keeper worked, so it does not know what Keeper left there: look at the vault; either answer closes this.';
 export const UNWRITTEN_ASK = (key: string): string => `${key}: the vault was not written`;
 export const UNWRITTEN_ASK_BODY = 'The last remember run of this ticket failed, so the vault holds nothing of how it ended, and no later run tries again. The reason is below. Either answer closes this.';
 export const MOVED_ON = 'these notes changed since the revert: restore by hand with git revert';
@@ -344,7 +346,7 @@ function recordWrites(core: Core, key: string, paths: string[], sha: string): vo
  * What the vault's work found, applied in the queue: the log (each write, a revert, the ignored paths, a commit nobody checked), the
  * asks beside the ticket, the list of written notes, and the seat's result, which is what its run's settle and the next Keeper of the
  * vault wait for. A worktree that changed makes the result's reason `FAILED.worktree`, whatever the vault's part was. Paths the seat
- * left uncommitted (or the one line `UNLISTED` when the vault could not be listed) are logged (`vault.uncommitted`) and asked about in the same step, so no later Keeper finds them in its dirty set
+ * left uncommitted are logged (`vault.uncommitted`; the one line `UNLISTED` when the vault could not be listed, and the ask then has its own body, `UNLISTED_ASK_BODY`) and asked about in the same step, so no later Keeper finds them in its dirty set
  * before that ask exists. Then the ticket's evidence is written again. Whatever throws here fails the seat's result instead. A killed job (`found` null: the daemon is stopping) applies nothing; the next daemon goes on.
  */
 async function applyKeeper(core: Core, seat: Seat, found: Found | null): Promise<void> {
@@ -362,7 +364,7 @@ async function applyKeeper(core: Core, seat: Seat, found: Found | null): Promise
     if (found.left?.length || found.unlisted) {
       const lines = found.unlisted ? [UNLISTED] : capped(found.left!.map(plain), MAX_IGNORED_SHOWN);
       say(core, key, 'vault.uncommitted', lines.join(', '));
-      vaultAsk(core, key, UNCOMMITTED_ASK(key), [UNCOMMITTED_ASK_BODY, ...lines].join('\n'), null);
+      vaultAsk(core, key, UNCOMMITTED_ASK(key), found.unlisted ? UNLISTED_ASK_BODY : [UNCOMMITTED_ASK_BODY, ...lines].join('\n'), null);
     }
     if (found.revert !== undefined) {
       say(core, key, 'vault.revert', `${result.sha} reverted by ${found.revert}`);

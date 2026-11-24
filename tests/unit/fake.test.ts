@@ -689,6 +689,31 @@ test('before a pass of the pr stage the fake agent writes a record in each repo 
   expect(existsSync(join(none.worktrees[0]!.path, 'docs'))).toBe(false);
 });
 
+// Plan 5, Task 12: found end to end. A real Keeper's hook and sandbox refuse the notes its vault's owner has uncommitted; the fake one read no list.
+test('a fake keeper does not write a note the vault\'s owner has uncommitted', async () => {
+  const dir = temp();
+  const vault = join(temp('drover-fake-vault-'), 'v');
+  const seat = join(dir, 'seat-7');
+  for (const d of [vault, seat, join(dir, 'vault')]) mkdirSync(d);
+  writeFileSync(join(vault, 'mine.md'), 'its owner\'s\n');
+  writeFileSync(join(dir, 'vault', 'dirty.json'), JSON.stringify(['mine.md', 'deep/other.md']));
+  writeFileSync(join(dir, 'fake.json'), JSON.stringify({ '@seat': { keeper: [
+    { write: { file: 'VAULT:mine.md', text: 'x' } }, { write: { file: 'VAULT:deep/../deep/other.md', text: 'x' } }, { write: { file: 'VAULT:notes/x.md', text: 'x' } }, 'done',
+  ] } }));
+  const printed: string[] = [];
+  await runFake({
+    call: async method => (method === 'context' ? { ticket: 'S-1', role: 'keeper', persona: 'keeper', seatDir: seat, ticketDir: dir, vault } : { ok: true }),
+    lines: [], print: line => printed.push(line), seat: true,
+  });
+  expect(readFileSync(join(vault, 'mine.md'), 'utf8')).toBe('its owner\'s\n');
+  expect(existsSync(join(vault, 'deep'))).toBe(false);
+  expect(readFileSync(join(vault, 'notes/x.md'), 'utf8')).toBe('x');
+  expect(printed.filter(l => l.startsWith('error: '))).toEqual([
+    'error: cannot write VAULT:mine.md: its owner has uncommitted changes there', 'error: cannot write VAULT:deep/../deep/other.md: its owner has uncommitted changes there',
+  ]);
+  expect(printed.at(-1)).toBe('done');
+});
+
 test('a fake keeper writes under VAULT: and reports done', async () => { // plan 5, Task 9
   const dir = temp();
   const vault = join(temp('drover-fake-vault-'), 'v'); // a plain temp folder: the fake agent writes files and runs no git

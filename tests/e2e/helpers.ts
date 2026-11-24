@@ -1,4 +1,4 @@
-import { chmodSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 
 // End-to-end tests run against a headless herdr server for the named session `drover-test`, never the
 // default session. The e2e suite runs every herdr command through the wrapper isolate.ts names in
@@ -199,4 +199,15 @@ export function ghSleepCreate(root: string, ms: number | null): void {
   if (ms === null) return rmSync(ghSleepFile(root), { force: true });
   writeFileSync(`${ghSleepFile(root)}.tmp`, String(ms));
   renameSync(`${ghSleepFile(root)}.tmp`, ghSleepFile(root));
+}
+
+/**
+ * A stand-in for dependency-cruiser in `worktree` (any checkout of a repo): the executable `node_modules/.bin/depcruise`, a shell
+ * script whose body is `script`. No linter is installed anywhere in the suite; the daemon runs this file as it would run the real one.
+ */
+export function linterStandIn(worktree: string, script: string): void {
+  const file = `${worktree}/node_modules/.bin/depcruise`;
+  mkdirSync(`${worktree}/node_modules/.bin`, { recursive: true });
+  writeFileSync(file, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+  chmodSync(file, 0o755);
 }

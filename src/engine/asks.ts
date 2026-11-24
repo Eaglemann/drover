@@ -201,7 +201,7 @@ export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Sta
  */
 export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage: Stage): void {
   const { repo } = core.deps;
-  const task = ticket.kind === 'review' ? briefTask(repo, ticket) : ticket.kind === 'drift' ? driftTask(ticket)
+  const task = ticket.kind === 'review' ? briefTask(repo, ticket) : ticket.kind === 'drift' ? driftTask(repo, ticket)
     : { title: `${stage.id} to do`, body: stage.instructions === undefined ? '' : ticket.config!.prompts[stage.instructions]! };
   runTo(repo, run.id, 'waiting_gate');
   ticketTo(repo, ticket.key, 'waiting_human');

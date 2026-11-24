@@ -712,6 +712,26 @@ test('drover drift sends drift.start and prints the ticket', async () => { // pl
   expect(JSON.parse(real.out).error.code).toBe('preflight_failed');
   expect(repo.listTickets().map(t => t.key)).toEqual(['DRIFT-1']);
   expect(JSON.parse((await run('drift', 'shop', '--persona', 'skeptic', '--json')).out)).toEqual({ key: 'DRIFT-2', repos: ['api'] }); // the fixture's fake skeptic
+  mkdirSync(`${projectRoot}/repos/web/docs/decisions`, { recursive: true }); // a second repo with a document: both are named
+  expect(await run('drift', 'shop', '--dry')).toEqual({ code: 0, out: 'DRIFT-3 started: api, web\n', err: '' });
+});
+
+test('a drift report whose project changed between its check and its start is refused, a dry one too', async () => { // Task 11 review, M8
+  const { repo, projectRoot } = await serve();
+  writeFileSync(`${projectRoot}/personas/standards.md`, '---\nagent: fake\ncan: [read_code]\n---\nYou read.\n');
+  writeFileSync(`${projectRoot}/repos/api/ARCHITECTURE.md`, '# api\n');
+  // The first read is the server's, outside the engine's queue; the project's file changes before the start reads it again in the queue.
+  const getProject = repo.getProject.bind(repo);
+  let reads = 0;
+  repo.getProject = name => {
+    if (++reads === 2) writeFileSync(`${projectRoot}/personas/standards.md`, '---\nagent: fake\ncan: [read_code]\n---\nYou read otherwise.\n');
+    return getProject(name);
+  };
+  const r = await run('drift', 'shop', '--dry', '--json');
+  expect(r.code).toBe(1);
+  expect(JSON.parse(r.out).error).toMatchObject({ code: 'preflight_failed', message: 'the project changed while it was being checked; start the drift report again' });
+  expect(repo.listTickets()).toEqual([]);
+  expect(JSON.parse((await run('drift', 'shop', '--dry', '--json')).out)).toEqual({ key: 'DRIFT-1', repos: ['api'] }); // unchanged between the two reads: started
 });
 
 test('review --dry is a usage error', async () => {

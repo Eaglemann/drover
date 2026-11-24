@@ -1,9 +1,11 @@
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { realVault, vaultPathProblem, vaultTempProblem } from '../../src/config/vault';
 import { call } from '../../src/daemon/client';
 import { pidAlive, readLockPid } from '../../src/daemon/lock';
 import type { Ask, PrRow, Seat, StageRun, Ticket, TicketState, Worktree } from '../../src/types';
 import { writeTempProject } from '../unit/helpers-config';
+import { TEST_AGENTS } from '../unit/helpers-vault';
 import { readState, type StandinState, writeState } from './gh-standin';
 import { isolated, ROOT } from './isolate';
 import { stillOwn } from './own';
@@ -47,6 +49,33 @@ export interface WorldOptions {
   sleepCreateMs?: number;
   /** Added to the daemon's environment. */
   env?: Record<string, string>;
+  /** A temp vault of this world's own (`makeVault`), named in the project file as `vault: { path }`; `world.vault` is its path. */
+  vault?: boolean;
+}
+
+/** The notes every world's vault starts with, committed: a test stages the first, modifies the second and leaves the third alone. */
+export const VAULT_NOTES = { 'staged.md': 'staged\n', 'modified.md': 'modified\n', 'old.md': 'old\n' };
+
+/**
+ * A vault of the world's own at `dir`, under its root, made as `tempVault` makes one (tests/unit/helpers-vault.ts): refused, before
+ * anything is written, unless it lies under the OS temp directory and is nowhere near the owner's real vault (judged as strings: no
+ * file call is ever made on that one); a git repository on `main` with a local user, its own `AGENTS.md`, the three notes and one
+ * commit. Its `origin` is the local bare repository `<dir>-origin.git`, which holds that commit: nothing may ever be pushed there.
+ */
+function makeVault(dir: string): string {
+  const problem = vaultTempProblem(dir) ?? vaultPathProblem(dir, { root: '/p', repos: [], state: '/s' });
+  if (problem !== null) throw new Error(`${dir} cannot be a test vault: ${problem}`);
+  const origin = `${dir}-origin.git`;
+  git('init', '-q', '-b', 'main', dir);
+  git('-C', dir, 'config', 'user.name', 'Vault Owner');
+  git('-C', dir, 'config', 'user.email', 'owner@example.com');
+  for (const [name, text] of Object.entries({ 'AGENTS.md': TEST_AGENTS, ...VAULT_NOTES })) writeFileSync(join(dir, name), text);
+  git('-C', dir, 'add', '-A');
+  git('-C', dir, '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'commit', '-q', '-m', 'init');
+  git('init', '-q', '--bare', '-b', 'main', origin);
+  git('-C', dir, 'remote', 'add', 'origin', origin);
+  git('-C', dir, 'push', '-q', 'origin', 'main'); // the owner's own push, before any daemon: the only one there ever is
+  return origin;
 }
 
 export type World = Awaited<ReturnType<typeof world>>;
@@ -58,7 +87,10 @@ export async function world(o: WorldOptions = {}) {
   const state = mkdtempSync(join(ROOT, 's-')); // short: the socket path is limited
   const project = join(root, 'shop');
   // herdr keeps every worktree of the suite under one folder, by repo name and branch: a branch of this test is no other test's.
-  renameSync(writeTempProject({ branch: `feat/w${process.pid}-${++made}/{key}-{slug}`, ...o.overrides }), project);
+  const vault = join(root, 'vault');
+  renameSync(writeTempProject({ branch: `feat/w${process.pid}-${++made}/{key}-{slug}`, ...(o.vault ? { vault: { path: vault } } : {}), ...o.overrides }), project);
+  const vaultOrigin = o.vault ? makeVault(vault) : null;
+  const vaultRefs = vaultOrigin === null ? '' : git('--git-dir', vaultOrigin, 'for-each-ref');
   for (const [rel, text] of Object.entries(o.files ?? {})) writeFileSync(join(project, rel), text);
   const mains = Object.fromEntries(['api', 'web'].map(name => [name, join(project, 'repos', name)]));
   for (const main of Object.values(mains)) {
@@ -236,14 +268,23 @@ export async function world(o: WorldOptions = {}) {
 
   /**
    * What every test ends with: the stand-in refused no command, and every remote the daemon used (each main checkout's remotes, and
-   * what each ticket's pull request rows name) is under this test's root. Throws on the first that does not hold.
+   * what each ticket's pull request rows name) is under this test's root; with a vault, so are the vault and its remotes, and its
+   * origin holds what it held. Throws on the first that does not hold.
    */
   async function onlyLocal(): Promise<void> {
     if (existsSync(`${ghState}.forbidden`)) throw new Error(`the stand-in gh refused: ${readFileSync(`${ghState}.forbidden`, 'utf8')}`);
     const urls = Object.values(mains).flatMap(main => git('-C', main, 'remote').split('\n').filter(Boolean).flatMap(r => git('-C', main, 'remote', 'get-url', '--all', r).split('\n')));
     for (const t of await rpc<Ticket[]>('ticket.list')) urls.push(...(await show(t.key)).prs.flatMap(p => (p.remoteUrl === null ? [] : [p.remoteUrl])));
+    if (vaultOrigin !== null) urls.push(vault, ...git('-C', vault, 'remote').split('\n').filter(Boolean).flatMap(r => git('-C', vault, 'remote', 'get-url', '--all', r).split('\n')));
     const foreign = urls.filter(u => !u.startsWith(`${root}/`));
-    if (foreign.length) throw new Error(`a remote outside the test's root: ${foreign.join(', ')}`);
+    if (foreign.length) throw new Error(`a remote or a vault outside the test's root: ${foreign.join(', ')}`);
+    if (vaultOrigin === null) return;
+    // Nothing is ever pushed from the vault: its origin's refs are byte for byte what they were when the world was made.
+    const now = git('--git-dir', vaultOrigin, 'for-each-ref');
+    if (now !== vaultRefs) throw new Error(`the vault's origin changed:\n${now}\nwas:\n${vaultRefs}`);
+    // The owner's real vault is named nowhere: not in the daemon's own output, not in any ticket's log (its path as a string; nothing looks at it).
+    const said = `${existsSync(join(state, 'daemon.log')) ? readFileSync(join(state, 'daemon.log'), 'utf8') : ''}\n${await dump()}`;
+    if (said.includes(realVault())) throw new Error('the daemon named the real vault');
   }
 
   /** Stops the daemon and removes everything this world made. */
@@ -288,7 +329,7 @@ export async function world(o: WorldOptions = {}) {
     throw e;
   }
   return {
-    root, state, project, mains, bares, ghState, env, rpc, cli, drover, json, show, logOf, actions, asksOf, whenAsked, reply, waitForState, atStage, script, scriptOnceMade, add, gh, board,
+    root, state, project, mains, bares, ghState, vault, vaultOrigin, env, rpc, cli, drover, json, show, logOf, actions, asksOf, whenAsked, reply, waitForState, atStage, script, scriptOnceMade, add, gh, board,
     startDaemon, stopDaemon, killDaemon, daemonUp, run,
   };
 }

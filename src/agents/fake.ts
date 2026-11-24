@@ -35,7 +35,8 @@
  * `verdict` writes `verdict.json` and reports, `done` only reports, `hang` does nothing, and a `write`
  * (into the seat's directory) is followed at once by the next step. With no step left a reviewer writes
  * no findings (`[]`) and a judge the dry run's verdict (`DRY_VERDICT`), and reports. A keeper seat (its `context` names the `vault`)
- * may also be scripted to write `VAULT:<path>` there and `WORKTREE:<repo>/<path>`; with no step left it only reports.
+ * may also be scripted to write `VAULT:<path>` there and `WORKTREE:<repo>/<path>`; with no step left it only reports. A note the
+ * vault's owner has uncommitted (the daemon's list, `<ticket folder>/vault/dirty.json`) it does not write, as its real counterpart cannot.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -102,13 +103,14 @@ export function takeStep(ticketDir: string, stageId: string): void {
 }
 
 /** `WORKTREE:<repo>/<path>` inside that repo's worktree, `VAULT:<path>` inside the vault a keeper seat's context names, anything else inside the run directory, symlinks followed. */
-function target(ctx: Pick<FakeContext, 'runDir' | 'worktrees'> & { vault?: string }, file: string): string {
+function target(ctx: Pick<FakeContext, 'runDir' | 'worktrees'> & { vault?: string; dirty?: string[] }, file: string): string {
   let base = ctx.runDir;
   let rel = file;
   if (file.startsWith(VAULT)) {
     if (ctx.vault === undefined) throw new Error(`cannot write ${file}: this agent has no vault`);
     base = ctx.vault;
     rel = file.slice(VAULT.length);
+    if (ctx.dirty?.includes(relative(base, resolve(base, rel)))) throw new Error(`cannot write ${file}: its owner has uncommitted changes there`);
   } else if (file.startsWith(WORKTREE)) {
     const [repo = '', ...rest] = file.slice(WORKTREE.length).split('/');
     const wt = ctx.worktrees.find(w => w.repo === repo);
@@ -134,11 +136,13 @@ function target(ctx: Pick<FakeContext, 'runDir' | 'worktrees'> & { vault?: strin
 /**
  * What `target` takes for a seat, which writes in its own directory only. A keeper seat (its context names a `vault`) may also be
  * scripted to write there, and in a worktree of the list the daemon wrote (`WORKTREE:`): what its real counterpart's sandbox
- * refuses, and the daemon's look at the worktrees after the seat is there to see.
+ * refuses, and the daemon's look at the worktrees after the seat is there to see. `dirtyFile`: the daemon's list of the notes the
+ * vault's owner has uncommitted, which a keeper does not write: nothing the daemon does afterwards could tell that it had.
  */
-function within(dir: string, vault?: string, worktreesFile?: string): Pick<FakeContext, 'runDir' | 'worktrees'> & { vault?: string } {
+function within(dir: string, vault?: string, worktreesFile?: string, dirtyFile?: string): Pick<FakeContext, 'runDir' | 'worktrees'> & { vault?: string; dirty?: string[] } {
   const listed = vault === undefined || worktreesFile === undefined || !existsSync(worktreesFile) ? [] : readFileSync(worktreesFile, 'utf8').split('\n').filter(Boolean);
-  return { runDir: dir, vault, worktrees: listed.map(line => ({ repo: line.slice(0, line.indexOf(':')), path: line.slice(line.indexOf(':') + 1) })) };
+  const dirty = vault === undefined || dirtyFile === undefined || !existsSync(dirtyFile) ? [] : JSON.parse(readFileSync(dirtyFile, 'utf8')) as string[];
+  return { runDir: dir, vault, dirty, worktrees: listed.map(line => ({ repo: line.slice(0, line.indexOf(':')), path: line.slice(line.indexOf(':') + 1) })) };
 }
 
 /** The spec stage's scope, unless a `write` step made one: the whole of each worktree, no important change. */
@@ -243,7 +247,7 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
       else if (typeof step === 'object' && step && 'verdict' in step) await report('verdict.json', step.verdict);
       else if (typeof step === 'object' && step && 'write' in step) {
         try {
-          const file = target(within(seatDir, role === 'keeper' ? vault : undefined, worktreesFile), step.write.file);
+          const file = target(within(seatDir, role === 'keeper' ? vault : undefined, worktreesFile, join(ticketDir, 'vault', 'dirty.json')), step.write.file);
           mkdirSync(dirname(file), { recursive: true });
           writeFileSync(file, step.write.text);
           print(`wrote ${file}`);
