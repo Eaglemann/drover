@@ -1145,6 +1145,9 @@ export const realGit: GitReader = {
     const values = attrs === null ? null : list(attrs).filter((_field, i) => i % 3 === 2);
     if (values === null || values.length !== paths.length) return refused(FILTER_UNREAD);
     if (values.some(value => value !== 'unspecified' && value !== 'unset')) return refused(FILTER_APPLIES);
+    // `check-attr` prints the same two words for a driver literally named so: with such a driver in the config, git's answer cannot be told apart.
+    const named = (await git(['config', '--get-regexp', '^filter\\.(unset|unspecified)\\.'])).code;
+    if (named !== 1) return refused(named === 0 ? FILTER_APPLIES : FILTER_UNREAD);
     const unstage = (): Ran => git(['reset', '-q', ...FROM_STDIN], { stdin }); // a path reset: it unstages them and touches no file
     if ((await git(['add', '-A', ...FROM_STDIN], { stdin })).code !== 0) return (await unstage(), refused('the paths could not be staged'));
     const made = await commitOnly(git, before, paths, message);

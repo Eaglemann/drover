@@ -1162,6 +1162,8 @@ test.each<[string, Record<string, string>, (v: string) => void]>([
   ['a core.attributesFile outside the vault', {}, v => { crypt(v); const f = join(tmp('attrs-'), 'attributes'); writeFileSync(f, 'notes/*.md filter=crypt\n'); sh(v, 'config', 'core.attributesFile', f); }],
   ['a driver that has a process and no clean', { '.gitattributes': 'notes/*.md filter=p\n' }, v => sh(v, 'config', 'filter.p.process', '/usr/bin/true')],
   ['a driver the config does not even define', { '.gitattributes': 'notes/*.md filter=nowhere\n' }, () => {}],
+  ['a driver named unset, which check-attr prints like no filter,', { '.gitattributes': 'notes/*.md filter=unset\n' }, v => sh(v, 'config', 'filter.unset.clean', ROT)],
+  ['a driver named unspecified', { '.gitattributes': 'notes/*.md filter=unspecified\n' }, v => sh(v, 'config', 'filter.unspecified.process', '/usr/bin/true')],
 ])('a note that %s gives a filter is not committed: the whole commit is refused, with nothing staged', async (_n, files, setUp) => {
   const { v, r } = await filteredSeat(files, setUp);
   write(v, { 'plain.txt': 'beside it, with no filter\n' }); // refused whole, never partly
