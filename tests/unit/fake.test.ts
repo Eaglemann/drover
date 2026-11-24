@@ -320,6 +320,28 @@ test('the fake agent writes brief.md before a pass of the brief stage of a revie
 
 // ---- supervisor turns ----
 
+test('the fake agent writes drift.md before a pass of a drift ticket\'s drift stage', async () => { // plan 5, Task 11
+  const ctx = { ...context(), stageId: 'drift', kind: 'drift' };
+  const seen: (string | null)[] = []; // what drift.md held when `done` was called
+  await runFake({
+    lines: [], print: () => {},
+    call: async method => {
+      if (method === 'done') seen.push(existsSync(join(ctx.runDir, 'drift.md')) ? readFileSync(join(ctx.runDir, 'drift.md'), 'utf8') : null);
+      return method === 'context' ? ctx : { ok: true };
+    },
+  });
+  expect(seen).toEqual(['## api: ARCHITECTURE.md\nNo drift detected\n\n## web: ARCHITECTURE.md\nNo drift detected\n']);
+  const own = { ...context({ drift: [{ write: { file: 'drift.md', text: 'mine' } }, 'pass'] }), stageId: 'drift', kind: 'drift' };
+  await drive(own, []);
+  expect(readFileSync(join(own.runDir, 'drift.md'), 'utf8')).toBe('mine');
+  const ticket = { ...context(), stageId: 'drift', kind: 'ticket' }; // a stage of that name in a project's own flow
+  await drive(ticket, []);
+  expect(existsSync(join(ticket.runDir, 'drift.md'))).toBe(false);
+  const rejecting = { ...context({ drift: ['reject'] }), stageId: 'drift', kind: 'drift' };
+  await drive(rejecting, []);
+  expect(existsSync(join(rejecting.runDir, 'drift.md'))).toBe(false);
+});
+
 test('the fake agent writes pr.md before a pass of the pr stage', async () => { // C2
   const ctx = { ...context(), stageId: 'pr' };
   const seen: (string | null)[] = []; // what pr.md held when `done` was called

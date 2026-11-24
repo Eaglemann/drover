@@ -16,6 +16,7 @@ import { MAX_NOTES_BYTES, NOTES_SENTENCE, notesKept, takeNotes } from './reject-
 import { answerReviewer } from './panel';
 import { sendPrompt, sendWaiting } from './pending';
 import { answerPr } from './pr';
+import { driftTask } from './drift';
 import { briefTask } from './prreview';
 import { answerDiff, finishStage, judged } from './stage-diff';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
@@ -196,11 +197,11 @@ export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Sta
 
 /**
  * An `owner: human` stage: no pane, a task ask with the stage's instructions; its gate, if any, is moot. In a review of someone else's
- * pull request the task is the brief, written to the ticket folder first (prreview.ts `briefTask`).
+ * pull request the task is the brief, written to the ticket folder first (prreview.ts `briefTask`); in a drift ticket, the kept report (drift.ts `driftTask`).
  */
 export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage: Stage): void {
   const { repo } = core.deps;
-  const task = ticket.kind === 'review' ? briefTask(repo, ticket)
+  const task = ticket.kind === 'review' ? briefTask(repo, ticket) : ticket.kind === 'drift' ? driftTask(ticket)
     : { title: `${stage.id} to do`, body: stage.instructions === undefined ? '' : ticket.config!.prompts[stage.instructions]! };
   runTo(repo, run.id, 'waiting_gate');
   ticketTo(repo, ticket.key, 'waiting_human');

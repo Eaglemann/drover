@@ -124,7 +124,7 @@ test('claude, builder: every flag, the environment and every settings key', () =
     'Edit(//s/tickets/*/scopes/**)', 'Edit(//s/tickets/*/results/**)', 'Edit(//s/tickets/*/feedback/**)', 'Edit(//s/tickets/*/diffs/**)', 'Edit(//s/tickets/*/asks/**)', 'Edit(//s/tickets/*/scripts/**)',
     'Edit(//s/tickets/*/briefs/**)', 'Edit(//s/tickets/*/brief.md)', 'Edit(//s/tickets/*/traces/**)', 'Edit(//s/tickets/*/reject.human.json)',
     'Edit(//s/tickets/*/pr/**)', 'Edit(//s/tickets/*/kept/**)', 'Edit(//s/tickets/*/panels/**)', 'Edit(//s/tickets/*/pending-feedback.md)', // P-F3, S-M2
-    'Edit(//s/tickets/*/ticket.md)', 'Edit(//s/tickets/*/evidence.md)', 'Edit(//s/tickets/*/rules/**)', 'Edit(//s/tickets/*/vault/**)', 'Edit(//s/tickets/*/outputs/**)', 'Edit(//w/api/.git)', 'Edit(//w/web/.git)', 'Edit(//s/tickets/*/*/findings.*.json)', // EN-F3.1, EN-F3.2: the ticket's own text, and a panel's checked findings in its run directory
+    'Edit(//s/tickets/*/ticket.md)', 'Edit(//s/tickets/*/evidence.md)', 'Edit(//s/tickets/*/rules/**)', 'Edit(//s/tickets/*/vault/**)', 'Edit(//s/tickets/*/outputs/**)', 'Edit(//s/tickets/*/drift.md)', 'Edit(//w/api/.git)', 'Edit(//w/web/.git)', 'Edit(//s/tickets/*/*/findings.*.json)', // EN-F3.1, EN-F3.2: the ticket's own text, and a panel's checked findings in its run directory
   ]);
   // No Read rule covers the run's own control directory: its `drover` command lies there.
   expect(s.permissions.deny.filter((r: string) => r.startsWith('Read(//s/runs'))).toEqual([]);

@@ -54,6 +54,8 @@ export const UNCHECKED_ASK_BODY = 'drover committed what Keeper wrote to the vau
 export const STUCK_ASK = (sha: string): string => `drover committed what Keeper wrote to the vault, found the lines below, and could not revert that commit: the commit ${sha} is still in the vault. Nothing was pushed. Look at it; either answer closes this.`;
 export const UNCOMMITTED_ASK = (key: string): string => `${key}: Keeper's writes were not committed`;
 export const UNCOMMITTED_ASK_BODY = 'The paths below were created or changed in the vault while Keeper worked, and drover could not commit them. They were not checked for secrets and not removed: they are in the vault as they were left, uncommitted, and a later Keeper takes them for yours. Look at them; either answer closes this.';
+/** The one line of the uncommitted-writes ask when the vault could not be listed after the seat: what Keeper left there is not known. */
+export const UNLISTED = 'the vault could not be listed';
 export const UNWRITTEN_ASK = (key: string): string => `${key}: the vault was not written`;
 export const UNWRITTEN_ASK_BODY = 'The last remember run of this ticket failed, so the vault holds nothing of how it ended, and no later run tries again. The reason is below. Either answer closes this.';
 export const MOVED_ON = 'these notes changed since the revert: restore by hand with git revert';
@@ -69,8 +71,8 @@ const MAX_WRITES_LOGGED = 200;
  * in the vault (the commit was refused, or the vault was not ready for one any more): asked about, never committed by drover.
  */
 export interface KeeperResult { vault: 'none' | 'written' | 'reverted' | 'failed'; reason: string | null; detail?: string; sha?: string; n?: number; ignored?: 'not compared'; left?: number }
-/** What the vault's work found, outside the queue; applied inside it (`applyKeeper`). `stuck`: a commit with hits that could not be undone; `unchecked`: one nobody could check. */
-interface Found { result: KeeperResult; writes: string[]; hits: Hit[]; ignored: string[]; revert?: string; stuck?: string; unchecked?: boolean; changed?: string[]; left?: string[] }
+/** What the vault's work found, outside the queue; applied inside it (`applyKeeper`). `stuck`: a commit with hits that could not be undone; `unchecked`: one nobody could check; `unlisted`: nothing was committed and what the seat left could not be listed. */
+interface Found { result: KeeperResult; writes: string[]; hits: Hit[]; ignored: string[]; revert?: string; stuck?: string; unchecked?: boolean; changed?: string[]; left?: string[]; unlisted?: boolean }
 
 const resultFile = (seat: Pick<Seat, 'ticket' | 'id'>): string => join(ticketDir(seat.ticket), 'vault', `seat-${seat.id}.json`);
 const writtenFile = (key: string): string => join(ticketDir(key), 'vault', 'written.json');
@@ -125,10 +127,8 @@ async function failRemember(core: Core, ticket: Ticket, run: StageRun, stage: St
   runTo(repo, run.id, 'failed', { summary: reason, endedAt: clock.now() });
   say(core, ticket.key, 'remember.fail', detail ? `${reason}: ${detail}` : reason);
   // After `pr` the board marks the ticket and the outcome run tries again. An outcome run's or a review's failure has neither (the
-  // ticket is done next): it is said in an ask beside the ticket, unless one about the vault is open for it already.
-  if (triggerOf(repo, ticket, run) !== 'after pr' && !repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'vault')) {
-    vaultAsk(core, ticket.key, UNWRITTEN_ASK(ticket.key), `${UNWRITTEN_ASK_BODY}\n${reason}`, null);
-  }
+  // ticket is done next): it is said in an ask beside the ticket, whatever other ask about the vault is open for it.
+  if (triggerOf(repo, ticket, run) !== 'after pr') vaultAsk(core, ticket.key, UNWRITTEN_ASK(ticket.key), `${UNWRITTEN_ASK_BODY}\n${reason}`, null);
   await core.advance(core.ticket(ticket.key), stage);
 }
 
@@ -253,18 +253,18 @@ const LISTABLE: string[] = [SKIP.midway, SKIP.detached, SKIP.tooDirty, SKIP.spar
  * The paths uncommitted in the vault now that were not when the seat started: what it left there when nothing of it could be committed.
  * (With them, whatever the vault's owner newly edited meanwhile: the two cannot be told apart.) `co`: the checkout `vaultReady`
  * answered; without one (it answered a skip of `LISTABLE`) the vault is listed only while it is still a folder of its own with its own
- * `.git` and a git config held to the allow-list. Empty when it cannot be listed.
+ * `.git` and a git config held to the allow-list. Null when it cannot be listed.
  */
-async function leftBy(core: Core, ticket: Ticket, at: VaultAt, co?: Checkout): Promise<string[]> {
+async function leftBy(core: Core, ticket: Ticket, at: VaultAt, co?: Checkout): Promise<string[] | null> {
   const { git } = core.deps;
   try {
     const own: Checkout = co ?? { path: at.path, gitDir: join(at.path, '.git') };
     const listable = co !== undefined || (ownDir(at.path) && lstatSync(own.gitDir, { throwIfNoEntry: false })?.isDirectory() === true
       && await unsafeConfig(git, 'vault', own, { trusted: ticket.config!.trustedGitPrograms ?? [], trees: [at.path] }) === null);
     const now = listable ? await git.dirty(own) : null;
-    return now ? keeperPaths(at.dirty, now) : [];
+    return now ? keeperPaths(at.dirty, now) : null;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -282,14 +282,15 @@ async function vaultWork(core: Core, seat: Seat, at: VaultAt): Promise<Found> {
   const { repo, git } = core.deps;
   const ticket = core.ticket(seat.ticket);
   const found: Found = { result: { vault: 'none', reason: null }, writes: [], hits: [], ignored: [] };
-  const failed = (reason: string, detail?: string, left: string[] = []): Found => ({ ...found, left, result: { ...found.result, vault: 'failed', reason, detail, ...(left.length ? { left: left.length } : {}) } });
+  const failed = (reason: string, detail?: string, left: string[] | null = []): Found =>
+    ({ ...found, left: left ?? [], unlisted: left === null, result: { ...found.result, vault: 'failed', reason, detail, ...(left?.length ? { left: left.length } : {}) } });
   const now = at.trees === null ? null : await treesNow(core, ticket, repo.getRun(seat.runId)!);
   if (at.trees !== null && now !== null && now !== at.trees) {
     const before = new Map<string, string | null>(JSON.parse(at.trees));
     found.changed = (JSON.parse(now) as [string, string | null][]).filter(([name, tree]) => before.get(name) !== tree).map(([name]) => name);
   }
   const ready = await vaultReady(core.deps, ticket.config!);
-  if ('skip' in ready) return failed(ready.skip, undefined, LISTABLE.includes(ready.skip) ? await leftBy(core, ticket, at) : []);
+  if ('skip' in ready) return failed(ready.skip, undefined, LISTABLE.includes(ready.skip) ? await leftBy(core, ticket, at) : null);
   if (ready.branch !== at.branch) return failed(FAILED.commit, BRANCH_MOVED, await leftBy(core, ticket, at, ready.co));
   const ignored = at.ignored === null ? null : await git.ignoredFiles(ready.co);
   if (ignored === null) found.result.ignored = 'not compared';
@@ -343,7 +344,7 @@ function recordWrites(core: Core, key: string, paths: string[], sha: string): vo
  * What the vault's work found, applied in the queue: the log (each write, a revert, the ignored paths, a commit nobody checked), the
  * asks beside the ticket, the list of written notes, and the seat's result, which is what its run's settle and the next Keeper of the
  * vault wait for. A worktree that changed makes the result's reason `FAILED.worktree`, whatever the vault's part was. Paths the seat
- * left uncommitted are logged (`vault.uncommitted`) and asked about in the same step, so no later Keeper finds them in its dirty set
+ * left uncommitted (or the one line `UNLISTED` when the vault could not be listed) are logged (`vault.uncommitted`) and asked about in the same step, so no later Keeper finds them in its dirty set
  * before that ask exists. Then the ticket's evidence is written again. Whatever throws here fails the seat's result instead. A killed job (`found` null: the daemon is stopping) applies nothing; the next daemon goes on.
  */
 async function applyKeeper(core: Core, seat: Seat, found: Found | null): Promise<void> {
@@ -358,8 +359,8 @@ async function applyKeeper(core: Core, seat: Seat, found: Found | null): Promise
       vaultAsk(core, key, IGNORED_ASK(key), [IGNORED_ASK_BODY, ...lines].join('\n'), null);
     }
     if (result.ignored) say(core, key, 'vault.ignored', 'ignored paths not compared');
-    if (found.left?.length) {
-      const lines = capped(found.left.map(plain), MAX_IGNORED_SHOWN);
+    if (found.left?.length || found.unlisted) {
+      const lines = found.unlisted ? [UNLISTED] : capped(found.left!.map(plain), MAX_IGNORED_SHOWN);
       say(core, key, 'vault.uncommitted', lines.join(', '));
       vaultAsk(core, key, UNCOMMITTED_ASK(key), [UNCOMMITTED_ASK_BODY, ...lines].join('\n'), null);
     }

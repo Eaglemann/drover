@@ -904,8 +904,10 @@ test('a dirty path is refused also when the vault\'s path leads through a link',
   try {
     const through = join(parent, w.vault.split('/').at(-1)!); // the same vault, spelled through the link
     write(w.vault, { 'mine.md': 'x' });
-    writeFileSync(join(seatCtl(seat.id), 'vault.json'), JSON.stringify({ ...vaultAt(seat.id)!, path: through, dirty: ['mine.md'] }));
+    writeFileSync(join(seatCtl(seat.id), 'vault.json'), JSON.stringify({ ...vaultAt(seat.id)!, path: through, dirty: ['mine.md'], ignored: [{ path: 'cache/old.md', size: 1, mtimeMs: 0 }] }));
     const policy = keeperPolicy(w.repo, w.repo.getTicket('S-1')!, seat);
+    write(w.vault, { 'cache/old.md': 'x' });
+    expect(evaluate(policy, { kind: 'write', path: join(through, 'cache/old.md') })).toEqual({ decision: 'deny', reason: 'hard', message: VAULT_IGNORED }); // R4: the ignored paths in their real spelling too
     for (const at of [join(through, 'mine.md'), join(realpathSync(w.vault), 'mine.md')]) {
       expect(evaluate(policy, { kind: 'write', path: at })).toEqual({ decision: 'deny', reason: 'hard', message: VAULT_DIRTY(dirtyList('S-1')) });
     }
@@ -925,4 +927,36 @@ test('a file the vault ignores is not Keeper\'s to overwrite', async () => { // 
   expect(evaluate(policy, shell(`cp ${join(seatDir('S-1', w.keeper().id), 'x')} ${join(vault, 'cache/old.md')}`))).toEqual({ decision: 'deny', reason: 'hard', message: VAULT_IGNORED });
   expect(evaluate(policy, { kind: 'write', path: join(vault, 'notes/new.md') })).toEqual({ decision: 'allow' });
   expect(evaluate(policy, { kind: 'read', path: join(vault, 'cache/old.md') })).toEqual({ decision: 'allow' });
+});
+
+// ---- Follow-ups of the re-review (R1, R2)
+
+test('an outcome run that fails is asked about although an older vault ask of the ticket is still open', async () => { // R1
+  const w = await reverted();
+  w.pr.prs[prUrl(w)]!.state = 'closed';
+  sh(w.vault, 'checkout', '-q', '--detach');
+  await poll(w);
+  await w.engine.idle();
+  expect(w.remembers().at(-1)).toMatchObject({ state: 'failed', summary: SKIP.detached });
+  expect(w.repo.getTicket('S-1')!.state).toBe('done');
+  expect(vaultAsks(w).map(a => [a.title, a.body.split('\n').at(-1)])).toEqual([
+    ['S-1: a vault write was reverted', 'notes/S-1.md:3 assigned secret'], ['S-1: the vault was not written', SKIP.detached],
+  ]);
+});
+
+test.each<[string, (w: World) => unknown, string]>([
+  ['its git config turned unsafe', w => sh(w.vault, 'config', 'core.hooksPath', '.githooks'), SKIP.unsafe],
+  ['git can no longer read it', w => writeFileSync(join(w.vault, '.git/HEAD'), 'no head\n'), SKIP.unread],
+])('a vault that cannot be listed after Keeper worked (%s) is asked about and logged', async (_n, spoil, reason) => { // R2, probe N
+  const w = await atKeeper();
+  write(w.vault, { 'notes/a.md': 'a note\napi_key = abcdefghijklmnop\n' });
+  await spoil(w); // the owner, while Keeper works
+  await w.done();
+  expect(w.remembers()[0]).toMatchObject({ state: 'failed', summary: reason });
+  expect(existsSync(join(w.vault, 'notes/a.md'))).toBe(true);
+  expect(uncommitted(w)).toMatchObject([{ kind: 'vault', type: 'approve', runId: null, subject: null, body: `${UNCOMMITTED_ASK_BODY}\nthe vault could not be listed` }]);
+  expect(w.repo.openAsks()).toHaveLength(1);
+  expect(w.logged('vault.uncommitted')).toEqual(['the vault could not be listed']);
+  expect(JSON.stringify([w.repo.openAsks(), w.repo.logFor('S-1')])).not.toContain('abcdefgh');
+  expect(w.repo.getTicket('S-1')!.stageId).toBe('watch');
 });

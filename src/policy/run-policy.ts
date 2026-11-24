@@ -14,9 +14,10 @@ import { readApproved } from './scope';
 
 /**
  * Whether a stage run's agent of the ticket is started in its run directory, the one place it may write, and not in the first worktree:
- * in a review of someone else's pull request, whose worktree holds its author's files (engine/launching.ts, engine/prreview.ts).
+ * in a review of someone else's pull request, whose worktree holds its author's files (engine/launching.ts, engine/prreview.ts), and
+ * in a drift report, whose reader changes nothing (engine/drift.ts).
  */
-export const inRunDir = (ticket: Ticket): boolean => ticket.kind === 'review';
+export const inRunDir = (ticket: Ticket): boolean => ticket.kind === 'review' || ticket.kind === 'drift';
 
 /**
  * The policy of one persona run, from the store and the ticket's approved scope. A ticket without

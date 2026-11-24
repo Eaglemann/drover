@@ -249,6 +249,13 @@ const commands: Record<string, Cmd> = {
       return { data: r, text: plain(`${r.key} started: looping on ${r.repo} for at most ${r.rounds} rounds`) };
     },
   },
+  drift: {
+    usage: 'drift <project> [--repo <r>] [--persona <p>] [--dry]', args: 1, options: { repo: { type: 'string' }, persona: { type: 'string' }, dry: { type: 'boolean' } },
+    run: async ([project], v) => {
+      const r = await call<{ key: string; repos: string[] }>('drift.start', { project, repo: v.repo, persona: v.persona, dry: v.dry === true });
+      return { data: r, text: plain(`${r.key} started: ${r.repos.join(', ')}`) };
+    },
+  },
   review: {
     usage: 'review <pr-url>', args: 1, options: { dry: { type: 'boolean' } },
     run: async ([url], v) => {

@@ -17,6 +17,7 @@ import { keptRounds, roundsDiff } from '../engine/kept';
 import { clearHold, limitsView } from '../engine/limits';
 import { onboardOffers, onboardTicket } from '../engine/onboard';
 import { present } from '../engine/ownership';
+import { type DriftInput, driftPlan, startDrift } from '../engine/drift';
 import { type LoopInput, LOOP_ROUNDS, loopPlan, startLoop } from '../engine/oneoff';
 import { openReview, prepareReview } from '../engine/prreview';
 import { accept, setAuto } from '../engine/proposals';
@@ -307,6 +308,16 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
         if (JSON.stringify(config) !== checked.vetted) throw new EngineError('preflight_failed', 'the project changed while it was being checked; start the loop again');
       })));
       return { key: t.key, repo: input.repo, rounds: input.rounds ?? LOOP_ROUNDS };
+    },
+    // A drift report (drift.ts): a read-only ticket, made and started here. Preflighted as a loop is, on the report's own config.
+    'drift.start': async p => {
+      const input: DriftInput = { project: str(p, 'project'), repo: optStr(p, 'repo'), persona: optStr(p, 'persona'), dry: p.dry === true };
+      const { config: read, repos } = driftPlan(repo, input);
+      if (!input.dry) await vetConfig(deps.probe ?? realProbe, repo, read);
+      const t = await engine.op(core => startDrift(core, input, async config => {
+        if (JSON.stringify(config) !== JSON.stringify(read)) throw new EngineError('preflight_failed', 'the project changed while it was being checked; start the drift report again');
+      }));
+      return { key: t.key, repos };
     },
     // A review of someone else's pull request (prreview.ts): read and fetched outside the engine's queue, preflighted as a loop is on the
     // review's own config, which is the one the ticket is opened with, then opened in the queue. Nothing is ever written to the pull request.

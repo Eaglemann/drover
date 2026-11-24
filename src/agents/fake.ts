@@ -14,7 +14,7 @@
  * later run of the same stage carries on where the last stopped. A `write` step is followed at once
  * by the next step; a write that is refused or fails is reported as a reject. Before a pass of stage
  * `spec` it writes the stage's `scope.json` (`writeScope`) and its `spec.md` (`writeSpec`), before a pass of stage `pr` its `pr.md` (`writePrText`) and the decision records it is asked for (`writeRecords`),
- * before a pass of the `brief` stage of a review (a ticket of kind `review`) its `brief.md` (`writeBrief`).
+ * before a pass of the `brief` stage of a review (a ticket of kind `review`) its `brief.md` (`writeBrief`), before a pass of the `drift` stage of a drift ticket its `drift.md` (`writeDrift`).
  *
  * A pass the daemon refuses as `audit_required` (a stage with the self-audit on, engine/audit.ts) is answered as the checklist asks:
  * it writes `trace.json` in the run directory unless a `trace` step made one (`writeTrace`) and reports once more. A `trace` step writes
@@ -182,6 +182,12 @@ function writeBrief(ctx: FakeContext): void {
   if (!existsSync(file)) writeFileSync(file, 'fake brief');
 }
 
+/** The report of a drift ticket, unless a `write` step made one: nothing differs, per worktree. */
+function writeDrift(ctx: FakeContext): void {
+  const file = join(ctx.runDir, 'drift.md');
+  if (!existsSync(file)) writeFileSync(file, ctx.worktrees.map(w => `## ${w.repo}: ARCHITECTURE.md\nNo drift detected\n`).join('\n'));
+}
+
 /** The self-audit's trace, unless a `trace` step made one: each approved criterion (`AC-1` when there is no list) with one saved output, `audit.txt`, which it writes too. */
 function writeTrace(ctx: FakeContext): void {
   const file = join(ctx.runDir, 'trace.json');
@@ -277,6 +283,7 @@ export async function runFake({ call, lines, print, supervisor, seat }: FakeDeps
         if (step === 'pass' && stageId === 'pr') writePrText(ctx);
         if (step === 'pass' && stageId === 'pr') writeRecords(ctx);
         if (step === 'pass' && stageId === 'brief' && ctx.kind === 'review') writeBrief(ctx);
+        if (step === 'pass' && stageId === 'drift' && ctx.kind === 'drift') writeDrift(ctx);
         await done(step, `fake ${step}`);
       } else if (step === 'pass-unaudited') {
         await done('pass', 'fake pass', false);

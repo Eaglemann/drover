@@ -12,6 +12,7 @@ import { branchName, realInside, resultFile, runPath, writeResult } from './fold
 import { markPrune } from './kept';
 import { isOwnerless, startOwnerless } from './ownerless';
 import { ours } from './ownership';
+import { keepDrift } from './drift'; // a cycle (drift.ts reaches this file through commands.ts): used only when called
 import { keepBrief } from './prreview'; // a cycle (prreview.ts reaches this file through commands.ts): used only when called
 import { missingWorktreeOpen } from './worktree-recovery';
 import { discardPendingFeedback, park, proceed, slotFree, undelivered } from './schedule';
@@ -63,13 +64,15 @@ export function recordResult(core: Core, ticket: Ticket, run: StageRun, r: { sta
  * `reject_stage`, or an artifact whose real path is not inside the run directory or one of the
  * ticket's worktrees (a relative path is taken from the run directory). The artifact is then kept
  * for its result, in place of the one an earlier `done` of the run named. A pass of a review's `brief`
- * stage is refused without its `brief.md`, whose text is kept as read here (prreview.ts `keepBrief`).
+ * stage is refused without its `brief.md`, whose text is kept as read here (prreview.ts `keepBrief`); so is a pass of a drift
+ * ticket's `drift` stage without its `drift.md` (drift.ts `keepDrift`).
  */
 export function vetReport(core: Core, ticket: Ticket, run: StageRun, r: { status: 'pass' | 'reject'; artifact?: string }): void {
   if (r.status === 'reject' && !ticket.config!.personas[run.persona!]?.can.includes('reject_stage')) {
     throw new EngineError('not_permitted', `persona ${run.persona} may not reject a stage; pass, or ask a human`);
   }
   if (ticket.kind === 'review' && run.stageId === 'brief' && r.status === 'pass') keepBrief(ticket, run);
+  if (ticket.kind === 'drift' && run.stageId === 'drift' && r.status === 'pass') keepDrift(ticket, run);
   const dir = runPath(ticket.key, run.n, run.stageId);
   const roots = [dir, ...core.deps.repo.worktreesFor(ticket.key).map(w => w.path)];
   const artifact = r.artifact === undefined ? undefined : realInside(r.artifact, dir, roots);

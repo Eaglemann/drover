@@ -1005,6 +1005,7 @@ test('no daemon code creates or writes in a run directory once its agent may exi
     "agents/fake.ts: if (!existsSync(file)) writeFileSync(file, 'fake brief');",
     "agents/fake.ts: if (!existsSync(file)) writeFileSync(file, '# Spec\\n\\nA dry run\\'s spec: nothing is specified.\\n');", // its spec.md (plan 5, Task 10)
     "agents/fake.ts: if (!existsSync(file)) writeFileSync(file, 'fake pull request text');",
+    "agents/fake.ts: if (!existsSync(file)) writeFileSync(file, ctx.worktrees.map(w => `## ${w.repo}: ARCHITECTURE.md\\nNo drift detected\\n`).join('\\n'));", // its drift.md (plan 5, Task 11)
     "agents/fake.ts: writeFileSync(file, JSON.stringify({ fence: Object.fromEntries(ctx.worktrees.map(w => [w.repo, ['.']])), important: [] }));",
     "agents/fake.ts: writeFileSync(join(ctx.runDir, 'audit.txt'), 'fake audit');",
     "agents/fake.ts: writeFileSync(file, JSON.stringify({ criteria: ids.map(id => ({ id, evidence: [{ kind: 'output', path: 'audit.txt' }] })) }));",

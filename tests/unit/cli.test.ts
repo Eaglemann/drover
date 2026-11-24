@@ -685,6 +685,35 @@ test('a loop with a real agent starts only when the preflight finds nothing, on 
   expect((await run('loop', 'x', '--until', 'true', '--persona', 'builder', '--repo', 'api', '--dry')).out).toBe('LOOP-2 started: looping on api for at most 10 rounds\n');
 });
 
+test('drover drift sends drift.start and prints the ticket', async () => { // plan 5, Task 11
+  const d = await otherDaemon({ type: 'pong', protocol: PROTOCOL }, { 'drift.start': { key: 'DRIFT-1', repos: ['api'] } });
+  try {
+    expect(await run('drift', 'shop', '--repo', 'api', '--dry')).toEqual({ code: 0, out: 'DRIFT-1 started: api\n', err: '' });
+    expect(d.asks.at(-1)).toEqual({ project: 'shop', repo: 'api', dry: true });
+    await run('drift', 'shop', '--persona', 'skeptic');
+    expect(d.asks.at(-1)).toEqual({ project: 'shop', persona: 'skeptic', dry: false });
+    expect((await run('drift')).err).toContain('usage: drover drift <project> [--repo <r>] [--persona <p>] [--dry]');
+  } finally {
+    await d.close();
+  }
+  // from a real daemon: the ticket is made, on the repos that have a document; a refusal is an error with its code
+  const { repo, projectRoot } = await serve();
+  writeFileSync(`${projectRoot}/personas/standards.md`, '---\nagent: claude\ncan: [read_code]\n---\nYou read.\n');
+  const none = await run('drift', 'shop', '--dry', '--json');
+  expect(none.code).toBe(1);
+  expect(JSON.parse(none.out)).toMatchObject({ ok: false, error: { code: 'nothing_to_compare' } });
+  writeFileSync(`${projectRoot}/repos/api/ARCHITECTURE.md`, '# api\n');
+  expect(await run('drift', 'shop', '--dry')).toEqual({ code: 0, out: 'DRIFT-1 started: api\n', err: '' });
+  expect(repo.getTicket('DRIFT-1')).toMatchObject({ kind: 'drift', dry: true, title: 'Drift report: shop' });
+  expect(ticketLine(repo.getTicket('DRIFT-1')!)).toEndWith('  drift');
+  // a real reader starts only when the preflight finds nothing, on the drift ticket's own config
+  const real = await run('drift', 'shop', '--json');
+  expect(real.code).toBe(1);
+  expect(JSON.parse(real.out).error.code).toBe('preflight_failed');
+  expect(repo.listTickets().map(t => t.key)).toEqual(['DRIFT-1']);
+  expect(JSON.parse((await run('drift', 'shop', '--persona', 'skeptic', '--json')).out)).toEqual({ key: 'DRIFT-2', repos: ['api'] }); // the fixture's fake skeptic
+});
+
 test('review --dry is a usage error', async () => {
   const { repo, pr } = await serve();
   const r = await run('review', 'https://github.com/acme/api/pull/17', '--dry');
