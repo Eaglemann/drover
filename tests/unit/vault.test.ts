@@ -1062,3 +1062,23 @@ test('a sparse checkout with more than 500 paths left out has its own skip text'
   expect(SKIP.sparse).toBe('the vault is a sparse checkout with more than 500 paths left out or uncommitted');
   expect(await vaultReady(GIT, config(v))).toEqual({ skip: SKIP.sparse });
 });
+
+test('droverCommit answers only for the commit it was asked about: a record of another commit, were git to print one, is not taken', async () => { // fix round 1, M6 (N3b's second half)
+  const { v, start, r } = await seat();
+  write(v, { 'mine.md': 'the owner\'s own commit\n' });
+  sh(v, 'add', 'mine.md');
+  sh(v, 'commit', '-q', '-m', 'owner', '--only', 'mine.md');
+  const owners = sh(v, 'rev-parse', 'HEAD').trim();
+  expect(await realGit.droverCommit(start.co, owners)).toBeNull();
+  // A stand-in git that answers a question about the owner's commit with the record of drover's.
+  const bin = tmp('vault-bin-');
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = '${owners}' ] && a='${r.sha}'; set -- "$@" "$a"; shift; done\nexec '${Bun.which('git')}' "$@"\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    expect(await realGit.droverCommit(start.co, owners)).toBeNull();
+    expect(await realGit.droverCommit(start.co, r.sha)).toEqual({ parent: start.head, message: MSG });
+  } finally {
+    process.env.PATH = path;
+  }
+});

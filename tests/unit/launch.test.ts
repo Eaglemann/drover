@@ -1804,6 +1804,8 @@ test('a keeper launch may write its seat directory and the vault, and nothing of
   for (const rule of [`Edit(/${VAULT}/.git/**)`, `Edit(/${VAULT}/**/.git/**)`, `Edit(/${VAULT}/**/HEAD)`, `Edit(/${VAULT}/HEAD)`, `Edit(/${VAULT}/**/.gitignore)`, `Edit(/${VAULT}/AGENTS.md)`, `Edit(/${VAULT}/.claude/**)`, `Edit(/${VAULT}/**/.env)`]) {
     expect(s.permissions.deny).toContain(rule);
   }
+  for (const p of [`${VAULT}/**/.env`, `${VAULT}/**/*.pem`, `${VAULT}/**/id_rsa*`]) expect(s.sandbox.filesystem.denyRead).toContain(p); // fix round 1, M3: its secret-named files are read-denied, as a worktree's
+  expect(s.permissions.deny).toContain(`Read(/${VAULT}/**/.env)`);
   // a seat that only reads, and a builder, get nothing of it: the vault is in no list of theirs
   for (const i of [{ ...keeperInput(), vault: undefined, persona: persona('claude', READER) }, { ...base, persona: persona('claude', BUILDER) }]) {
     expect(launch(i).files[0]!.text).not.toContain(VAULT);

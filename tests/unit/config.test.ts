@@ -154,6 +154,11 @@ test('branch, setup, vault, script, goal and review are checked for shape', () =
     review: { owners: ['skeptic'], prompt: 'prompts/review.md', brief: 'planner', brief_prompt: 'prompts/review.md', remember: 'keeper' },
   }));
   expect(ok.vault).toEqual({ path: join(tmpdir(), 'v'), mcp: 'tolaria' });
+  // `~` in `vault.path` expands as in a repo's path: with a home folder under the temp directory, which is the only place a test's vault may lie
+  const home = mkdtempSync(join(tmpdir(), 'drover-home-'));
+  dirs.push(home);
+  process.env.HOME = home;
+  expect(loadProject(kept({ vault: { path: '~/notes/v' } })).vault).toEqual({ path: join(home, 'notes/v') });
 });
 
 test('setup must be a regular file inside the project and its contents are snapshotted', () => {

@@ -33,7 +33,7 @@ import { runTrees } from './stage-diff';
 import { outputsOf } from './stage-panel';
 import { codexFeatures } from './supervisor';
 import { seatTo } from './transitions';
-import { vaultAt } from './vault';
+import { type VaultAt, vaultAt } from './vault';
 import { orderedWorktrees } from './worktrees';
 
 const DONE = (cli: string): string => `Then run exactly this, as one command by itself: ${cli} done --status pass --summary "<one line>". Do nothing else.`;
@@ -96,6 +96,10 @@ export function keeperPrompt(i: { persona: Persona; stagePrompt: string; ticketD
     DONE(i.cli),
   ].join('\n\n');
 }
+
+/** The files git ignores in the vault, for the launch's write denials beside the owner's uncommitted paths; none of them when there are more than the lists should hold (the hook's policy holds every one). */
+const ignoredOf = (at: VaultAt): string[] => (at.ignored !== null && at.ignored.length <= MAX_IGNORED_DENIED ? at.ignored.map(f => f.path) : []);
+const MAX_IGNORED_DENIED = 500;
 
 /** The note that holds what the judged run's agent said in its latest `done` (judging.ts `conditionMet` writes one per report). */
 function summaryNote(ticket: Ticket, run: StageRun): string {
@@ -181,7 +185,7 @@ export async function startRealSeat(core: Core, ticket: Ticket, run: StageRun, s
     ? judgePrompt({ persona, goal: stage.goal!, summaryFile: summaryNote(ticket, run), diffFile, ...paths })
     : reviewerPrompt({ persona, stagePrompt, diffFile, ...paths, ...(kept?.files.length ? { outputs: kept } : {}) });
   const plan = await prepareLaunch({
-    persona: { ...persona, can: at ? ['read_code', 'write_vault'] : ['read_code'] }, ...(at ? { vault: at.path, vaultDirty: at.dirty } : {}), ctl: seatCtl(seat.id), runDir: dir, ticketDir: paths.ticketDir, worktrees: orderedWorktrees(repo, ticket), mains: config.repos,
+    persona: { ...persona, can: at ? ['read_code', 'write_vault'] : ['read_code'] }, ...(at ? { vault: at.path, vaultDirty: [...at.dirty, ...ignoredOf(at)] } : {}), ctl: seatCtl(seat.id), runDir: dir, ticketDir: paths.ticketDir, worktrees: orderedWorktrees(repo, ticket), mains: config.repos,
     others: otherWorktrees(repo, ticket.key), git, features, inRunDir: true,
     seats: repo.seatsForTicket(ticket.key).filter(s => s.id !== seat.id).map(s => seatDir(ticket.key, s.id)),
   });

@@ -5,7 +5,7 @@ import { join, relative } from 'node:path';
 import { type Action, actionKey, actionsOf, MAX_COMMAND, realNearest } from '../../src/policy/actions';
 import { TICKET_FILES } from '../../src/agents/launch';
 import { realVault } from '../../src/config/vault';
-import { evaluate, evaluateAll, GUARDED, isRecord, VAULT_DIRTY, type Verdict } from '../../src/policy/evaluate';
+import { evaluate, evaluateAll, GUARDED, isRecord, VAULT_DIRTY, VAULT_IGNORED, type Verdict } from '../../src/policy/evaluate';
 import { layout } from './helpers-policy';
 
 const l = layout();
@@ -1183,6 +1183,7 @@ test.each([
   ['notes/a.md', 'allow'], ['projects/shop/status.md', 'allow'], ['notes/new/deep.md', 'allow'],
   ['.git/hooks/pre-commit', 'deny'], ['.git/config', 'deny'], ['sub/.git/config', 'deny'], ['new/.GIT/config', 'deny'], ['AGENTS.md', 'deny'], ['CLAUDE.md', 'deny'], ['.claude/settings.json', 'deny'], ['.env', 'deny'], ['keys/id_rsa', 'deny'],
   ['notes/HEAD', 'deny'], ['notes/x/head', 'deny'], ['Head', 'deny'],
+  ['a/.g\u200cit/config', 'deny'], ['a/.gi\ufefft/hooks/x', 'deny'], ['notes/HE\u200dAD', 'deny'], ['notes/.git\u200eignore', 'deny'], // names HFS+ takes for those: its ignorable code points taken out
   ['.gitignore', 'deny'], ['notes/q/.gitignore', 'deny'], ['notes/.GitIgnore', 'deny'], ['notes/gitignore.md', 'allow'], ['notes/HEAD.md', 'allow'],
 ])('a keeper seat\'s write of <vault>/%s is %s', (rel, decision) => {
   expect(evaluate(keeper(), { kind: 'write', path: join(vault, rel) })).toMatchObject({ decision });
@@ -1287,4 +1288,13 @@ test('the outputs folder is readable by the ticket\'s agents and written by none
   expect(evaluate(readers[0]!, { kind: 'write', path: join(seat, 'findings.readiness.json') }).decision).toBe('allow'); // its own file, in its own directory
   expect(call('claude', 'Read', { file_path: join(stateDir, 'tickets', 'OTHER', 'outputs', '02-spec', 'spec.md') }, readers[0]!, seat)).toMatchObject({ decision: 'deny' }); // another ticket's
   expect(readers[0]!.runDir).toBe(seat);
+});
+
+test('a file the vault ignores is a hard denial of its own, by its exact path and under another case or with ignorable characters', () => { // fix round 1, M4
+  const p = keeper({ vaultIgnored: [join(vault, 'cache/old.md')] });
+  const fixed: Verdict = { decision: 'deny', reason: 'hard', message: VAULT_IGNORED };
+  for (const rel of ['cache/old.md', 'CACHE/Old.md', 'cache/o\u200cld.md']) expect(evaluate(p, { kind: 'write', path: join(vault, rel) })).toEqual(fixed);
+  expect(evaluate(p, shell(`echo x > ${join(vault, 'cache/old.md')}`))).toEqual(fixed);
+  expect(evaluate(p, { kind: 'write', path: join(vault, 'cache/new.md') })).toMatchObject({ decision: 'allow' }); // only the files that were there
+  expect(evaluate(p, { kind: 'read', path: join(vault, 'cache/old.md') })).toMatchObject({ decision: 'allow' });
 });

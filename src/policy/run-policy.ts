@@ -95,5 +95,7 @@ export function keeperPolicy(repo: Repo, ticket: Ticket, seat: Seat): RunPolicy 
   const at = vaultAt(seat.id);
   if (!at) return seatPolicy(repo, ticket, seat);
   const paths = at.dirty.flatMap(d => [join(at.path, d), real(join(at.path, d.replace(/\/+$/, '')))]);
-  return { ...seatPolicy(repo, ticket, seat), can: ['read_code', 'write_vault'], vault: at.path, vaultDirty: { paths, file: dirtyList(ticket.key) } };
+  const top = real(at.path);
+  const ignored = (at.ignored ?? []).flatMap(f => [join(at.path, f.path), join(top, f.path)]); // (not resolved one by one: there may be thousands)
+  return { ...seatPolicy(repo, ticket, seat), can: ['read_code', 'write_vault'], vault: at.path, vaultDirty: { paths, file: dirtyList(ticket.key) }, vaultIgnored: ignored };
 }

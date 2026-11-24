@@ -191,6 +191,9 @@ export async function raiseBudget(core: Core, key: string): Promise<void> {
   const ticket = core.ticket(key);
   const run = repo.runsFor(key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
   const held = repo.liveSeats().some(s => s.ticket === key && (s.state === 'queued' || (s.role === 'judge' && !fakeRun(ticket, s.persona))));
+  // A `remember` run is never asked about and never held (remember.ts): its Keeper is denied all but its `done` at the cap, the run
+  // settles, and the next stage that starts an agent is what waits for the budget.
+  if (run?.stageId === 'remember') return;
   if (!run || (run.state === 'checking' && !held) || !overBudget(repo, ticket) || hasOpenAsk(repo, key) || (ticket.state !== 'active' && ticket.state !== 'paused')) return;
   const untold = run.state === 'checking' || run.persona === null;
   repo.atomically(() => {

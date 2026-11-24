@@ -1130,3 +1130,13 @@ test('a run whose first judged call names a record with something foreign fails,
     teardown();
   }
 });
+
+test('a vault ask open beside the ticket does not stand in the way of a denied call\'s ask', async () => { // plan 5, Task 9 fix round 1 (M6): both places that ask "has the ticket an open ask"
+  const env = await atBuild();
+  env.repo.insertAsk({ ticket: 'S-1', runId: null, type: 'approve', title: 'S-1: a vault write was reverted', body: '', options: [], kind: 'vault', subject: null });
+  expect(message(await env.bash(PUSH))).not.toBe(WAIT); // daemon/agents.ts: the denial records its request
+  await env.engine.idle();
+  expect(env.repo.openAsks().filter(a => a.kind === 'grant')).toHaveLength(1); // engine/grants.ts: and its ask is raised, not dropped
+  expect(env.repo.logFor('S-1').some(e => e.action === 'grant.drop')).toBe(false);
+  expect(env.repo.getTicket('S-1')!.state).toBe('waiting_human');
+});

@@ -937,3 +937,16 @@ test('a repo path that stopped being a folder refuses project.add and project.on
   await expect(call('project.add', { path }, noAuto)).rejects.toMatchObject({ code: 'config_error', message: expect.stringContaining('repo web:') });
   await expect(call('project.onboard', { project: 'shop', repo: 'web' }, noAuto)).rejects.toMatchObject({ code: 'config_error', message: expect.stringContaining('repo web:') });
 });
+
+test('project.add carries the vault warnings', async () => { // plan 5, Task 9 fix round 1 (M6)
+  const { projectRoot: path } = await serve();
+  const vault = mkdtempSync('/tmp/drv-'); // a plain folder under a temp root: no repository
+  try {
+    writeFileSync(join(path, 'drover.yaml'), `${readFileSync(join(path, 'drover.yaml'), 'utf8')}vault:\n  path: ${vault}\n  mcp: tolaria\n`);
+    const added = await call<{ warnings: string[] }>('project.add', { path }, noAuto);
+    expect(added.warnings).toContain('vault.mcp is not used yet: Keeper reads the vault\'s files');
+    expect(added.warnings).toContain('vault: the vault is not the top of a git repository: no note is written until that changes');
+  } finally {
+    rmSync(vault, { recursive: true, force: true });
+  }
+});

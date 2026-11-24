@@ -197,7 +197,7 @@ function onDisk(path: string): string {
 /** The secret patterns as paths: anywhere below each worktree and main checkout, and anywhere below the home folder but for `READ_BY_GIT`. */
 function secretPaths(i: LaunchInput): { deny: string[]; allow: string[] } {
   const below = SECRETS.filter(p => p.startsWith('**/'));
-  const trees = [...i.worktrees.map(w => w.path), ...i.mains].filter(dir => !within(i.home, dir)); // one below the home folder is covered there
+  const trees = [...i.worktrees.map(w => w.path), ...i.mains, ...(i.vault === undefined ? [] : [i.vault])].filter(dir => !within(i.home, dir)); // one below the home folder is covered there
   const deny = [
     ...trees.flatMap(dir => below.map(p => `${dir}/${p}`)),
     ...below.filter(p => !READ_BY_GIT.includes(p)).flatMap(p => [onDisk(`${i.home}/${p.slice(3)}`), `${i.home}/${p}`]),

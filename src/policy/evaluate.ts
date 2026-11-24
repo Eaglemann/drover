@@ -89,6 +89,8 @@ export interface RunPolicy {
    * daemon-written file that lists them for the agent. A write of one is a hard denial (`VAULT_DIRTY`), by a file tool or a command.
    */
   vaultDirty?: { paths: string[]; file: string };
+  /** The files git ignores in the vault, as they were when the seat started, as real paths: no commit holds them, so an overwrite could not be undone. A write of one is a hard denial (`VAULT_IGNORED`). */
+  vaultIgnored?: string[];
   /** Under test (`underTest`): the folder no agent's call may name, the real vault unless a test passes a stand-in. Compared as a string, never looked at. */
   guarded?: string;
 }
@@ -102,6 +104,11 @@ export type Verdict =
 
 const hard = (message: string): Verdict => ({ decision: 'deny', reason: 'hard', message });
 const OWN = "drover's own files are not yours to touch: ";
+/**
+ * A path as a disk that folds names takes it: case and unicode form folded (`fold`), and the code points HFS+ ignores in a name taken
+ * out (zero-width and direction marks), so that `.g<U+200C>it` is `.git` here as it is there.
+ */
+const named = (path: string): string => fold(path).replace(/[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g, '');
 const tidy = (entry: string): string => entry.replace(/^\.\/+/, '').replace(/\/+$/, '');
 /** `entry` of a fence is `path` or a folder containing it. */
 const covers = (entry: string, path: string): boolean => inside(tidy(entry), path);
@@ -109,6 +116,7 @@ const POINTER = "The .git file of a worktree is drover's own: it names that work
 export const GUARDED = 'Under test the real vault is neither read nor written. The action is denied.';
 export const VAULT_DIRTY = (file: string): string =>
   `This note has changes of its owner's that are not committed yet, so it cannot be written in this run. The notes this holds for are listed in ${file}. Write a new note, or leave it.`;
+export const VAULT_IGNORED = 'git ignores this file in the vault, so nothing could bring back what you overwrite. It cannot be written. Write a note at another path.';
 const VAULT_GIT = 'The vault\'s .git folders are never written by an agent: drover commits what you wrote. The action is denied.';
 const VAULT_HEAD = 'No file named HEAD is written in the vault: git takes a folder that holds one for a repository. Give the note another name.';
 const VAULT_IGNORE = 'What the vault\'s git ignores is its owner\'s to say: no .gitignore is written there by an agent. The action is denied.';
@@ -203,15 +211,18 @@ function judge(p: RunPolicy, a: Action): Verdict {
   const vault = p.vault === undefined ? null : real(p.vault);
   /**
    * What no write reaches inside the vault, by a file tool or a command, before any other rule of it: a path its owner has uncommitted
-   * (compared folded: another case or unicode form of a name is the same note on most disks), a `.git` folder at any depth, a file
+   * (compared folded: another case or unicode form of a name is the same note on most disks), a `.git` folder at any depth, a file git
+   * ignores there (nothing could bring it back), a file
    * named `HEAD` (with it a folder can pass for a git directory) and a `.gitignore` (it would hide files from drover's commit and check). Null for a path that is not in the vault, and for one none of these names.
    */
+  const ignored = new Set((p.vaultIgnored ?? []).map(named));
   const vaultDenied = (path: string): Verdict | null => {
     if (vault === null || path === vault || !inside(vault, path)) return null;
-    const at = fold(path);
-    if (p.vaultDirty?.paths.some(d => inside(fold(d).replace(/\/+$/, ''), at))) return hard(VAULT_DIRTY(p.vaultDirty.file));
+    const at = named(path);
+    if (p.vaultDirty?.paths.some(d => inside(named(d).replace(/\/+$/, ''), at))) return hard(VAULT_DIRTY(p.vaultDirty.file));
     if (at.split('/').includes('.git')) return hard(VAULT_GIT);
-    const name = fold(basename(path));
+    if (ignored.has(at)) return hard(VAULT_IGNORED);
+    const name = named(basename(path));
     return name === 'head' ? hard(VAULT_HEAD) : name === '.gitignore' ? hard(VAULT_IGNORE) : null;
   };
   const never = { cwd, worktrees: [...worktrees.map(w => w.path), ...(vault === null ? [] : [vault])], runDir: run, projectRoot: p.projectRoot, extra: p.neverAutoExtra, secretFiles: p.secretFiles, searchIgnores: p.searchIgnores, ticketDir: ticket };
@@ -285,7 +296,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
     const kept = file.kind === 'write' ? vaultDenied(path) : null;
     if (kept) return kept;
     // git runs what a `.git` folder's config names, wherever the folder lies: a file tool makes or changes none, the run directory included
-    if (file.kind === 'write' && fold(path).split('/').includes('.git')) return hard(`drover does not let a file tool write inside a .git folder: ${path.slice(0, 80)}`);
+    if (file.kind === 'write' && named(path).split('/').includes('.git')) return hard(`drover does not let a file tool write inside a .git folder: ${path.slice(0, 80)}`);
     const mine = ownFiles(path, file.kind === 'write', file.kind === 'read' && (file.search !== undefined || file.names !== undefined || file.wide === true || file.list === true));
     const judged = { ...file, path };
     // The run directory is the agent's to write, but not as a place for files an agent program reads its orders from.

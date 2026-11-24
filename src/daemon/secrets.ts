@@ -40,7 +40,8 @@ const kept = new Map<string, Kept>();
 /** Tickets remembered; the one asked about longest ago is forgotten first. */
 const MAX_KEPT = 32;
 
-export interface Roots { runDir: string; projectRoot: string; worktrees: { repo: string; path: string }[] }
+/** `vault`: a keeper seat's knowledge vault (`RunPolicy.vault`), walked as one more tree: its secret-named files are not a search's to read either. */
+export interface Roots { runDir: string; projectRoot: string; worktrees: { repo: string; path: string }[]; vault?: string }
 /** `groups`: per worktree (its path as given, and real), the real paths of its secret files; null when not known. */
 /** `searchIgnores`: a `.ignore` or `.rgignore` file lies somewhere in a worktree, so a search may read what git ignores (`RunPolicy.searchIgnores`). */
 export interface Found { groups: { root: string; real: string; files: string[] }[] | null; version: string; searchIgnores?: boolean }
@@ -64,7 +65,7 @@ export function secretsOf(
   }
   const started = now();
   if (started < state.waitUntil) return { groups: null, version: '' };
-  const worktrees = roots.worktrees.map(w => ({ root: w.path, real: real(w.path) }));
+  const worktrees = [...roots.worktrees.map(w => w.path), ...(roots.vault === undefined ? [] : [roots.vault])].map(path => ({ root: path, real: real(path) }));
   const ctx = { cwd: worktrees[0]?.real ?? '/', worktrees: worktrees.map(w => w.real), runDir: roots.runDir, projectRoot: roots.projectRoot, extra: [], secretFiles: null };
   const isSecret = (path: string): boolean => neverAuto({ kind: 'read', path }, ctx) === 'secrets';
 
