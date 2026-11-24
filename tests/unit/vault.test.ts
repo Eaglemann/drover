@@ -3,11 +3,11 @@ import * as fs from 'node:fs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { realVault, TEST_VAULT } from '../../src/config/vault';
+import { realVault, TEST_TEMP, TEST_VAULT, vaultTempProblem } from '../../src/config/vault';
 import { type Change, type Checkout, type GitReader, realGit } from '../../src/engine/git';
 import {
   checkCommit, commitKeeper, type Hit, ignoredChanges, keeperPaths, MAX_DIRTY, MAX_HITS_SHOWN, MAX_VAULT_BYTES, MAX_VAULT_FILES, pathHits, scanDiff, SECRET_PATTERNS, SKIP,
-  vaultReady, vaultSubject,
+  vaultMessage, vaultReady, vaultSubject,
 } from '../../src/engine/vault';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
@@ -46,6 +46,15 @@ const state = (v: string): string => `${sh(v, 'status', '--porcelain=v2', '-z', 
 const staged = (v: string): string => sh(v, 'diff', '--cached', '--name-only');
 const read = (v: string, rel: string): string => readFileSync(join(v, rel), 'utf8');
 const SHA = /^[0-9a-f]{40}$/;
+/** What the daemon writes as a vault commit's message: the fixed subject, and the line that names the run and holds a nonce. */
+const MSG = vaultMessage('S-1', 'after pr', 7);
+const NOT_REVERTED = 'nothing was reverted: the commit is not one drover made here, or its paths changed since';
+/** The revert's commit, or null when nothing was reverted (with the one fixed text for that). */
+async function revert(co: Checkout, sha: string, branch: string): Promise<string | null> {
+  const r = await realGit.revertPaths(co, sha, branch);
+  if (!r.ok) expect(r.output).toBe(NOT_REVERTED);
+  return r.ok ? r.sha : null;
+}
 
 const BASE = { 'staged.md': 's0', 'modified.md': 'm0', 'del.md': 'd0', 'old.md': 'o0', 'gone.md': 'g0' };
 /** What an owner leaves uncommitted, of every kind: a staged change, a staged new file, a change, a deletion, an intent to add, an untracked file. */
@@ -75,7 +84,7 @@ async function seat(keeper: (v: string) => void = keeperWrites, files: Record<st
   const before = state(v);
   const start = await ready(v);
   keeper(v);
-  const r = await commitKeeper(GIT, start, vaultSubject('S-1', 'after pr'));
+  const r = await commitKeeper(GIT, start, MSG);
   if (r === 'none' || 'failed' in r) throw new Error(`nothing was committed: ${JSON.stringify(r)}`);
   return { v, start, before, r };
 }
@@ -110,6 +119,8 @@ test.each<[string, (v: string) => unknown, string]>([
   ['a cherry-pick under way', v => writeFileSync(join(v, '.git/CHERRY_PICK_HEAD'), 'x'), SKIP.midway],
   ['a revert under way', v => writeFileSync(join(v, '.git/REVERT_HEAD'), 'x'), SKIP.midway],
   ['a bisect under way', v => writeFileSync(join(v, '.git/BISECT_LOG'), 'x'), SKIP.midway],
+  ['a cherry-pick of several commits between two of them', v => mkdirSync(join(v, '.git/sequencer')), SKIP.midway],
+  ['a head that names something that is no branch', v => { sh(v, 'update-ref', 'refs/remotes/origin/main', 'HEAD'); sh(v, 'symbolic-ref', 'HEAD', 'refs/remotes/origin/main'); }, SKIP.detached],
   ['a relative hooks path', v => sh(v, 'config', 'core.hooksPath', '.githooks'), SKIP.unsafe],
   ['a hooks path inside the vault, absolute', v => sh(v, 'config', 'core.hooksPath', join(v, 'hooks')), SKIP.unsafe],
   ['a filter program', v => sh(v, 'config', 'filter.x.clean', 'sh tools/clean'), SKIP.unsafe],
@@ -127,7 +138,7 @@ test('500 uncommitted paths are not too many, and a project with no vault has no
   expect(await vaultReady(GIT, { ...config(v), vault: undefined })).toEqual({ skip: SKIP.gone });
   expect(SKIP).toEqual({
     gone: 'the vault folder is not there', notRepo: 'the vault is not the top of a git repository', unread: 'git could not read the vault', empty: 'the vault has no commit yet',
-    detached: 'the vault is on no branch', midway: 'the vault is in the middle of a merge, a rebase or a cherry-pick',
+    detached: 'the vault is on no branch', midway: 'the vault is in the middle of a merge, a rebase, a cherry-pick, a revert, a bisect or an am',
     unsafe: 'the vault\'s git config names a program drover does not know as safe', tooDirty: 'the vault has more than 500 uncommitted paths',
   });
   expect([MAX_VAULT_FILES, MAX_VAULT_BYTES, MAX_HITS_SHOWN, MAX_DIRTY]).toEqual([200, 2 * 1024 * 1024, 50, 500]);
@@ -160,7 +171,7 @@ test('commitKeeper commits only what changed since the seat started; the owner\'
   expect(state(v)).toBe(before); // exactly as before the seat: nothing of the owner's was staged, unstaged, committed or rewritten
   ownersBytes(v);
   expect(sh(v, 'symbolic-ref', '--short', 'HEAD')).toBe('main\n');
-  expect(await commitKeeper(GIT, start, 'x')).toBe('none');
+  expect(await commitKeeper(GIT, start, MSG)).toBe('none');
   expect(sh(v, 'rev-parse', 'HEAD').trim()).toBe(r.sha);
 });
 
@@ -171,7 +182,7 @@ test('the vault\'s commit is not signed, and is made in a vault with no git user
   sh(v, 'config', 'commit.gpgSign', 'true');
   sh(v, 'config', 'gpg.program', '/usr/bin/false');
   write(v, { 'notes/n.md': 'n' });
-  expect(await realGit.commitPaths(at(v), ['notes/n.md'], 'm', 'main')).toMatchObject({ ok: true });
+  expect(await realGit.commitPaths(at(v), ['notes/n.md'], MSG, 'main')).toMatchObject({ ok: true });
   expect(sh(v, 'log', '-1', '--format=%an %G?')).toBe('drover N\n');
 });
 
@@ -186,7 +197,7 @@ test('nothing is pushed, fetched or changed about a remote', async () => {
   });
   const was = sh(origin, 'rev-parse', 'main');
   const gitConfig = read(v, '.git/config');
-  expect(await realGit.revertPaths(at(v), r.sha, 'main')).toMatch(SHA);
+  expect(await revert(at(v), r.sha, 'main')).toMatch(SHA);
   expect(sh(origin, 'rev-parse', 'main')).toBe(was);
   expect(sh(origin, 'for-each-ref')).toBe(`${was.trim()} commit\trefs/heads/main\n`);
   expect(sh(v, 'rev-parse', 'origin/main')).toBe(was); // the remote-tracking ref did not move either
@@ -208,16 +219,16 @@ test('no hook, no config hook, no monitor and no filter runs at the vault\'s com
   expect(ran(marker)).toBe(false);
   expect(await realGit.dirty(co)).toEqual(['a.md', 'notes/n.md']);
   expect(await realGit.ignoredFiles(co)).toEqual([]);
-  const made = await realGit.commitPaths(co, ['a.md', 'notes/n.md'], 'm', 'main');
+  const made = await realGit.commitPaths(co, ['a.md', 'notes/n.md'], MSG, 'main');
   if (!made.ok) throw new Error(made.output);
-  expect(await realGit.revertPaths(co, made.sha, 'main')).toMatch(SHA);
+  expect(await revert(co, made.sha, 'main')).toMatch(SHA);
   write(v, { 'notes/again.md': 'n' });
   writeFileSync(join(v, '.git/refs/heads/main.lock'), '');
-  expect(await realGit.commitPaths(co, ['notes/again.md'], 'm', 'main')).toEqual({ ok: false, output: 'git refused the commit' }); // the path reset ran too
+  expect(await realGit.commitPaths(co, ['notes/again.md'], MSG, 'main')).toEqual({ ok: false, output: 'git refused the commit' }); // the path reset ran too
   rmSync(join(v, '.git/refs/heads/main.lock'));
   expect(await checkCommit(GIT, co, made)).toEqual([]); // the commit is read back too, and no program is started for that
   expect(ran(marker)).toBe(false);
-  expect((await realGit.commitInfo(co, made.sha))!.subject).toBe('m'); // and the commit was made
+  expect((await realGit.commitInfo(co, made.sha))!.subject).toBe('drover: S-1 notes (after pr)'); // and the commit was made
   sh(v, 'commit', '-q', '--allow-empty', '-m', 'by hand'); // a person's own git does run them: the test would see one that fired
   expect(ran(marker)).toBe(true);
 });
@@ -229,8 +240,8 @@ test('a commit that git refuses leaves nothing staged and no file changed', asyn
   keeperWrites(v);
   const afterKeeperWrote = state(v);
   writeFileSync(join(v, '.git/refs/heads/main.lock'), ''); // the add succeeds, the commit cannot move the branch
-  expect(await realGit.commitPaths(start.co, ['gone.md', 'notes/new.md', 'old.md'], 'm', 'main')).toEqual({ ok: false, output: 'git refused the commit' });
-  expect(await commitKeeper(GIT, start, 'm')).toEqual({ failed: 'git refused the commit' });
+  expect(await realGit.commitPaths(start.co, ['gone.md', 'notes/new.md', 'old.md'], MSG, 'main')).toEqual({ ok: false, output: 'git refused the commit' });
+  expect(await commitKeeper(GIT, start, MSG)).toEqual({ failed: 'git refused the commit' });
   rmSync(join(v, '.git/refs/heads/main.lock'));
   expect(staged(v)).toBe('newstaged.md\nstaged.md\n');
   expect(state(v)).toBe(afterKeeperWrote);
@@ -243,20 +254,20 @@ test('a revert that git refuses leaves the commit, its files and the owner\'s wo
   const { v, start, r } = await seat();
   const before = state(v);
   writeFileSync(join(v, '.git/refs/heads/main.lock'), ''); // the paths are taken back, the commit cannot move the branch
-  expect(await realGit.revertPaths(start.co, r.sha, 'main')).toBeNull();
+  expect(await revert(start.co, r.sha, 'main')).toBeNull();
   rmSync(join(v, '.git/refs/heads/main.lock'));
   expect(state(v)).toBe(before);
   expect(sh(v, 'rev-parse', 'HEAD').trim()).toBe(r.sha);
   expect([read(v, 'notes/new.md'), read(v, 'old.md'), existsSync(join(v, 'gone.md'))]).toEqual(['new', 'o1', false]);
   ownersBytes(v);
-  expect(await realGit.revertPaths(start.co, r.sha, 'main')).toMatch(SHA); // and it can be undone once git lets it
+  expect(await revert(start.co, r.sha, 'main')).toMatch(SHA); // and it can be undone once git lets it
 });
 
 test('a path that cannot be staged is refused the same way', async () => {
   const v = tempVault(BASE);
   ownersWork(v);
   const before = state(v);
-  expect(await realGit.commitPaths(at(v), ['old.md', 'never-there.md'], 'm', 'main')).toEqual({ ok: false, output: 'the paths could not be staged' });
+  expect(await realGit.commitPaths(at(v), ['old.md', 'never-there.md'], MSG, 'main')).toEqual({ ok: false, output: 'the paths could not be staged' });
   expect(state(v)).toBe(before);
 });
 
@@ -275,7 +286,7 @@ test.each<[string, string[]]>([
   const path = process.env.PATH;
   process.env.PATH = `${bin}:${path}`;
   try {
-    expect(await realGit.commitPaths(at(v), paths, 'm', 'main')).toEqual({ ok: false, output: 'these are not paths drover commits' });
+    expect(await realGit.commitPaths(at(v), paths, MSG, 'main')).toEqual({ ok: false, output: 'these are not paths drover commits' });
     expect(ran(marker)).toBe(false);
     expect(await realGit.dirty(at(v))).toBeNull(); // any git call would have been the stand-in
     expect(ran(marker)).toBe(true);
@@ -291,34 +302,34 @@ test('commitPaths refuses a branch that is not checked out, a detached head, a v
   write(v, { 'old.md': 'o1' });
   const before = state(v);
   const refused = { ok: false as const, output: 'the repository is not on its branch, has no commit yet or is in the middle of something' };
-  expect(await realGit.commitPaths(at(v), ['old.md'], 'm', 'other')).toEqual(refused);
-  expect(await realGit.commitPaths(at(v), ['old.md'], 'm', '')).toEqual(refused);
+  expect(await realGit.commitPaths(at(v), ['old.md'], MSG, 'other')).toEqual(refused);
+  expect(await realGit.commitPaths(at(v), ['old.md'], MSG, '')).toEqual(refused);
   for (const name of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG']) {
     writeFileSync(join(v, '.git', name), 'x');
     expect(realGit.midway(at(v))).toBe(true);
-    expect(await realGit.commitPaths(at(v), ['old.md'], 'm', 'main')).toEqual(refused);
+    expect(await realGit.commitPaths(at(v), ['old.md'], MSG, 'main')).toEqual(refused);
     rmSync(join(v, '.git', name));
   }
   expect(realGit.midway(at(v))).toBe(false);
   expect(state(v)).toBe(before);
   const head = sh(v, 'rev-parse', 'HEAD').trim();
   sh(v, 'update-ref', '--no-deref', 'HEAD', head); // detached, the index and the files as they are
-  expect(await realGit.commitPaths(at(v), ['old.md'], 'm', 'main')).toEqual(refused);
+  expect(await realGit.commitPaths(at(v), ['old.md'], MSG, 'main')).toEqual(refused);
   expect(sh(v, 'rev-parse', 'HEAD').trim()).toBe(head);
   const fresh = tmp('vault-');
   sh(fresh, 'init', '-q', '-b', 'main');
   write(fresh, { 'a.md': 'a' });
-  expect(await realGit.commitPaths(at(fresh), ['a.md'], 'm', 'main')).toEqual(refused);
+  expect(await realGit.commitPaths(at(fresh), ['a.md'], MSG, 'main')).toEqual(refused);
   expect(sh(fresh, 'status', '--porcelain')).toBe('?? a.md\n');
 });
 
 test('revertPaths undoes that one commit in a new commit and leaves the owner\'s changes alone', async () => {
   const { v, start, before, r } = await seat();
-  const back = await realGit.revertPaths(start.co, r.sha, 'main');
+  const back = await revert(start.co, r.sha, 'main');
   expect(back).toMatch(SHA);
   expect(back).toBe(sh(v, 'rev-parse', 'HEAD').trim());
   expect(sh(v, 'rev-parse', 'HEAD^').trim()).toBe(r.sha);
-  expect([existsSync(join(v, 'notes/new.md')), existsSync(join(v, 'notes')), read(v, 'old.md'), read(v, 'gone.md')]).toEqual([false, false, 'o0', 'g0']);
+  expect([existsSync(join(v, 'notes/new.md')), existsSync(join(v, 'notes')), read(v, 'old.md'), read(v, 'gone.md')]).toEqual([false, true, 'o0', 'g0']); // the note is gone, its folder is left
   expect(state(v)).toBe(before);
   ownersBytes(v);
   expect(sh(v, 'show', '--name-status', '--format=%an <%ae> %s', 'HEAD')).toBe('drover <drover@localhost> Revert "drover: S-1 notes (after pr)"\n\nA\tgone.md\nD\tnotes/new.md\nM\told.md\n');
@@ -326,7 +337,7 @@ test('revertPaths undoes that one commit in a new commit and leaves the owner\'s
   expect(sh(v, 'symbolic-ref', '--short', 'HEAD')).toBe('main\n');
   // The owner commits a note of their own; reverting the revert (what an approve does) still brings the three paths back.
   sh(v, 'commit', '-q', '-m', 'mine', '--only', 'staged.md');
-  const again = await realGit.revertPaths(start.co, back!, 'main');
+  const again = await revert(start.co, back!, 'main');
   expect(again).toMatch(SHA);
   expect([read(v, 'notes/new.md'), read(v, 'old.md'), existsSync(join(v, 'gone.md'))]).toEqual(['new', 'o1', false]);
   expect(sh(v, 'log', '-1', '--format=%s')).toBe('Revert "Revert "drover: S-1 notes (after pr)""\n');
@@ -337,17 +348,17 @@ test('revertPaths undoes that one commit in a new commit and leaves the owner\'s
 test('reverting a commit that only added files leaves the branch checked out, and so does one that only changed files', async () => {
   const added = await seat(v => write(v, { 'notes/a.md': 'a', 'notes/b.md': 'b' }));
   expect(sh(added.v, 'show', '--name-status', '--format=', 'HEAD')).toBe('A\tnotes/a.md\nA\tnotes/b.md\n');
-  expect(await realGit.revertPaths(added.start.co, added.r.sha, 'main')).toMatch(SHA);
+  expect(await revert(added.start.co, added.r.sha, 'main')).toMatch(SHA);
   expect(sh(added.v, 'symbolic-ref', '--short', 'HEAD')).toBe('main\n');
-  expect(existsSync(join(added.v, 'notes'))).toBe(false);
+  expect(readdirSync(join(added.v, 'notes'))).toEqual([]);
   expect(state(added.v)).toBe(added.before);
   const changed = await seat(v => write(v, { 'old.md': 'o1', 'gone.md': 'g1' }));
-  expect(await realGit.revertPaths(changed.start.co, changed.r.sha, 'main')).toMatch(SHA);
+  expect(await revert(changed.start.co, changed.r.sha, 'main')).toMatch(SHA);
   expect(sh(changed.v, 'symbolic-ref', '--short', 'HEAD')).toBe('main\n');
   expect([read(changed.v, 'old.md'), read(changed.v, 'gone.md')]).toEqual(['o0', 'g0']);
   expect(state(changed.v)).toBe(changed.before);
   const removed = await seat(v => rmSync(join(v, 'gone.md')));
-  expect(await realGit.revertPaths(removed.start.co, removed.r.sha, 'main')).toMatch(SHA);
+  expect(await revert(removed.start.co, removed.r.sha, 'main')).toMatch(SHA);
   expect([sh(removed.v, 'symbolic-ref', '--short', 'HEAD'), read(removed.v, 'gone.md')]).toEqual(['main\n', 'g0']);
   expect(state(removed.v)).toBe(removed.before);
 });
@@ -363,7 +374,7 @@ test.each<[string, (v: string) => unknown]>([
   change(v);
   const before = state(v);
   const head = sh(v, 'rev-parse', 'HEAD');
-  expect(await realGit.revertPaths(start.co, r.sha, 'main')).toBeNull();
+  expect(await revert(start.co, r.sha, 'main')).toBeNull();
   expect(sh(v, 'rev-parse', 'HEAD')).toBe(head);
   expect(state(v)).toBe(before);
 });
@@ -372,17 +383,17 @@ test('revertPaths refuses another branch, a vault in the middle of something, a 
   const { v, start, r } = await seat();
   const before = state(v);
   const root = sh(v, 'rev-list', '--max-parents=0', 'HEAD').trim();
-  expect(await realGit.revertPaths(start.co, r.sha, 'other')).toBeNull();
-  expect(await realGit.revertPaths(start.co, root, 'main')).toBeNull();
-  for (const id of ['HEAD', 'main', '--all', `${r.sha}^`, '', 'f'.repeat(40)]) expect(await realGit.revertPaths(start.co, id, 'main')).toBeNull();
+  expect(await revert(start.co, r.sha, 'other')).toBeNull();
+  expect(await revert(start.co, root, 'main')).toBeNull();
+  for (const id of ['HEAD', 'main', '--all', `${r.sha}^`, '', 'f'.repeat(40)]) expect(await revert(start.co, id, 'main')).toBeNull();
   writeFileSync(join(v, '.git/MERGE_HEAD'), 'x');
-  expect(await realGit.revertPaths(start.co, r.sha, 'main')).toBeNull();
+  expect(await revert(start.co, r.sha, 'main')).toBeNull();
   rmSync(join(v, '.git/MERGE_HEAD'));
   expect(state(v)).toBe(before);
   expect(sh(v, 'rev-parse', 'HEAD').trim()).toBe(r.sha);
   const merge = sh(v, 'commit-tree', '-p', r.sha, '-p', root, '-m', 'merge', `${r.sha}^{tree}`).trim();
-  expect(await realGit.revertPaths(start.co, merge, 'main')).toBeNull();
-  expect(await realGit.revertPaths(start.co, r.sha, 'main')).toMatch(SHA); // and the commit itself can still be undone
+  expect(await revert(start.co, merge, 'main')).toBeNull();
+  expect(await revert(start.co, r.sha, 'main')).toMatch(SHA); // and the commit itself can still be undone
 });
 
 test('a repository that appeared inside the vault is never staged', async () => {
@@ -405,9 +416,9 @@ test('a repository that appeared inside the vault is never staged', async () => 
   write(v, { 'notes/ok.md': 'a note beside it' });
   const stagedBefore = staged(v);
   expect(ran(marker)).toBe(false);
-  expect(await commitKeeper(GIT, start, 'x')).toEqual({ failed: 'a repository appeared inside the vault' });
-  expect(await realGit.commitPaths(start.co, ['sub'], 'x', 'main')).toEqual({ ok: false, output: 'these are not paths drover commits' });
-  expect(await realGit.commitPaths(start.co, ['notes/ok.md', 'sub/'], 'x', 'main')).toEqual({ ok: false, output: 'these are not paths drover commits' });
+  expect(await commitKeeper(GIT, start, MSG)).toEqual({ failed: 'a repository appeared inside the vault' });
+  expect(await realGit.commitPaths(start.co, ['sub'], MSG, 'main')).toEqual({ ok: false, output: 'these are not paths drover commits' });
+  expect(await realGit.commitPaths(start.co, ['notes/ok.md', 'sub/'], MSG, 'main')).toEqual({ ok: false, output: 'these are not paths drover commits' });
   expect(staged(v)).toBe(stagedBefore);
   expect(sh(v, 'ls-files', '-s', 'sub', 'notes')).toBe('');
   expect(sh(v, 'rev-parse', 'HEAD').trim()).toBe(start.head);
@@ -431,11 +442,11 @@ test('a repository inside the vault refuses the commit before any git is asked t
   const calls: string[] = [];
   const git = { dirty: async () => ['notes/a.md', 'sub'], commitPaths: async () => (calls.push('commitPaths'), { ok: true, sha: 's', parent: 'p' }) } as unknown as GitReader;
   write(v, { 'sub/.git/HEAD': 'x', 'notes/a.md': 'a' });
-  expect(await commitKeeper({ git }, { co: at(v), branch: 'main', dirty: [] }, 'x')).toEqual({ failed: 'a repository appeared inside the vault' });
-  expect(await commitKeeper({ git: { ...git, dirty: async () => ['notes/a.md', 'other/'] } }, { co: at(v), branch: 'main', dirty: [] }, 'x')).toEqual({ failed: 'a repository appeared inside the vault' });
+  expect(await commitKeeper({ git }, { co: at(v), branch: 'main', dirty: [] }, MSG)).toEqual({ failed: 'a repository appeared inside the vault' });
+  expect(await commitKeeper({ git: { ...git, dirty: async () => ['notes/a.md', 'other/'] } }, { co: at(v), branch: 'main', dirty: [] }, MSG)).toEqual({ failed: 'a repository appeared inside the vault' });
   expect(calls).toEqual([]);
-  expect(await commitKeeper({ git: { ...git, dirty: async () => null } }, { co: at(v), branch: 'main', dirty: [] }, 'x')).toEqual({ failed: SKIP.unread });
-  expect(await commitKeeper({ git: { ...git, dirty: async () => ['notes/a.md'] } }, { co: at(v), branch: 'main', dirty: [] }, 'x')).toEqual({ sha: 's', parent: 'p', paths: ['notes/a.md'] });
+  expect(await commitKeeper({ git: { ...git, dirty: async () => null } }, { co: at(v), branch: 'main', dirty: [] }, MSG)).toEqual({ failed: SKIP.unread });
+  expect(await commitKeeper({ git: { ...git, dirty: async () => ['notes/a.md'] } }, { co: at(v), branch: 'main', dirty: [] }, MSG)).toEqual({ sha: 's', parent: 'p', paths: ['notes/a.md'] });
 });
 
 test('names git would read as more than a name are committed as names', async () => {
@@ -445,12 +456,12 @@ test('names git would read as more than a name are committed as names', async ()
   const before = state(v);
   const start = await ready(v);
   for (const name of names) writeFileSync(join(v, name), 'k');
-  const r = await commitKeeper(GIT, start, vaultSubject('S-1', 'review'));
+  const r = await commitKeeper(GIT, start, vaultMessage('S-1', 'review', 8));
   expect((r as { paths: string[] }).paths).toEqual([...names].sort());
   expect(sh(v, 'show', '--name-only', '--format=', '-z', 'HEAD').split('\0').filter(Boolean).sort()).toEqual([...names].sort());
   expect(state(v)).toBe(before); // `*.md` and `[ab].md` did not take a.md, b.md or mine.md with them
   expect([sh(v, 'show', 'HEAD:a.md'), read(v, 'a.md'), read(v, 'mine.md')]).toEqual(['a', 'a1', 'x']);
-  expect(await realGit.revertPaths(start.co, (r as { sha: string }).sha, 'main')).toMatch(SHA);
+  expect(await revert(start.co, (r as { sha: string }).sha, 'main')).toMatch(SHA);
   expect(names.filter(name => existsSync(join(v, name)))).toEqual([]);
   expect(state(v)).toBe(before);
 });
@@ -463,7 +474,7 @@ test('what git ignores is listed one by one and is never part of the dirty set o
   expect(found.map(i => [i.path, i.size])).toEqual([['cache/a', 1], ['cache/b', 2]]);
   expect(found[0]!.mtimeMs).toBe(fs.lstatSync(join(v, 'cache/a')).mtimeMs);
   expect(await realGit.dirty(co)).toEqual([]);
-  expect(await commitKeeper(GIT, { co, branch: 'main', dirty: [] }, 'x')).toBe('none');
+  expect(await commitKeeper(GIT, { co, branch: 'main', dirty: [] }, MSG)).toBe('none');
   expect(ignoredChanges([{ path: 'cache/a', size: 1, mtimeMs: 5 }], [{ path: 'cache/a', size: 2, mtimeMs: 6 }, { path: 'cache/b', size: 1, mtimeMs: 6 }])).toEqual(['cache/a', 'cache/b']);
   expect(ignoredChanges(found, found)).toEqual([]);
   expect(ignoredChanges(found, [{ ...found[0]!, mtimeMs: found[0]!.mtimeMs + 1 }])).toEqual(['cache/a']);
@@ -538,16 +549,31 @@ test('a hit is reported at its own file and line, in a commit that also removes,
   ]); // nothing for the removed file: its lines went away
 });
 
-test('a diff git lays out in another way than the list of changes is not guessed at: the commit could not be read', async () => {
-  const moved = Array.from({ length: 12 }, (_, i) => `a line of a note that moves, number ${i + 1}`);
-  const { v, start, r } = await seat(v => {
-    rmSync(join(v, 'r-old.md'));
-    write(v, { 'r-new.md': moved.join('\n') });
-  }, { 'r-old.md': moved.join('\n') }, () => {});
-  expect(await checkCommit(GIT, start.co, r)).toEqual([]);
-  sh(v, 'config', 'diff.renames', 'false'); // the owner's own setting: two sections for what the list calls one rename
-  expect(await checkCommit(GIT, start.co, r)).toEqual([{ path: '.', line: null, what: 'the commit could not be read' }]);
-  expect(await checkCommit(GIT, start.co, { sha: 'f'.repeat(40), parent: r.parent })).toEqual([{ path: '.', line: null, what: 'the commit could not be read' }]);
+test('the owner\'s own diff settings do not move a hit to another file or make a rename unreadable', async () => {
+  const order = join(tmp('vault-order-'), 'order');
+  writeFileSync(order, 'm-secret.md\nz-last.md\n');
+  const { start, r } = await seat(v => {
+    write(v, { 'a-first.md': `${'x\n'.repeat(30)}an innocent edit\n`, 'm-secret.md': 'line1\n-----BEGIN RSA PRIVATE KEY-----\n', 'z-last.md': 'clean\n' });
+    fs.renameSync(join(v, 'ren.md'), join(v, 'ren2.md'));
+  }, { 'a-first.md': 'x\n'.repeat(30), 'ren.md': 'same content long enough to be a rename\n'.repeat(5) }, v => {
+    for (const [key, value] of [['diff.orderFile', order], ['diff.renames', 'false'], ['diff.noprefix', 'true'], ['diff.relative', 'true'], ['diff.context', '0'], ['diff.mnemonicPrefix', 'true']]) sh(v, 'config', key!, value!);
+  });
+  expect(r.paths).toEqual(['a-first.md', 'm-secret.md', 'ren.md', 'ren2.md', 'z-last.md']);
+  expect(await checkCommit(GIT, start.co, r)).toEqual([{ path: 'm-secret.md', line: 2, what: 'private key' }]);
+});
+
+test('a diff that has not one section for each change is not guessed at: the commit could not be read', async () => {
+  const co = at('/nowhere/vault');
+  const section = (name: string): string => diffOf(name, '-----BEGIN PRIVATE KEY-----');
+  const git = (diff: string | null, changes: Change[] | null = [{ path: 'a.md', status: 'A' }]) => ({
+    droverCommit: async () => ({ parent: 'p', message: MSG }), changes: async () => changes, diffTrees: async () => (diff === null ? null : { text: diff, cut: false }),
+  }) as unknown as GitReader;
+  const unread = [{ path: '.', line: null, what: 'the commit could not be read' }];
+  expect(await checkCommit({ git: git(section('a.md')) }, co, { sha: 's', parent: 'p' })).toEqual([{ path: 'a.md', line: 1, what: 'private key' }]);
+  expect(await checkCommit({ git: git(section('a.md') + section('b.md')) }, co, { sha: 's', parent: 'p' })).toEqual(unread);
+  expect(await checkCommit({ git: git('') }, co, { sha: 's', parent: 'p' })).toEqual(unread);
+  expect(await checkCommit({ git: git(null) }, co, { sha: 's', parent: 'p' })).toEqual(unread);
+  expect(await checkCommit({ git: git('', null) }, co, { sha: 's', parent: 'p' })).toEqual(unread);
 });
 
 test('a note whose name is not plain ASCII is reported under its name as changes gives it', async () => {
@@ -569,22 +595,28 @@ test('ordinary notes hit nothing', () => {
 
 test('the secret patterns are the fixed list, and each finds its kind and nothing of an ordinary sentence', () => {
   expect(SECRET_PATTERNS.map(p => [p.name, String(p.re)])).toEqual([
-    ['private key', '/-----BEGIN [A-Z ]*PRIVATE KEY-----/'],
+    ['private key', '/-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/'],
     ['aws access key', '/\\b(AKIA|ASIA)[0-9A-Z]{16}\\b/'],
     ['github token', '/\\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\\b/'],
     ['slack token', '/\\bxox[abprs]-[A-Za-z0-9-]{10,}\\b/'],
     ['api key', '/\\bsk-[A-Za-z0-9_-]{20,}\\b/'],
     ['jwt', '/\\beyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b/'],
-    ['assigned secret', '/\\b(password|passwd|secret|token|api[_-]?key|private[_-]?key)\\b\\s*[:=]\\s*["\']?[^\\s"\']{12,}/i'],
+    ['assigned secret', '/(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key|private[_-]?key)(?:[_-][A-Za-z0-9]{1,20}){0,3}["\']?\\s*[:=]\\s*["\']?[^\\s"\']{12,}/i'],
     ['url with a password', '/\\b[a-z][a-z0-9+.-]*:\\/\\/[^\\s:\\/@]+:[^\\s:\\/@]{6,}@/i'],
+    ['stripe key', '/\\b[sr]k_live_[A-Za-z0-9]{16,}/'],
+    ['google api key', '/\\bAIza[A-Za-z0-9_-]{35}/'],
+    ['gitlab token', '/\\bglpat-[A-Za-z0-9_-]{20,}/'],
+    ['npm token', '/\\bnpm_[A-Za-z0-9]{36}/'],
+    ['authorization header', '/\\bAuthorization["\']?\\s*[:=]\\s*["\']?(Bearer|Basic)\\s+[A-Za-z0-9._~+\\/=-]{8,}/i'],
   ]);
   const samples = [
     '-----BEGIN EC PRIVATE KEY-----', `key ASIA${'B2'.repeat(8)} here`, `github_pat_${'a_1'.repeat(20)}`, 'xoxp-123456789012', `sk-${'a1_b'.repeat(5)}`,
     `eyJ${'a'.repeat(10)}.eyJ${'b'.repeat(10)}.${'c'.repeat(10)}`, 'API_KEY="abcdefghijkl"', 'https://user:secret1@host/x',
+    `rk_live_${'a1B2'.repeat(6)}`, `AIza${'a1B2_'.repeat(7)}`, `glpat-${'a1B2-'.repeat(4)}`, `npm_${'a1B2'.repeat(9)}`, `Authorization: Bearer ${'a1B2'.repeat(10)}`,
   ];
   const hits = scanDiff(diffOf('n.md', samples.join('\n')), ['n.md']);
   expect(hits.map(h => [h.line, h.what])).toEqual(SECRET_PATTERNS.map((p, i) => [i + 1, p.name]));
-  expect(JSON.stringify(hits)).not.toMatch(/ASIA|github_pat|xoxp|sk-|eyJ|abcdefghijkl|secret1/);
+  expect(JSON.stringify(hits)).not.toMatch(/ASIA|github_pat|xoxp|sk-|eyJ|abcdefghijkl|secret1|a1B2/);
   // one line, two kinds: one hit each
   expect(scanDiff(diffOf('n.md', `token: ghp_${'a'.repeat(36)}`), ['n.md']).map(h => h.what)).toEqual(['github token', 'assigned secret']);
 });
@@ -663,17 +695,261 @@ test('fakeGit answers the vault calls from what a test sets and records each', a
   git.dirtyNow = ['mine.md', 'notes/a.md'];
   git.ignoredNow = [{ path: 'cache/a', size: 1, mtimeMs: 2 }];
   expect(await git.ignoredFiles(co)).toEqual([{ path: 'cache/a', size: 1, mtimeMs: 2 }]);
-  const r = await commitKeeper({ git }, { co, branch: 'main', dirty: ['mine.md'] }, 'drover: S-1 notes (outcome)');
+  const r = await commitKeeper({ git }, { co, branch: 'main', dirty: ['mine.md'] }, MSG);
   expect(r).toEqual({ sha: expect.any(String), parent: 'h0', paths: ['notes/a.md'] });
   const { sha } = r as { sha: string };
-  expect(await git.commitInfo(co, sha)).toMatchObject({ parents: ['h0'], subject: 'drover: S-1 notes (outcome)' });
-  const back = await git.revertPaths(co, sha, 'main');
-  expect(back).not.toBe(sha);
-  expect(await git.commitInfo(co, back!)).toMatchObject({ parents: [sha], subject: 'Revert "drover: S-1 notes (outcome)"' });
+  expect(await git.commitInfo(co, sha)).toMatchObject({ parents: ['h0'], subject: 'drover: S-1 notes (after pr)' });
+  expect(await git.droverCommit(co, sha)).toEqual({ parent: 'h0', message: MSG });
+  expect(await git.droverCommit(co, 'h0')).toBeNull();
+  const back = await git.revertPaths(co, sha, 'main') as { ok: true; sha: string };
+  expect(back).toEqual({ ok: true, sha: expect.any(String) });
+  expect(back.sha).not.toBe(sha);
+  expect(await git.commitInfo(co, back.sha)).toMatchObject({ parents: [sha], subject: 'Revert "drover: S-1 notes (after pr)"' });
+  expect(await git.unlisted(co)).toEqual([]);
+  git.unlistedNow = ['sub/'];
+  expect(await git.unlisted(co)).toEqual(['sub/']);
   expect(git.calls).toEqual([
     'dirty /nowhere/vault', 'ignoredFiles /nowhere/vault', 'midway /nowhere/vault', 'ignoredFiles /nowhere/vault', 'dirty /nowhere/vault',
-    'commitPaths /nowhere/vault main drover: S-1 notes (outcome) notes/a.md', `revertPaths /nowhere/vault main ${sha}`,
+    'commitPaths /nowhere/vault main drover: S-1 notes (after pr) notes/a.md', `revertPaths /nowhere/vault main ${sha}`, 'unlisted /nowhere/vault', 'unlisted /nowhere/vault',
   ]);
   const hits: Hit[] = await checkCommit({ git }, co, { sha, parent: 'h0' });
   expect(hits).toEqual([]);
+});
+
+// ---- Fix round 1 (the review of cb4feb9)
+
+/** `git` first on PATH for the length of `during`: a script that hands every call to the real git and then does `after` (sh; `$real` is git, `$code` its exit code). */
+async function withGit<T>(after: string, during: () => Promise<T>): Promise<T> {
+  const bin = tmp('vault-bin-');
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\nreal='${Bun.which('git')}'\n"$real" "$@"\ncode=$?\n${after}\nexit $code\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    return await during();
+  } finally {
+    process.env.PATH = path;
+  }
+}
+/** As the owner would: none of drover's settings or identity, in the vault. */
+const asOwner = (v: string): string => `env -u GIT_CONFIG_COUNT -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL "$real" -C '${v}'`;
+const NOT_DROVERS = [{ path: '.', line: null, what: 'not a commit drover made' }];
+
+test('a commit by the owner that lands right after drover\'s is never taken for drover\'s: it is not scanned, not reverted, and its file stays', async () => {
+  const v = tempVault({ 'old.md': 'o0' });
+  const start = await ready(v);
+  write(v, { 'notes/new.md': 'keeper note\npassword: correct-horse-battery\n', 'owner-race.md': 'the owner\'s work\n' });
+  const mark = join(tmp('vault-mark-'), 'done');
+  // Right after drover's `commit --only`, before drover can look at what it made, the owner (an app) commits a file of their own.
+  const gap = `case " $* " in *" --only "*) [ -e '${mark}' ] || { : > '${mark}'; ${asOwner(v)} add owner-race.md && ${asOwner(v)} commit -q -m 'owner: my own work' --only owner-race.md; };; esac`;
+  const r = await withGit(gap, () => commitKeeper(GIT, { ...start, dirty: [...start.dirty, 'owner-race.md'] }, MSG));
+  expect(sh(v, 'log', '-2', '--format=%an: %s')).toBe('Vault Owner: owner: my own work\ndrover: drover: S-1 notes (after pr)\n'); // the owner's is the head
+  const owners = sh(v, 'rev-parse', 'HEAD').trim();
+  expect(r).toEqual({ sha: sh(v, 'rev-parse', 'HEAD^').trim(), parent: start.head, paths: ['notes/new.md'] });
+  const mine = r as { sha: string; parent: string };
+  expect(await checkCommit(GIT, start.co, mine)).toEqual([{ path: 'notes/new.md', line: 2, what: 'assigned secret' }]);
+  // Handed the owner's commit all the same (as the read-back from the head once did), nothing looks into it and nothing undoes it.
+  const before = state(v);
+  expect(await checkCommit(GIT, start.co, { sha: owners, parent: mine.sha })).toEqual(NOT_DROVERS);
+  expect(await realGit.revertPaths(start.co, owners, 'main')).toEqual({ ok: false, output: NOT_REVERTED });
+  expect([read(v, 'owner-race.md'), sh(v, 'rev-parse', 'HEAD').trim(), state(v)]).toEqual(['the owner\'s work\n', owners, before]);
+  expect(await checkCommit(GIT, start.co, { sha: mine.sha, parent: owners })).toEqual([{ path: '.', line: null, what: 'the commit could not be read' }]); // its parent is another
+  // drover's own commit is undone around it
+  const back = await revert(start.co, mine.sha, 'main');
+  expect(back).toMatch(SHA);
+  expect([read(v, 'owner-race.md'), existsSync(join(v, 'notes/new.md')), sh(v, 'rev-parse', 'HEAD^').trim()]).toEqual(['the owner\'s work\n', false, owners]);
+  expect(sh(v, 'show', '--name-status', '--format=%an %s', 'HEAD')).toBe('drover Revert "drover: S-1 notes (after pr)"\n\nD\tnotes/new.md\n');
+});
+
+test('only a commit with drover\'s identity and drover\'s own message is drover\'s', async () => {
+  const { v, start, r } = await seat();
+  expect(await realGit.droverCommit(start.co, r.sha)).toEqual({ parent: start.head, message: MSG });
+  expect(sh(v, 'log', '-1', '--format=%B', r.sha)).toBe(`${MSG}\n\n`);
+  const drover = ['-c', 'user.name=drover', '-c', 'user.email=drover@localhost'];
+  const forged: string[] = [];
+  for (const [who, message] of [[drover, 'drover: S-1 notes (after pr)'], [[], MSG], [drover, `${MSG}\nand more`], [drover, MSG.replace(/[0-9a-f]{32}$/, 'not-a-nonce')]] as [string[], string][]) {
+    write(v, { 'mine.md': `x ${forged.length}` });
+    sh(v, 'add', 'mine.md');
+    sh(v, ...who, 'commit', '-q', '--cleanup=verbatim', '-m', message, '--only', 'mine.md');
+    forged.push(sh(v, 'rev-parse', 'HEAD').trim());
+  }
+  for (const sha of forged) {
+    expect(await realGit.droverCommit(start.co, sha)).toBeNull();
+    expect(await checkCommit(GIT, start.co, { sha, parent: sh(v, 'rev-parse', `${sha}^`).trim() })).toEqual(NOT_DROVERS);
+    expect(await realGit.revertPaths(start.co, sha, 'main')).toEqual({ ok: false, output: NOT_REVERTED });
+  }
+  for (const sha of ['HEAD', '--all', '', 'f'.repeat(40)]) expect(await realGit.droverCommit(start.co, sha)).toBeNull();
+  expect(sh(v, 'rev-parse', 'HEAD').trim()).toBe(forged.at(-1)!);
+  // the revert's commit is drover's too, with the same line, so it can be undone in turn
+  const back = (await revert(start.co, r.sha, 'main'))!;
+  expect(await realGit.droverCommit(start.co, back)).toEqual({ parent: forged.at(-1)!, message: `Revert "drover: S-1 notes (after pr)"\n\n${MSG.split('\n')[2]}` });
+});
+
+test('vaultMessage is the fixed subject and a line naming the run with a nonce of the daemon\'s; commitPaths takes no other message and starts no git for one', async () => {
+  expect(MSG).toMatch(/^drover: S-1 notes \(after pr\)\n\ndrover-run: S-1 7 [0-9a-f]{32}$/);
+  expect(vaultMessage('S-1', 'after pr', 7)).not.toBe(MSG);
+  for (const key of ['S-1\nx', '', '../x', 'a b']) expect(() => vaultMessage(key, 'outcome', 1)).toThrow();
+  for (const run of [-1, 1.5, Number.NaN, 2 ** 60]) expect(() => vaultMessage('S-1', 'outcome', run)).toThrow();
+  const v = tempVault();
+  write(v, { 'n.md': 'n' });
+  const ranGit = join(tmp('vault-mark-'), 'ran');
+  await withGit(`echo ran >> '${ranGit}'`, async () => {
+    for (const message of ['m', 'drover: S-1 notes (after pr)', '', `${MSG}\n`, `x\n${MSG}`, MSG.replace('drover-run', 'drover-ran'), `${MSG.slice(0, -1)}G`]) {
+      expect(await realGit.commitPaths(at(v), ['n.md'], message, 'main')).toEqual({ ok: false, output: 'this is not a message drover commits with' });
+    }
+    expect(ran(ranGit)).toBe(false);
+  });
+  expect(sh(v, 'status', '--porcelain')).toBe('?? n.md\n');
+});
+
+test('a commit or a revert that was made and cannot be read back says so, and nothing is put over it', async () => {
+  const v = tempVault({ 'old.md': 'o0' });
+  write(v, { 'old.md': 'o1', 'notes/new.md': 'n' });
+  const noRange = 'case " $* " in *"..HEAD"*) exit 1;; esac'; // the look at what is new since the head fails
+  expect(await withGit(noRange, () => realGit.commitPaths(at(v), ['notes/new.md', 'old.md'], MSG, 'main'))).toEqual({ ok: false, output: 'the commit was made, but could not be read back' });
+  expect(sh(v, 'log', '-1', '--format=%an %s')).toBe('drover drover: S-1 notes (after pr)\n');
+  expect(sh(v, 'status', '--porcelain')).toBe('');
+  expect(await withGit(noRange, () => commitKeeper(GIT, { co: at(v), branch: 'main', dirty: [] }, MSG))).toBe('none');
+  const made = sh(v, 'rev-parse', 'HEAD').trim();
+  expect(await withGit(noRange, () => realGit.revertPaths(at(v), made, 'main'))).toEqual({ ok: false, output: 'the revert was made, but its commit could not be read back' });
+  expect(sh(v, 'log', '-1', '--format=%an %s')).toBe('drover Revert "drover: S-1 notes (after pr)"\n');
+  expect(sh(v, 'status', '--porcelain')).toBe(''); // as the revert left it: Keeper's text is not put back over it
+  expect([read(v, 'old.md'), existsSync(join(v, 'notes/new.md'))]).toEqual(['o0', false]);
+});
+
+test('a file named HEAD is a hit: a git directory written as ordinary files is undone', async () => {
+  const { v, start, r } = await seat(v => {
+    write(v, { 'notes/project-x/HEAD': 'ref: refs/heads/main\n', 'notes/project-x/config': `[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = ${v}\n\tfsmonitor = /nowhere/program\n`, 'notes/project-x/readme.md': 'a note\n' });
+    mkdirSync(join(v, 'notes/project-x/objects'));
+    mkdirSync(join(v, 'notes/project-x/refs'));
+  });
+  expect(r.paths).toEqual(['notes/project-x/HEAD', 'notes/project-x/config', 'notes/project-x/readme.md']); // no `.git` anywhere: nothing refused it
+  const what = 'a file named HEAD: a git directory may be forming';
+  expect(await checkCommit(GIT, start.co, r)).toEqual([{ path: 'notes/project-x/HEAD', line: null, what }]);
+  expect(await revert(start.co, r.sha, 'main')).toMatch(SHA);
+  expect(['HEAD', 'config', 'readme.md'].map(f => existsSync(join(v, 'notes/project-x', f)))).toEqual([false, false, false]);
+  expect(pathHits([{ path: 'HEAD', status: 'A' }, { path: 'a/b/head', status: 'M' }, { path: 'x/Head', status: 'A' }, { path: 'x/HEAD.md', status: 'A' }, { path: 'HEADS', status: 'A' }, { path: 'HEAD/x.md', status: 'A' }, { path: 'aHEAD', status: 'A' }], () => null))
+    .toEqual(['HEAD', 'a/b/head', 'x/Head'].map(path => ({ path, line: null, what })));
+});
+
+test('what git status does not speak for joins the dirty set: a submodule with all in it, and files marked skip-worktree or assume-unchanged', async () => {
+  const v = tempVault({ 'a.md': 'a0', 'b.md': 'b0', 'c.md': 'c0' });
+  const quiet = ['-c', 'user.name=x', '-c', 'user.email=x@x'];
+  mkdirSync(join(v, 'sub'));
+  sh(join(v, 'sub'), 'init', '-q', '-b', 'main');
+  write(v, { 'sub/x.md': 'x' });
+  sh(join(v, 'sub'), 'add', '-A');
+  sh(join(v, 'sub'), ...quiet, 'commit', '-q', '-m', 'x');
+  sh(v, 'add', 'sub');
+  sh(v, 'commit', '-q', '-m', 'the owner\'s own submodule');
+  sh(v, 'update-index', '--skip-worktree', 'a.md');
+  sh(v, 'update-index', '--assume-unchanged', 'b.md');
+  write(v, { 'mine.md': 'x' });
+  expect(await realGit.dirty(at(v))).toEqual(['mine.md']);
+  expect(await realGit.unlisted(at(v))).toEqual(['a.md', 'b.md', 'sub/']);
+  const start = await ready(v);
+  expect(start.dirty).toEqual(['a.md', 'b.md', 'mine.md', 'sub/']);
+  // Keeper writes all three kinds, and a note
+  write(v, { 'a.md': 'a1', 'b.md': 'b1', 'sub/keeper.md': 'k', 'notes/new.md': 'n' });
+  const entries = (): string[] => sh(v, 'ls-files', '-s', '-v').split('\n').filter(line => line !== '' && !line.endsWith('\tnotes/new.md'));
+  const before = entries();
+  expect(await commitKeeper(GIT, start, MSG)).toMatchObject({ paths: ['notes/new.md'] });
+  expect(entries()).toEqual(before); // their entries and their marks are as they were
+  expect([read(v, 'a.md'), read(v, 'b.md'), read(v, 'sub/keeper.md'), sh(v, 'show', 'HEAD:a.md'), sh(v, 'show', 'HEAD:b.md')]).toEqual(['a1', 'b1', 'k', 'a0', 'b0']);
+  // and handed one of them all the same, the commit refuses it
+  write(v, { 'notes/more.md': 'm' });
+  const owners = { ok: false as const, output: 'one of the paths is its owner\'s: staged, or uncommitted before the seat' };
+  for (const paths of [['notes/more.md', 'a.md'], ['sub/keeper.md'], ['mine.md']]) expect(await realGit.commitPaths(start.co, paths, MSG, 'main', start.dirty)).toEqual(owners);
+  expect(sh(v, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=all')).toBe('?? mine.md\n?? notes/more.md\n');
+  expect(await realGit.unlisted(at(tmp('vault-none-')))).toBeNull();
+});
+
+test('the marked entries count toward the bound on the dirty set', async () => {
+  const v = tempVault(Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`t${i}.md`, 'x'])));
+  sh(v, 'update-index', '--skip-worktree', ...Array.from({ length: 300 }, (_, i) => `t${i}.md`));
+  for (let i = 0; i < 200; i++) writeFileSync(join(v, `n${i}.md`), 'x');
+  expect((await ready(v)).dirty).toHaveLength(500);
+  writeFileSync(join(v, 'one-more.md'), 'x');
+  expect(await vaultReady(GIT, config(v))).toEqual({ skip: SKIP.tooDirty });
+});
+
+test('commitPaths never trusts its list: a path with something staged is the owner\'s, and so is one that was uncommitted before the seat', async () => {
+  const v = tempVault(BASE);
+  ownersWork(v);
+  write(v, { 'staged.md': 's2 on disk', 'old.md': 'o1' });
+  const before = state(v);
+  const owners = { ok: false as const, output: 'one of the paths is its owner\'s: staged, or uncommitted before the seat' };
+  expect(await realGit.commitPaths(at(v), ['old.md', 'staged.md'], MSG, 'main')).toEqual(owners);
+  expect(await realGit.commitPaths(at(v), ['newstaged.md'], MSG, 'main')).toEqual(owners);
+  expect(await realGit.commitPaths(at(v), ['old.md', 'modified.md'], MSG, 'main', OWNERS)).toEqual(owners);
+  expect(state(v)).toBe(before);
+  expect(sh(v, 'show', ':staged.md')).toBe('s1'); // what the owner staged is still what is staged
+  expect(await realGit.commitPaths(at(v), ['old.md'], MSG, 'main', OWNERS)).toMatchObject({ ok: true });
+});
+
+test('the revert leaves the folders its notes lay in, the owner\'s empty ones among them', async () => {
+  const { v, start, r } = await seat(v => write(v, { 'inbox/n.md': 'n\n', 'projects/x/deep/n.md': 'n\n' }), BASE, v => {
+    mkdirSync(join(v, 'inbox'));
+    mkdirSync(join(v, 'projects/x'), { recursive: true }); // the owner's own empty folders: a note app shows them
+  });
+  expect(await revert(start.co, r.sha, 'main')).toMatch(SHA);
+  expect(['inbox', 'projects/x', 'projects/x/deep'].map(d => readdirSync(join(v, d)))).toEqual([[], ['deep'], []]);
+});
+
+test('under test a vault is used only under the OS temp directory, whatever home the process believes it has', async () => {
+  const base = tmp('vault-elsewhere-');
+  const stand = join(base, 'home/papers/notes'); // stands for a vault outside the temp directory; never the real one
+  mkdirSync(stand, { recursive: true });
+  sh(stand, 'init', '-q', '-b', 'main');
+  write(stand, { 'AGENTS.md': TEST_AGENTS });
+  sh(stand, 'add', '-A');
+  sh(stand, '-c', 'user.name=o', '-c', 'user.email=o@x', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'commit', '-q', '-m', 'init');
+  expect(await vaultReady(GIT, config(stand))).toMatchObject({ branch: 'main' }); // under the temp directory as it is: ready
+  expect(vaultTempProblem(stand)).toBeNull();
+  const saved = { TMPDIR: process.env.TMPDIR, NODE_ENV: process.env.NODE_ENV, DROVER_TEST: process.env.DROVER_TEST };
+  undo.push(() => { for (const [k, val] of Object.entries(saved)) { if (val === undefined) delete process.env[k]; else process.env[k] = val; } });
+  mkdirSync(join(base, 'ostmp'));
+  process.env.TMPDIR = join(base, 'ostmp'); // now the temp directory is elsewhere, and the stand-in lies outside it
+  expect(tmpdir()).toBe(join(base, 'ostmp'));
+  const names = ['lstatSync', 'statSync', 'realpathSync', 'readdirSync', 'openSync', 'existsSync', 'readlinkSync', 'readFileSync', 'accessSync'] as const;
+  const spies = names.map(name => spyOn(fs, name));
+  undo.push(() => spies.forEach(s => s.mockRestore()));
+  expect(await vaultReady(GIT, config(stand))).toEqual({ skip: TEST_TEMP });
+  expect(spies.flatMap(s => s.mock.calls.map(call => String(call[0]))).filter(path => path.startsWith(stand))).toEqual([]); // refused on its spelling: no file call on it
+  spies.forEach(s => s.mockRestore());
+  expect(vaultTempProblem(stand)).toBe(TEST_TEMP);
+  expect(vaultTempProblem(join(base, 'ostmp', 'v'))).toBeNull();
+  expect(vaultTempProblem(join(base, 'ostmp', '..', 'home/papers/notes'))).toBe(TEST_TEMP);
+  symlinkSync(stand, join(base, 'ostmp', 'link')); // spelled under the temp directory, leading out of it
+  expect(vaultTempProblem(join(base, 'ostmp', 'link'))).toBe(TEST_TEMP);
+  expect(await vaultReady(GIT, config(join(base, 'ostmp', 'link')))).toEqual({ skip: TEST_TEMP });
+  expect(vaultTempProblem(realVault())).toBe(TEST_VAULT); // the real one keeps its own text; a string, as ever
+  expect(() => tempVault({}, join(base, 'nothing-here'))).not.toThrow(); // a test vault is made under the temp directory, wherever that is
+  // with test mode off the rule is not there
+  delete process.env.DROVER_TEST;
+  process.env.NODE_ENV = 'production';
+  expect(vaultTempProblem(stand)).toBeNull();
+  expect(await vaultReady(GIT, config(stand))).toMatchObject({ branch: 'main', dirty: [] });
+});
+
+test('the widened patterns find a prefixed or quoted key name and the common token prefixes, and still nothing in ordinary notes', () => {
+  const A = (n: number): string => 'aB3xK9mQ2pL7vT5wZ8cD1fG4hJ6nR0sY'.repeat(4).slice(0, n);
+  const found = (line: string): string[] => scanDiff(diffOf('n.md', line), ['n.md']).map(h => h.what);
+  for (const line of [
+    'DB_PASSWORD=correct-horse-battery', 'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', 'aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    `export OPENAI_API_KEY=${A(30)}`, `client_secret: ${A(30)}`, `access_token=${A(30)}`, `GITHUB_TOKEN=${A(30)}`, '"password": "correct-horse-battery"', `"apiKey": "${A(30)}"`, `'secret': '${A(30)}'`,
+    'password: correct-horse-battery', `token: ${A(20)}`, `secret=${A(20)}`,
+  ]) expect([line, found(line)]).toEqual([line, ['assigned secret']]);
+  for (const [line, what] of [
+    ['-----BEGIN PGP PRIVATE KEY BLOCK-----', 'private key'], [`sk_live_${A(24)}`, 'stripe key'], [`rk_live_${A(24)}`, 'stripe key'], [`AIza${A(35)}`, 'google api key'], [`glpat-${A(20)}`, 'gitlab token'],
+    [`npm_${A(36)}`, 'npm token'], [`Authorization: Bearer ${A(40)}`, 'authorization header'], ['Authorization: Basic dXNlcjpodW50ZXIyaHVudGVyMg==', 'authorization header'], [`"authorization": "bearer ${A(40)}"`, 'authorization header'],
+  ]) expect([line, found(line!)]).toEqual([line, [what]]);
+  for (const line of [
+    'We chose tokens over sessions. The secret is to keep the key path short.', 'password: see 1Password', 'The token_bucket: a rate limiter we wrote', 'Bearer tokens are sent in the Authorization header: see RFC 6750',
+    'Basic troubleshooting and internationalization', 'secret-santa list: Anna, Ben', 'api keys: rotate them quarterly', 'the password policy = twelve characters or more', 'npm_config_cache and glpat are prefixes', 'A sk_live key is a Stripe key',
+  ]) expect([line, found(line)]).toEqual([line, []]);
+  // the new ones stay quick on text made against them
+  const hostile = ['token_a'.repeat(40000), `password${'_a'.repeat(100000)}`, `Authorization:${' '.repeat(200000)}`, `"password"${' '.repeat(200000)}`, 'glpat-'.repeat(40000) + '!', 'npm_'.repeat(60000), 'sk_live_'.repeat(30000), 'AIza'.repeat(60000)];
+  const started = performance.now();
+  scanDiff(diffOf('n.md', hostile.join('\n')), ['n.md']);
+  expect(performance.now() - started).toBeLessThan(3000);
 });

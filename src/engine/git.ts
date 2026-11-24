@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { constants, copyFileSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { KEEP_ENV, runGroup } from './check';
@@ -29,6 +29,8 @@ export interface SnapOpts { presentSkipAtBase?: string[]; keepLock?: boolean }
 export type Committed = { ok: true; sha: string | null; tree: string; committed?: string } | { ok: false; changed: boolean; output: string };
 /** `commitPaths`. `output`: a fixed text that says which step refused, never what git printed. */
 export type PathsCommitted = { ok: true; sha: string; parent: string } | { ok: false; output: string };
+/** `revertPaths`. `output`: a fixed text. */
+export type Reverted = { ok: true; sha: string } | { ok: false; output: string };
 /** A file git ignores, as `lstat` finds it. */
 export interface IgnoredFile { path: string; size: number; mtimeMs: number }
 
@@ -72,8 +74,12 @@ export interface GitReader {
   changes(co: Checkout, from: string, to: string): Promise<Change[] | null>;
   /** The lines added to `files` from tree `from` to tree `to`, without their `+`. */
   addedLines(co: Checkout, from: string, to: string, files: string[]): Promise<string[] | null>;
-  /** The diff from tree `from` to tree `to` as text, its first `max` bytes (`cut` when there was more); null when git fails or takes too long. */
-  diffTrees(co: Checkout, from: string, to: string, max: number): Promise<{ text: string; cut: boolean } | null>;
+  /**
+   * The diff from tree `from` to tree `to` as text, its first `max` bytes (`cut` when there was more); null when git fails or takes too long.
+   * `steady`: laid out as `changes` lists it whatever the repository's owner set for their own `git diff` (order file, renames, prefixes,
+   * context): one section per change, in the same order, a rename as one.
+   */
+  diffTrees(co: Checkout, from: string, to: string, max: number, steady?: boolean): Promise<{ text: string; cut: boolean } | null>;
   /** How many merge commits `toHead` has that `fromHead` has not. */
   merges(co: Checkout, fromHead: string, toHead: string): Promise<number | null>;
   /** The commits `head` has that `base` has not, and what they change from where the two parted: files, lines added, lines deleted. Null when git fails. */
@@ -155,21 +161,36 @@ export interface GitReader {
   dirty(co: Checkout): Promise<string[] | null>;
   /** Every file git ignores in the working tree, one by one; null when git fails, a path is not UTF-8 or there are more than 5000. */
   ignoredFiles(co: Checkout): Promise<IgnoredFile[] | null>;
-  /** Whether a merge, a cherry-pick, a revert, a bisect or a rebase is under way there, by what its git directory holds; no git is run. */
+  /**
+   * The index entries `git status` does not speak for, so `dirty` never lists them: a submodule entry (as `<path>/`: everything under
+   * it) and every entry marked skip-worktree or assume-unchanged. Sorted. Null when git fails or a path is not UTF-8.
+   */
+  unlisted(co: Checkout): Promise<string[] | null>;
+  /** Whether a merge, a cherry-pick, a revert, a bisect, an am or a rebase is under way there, by what its git directory holds; no git is run. */
   midway(co: Checkout): boolean;
   /**
    * Commits exactly `paths` (1 to 5000, each a name from the top: relative, no `.` or `..` part, not a folder) and nothing else, as
-   * drover's own fixed identity, with no hook and no signing. What else is staged stays staged and is not in the commit; no other file
-   * is touched. Refused with nothing changed unless the paths are such, `branch` is checked out with a commit and `midway` is false;
-   * a commit git refuses leaves the paths unstaged again.
+   * drover's own fixed identity, with no hook and no signing, under `message`, which must be a drover message (`DROVER_MESSAGE`: a
+   * subject and the line that names the run, with its nonce). What else is staged stays staged and is not in the commit; no other file
+   * is touched. Refused with nothing changed unless the paths and the message are such, `branch` is checked out with a commit, `midway`
+   * is false, and none of the paths is its owner's: one with anything staged (an agent cannot stage), or one in `owners` (the dirty set
+   * from before the agent wrote; an entry ending in `/` covers what lies under it). A commit git refuses leaves the paths unstaged
+   * again. The commit answered is the one found among the commits new since the head by drover's identity and this exact message,
+   * never "the head": none found is a refusal, with the commit made.
    */
-  commitPaths(co: Checkout, paths: string[], message: string, branch: string): Promise<PathsCommitted>;
+  commitPaths(co: Checkout, paths: string[], message: string, branch: string, owners?: string[]): Promise<PathsCommitted>;
   /**
-   * A new commit that undoes exactly the commit `sha`, limited to that commit's paths; its id. Only while `branch` is checked out,
-   * `midway` is false, `sha` has one parent and none of its paths differs from `sha` in the index, the working tree or the head: else
-   * null, and nothing is changed. It removes from the working tree only files `sha` added, and the branch stays checked out.
+   * A new commit that undoes exactly the commit `sha`, limited to that commit's paths. Only while `sha` is a commit drover made
+   * (`droverCommit`), `branch` is checked out, `midway` is false and none of its paths differs from `sha` in the index, the working
+   * tree or the head: else a refusal, and nothing is changed. It removes from the working tree only files `sha` added (their folders
+   * stay), and the branch stays checked out. Its message is `Revert "<subject>"` and the run line of `sha`, so it is drover's too.
    */
-  revertPaths(co: Checkout, sha: string, branch: string): Promise<string | null>;
+  revertPaths(co: Checkout, sha: string, branch: string): Promise<Reverted>;
+  /**
+   * The parent and the message of `sha` when it is a commit drover made in a repository like the vault: one parent, author and
+   * committer drover's fixed identity, and a message of drover's own form (`DROVER_MESSAGE`). Null for any other commit, and when git fails.
+   */
+  droverCommit(co: Checkout, sha: string): Promise<{ parent: string; message: string } | null>;
 }
 
 const TIMEOUT_MS = 30_000;
@@ -180,11 +201,19 @@ const MAX_LINKS = 200;
 const MAX_FILES = 200; // paths per `addedLines` call
 const MAX_PATHS = 5000; // of one `commitPaths`
 const MAX_IGNORED = 5000;
-const MIDWAY = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply'];
+const MIDWAY = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG', 'rebase-merge', 'rebase-apply', 'sequencer'];
 /** A command's paths come NUL-separated on its input, never as arguments: none is an option, and none is too long a list. */
 const FROM_STDIN = ['--pathspec-from-file=-', '--pathspec-file-nul'];
 const NOT_PATHS = 'these are not paths drover commits';
 const NOT_READY = 'the repository is not on its branch, has no commit yet or is in the middle of something';
+const NOT_MESSAGE = 'this is not a message drover commits with';
+const OWNERS = 'one of the paths is its owner\'s: staged, or uncommitted before the seat';
+const NOT_REVERTED = 'nothing was reverted: the commit is not one drover made here, or its paths changed since';
+/**
+ * The whole message of a commit drover makes in a repository like the vault: a subject, an empty line, and the line that names the
+ * ticket and the run with a nonce the daemon made. It is how drover knows its own commit again among an owner's.
+ */
+export const DROVER_MESSAGE = /^[^\n\r]+\n\ndrover-run: [A-Za-z0-9][A-Za-z0-9._-]{0,63} \d{1,15} [0-9a-f]{32}$/;
 /** In a worktree's git directory: the tree drover last put in its index, and the mark of an `index.lock` that is drover's own. */
 const OURS = 'drover-staged';
 const LOCK_MARK = 'drover-index-lock';
@@ -475,20 +504,43 @@ function namesOnly(co: Checkout, paths: string[]): boolean {
     && paths.every(p => !p.includes('\0') && p.split('/').every(part => part !== '' && part !== '.' && part !== '..') && !folder(p));
 }
 
-/**
- * `git commit --only` of `paths`: git builds the commit from the head and those paths alone, so whatever else is staged stays staged
- * and is not in it. As drover (`KEEPER`), unsigned; `--no-verify` and the safe settings between them leave no hook. The new commit and
- * its parent; null when git refused.
- */
-async function commitOnly(git: NonNullable<Awaited<ReturnType<typeof inVault>>>, paths: string[], message: string): Promise<{ sha: string; parent: string } | null> {
-  if ((await git(['commit', '-q', '--only', '--no-verify', '--no-gpg-sign', '-m', message, ...FROM_STDIN], { stdin: nul(paths), env: KEEPER })).code !== 0) return null;
-  const [sha, parent] = (await printed(git(['log', '-1', '--no-show-signature', '--format=%H%x00%P', ...revs('HEAD')])))?.trim().split('\0') ?? [];
-  return sha && parent && OBJECT_ID.test(sha) && OBJECT_ID.test(parent) ? { sha, parent } : null;
+type InVault = NonNullable<Awaited<ReturnType<typeof inVault>>>;
+
+/** The commits `range` names, newest first, each with what tells a commit of drover's from any other: its parents, who made it, its whole message. */
+async function commitsIn(git: InVault, range: string[]): Promise<{ sha: string; parents: string[]; drover: boolean; message: string }[] | null> {
+  const out = await printed(git(['log', '--no-show-signature', '--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e', ...range]));
+  if (out === null) return null;
+  return out.split('\x1e').map(record => record.replace(/^\n+/, '').split('\x1f')).filter(f => f.length === 7).map(([sha, parents, an, ae, cn, ce, body]) => ({
+    sha: sha!, parents: parents!.split(' ').filter(Boolean), message: body!.replace(/\n+$/, ''),
+    drover: an === KEEPER.GIT_AUTHOR_NAME && ae === KEEPER.GIT_AUTHOR_EMAIL && cn === KEEPER.GIT_COMMITTER_NAME && ce === KEEPER.GIT_COMMITTER_EMAIL,
+  }));
 }
 
-/** Whether `branch` is what is checked out, with a commit on it. */
-async function onBranch(git: NonNullable<Awaited<ReturnType<typeof inVault>>>, branch: string): Promise<boolean> {
-  return (await printed(git(['symbolic-ref', '-q', 'HEAD'])))?.trim() === `refs/heads/${branch}` && (await git(['rev-parse', '-q', '--verify', 'HEAD^{commit}'])).code === 0;
+/** `GitReader.droverCommit`. */
+async function droverCommit(git: InVault, sha: string): Promise<{ parent: string; message: string } | null> {
+  const [c] = OBJECT_ID.test(sha) ? await commitsIn(git, ['-1', ...revs(sha)]) ?? [] : [];
+  return c && c.drover && c.parents.length === 1 && DROVER_MESSAGE.test(c.message) ? { parent: c.parents[0]!, message: c.message } : null;
+}
+
+/**
+ * `git commit --only` of `paths`: git builds the commit from the head and those paths alone, so whatever else is staged stays staged
+ * and is not in it. As drover (`KEEPER`), unsigned, the message kept byte for byte; `--no-verify` and the safe settings between them
+ * leave no hook. `refused` when git refused. The commit made is then looked for among the commits new since `before` (the head as it
+ * was): drover's identity and exactly this message. The head itself is never taken for it: its owner, or an app, may have committed
+ * in between. `unread` when it is not found.
+ */
+async function commitOnly(git: InVault, before: string, paths: string[], message: string): Promise<{ sha: string; parent: string } | 'refused' | 'unread'> {
+  const made = await git(['commit', '-q', '--only', '--no-verify', '--no-gpg-sign', '--cleanup=verbatim', '-m', message, ...FROM_STDIN], { stdin: nul(paths), env: KEEPER });
+  if (made.code !== 0) return 'refused';
+  const ours = (await commitsIn(git, ['-n', '20', ...revs(`${before}..HEAD`)]))?.find(c => c.drover && c.message === message && c.parents.length === 1);
+  return ours ? { sha: ours.sha, parent: ours.parents[0]! } : 'unread';
+}
+
+/** The head, when `branch` is what is checked out and has a commit; else null. */
+async function onBranch(git: InVault, branch: string): Promise<string | null> {
+  if ((await printed(git(['symbolic-ref', '-q', 'HEAD'])))?.trim() !== `refs/heads/${branch}`) return null;
+  const head = (await printed(git(['rev-parse', '-q', '--verify', 'HEAD^{commit}'])))?.trim();
+  return head && OBJECT_ID.test(head) ? head : null;
 }
 
 /** `was`: the tree of the checkout's index as it was copied (null: it cannot be a tree), `stamp` what that index file held. */
@@ -770,8 +822,9 @@ export const realGit: GitReader = {
   },
 
   // Tree against tree, as text for an agent to read: no external diff program, no conversion, no colour. `--text`: as for `addedLines` below.
-  async diffTrees(co, from, to, max) {
-    const r = await run(co, ['diff', '--text', '--no-color', '--no-ext-diff', '--no-textconv', ...revs(from, to)], { max, cut: true });
+  // `steady`: `diff-tree` reads none of the settings a person gives their own `git diff`; `-M` as `changes` runs it, `-O/dev/null` for no order file.
+  async diffTrees(co, from, to, max, steady = false) {
+    const r = await run(co, [...(steady ? ['diff-tree', '-r', '-p', '-M', '-O/dev/null'] : ['diff']), '--text', '--no-color', '--no-ext-diff', '--no-textconv', ...revs(from, to)], { max, cut: true });
     return r.code === 0 ? { text: r.out.toString('utf8'), cut: r.cut === true } : null;
   },
 
@@ -995,57 +1048,86 @@ export const realGit: GitReader = {
     });
   },
 
+  // `-v`: the tag is lower case for an entry marked assume-unchanged, `S` (or `s`) for skip-worktree.
+  async unlisted(co) {
+    const git = await inVault(co);
+    const out = git && await printed(git(['ls-files', '-s', '-v', '-z']));
+    if (out === null || out.includes('\uFFFD')) return null;
+    return [...new Set(list(out).flatMap(entry => (/^\S 160000 /.test(entry) ? [`${pathOf(entry)}/`] : /^[Sa-z] /.test(entry) ? [pathOf(entry)] : [])))].sort();
+  },
+
   midway: co => !co.gitDir || MIDWAY.some(name => lstatSync(join(co.gitDir, name), { throwIfNoEntry: false }) !== undefined),
+
+  async droverCommit(co, sha) {
+    const git = await inVault(co);
+    return git && droverCommit(git, sha);
+  },
 
   /*
    * An empty list is refused first of all: `git add -A` with no path stages everything, and `git reset` with none unstages the owner's
    * whole index. `git add -A` of the paths makes a new file known to git and stages a removed one as removed; then `commitOnly`.
    */
-  async commitPaths(co, paths, message, branch) {
+  async commitPaths(co, paths, message, branch, owners = []) {
     const refused = (output: string): PathsCommitted => ({ ok: false, output });
     if (!namesOnly(co, paths)) return refused(NOT_PATHS);
+    if (!DROVER_MESSAGE.test(message)) return refused(NOT_MESSAGE);
     const git = await inVault(co);
-    if (!git || realGit.midway(co) || !await onBranch(git, branch)) return refused(NOT_READY);
+    const before = git && !realGit.midway(co) ? await onBranch(git, branch) : null;
+    if (!git || !before) return refused(NOT_READY);
+    // The list is not trusted: what has anything staged is its owner's (an agent cannot stage), and so is what `owners` names.
+    const staged = await printed(git(['diff-index', '--cached', '--name-only', '-z', '--no-renames', '--ignore-submodules=all', ...revs('HEAD')]));
+    if (staged === null) return refused(NOT_READY);
+    const theirs = new Set([...list(staged), ...owners]);
+    const under = owners.filter(o => o.endsWith('/'));
+    if (paths.some(p => theirs.has(p) || under.some(o => p.startsWith(o)))) return refused(OWNERS);
     const stdin = nul(paths);
     const unstage = (): Ran => git(['reset', '-q', ...FROM_STDIN], { stdin }); // a path reset: it unstages them and touches no file
     if ((await git(['add', '-A', ...FROM_STDIN], { stdin })).code !== 0) return (await unstage(), refused('the paths could not be staged'));
-    const made = await commitOnly(git, paths, message);
-    return made ? { ok: true, ...made } : (await unstage(), refused('git refused the commit'));
+    const made = await commitOnly(git, before, paths, message);
+    if (made === 'unread') return refused('the commit was made, but could not be read back');
+    return made === 'refused' ? (await unstage(), refused('git refused the commit')) : { ok: true, ...made };
   },
 
   /*
    * `git rm` of the paths the commit added, `git restore` from its parent of the others (never `git checkout <parent>`: with no path
    * that moves the head off the branch, where `git restore` refuses), each only with a path; then `commitOnly` of all of them. A step
-   * that fails puts the paths back as `sha` has them, which is how they were found.
+   * that fails before the commit puts the paths back as `sha` has them, which is how they were found. `git rm` takes a folder it
+   * emptied with it: the folders the added paths lay in are made again, so only files go.
    */
   async revertPaths(co, sha, branch) {
+    const refused: Reverted = { ok: false, output: NOT_REVERTED };
     const git = await inVault(co);
-    if (!git || !OBJECT_ID.test(sha) || realGit.midway(co) || !await onBranch(git, branch)) return null;
-    const [parent, subject] = (await printed(git(['log', '-1', '--no-show-signature', '--format=%P%x00%s', ...revs(sha)])))?.replace(/\n$/, '').split('\0') ?? [];
-    if (!parent || !OBJECT_ID.test(parent) || subject === undefined) return null; // no parent, or a merge
-    const raw = await printed(git(['diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-renames', ...revs(parent, sha)]));
-    if (raw === null || raw.includes('\uFFFD')) return null;
+    const before = git && !realGit.midway(co) ? await onBranch(git, branch) : null;
+    const made = git && before ? await droverCommit(git, sha) : null;
+    if (!git || !before || !made) return refused;
+    const raw = await printed(git(['diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-renames', ...revs(made.parent, sha)]));
+    if (raw === null || raw.includes('\uFFFD')) return refused;
     const parts = raw.split('\0');
     const added: string[] = [];
     const others: string[] = [];
     for (let i = 0; i + 1 < parts.length; i += 2) {
       const [oldMode, mode, , , status] = parts[i]!.slice(1).split(' ');
-      if (oldMode === '160000' || mode === '160000') return null; // a repository inside: never entered, never removed
+      if (oldMode === '160000' || mode === '160000') return refused; // a repository inside: never entered, never removed
       (status === 'A' ? added : others).push(parts[i + 1]!);
     }
     const all = [...added, ...others];
-    if (!namesOnly(co, all)) return null;
+    if (!namesOnly(co, all)) return refused;
     // None of them may have changed since: not in a later commit, not in the index, not on disk (a repository that appeared over one too).
     const since = await printed(git(['diff-tree', '-r', '-z', '--name-only', '--no-renames', ...revs(sha, 'HEAD')]));
     const dirty = await realGit.dirty(co);
-    if (since === null || !dirty) return null;
+    if (since === null || !dirty) return refused;
     const moved = new Set([...list(since), ...dirty]);
     const inside = dirty.filter(d => d.endsWith('/'));
-    if (all.some(p => moved.has(p) || inside.some(d => p.startsWith(d)))) return null;
-    const back = async (): Promise<null> => (await git(['restore', `--source=${sha}`, '--staged', '--worktree', ...FROM_STDIN], { stdin: nul(all) }), null);
+    if (all.some(p => moved.has(p) || inside.some(d => p.startsWith(d)))) return refused;
+    const back = async (): Promise<Reverted> => (await git(['restore', `--source=${sha}`, '--staged', '--worktree', ...FROM_STDIN], { stdin: nul(all) }), refused);
+    const folders = [...new Set(added.map(p => dirname(join(co.path, p))))];
     if (added.length && (await git(['rm', '-q', ...FROM_STDIN], { stdin: nul(added) })).code !== 0) return back();
-    if (others.length && (await git(['restore', `--source=${parent}`, '--staged', '--worktree', ...FROM_STDIN], { stdin: nul(others) })).code !== 0) return back();
-    return (await commitOnly(git, all, `Revert "${subject}"`))?.sha ?? back();
+    for (const dir of folders) mkdirSync(dir, { recursive: true });
+    if (others.length && (await git(['restore', `--source=${made.parent}`, '--staged', '--worktree', ...FROM_STDIN], { stdin: nul(others) })).code !== 0) return back();
+    const subject = made.message.slice(0, made.message.indexOf('\n'));
+    const undone = await commitOnly(git, before, all, `Revert "${subject}"\n\n${made.message.slice(made.message.lastIndexOf('\n') + 1)}`);
+    if (undone === 'unread') return { ok: false, output: 'the revert was made, but its commit could not be read back' }; // left as the revert made it
+    return undone === 'refused' ? back() : { ok: true, sha: undone.sha };
   },
 };
 

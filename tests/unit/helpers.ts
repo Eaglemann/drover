@@ -59,6 +59,8 @@ export interface FakeGit extends GitReader {
   /** What `dirty` and `ignoredFiles` answer, wherever they are asked: a test sets them. */
   dirtyNow: string[];
   ignoredNow: IgnoredFile[];
+  /** What `unlisted` answers. */
+  unlistedNow: string[];
 }
 
 /**
@@ -73,6 +75,7 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
   const presentSkip = new Map<string, string[]>();
   const made = new Map<string, { parents: string[]; subject: string; tree: string }>();
   const calls: string[] = [];
+  const vaultMade = new Map<string, string>(); // the commits `commitPaths` and `revertPaths` made, with their messages
   const refCalls: FakeGit['refCalls'] = [];
   const refs = new Map<string, string>();
   let n = 0;
@@ -100,15 +103,20 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     presentSkip: (path, paths) => void presentSkip.set(path, paths),
     dirtyNow: [],
     ignoredNow: [],
+    unlistedNow: [],
+    unlisted: async co => (calls.push(`unlisted ${co.path}`), [...git.unlistedNow]),
+    // A commit made here by `commitPaths` or `revertPaths`, and no other.
+    droverCommit: async (_co, sha) => (vaultMade.has(sha) ? { parent: made.get(sha)!.parents[0]!, message: vaultMade.get(sha)! } : null),
     dirty: async co => (calls.push(`dirty ${co.path}`), [...git.dirtyNow]),
     ignoredFiles: async co => (calls.push(`ignoredFiles ${co.path}`), [...git.ignoredNow]),
     midway: co => (calls.push(`midway ${co.path}`), false),
     // A commit of paths, and its revert, are commits on the head with the head's tree: what they hold is not modelled.
     commitPaths: async (co, paths, message, branch) => {
-      calls.push(`commitPaths ${co.path} ${branch} ${message} ${paths.join(',')}`);
+      calls.push(`commitPaths ${co.path} ${branch} ${message.split('\n')[0]} ${paths.join(',')}`);
       const parent = head(co.path);
       const sha = `v${++n}`;
-      made.set(sha, { parents: [parent.sha], subject: message, tree: parent.tree });
+      made.set(sha, { parents: [parent.sha], subject: message.split('\n')[0]!, tree: parent.tree });
+      vaultMade.set(sha, message);
       heads.set(co.path, { sha, tree: parent.tree });
       return { ok: true, sha, parent: parent.sha };
     },
@@ -116,9 +124,11 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
       calls.push(`revertPaths ${co.path} ${branch} ${sha}`);
       const parent = head(co.path);
       const back = `v${++n}`;
-      made.set(back, { parents: [parent.sha], subject: `Revert "${made.get(sha)?.subject ?? ''}"`, tree: parent.tree });
+      const subject = `Revert "${made.get(sha)?.subject ?? ''}"`;
+      made.set(back, { parents: [parent.sha], subject, tree: parent.tree });
+      vaultMade.set(back, `${subject}\n\n${(vaultMade.get(sha) ?? '').split('\n').at(-1)}`);
       heads.set(co.path, { sha: back, tree: parent.tree });
-      return back;
+      return { ok: true, sha: back };
     },
     branch: async path => branchOf(path),
     ignored: async () => [],

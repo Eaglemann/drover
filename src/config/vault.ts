@@ -1,5 +1,5 @@
 import { statSync } from 'node:fs';
-import { userInfo } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { inside as within, realNearest } from '../policy/actions';
 import { fold } from '../policy/glob';
@@ -14,6 +14,9 @@ export const realVault = (): string => join(userInfo().homedir, 'Documents', 'va
 export const underTest = (): boolean => process.env.DROVER_TEST === '1' || process.env.NODE_ENV === 'test';
 
 export const TEST_VAULT = 'vault.path is the real vault: a test gives its project a temp vault';
+
+/** Under test: a vault that does not lie under the OS temp directory. `vaultTempProblem`. */
+export const TEST_TEMP = 'under test a vault is used only under the OS temp directory';
 
 /** In every mode: a vault at, in or over a folder agents work in. `vaultTreesProblem`. */
 export const IN_TREES = 'vault.path must lie outside every ticket\'s worktree and drover\'s worktree folder, and hold none of them';
@@ -81,4 +84,21 @@ export function vaultPathProblem(
     return 'vault.path must lie outside the project folder, its repos and drover\'s state folder, and hold none of them';
   }
   return vaultTreesProblem(path, [`${c.state}-worktrees`], folds);
+}
+
+/**
+ * Under test (`underTest`), why the absolute `path` may not be used as a vault, or null: a test's vault lies under the OS temp
+ * directory (`os.tmpdir()`, and `/tmp`), by its spelling and by where it really leads. This holds whatever home folder the process
+ * believes it has (a process started with another `HOME` does not know the account's own, so `realVault` cannot name the real vault
+ * there). A path spelled outside the temp directory is refused on its spelling alone, with no file call on it: `TEST_VAULT` when it
+ * is the real vault as far as this process can tell, else `TEST_TEMP`. Outside a test: null, always.
+ */
+export function vaultTempProblem(path: string): string | null {
+  if (!underTest()) return null;
+  const temp = [tmpdir(), '/tmp'].map(root => resolve(root));
+  const roots = [...new Set([...temp, ...temp.map(lead)])]; // as spelled and as they really are (`/var` and `/tmp` are links on macOS)
+  const under = (at: string): boolean => roots.some(root => within(root, at) && root !== at);
+  const spelled = resolve(path);
+  if (!under(spelled)) return touch(fold(resolve(realVault())), fold(spelled)) ? TEST_VAULT : TEST_TEMP;
+  return under(lead(spelled)) ? null : TEST_TEMP;
 }

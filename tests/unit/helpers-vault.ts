@@ -1,5 +1,5 @@
 import { tmpdir } from 'node:os';
-import { realVault, vaultPathProblem } from '../../src/config/vault';
+import { realVault, vaultPathProblem, vaultTempProblem } from '../../src/config/vault';
 import { sh, tmp, write } from './helpers-git';
 
 /** What every test vault holds as its own instructions file. */
@@ -16,7 +16,7 @@ const NOWHERE = { root: '/p', repos: [], state: '/s' };
  */
 export function tempVault(files: Record<string, string> = {}, guarded: string = realVault()): string {
   const refuse = (path: string): void => {
-    const problem = vaultPathProblem(path, NOWHERE, guarded);
+    const problem = (path === tmpdir() ? null : vaultTempProblem(path)) ?? vaultPathProblem(path, NOWHERE, guarded); // the new folder: under the temp directory, whatever home this process has
     if (problem !== null) throw new Error(`tempVault: ${path} cannot be a test vault: ${problem}`);
   };
   refuse(tmpdir());

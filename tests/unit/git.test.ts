@@ -1242,13 +1242,13 @@ test('dirty, commitPaths and revertPaths never read a worktree\'s .git pointer a
   writeFileSync(join(wt, '.git'), `gitdir: ${join(theirs, '.git')}\n`);
   write(wt, { 'new.txt': 'n\n', 'a.txt': 'changed\n' });
   expect(await realGit.dirty(co)).toEqual(['a.txt', 'new.txt']);
-  const made = await realGit.commitPaths(co, ['a.txt', 'new.txt'], 'drover: S-1 notes (outcome)', BRANCH);
+  const made = await realGit.commitPaths(co, ['a.txt', 'new.txt'], `drover: S-1 notes (outcome)\n\ndrover-run: S-1 3 ${'ab'.repeat(16)}`, BRANCH);
   if (!made.ok) throw new Error(made.output);
   const quiet = ['-c', 'core.hooksPath=/dev/null'];
   expect(sh(main, ...quiet, 'rev-parse', BRANCH).trim()).toBe(made.sha); // on the ticket's own branch, in the main repository
   expect(sh(main, ...quiet, 'log', '-1', '--format=%an %s', BRANCH)).toBe('drover drover: S-1 notes (outcome)\n');
   expect(await realGit.dirty(co)).toEqual([]);
-  expect(await realGit.revertPaths(co, made.sha, BRANCH)).toMatch(/^[0-9a-f]{40}$/);
+  expect(await realGit.revertPaths(co, made.sha, BRANCH)).toEqual({ ok: true, sha: expect.stringMatching(/^[0-9a-f]{40}$/) });
   expect([existsSync(join(wt, 'new.txt')), readFileSync(join(wt, 'a.txt'), 'utf8')]).toEqual([false, 'a\n']);
   expect(sh(main, ...quiet, 'rev-list', '--count', `main..${BRANCH}`)).toBe('2\n');
   expect(realGit.midway(co)).toBe(false);

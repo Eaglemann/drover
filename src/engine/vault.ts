@@ -1,6 +1,7 @@
+import { randomBytes } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { vaultPathProblem } from '../config/vault';
+import { vaultPathProblem, vaultTempProblem } from '../config/vault';
 import { stateDir } from '../paths';
 import { real } from '../policy/actions';
 import { neverAuto } from '../policy/never';
@@ -27,15 +28,36 @@ export function vaultSubject(key: string, trigger: string): string {
   return `drover: ${key} notes (${trigger})`;
 }
 
+/**
+ * The whole message of the vault's commit: the subject, and a line that names the ticket and the run with a nonce made here. By that
+ * line and drover's identity the daemon knows its own commit again (git.ts `droverCommit`): a commit its owner, or an app, makes in
+ * the same moment is never taken for it.
+ */
+export function vaultMessage(key: string, trigger: string, run: number): string {
+  if (!Number.isSafeInteger(run) || run < 0) throw new Error('a vault commit names its run by a number');
+  return `${vaultSubject(key, trigger)}\n\ndrover-run: ${key} ${run} ${randomBytes(16).toString('hex')}`;
+}
+
+/*
+ * A tripwire, not a guarantee: a fixed list of the commonest shapes a secret is written in. It does not find what is encoded, split
+ * over lines or by invisible characters, or shaped otherwise, and it does not look for personal data. Each pattern takes time linear
+ * in a line's length but two (`jwt`, `url with a password`), which `pieces` bounds.
+ */
 export const SECRET_PATTERNS: { name: string; re: RegExp }[] = [
-  { name: 'private key', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+  { name: 'private key', re: /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----/ },
   { name: 'aws access key', re: /\b(AKIA|ASIA)[0-9A-Z]{16}\b/ },
   { name: 'github token', re: /\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b/ },
   { name: 'slack token', re: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
   { name: 'api key', re: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
   { name: 'jwt', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
-  { name: 'assigned secret', re: /\b(password|passwd|secret|token|api[_-]?key|private[_-]?key)\b\s*[:=]\s*["']?[^\s"']{12,}/i },
+  // a name that ends a longer one (`DB_PASSWORD`, `client_secret`) or goes on (`secret_access_key`), bare or between quotes
+  { name: 'assigned secret', re: /(?<![A-Za-z0-9])(password|passwd|secret|token|api[_-]?key|private[_-]?key)(?:[_-][A-Za-z0-9]{1,20}){0,3}["']?\s*[:=]\s*["']?[^\s"']{12,}/i },
   { name: 'url with a password', re: /\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@]+:[^\s:\/@]{6,}@/i },
+  { name: 'stripe key', re: /\b[sr]k_live_[A-Za-z0-9]{16,}/ },
+  { name: 'google api key', re: /\bAIza[A-Za-z0-9_-]{35}/ },
+  { name: 'gitlab token', re: /\bglpat-[A-Za-z0-9_-]{20,}/ },
+  { name: 'npm token', re: /\bnpm_[A-Za-z0-9]{36}/ },
+  { name: 'authorization header', re: /\bAuthorization["']?\s*[:=]\s*["']?(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{8,}/i },
 ];
 
 /** `what`: a pattern's name or one of the fixed reasons of this file; never a text from a file. `line`: in the file as the commit left it. */
@@ -43,7 +65,7 @@ export interface Hit { path: string; line: number | null; what: string }
 
 export const SKIP = {
   gone: 'the vault folder is not there', notRepo: 'the vault is not the top of a git repository', unread: 'git could not read the vault',
-  empty: 'the vault has no commit yet', detached: 'the vault is on no branch', midway: 'the vault is in the middle of a merge, a rebase or a cherry-pick',
+  empty: 'the vault has no commit yet', detached: 'the vault is on no branch', midway: 'the vault is in the middle of a merge, a rebase, a cherry-pick, a revert, a bisect or an am',
   unsafe: 'the vault\'s git config names a program drover does not know as safe', tooDirty: 'the vault has more than 500 uncommitted paths',
 } as const;
 
@@ -57,7 +79,7 @@ export const SKIP = {
 export async function vaultReady(deps: { git: GitReader }, config: ProjectConfig): Promise<{ co: Checkout; branch: string; head: string; dirty: string[] } | { skip: string }> {
   const path = config.vault?.path;
   if (path === undefined) return { skip: SKIP.gone };
-  const problem = vaultPathProblem(path, { root: config.root, repos: Object.values(config.repos), state: stateDir() });
+  const problem = vaultTempProblem(path) ?? vaultPathProblem(path, { root: config.root, repos: Object.values(config.repos), state: stateDir() });
   if (problem !== null) return { skip: problem };
   if (!ownDir(path)) return { skip: SKIP.gone };
   if (!lstatSync(join(path, '.git'), { throwIfNoEntry: false })?.isDirectory()) return { skip: SKIP.notRepo };
@@ -65,11 +87,13 @@ export async function vaultReady(deps: { git: GitReader }, config: ProjectConfig
   const facts = await deps.git.facts(co);
   if (!facts || (facts.head === null && facts.branch === null)) return { skip: SKIP.unread };
   if (facts.head === null) return { skip: SKIP.empty };
-  if (facts.branch === null) return { skip: SKIP.detached };
+  if (facts.branch === null || facts.branch.startsWith('refs/')) return { skip: SKIP.detached }; // a head that names something outside `refs/heads/` is on no branch
   if (deps.git.midway(co)) return { skip: SKIP.midway };
   if (await unsafeConfig(deps.git, 'vault', co, { trusted: config.trustedGitPrograms ?? [], trees: [path] }) !== null) return { skip: SKIP.unsafe };
-  const dirty = await deps.git.dirty(co);
-  if (!dirty) return { skip: SKIP.unread };
+  const listed = await deps.git.dirty(co);
+  const unlisted = await deps.git.unlisted(co);
+  if (!listed || !unlisted) return { skip: SKIP.unread };
+  const dirty = [...new Set([...listed, ...unlisted])].sort();
   if (dirty.length > MAX_DIRTY) return { skip: SKIP.tooDirty };
   return { co, branch: facts.branch, head: facts.head, dirty };
 }
@@ -103,7 +127,7 @@ export async function commitKeeper(
   const paths = keeperPaths(at.dirty, now);
   if (!paths.length) return 'none';
   if (paths.some(path => path.endsWith('/') || holdsGit(join(at.co.path, path)))) return { failed: NESTED };
-  const made = await deps.git.commitPaths(at.co, paths, message, at.branch);
+  const made = await deps.git.commitPaths(at.co, paths, message, at.branch, at.dirty);
   return made.ok ? { sha: made.sha, parent: made.parent, paths } : { failed: made.output };
 }
 
@@ -162,10 +186,14 @@ function scan(diff: string, names: string[]): { hits: Hit[]; files: number } {
  */
 export const scanDiff = (diff: string, names: string[]): Hit[] => scan(diff, names).hits;
 
+/** git takes a folder that holds a file of this name (with `objects/` and `refs/`) for a repository, and reads its `config`: no note is called that. */
+const HEAD_FILE = 'a file named HEAD: a git directory may be forming';
+
 /** The hits of a commit's paths, each with no line: a link, a submodule, a path inside a `.git` folder, and whatever `never` names. */
 export function pathHits(changes: Change[], never: (rel: string) => string | null): Hit[] {
   return changes.flatMap(c => [
-    c.link !== undefined ? 'a link' : null, c.gitlink ? 'a submodule' : null, /(^|\/)\.git(\/|$)/i.test(c.path) ? 'inside a .git folder' : null, never(c.path),
+    c.link !== undefined ? 'a link' : null, c.gitlink ? 'a submodule' : null, /(^|\/)\.git(\/|$)/i.test(c.path) ? 'inside a .git folder' : null,
+    /(^|\/)HEAD$/i.test(c.path) ? HEAD_FILE : null, never(c.path),
   ].filter((what): what is string => what !== null).map(what => ({ path: c.path, line: null, what })));
 }
 
@@ -177,6 +205,9 @@ export function pathHits(changes: Change[], never: (rel: string) => string | nul
  */
 export async function checkCommit(deps: { git: GitReader }, co: Checkout, c: { sha: string; parent: string }): Promise<Hit[]> {
   const one = (what: string): Hit[] => [{ path: '.', line: null, what }];
+  const made = await deps.git.droverCommit(co, c.sha);
+  if (!made) return one('not a commit drover made'); // its owner's, or an app's: not looked into, and never undone (`revertPaths` asks the same)
+  if (made.parent !== c.parent) return one('the commit could not be read');
   const changes = await deps.git.changes(co, c.parent, c.sha);
   if (!changes) return one('the commit could not be read');
   if (changes.length > MAX_VAULT_FILES) return one(`more than ${MAX_VAULT_FILES} files`);
@@ -185,7 +216,7 @@ export async function checkCommit(deps: { git: GitReader }, co: Checkout, c: { s
   const ctx = { cwd: top, worktrees: [top], runDir: join(top, '.git'), projectRoot: join(top, '.git'), extra: [] };
   const hits = pathHits(changes, rel => neverAuto({ kind: 'write', path: join(top, rel) }, ctx));
   if (changes.some(ch => ch.gitlink)) return hits; // its diff is not asked for: git may step into the repository inside to print it
-  const diff = await deps.git.diffTrees(co, c.parent, c.sha, MAX_VAULT_BYTES);
+  const diff = await deps.git.diffTrees(co, c.parent, c.sha, MAX_VAULT_BYTES, true);
   if (!diff) return one('the commit could not be read');
   if (diff.cut) return one('more than 2 MiB of text');
   const found = scan(diff.text, changes.map(ch => ch.path));

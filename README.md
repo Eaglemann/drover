@@ -958,6 +958,29 @@ For stronger containment there are microVM sandboxes (OpenShell, Docker Sandboxe
 
 The stage's commit has the same exposure as a check. Your repository's commit hooks run in the daemon, outside any sandbox, on code an agent edited, and what a hook goes on to run (`npm test`, a `lint-staged` entry in `package.json`, a script of the project) is that code. What a hook adds to the commit is committed by git as usual; drover logs that the commit differs from what it judged (`commit.differs`) and judges the difference at once: you are asked when it needs your approval. drover asks you before the commit when a stage changed a hook file itself, but it cannot tell what your hooks execute. While it compares a stage's changes, before any commit, the daemon runs git so that nothing the repository's config or the worktree names is started: no hook, no filter, no file-system monitor, no external diff.
 
+## The vault: what the check finds, and what a revert costs
+
+This describes the git layer vault keeping stands on (`src/engine/vault.ts`); the `remember` stage that uses it is listed under "Not built yet" until it lands.
+
+**The scan is a tripwire, not a guarantee.** After the daemon commits what Keeper wrote, it reads the added lines of that one commit against a fixed list of patterns, and the commit's paths against a fixed list of names. It finds:
+
+- a private key header (`-----BEGIN ... PRIVATE KEY-----`, a PGP private key block too);
+- an AWS access key id (`AKIA...`, `ASIA...`), a GitHub token (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), a Slack token (`xoxb-` and its kin), a key that starts with `sk-`, a Stripe live key (`sk_live_`, `rk_live_`), a Google API key (`AIza...`), a GitLab token (`glpat-`), an npm token (`npm_`), a JWT;
+- an `Authorization` line with `Bearer` or `Basic`;
+- a name that holds `password`, `passwd`, `secret`, `token`, `api_key` or `private_key` (also as the end of a longer name such as `DB_PASSWORD` or `client_secret`, and between quotes), followed by `:` or `=` and at least 12 characters with no space;
+- a URL with a password in it (`scheme://user:password@`, the password at least 6 characters);
+- by its path: a link, a submodule, anything inside a `.git` folder, a file named `HEAD` (a git directory may be forming), a secret-named file (`.env`, `id_rsa`, `*.pem` and the rest of the never-auto list), an agent or config file (`AGENTS.md`, `.claude/`, `.gitattributes` and the rest).
+
+It does **not** find: a secret that is encoded (base64, hex), split over two lines or by an invisible character, shorter than the lengths above, written with a space in it or in a sentence ("the password is ..."), a vendor's token whose prefix is not on the list, a key body without its header, a card number, or personal data of any kind. In a line longer than 2048 characters a single credential longer than 1024 characters can be missed. A commit of more than 200 files or 2 MiB of diff is not scanned: it counts as a hit. What Keeper writes at a path the vault's `.gitignore` covers is never committed and never scanned.
+
+**What a revert costs.** A hit is undone by a new commit of the same paths. Three things to know:
+
+- An edit you make to a file while Keeper runs cannot be told from Keeper's own: it is committed as drover's, and when that commit is undone the file goes back to its old text on disk. Your edit is not lost; it is in the undone commit (`git show <commit>:<path>`).
+- The revert first looks whether any of the commit's paths changed since (in a later commit, in the index, on disk) and refuses when one did. Between that look and its own `git rm` and `git restore` nothing locks the vault: an uncommitted edit of one of those paths made in those few tens of milliseconds is overwritten.
+- The text that was a hit stays in the vault's git history, in the undone commit.
+
+drover knows its own vault commits by their author (`drover <drover@localhost>`) and a line in their message (`drover-run: <ticket> <run> <nonce>`); it never scans or undoes a commit that lacks either, so a commit of yours or of a note app that lands in the same moment is left alone. Paths you have uncommitted when Keeper starts are yours for that run: your staged, changed, deleted and untracked files, files marked skip-worktree or assume-unchanged, and everything inside a submodule.
+
 ## Not built yet
 
 - Vault keeping
