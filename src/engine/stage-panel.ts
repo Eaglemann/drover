@@ -122,8 +122,9 @@ export async function stagePanelHolds(core: Core, ticket: Ticket, run: StageRun,
       stopStage(core, ticket, run, stage, MOVED, MOVED_BODY);
       return true;
     }
-    for (const persona of stage.panel) rmSync(findingsFile(outputsDir(ticket, run), persona), { force: true });
   }
+  // A fresh record: no findings of a panel before it (of other trees, or of an earlier report) stand beside it; a reviewer waived now writes none.
+  if (rec?.on !== on) for (const persona of stage.panel) rmSync(findingsFile(outputsDir(ticket, run), persona), { force: true });
   if (rec?.on !== on) keepPaneled(ticket, run, { on, proof: rec?.proof ?? run.proof ?? 'reported', passed: false, ...(rec ? { again: true } : {}) });
   if (rec?.on !== on || !current(repo, run, 'reviewer').length) openSeats(core, ticket, run, 'reviewer', stage.panel);
   repo.updateRun(run.id, { proof: null });

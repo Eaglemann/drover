@@ -351,5 +351,5 @@ test('the template\'s later stages are pointed at the spec the panel read, kept 
   const KEPT = 'spec.md in the ticket folder: under outputs/, in the newest directory whose name ends in -spec, when there is one (the copy its reviewers read and you approved), otherwise in the newest stage directory whose name ends in -spec';
   expect(template('prompts/build.md').split('\n')[0]).toBe(`Implement the approved spec. It is ${KEPT}.`);
   expect(template('prompts/review.md').split('\n')[1]).toBe(`For a ticket of this project, the approved spec is ${KEPT}: review against it and its acceptance criteria.`);
-  expect(template('prompts/manual-test.md')).toContain('each acceptance criterion in the approved spec.md (in the ticket folder under outputs/, in the newest directory whose name ends in -spec)');
+  expect(template('prompts/manual-test.md').split('\n')[2]).toBe(`2. Run the app and walk through each acceptance criterion in the approved spec. It is ${KEPT}.`);
 });
