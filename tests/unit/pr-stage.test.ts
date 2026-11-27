@@ -9,7 +9,7 @@ import { ticketDir } from '../../src/paths';
 import { PrError } from '../../src/pr/driver';
 import { realPr } from '../../src/pr/real';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
+import { answer, atStage, crashable, crashAt, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 import { sh } from './helpers-pr';
 
 // The pr stage on MockHerdr with FakePr: the fixture's flow replaced by its one stage `pr`, owned by the fake `planner`, who holds `commit` here unless a test says not.
@@ -336,6 +336,36 @@ test('a push that did not end in time is never reported as not sent: the remote 
   expect(env.calls('createDraft')).toHaveLength(1);
   expect(repo.prsFor('S-1')[0]).toMatchObject({ state: 'open', head: 'h0' });
   expect(prRun(repo).state).toBe('passed');
+});
+
+test('a daemon that dies right after a push it did not record asks after the restart, and "go on" does not push again', async () => {
+  crashable();
+  const env = await atPr();
+  await env.report();
+  const engine = await crashAt('pr.pushed', env, () => answer(env.engine, env.repo, 'S-1', 'approve'));
+  expect(env.repo.prsFor('S-1')[0]!.state).toBe('unsure');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', options: [...PR_UNSURE_OPTIONS] });
+  expect(openAsk(env.repo, 'S-1').body).toContain('the branch on origin is at h0; the local branch is at h0');
+  await answer(engine, env.repo, 'S-1', 'go on');
+  expect(env.calls('push')).toHaveLength(1);
+  expect(env.calls('createDraft')).toHaveLength(1);
+  expect(env.repo.prsFor('S-1')[0]).toMatchObject({ state: 'open', head: 'h0' });
+  expect(prRun(env.repo).state).toBe('passed');
+});
+
+test('a daemon that dies right after it created the draft pull request asks after the restart, and "go on" creates no second one', async () => {
+  crashable();
+  const env = await atPr();
+  await env.report();
+  const engine = await crashAt('pr.opened', env, () => answer(env.engine, env.repo, 'S-1', 'approve'));
+  expect(env.repo.prsFor('S-1')[0]!.state).toBe('unsure');
+  expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'pr', options: [...PR_UNSURE_OPTIONS] });
+  await answer(engine, env.repo, 'S-1', 'go on');
+  expect(env.calls('push')).toHaveLength(1);
+  expect(env.calls('createDraft')).toHaveLength(1);
+  expect(Object.keys(env.pr.prs)).toHaveLength(1);
+  expect(env.repo.prsFor('S-1')[0]).toMatchObject({ state: 'open', url: 'https://github.com/acme/api/pull/1' });
+  expect(prRun(env.repo).state).toBe('passed');
 });
 
 test('an unsure push that did not arrive is pushed again only after "go on"', async () => {

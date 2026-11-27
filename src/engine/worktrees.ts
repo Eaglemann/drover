@@ -5,6 +5,7 @@ import { reviewTree, ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
 import type { Ticket, Worktree } from '../types';
 import type { Core } from './core';
+import { crashPoint } from './crashpoint';
 import type { GitReader } from './git';
 import { branchName, ownDir, writeAtomic } from './folder';
 import { message } from './errors';
@@ -37,6 +38,25 @@ export async function makeWorktree({ herdr, git }: Pick<Deps, 'herdr' | 'git'>, 
 }
 
 /**
+ * The worktree herdr made of `main` on `branch` that no ticket records, as `panes` shows it open: a daemon that died between herdr's
+ * `worktree create` and the record left it, and herdr would not make that branch's checkout again. It is taken (`worktree.adopt`),
+ * when git says it is a checkout of `main` on `branch` whose `.git` is git's own. (A review's worktree is at a path of drover's own:
+ * `makeWorktree` opens the one there.)
+ */
+async function leftBehind({ repo, git }: Pick<Deps, 'repo' | 'git'>, key: string, panes: PaneInfo[], main: string, branch: string): Promise<WorktreeInfo | null> {
+  const recorded = new Set(repo.ticketRows().flatMap(t => repo.worktreesFor(t.key)).map(w => w.workspaceId));
+  const seen = new Set<string>();
+  for (const p of panes) {
+    if (!p.workspacePath || recorded.has(p.workspaceId) || seen.has(p.workspaceId) || samePath(p.workspacePath, main)) continue;
+    seen.add(p.workspaceId);
+    if (!ownDir(p.workspacePath) || await git.branch(p.workspacePath, main) !== branch || !await git.pointerIntact(main, p.workspacePath)) continue;
+    repo.log({ ticket: key, actor: 'daemon', action: 'worktree.adopt', reason: `${p.workspacePath} on ${branch}: made by herdr and recorded nowhere; it is used` });
+    return { path: p.workspacePath, workspaceId: p.workspaceId, rootPaneId: p.paneId };
+  }
+  return null;
+}
+
+/**
  * One worktree per project repo, in config order, all on the ticket's branch. Repos that already have one are skipped.
  * herdr also opens a workspace for the repo's main checkout, or reuses one that is open: one the snapshots
  * before and after show it opened is recorded (`recordMainWorkspace`), for `closeMainWorkspaces`. When
@@ -61,7 +81,8 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
       continue;
     }
     const before = await snapshot();
-    const wt = await makeWorktree({ herdr, git }, ticket, name, branch);
+    const wt = (before && ticket.kind !== 'review' && await leftBehind({ repo, git }, ticket.key, before, path, branch)) || await makeWorktree({ herdr, git }, ticket, name, branch);
+    crashPoint('worktree.created');
     repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false, kept: false });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${wt.path} on ${branch}` });
     const after = before && await snapshot();

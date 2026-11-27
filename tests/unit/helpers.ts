@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { parse, stringify } from 'yaml';
 import type { CheckRunner } from '../../src/engine/check';
+import { armCrashPoint, type CrashPointName, CrashPointHit, disarmCrashPoints, firedCrashPoints } from '../../src/engine/crashpoint';
 import { Engine, type EngineDeps } from '../../src/engine/engine';
 import { openRun } from '../../src/engine/control';
 import { feedbackFile, resultFile, runDir } from '../../src/engine/folder';
@@ -218,12 +219,80 @@ export async function setup(overrides: Record<string, unknown> = {}, runCheck: C
     return found && typeof at === 'string' ? { ...found, head: at } : found;
   };
   // `codexFeatures`: what the installed codex would list; no unit test starts it.
-  const engine = new Engine({ repo, herdr, clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr, git, codexFeatures: async () => ['hooks', 'shell_tool', 'apps'], ...deps });
+  const engine = new Engine({ repo: dying(repo), herdr: dying(herdr), clock, runCheck, fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: dying(pr), git: dying(git), codexFeatures: async () => ['hooks', 'shell_tool', 'apps'], ...deps });
+  if (crashing) diesAtCrash(engine);
   settleReports(engine, repo);
   settleLaunches(engine, repo);
   await engine.addProject(projectRoot);
   return { engine, herdr, repo, projectRoot, clock, git, pr };
 }
+
+let crashing = false;
+
+/** The engines `setup` makes in this test from now on can be stopped at a crash point (`crashAt`). */
+export function crashable(): void {
+  crashing = true;
+}
+
+/**
+ * What `setup` hands its engine of the store, herdr, git and the pull request driver: in a `crashable` test, once a crash point fired,
+ * every call of that engine's throws `CrashPointHit`, as nothing of a daemon that died does anything more (its catch blocks included).
+ */
+function dying<T extends object>(dep: T): T {
+  if (!crashing) return dep;
+  return new Proxy(dep, {
+    get(target, key) {
+      const value = Reflect.get(target, key);
+      if (typeof value !== 'function') return value;
+      return (...a: unknown[]) => {
+        const hit = [...firedCrashPoints()][0];
+        if (hit) throw new CrashPointHit(hit);
+        return value.apply(target, a);
+      };
+    },
+  });
+}
+
+/**
+ * Nothing the engine queues once a crash point fired runs (the outcome of work it left outside the queue included): it throws
+ * `CrashPointHit`; and its `idle` waits for no work it had in flight, whose outcome will never be applied.
+ */
+function diesAtCrash(engine: Engine): void {
+  const queued = engine as unknown as { enqueue(op: () => unknown): Promise<unknown>; inFlight: { jobs(): Promise<void>[] } };
+  const jobs = queued.inFlight.jobs.bind(queued.inFlight);
+  queued.inFlight.jobs = () => (firedCrashPoints().size ? [] : jobs());
+  const enqueue = queued.enqueue.bind(engine);
+  queued.enqueue = op => enqueue(() => {
+    const hit = [...firedCrashPoints()][0];
+    if (hit) throw new CrashPointHit(hit);
+    return op();
+  });
+}
+
+/**
+ * Arms the crash point `name` on a `crashable` env's engine, runs `drive` (which may throw at the point), waits for the work it left
+ * outside the queue, and fails unless the point fired. Then a new engine on the same store, herdr, git and ticket folder, as a
+ * restarted daemon has, reconciles; it is returned. The fired-or-fail gate (crashpoint.test.ts) finds each test's point by this call.
+ */
+export async function crashAt(
+  name: CrashPointName, env: { engine: Engine; repo: Repo; herdr: MockHerdr; clock: { now(): number }; git: GitReader; pr: FakePr }, drive: () => Promise<unknown>,
+): Promise<Engine> {
+  if (!crashing) throw new Error('crashAt needs crashable() before setup');
+  armCrashPoint(name);
+  const thrown = await drive().then(() => null, (e: unknown) => e);
+  for (let i = 0; i < 2000 && !firedCrashPoints().has(name); i++) await new Promise(r => setTimeout(r, 1));
+  await env.engine.idle();
+  if (!firedCrashPoints().has(name)) throw thrown ?? new Error(`crash point ${name} did not fire`);
+  const engine = new Engine({ repo: env.repo, herdr: env.herdr, clock: env.clock, runCheck: checks(), fakeAgentCommand: dir => `fake --run-dir ${dir}`, pr: env.pr, git: env.git, codexFeatures: async () => ['hooks', 'shell_tool', 'apps'] });
+  settleReports(engine, env.repo);
+  settleLaunches(engine, env.repo);
+  await engine.reconcile();
+  await engine.idle();
+  return engine;
+}
+
+/** The crash points the test files' texts arm through `crashAt`. */
+export const crashedAt = (texts: string[]): Set<string> => new Set(texts.flatMap(t => [...t.matchAll(/crashAt\('([a-z_.]+)'/g)].map(m => m[1]!)));
 
 /**
  * A real agent's launch looks at the worktrees outside the engine's queue (launching.ts), so the
@@ -531,6 +600,8 @@ export const withSettler = (role: SeatRole, fn: Settler): void => withEntry(sett
 export const withVetter = (role: SeatRole, fn: Vetter): void => withEntry(vetters, role, fn);
 
 export function teardown(): void {
+  disarmCrashPoints();
+  crashing = false;
   for (const restore of restores.splice(0).reverse()) restore();
   for (const h of herdrs.splice(0)) h.cleanup();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });

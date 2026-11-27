@@ -4,6 +4,7 @@ import type { StageRun, Ticket } from '../types';
 import { budgetGate } from './budget';
 import { promptRun } from './control';
 import type { Core } from './core';
+import { crashPoint } from './crashpoint';
 import { notReady } from './launching';
 import { runTo } from './transitions';
 
@@ -102,6 +103,7 @@ export async function sendPrompt(core: Core, ticket: Ticket, run: StageRun, w: W
 export async function sendLaunch(core: Core, ticket: Ticket, run: StageRun, text: string, sent?: () => void): Promise<boolean> {
   try {
     await core.deps.herdr.prompt(run.paneId!, text);
+    crashPoint('prompt.typed');
     sent?.();
     return true;
   } catch (e) {

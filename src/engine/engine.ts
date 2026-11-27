@@ -12,6 +12,7 @@ import { afterReportedPass, considerCheck, forgetCheckWait } from './checking';
 import { applySetup, chosenFlow, InFlight, setupBefore } from './commands';
 import { cancel, close, closePane, type CloseReport, endRun, failTicket, fakeRun, findRun, finishTicket, move, pause, recordResult, requireAtWork, resume, vetReport } from './control';
 import type { Core } from './core';
+import { crashPoint } from './crashpoint';
 import { EngineError, message } from './errors';
 import { createTicketFolder, feedbackFile, keepFile, ownDir, readRepos, runDir, runPath, validKey, writeRepos } from './folder';
 import { approveSpec, holdSpec, readSpecScope } from './gates';
@@ -445,6 +446,7 @@ export class Engine {
     const worktreesFile = writeWorktreeList(repo, ticket);
     if (!fake) return startReal(this.core, ticket, run, { stage, dir, root, worktrees, worktreesFile, feedback, features: features! });
     const paneId = await herdr.splitPane(root);
+    crashPoint('pane.split');
     repo.updateRun(run.id, { paneId });
     // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
     const split = await this.snapshot();

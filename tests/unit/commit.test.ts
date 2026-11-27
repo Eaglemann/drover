@@ -8,7 +8,7 @@ import type { Change, Committed } from '../../src/engine/git';
 import { ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, checks, type FakeGit, feedbackPath, liveRun, openAsk, setup, teardown } from './helpers';
+import { answer, atStage, checks, crashable, crashAt, type FakeGit, feedbackPath, liveRun, openAsk, setup, teardown } from './helpers';
 
 // The stage's commit in the engine, git scripted (`fakeGit`); the commit itself is tested on real repositories in git.test.ts.
 
@@ -338,6 +338,37 @@ test.each(['no gate', 'gate'])('restart after the pane was closed and while the 
   expect(env.repo.logFor('S-1').filter(e => e.action === 'gate.wait')).toHaveLength(kind === 'gate' ? 1 : 1); // the spec's, or the build's: asked once
   expect(liveRun(env.repo).stageId).toBe('review');
   expect(env.herdr.calls.filter(c => c.method === 'runInPane').length).toBe(starts + 1); // review's agent only
+});
+
+test.each(['no gate', 'gate'])('a daemon that dies right after it closed the agent\'s pane for the commit (%s) commits after the restart: no fresh agent, no round used, no second gate', async kind => {
+  crashable();
+  const env = await at('build', kind === 'gate' ? GATED : {});
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  if (kind === 'gate') await done(env);
+  const starts = env.herdr.calls.filter(c => c.method === 'runInPane').length;
+  const engine = await crashAt('commit.pane_closed', env, () => (kind === 'gate' ? answer(env.engine, env.repo, 'S-1', 'approve') : done(env)));
+  expect(env.herdr.calls.some(c => c.method === 'closePane' && c.args[0] === env.run.paneId)).toBe(true);
+  await engine.tick();
+  await engine.idle();
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ state: 'passed', round: 1, paneId: null });
+  expect(env.repo.runsFor('S-1').filter(r => r.stageId === 'build')).toHaveLength(1);
+  expect(env.commits().filter(c => c.startsWith('api'))).toHaveLength(1);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'gate.wait' && e.reason === 'build')).toHaveLength(kind === 'gate' ? 1 : 0);
+  expect(liveRun(env.repo).stageId).toBe('review');
+  expect(env.herdr.calls.filter(c => c.method === 'runInPane').length).toBe(starts + 1); // review's agent only
+});
+
+test('a daemon that dies right after git made the stage\'s commit finds that commit after the restart and makes none twice', async () => {
+  crashable();
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  const engine = await crashAt('commit.made', env, () => done(env));
+  await engine.tick();
+  await engine.idle();
+  expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
+  expect(env.commits().filter(c => c.startsWith('api'))).toHaveLength(1);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit').map(e => e.reason)).toEqual([expect.stringMatching(/^api c\d+ \(made before the daemon stopped or the stage paused\)$/)]);
+  expect(env.repo.openAsks()).toEqual([]);
 });
 
 test('restart after the commit was made and before the pass: nothing is committed twice', async () => {

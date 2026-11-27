@@ -27,6 +27,7 @@ import type { AgentKind, Ask, AskKind, Persona, StageRun, SupervisorRun, Ticket,
 import { supervisorCap, supervisorOver, supervisorUsage } from './budget';
 import { closePane, fakeRun } from './control';
 import type { Core } from './core';
+import { crashPoint } from './crashpoint';
 import { agentFileDrift, driftError } from './agent-files';
 import { message } from './errors';
 import { askFile, writeAskFile } from './folder';
@@ -230,6 +231,7 @@ export async function startTurn(core: Core, ticket: Ticket, ask: Ask): Promise<v
 /** A pane split from `root` for the turn, recorded on it with its terminal. */
 async function splitTurn(core: Core, turn: SupervisorRun, root: string, opts?: { cwd: string; env: Record<string, string> }): Promise<string> {
   const paneId = await core.deps.herdr.splitPane(root, opts);
+  crashPoint('pane.split');
   const seen = await core.snapshot();
   core.deps.repo.updateTurn(turn.id, { paneId, terminalId: seen?.find(p => p.paneId === paneId)?.terminalId ?? null });
   return paneId;

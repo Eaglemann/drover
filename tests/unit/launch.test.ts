@@ -21,7 +21,7 @@ import { FakePr } from '../../src/pr/fake';
 import type { AgentKind, Persona, Power, ProjectConfig } from '../../src/types';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
-import { checks, fakeGit, liveRun, openAsk, setup, teardown } from './helpers';
+import { checks, crashable, crashAt, fakeGit, liveRun, openAsk, setup, teardown } from './helpers';
 import { writeTempProject } from './helpers-config';
 
 const temps: string[] = [];
@@ -1082,6 +1082,21 @@ test('a real agent is split in its worktree, started with its arguments, then pr
   expect(s.sandbox.filesystem.allowWrite).toEqual([real(join(ticketDir('S-1'), '01-build')), real(api!.path), real(web!.path)]);
   expect(s.hooks.PreToolUse[0].hooks[0].args.at(-1)).toBe('claude');
   expect(run.state).toBe('working');
+});
+
+test('a daemon that dies right after it typed a real agent\'s launch prompt: after the restart that pane is closed and the stage starts once more, in its first round', async () => {
+  crashable();
+  const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE);
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await crashAt('prompt.typed', env, () => env.engine.startTicket('S-1'));
+  const [first, second, ...more] = env.repo.runsFor('S-1');
+  expect(more).toEqual([]);
+  expect(first).toMatchObject({ state: 'interrupted', round: 1 });
+  expect(env.herdr.calls.some(c => c.method === 'closePane' && c.args[0] === first!.paneId)).toBe(true); // what runs there is not known
+  expect((await env.herdr.snapshot()).some(p => p.paneId === first!.paneId)).toBe(false);
+  expect(second).toMatchObject({ state: 'working', round: 1 }); // a run still starting worked on nothing: no attempt used
+  expect(env.herdr.calls.filter(c => c.method === 'prompt').map(c => c.args[0])).toEqual([first!.paneId, second!.paneId]);
 });
 
 test('a claude stage whose pane shows the trust dialog fails, and nothing is typed into the dialog', async () => {

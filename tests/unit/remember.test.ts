@@ -24,7 +24,7 @@ import { evaluate, VAULT_DIRTY, VAULT_DOT, VAULT_IGNORED } from '../../src/polic
 import { dirtyList, keeperPolicy, seatPolicy } from '../../src/policy/run-policy';
 import { FakePr } from '../../src/pr/fake';
 import type { Seat, Stage, StageRun } from '../../src/types';
-import { answer, checks, type FakeGit, lastPrompt, ownHome, runDirOf, setup, teardown, withSettler, writeDefaultScope, writePrText } from './helpers';
+import { answer, checks, crashable, crashAt, type FakeGit, lastPrompt, ownHome, runDirOf, setup, teardown, withSettler, writeDefaultScope, writePrText } from './helpers';
 import { isolate, restore, sh, write } from './helpers-git';
 import { tempVault } from './helpers-vault';
 
@@ -364,6 +364,48 @@ test('a daemon killed between the vault commit and its check finishes the check 
   expect(keeperResult(seat)).toMatchObject({ vault: 'written', reason: null });
   expect(w.logged('vault.write')).toHaveLength(1);
   expect(w.remembers()[0]).toMatchObject({ state: 'passed' });
+});
+
+test('a daemon that dies right after its vault commit finds that commit after the restart by its message: checked, and not made again', async () => {
+  crashable();
+  const w = await atKeeper();
+  write(w.vault, { 'notes/a.md': 'a note\n' });
+  const seat = w.keeper();
+  await crashAt('vault.committed', w, () => w.done());
+  expect(w.commits()).toHaveLength(1);
+  expect(sh(w.vault, 'rev-list', '--count', 'HEAD').trim()).toBe('2');
+  expect(keeperResult(seat)).toMatchObject({ vault: 'written', n: 1, reason: null });
+  expect(w.logged('vault.write')).toHaveLength(1);
+  expect(w.remembers()[0]).toMatchObject({ state: 'passed' });
+});
+
+test('a daemon that dies right after it reverted a vault commit finds the revert after the restart: not made again, and asked about once', async () => {
+  crashable();
+  const w = await atKeeper();
+  write(w.vault, { 'notes/S-1.md': SECRET_NOTE });
+  await crashAt('vault.reverted', w, () => w.done());
+  expect(w.git.calls.filter(c => c.startsWith('revertPaths '))).toHaveLength(1);
+  expect(existsSync(join(w.vault, 'notes/S-1.md'))).toBe(false);
+  expect(sh(w.vault, 'rev-list', '--count', 'HEAD').trim()).toBe('3');
+  expect(vaultAsks(w).filter(a => a.title === 'S-1: a vault write was reverted')).toEqual([expect.objectContaining({ subject: sh(w.vault, 'rev-parse', 'HEAD').trim() })]);
+  expect(w.remembers()[0]).toMatchObject({ state: 'failed', summary: FAILED.reverted });
+});
+
+test('a daemon that dies right after it restored a vault write and before the answer was recorded: approved again, the restore is not made twice and the ask ends answered', async () => {
+  crashable();
+  const w = await reverted();
+  const ask = vaultAsks(w)[0]!;
+  const engine = await crashAt('vault.restored', w, () => w.engine.answerAsk(ask.id, { answer: 'approve', why: 'not a secret' }));
+  expect(w.repo.getAsk(ask.id)!.state).toBe('open'); // the human's answer was never recorded
+  const head = sh(w.vault, 'rev-parse', 'HEAD').trim();
+  await engine.answerAsk(ask.id, { answer: 'approve', why: 'not a secret' });
+  expect(w.repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'approve' });
+  expect(sh(w.vault, 'rev-parse', 'HEAD').trim()).toBe(head); // no second restore
+  expect(w.git.calls.filter(c => c.startsWith('revertPaths '))).toHaveLength(2); // the revert, and the restore before the crash
+  expect(readFileSync(join(w.vault, 'notes/S-1.md'), 'utf8')).toBe(SECRET_NOTE);
+  expect(w.logged('vault.restore')).toEqual([`${ask.subject} reverted by ${head}`]);
+  expect(vaultWrites('S-1')).toEqual([{ path: 'notes/S-1.md', sha: head }]);
+  expect(status(w.vault)).toBe('');
 });
 
 test('a commit a killed daemon made and never recorded is found at the head by its message, and is not made again', async () => {

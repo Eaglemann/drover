@@ -19,7 +19,7 @@ import { pruneLeft } from './kept';
 import { answerLimit, limited } from './limits';
 import { applyGrant, raiseUnraised } from './grants';
 import { isOwnerless, startOwnerless } from './ownerless';
-import { present } from './ownership';
+import { panesOf, present } from './ownership';
 import { answerReviewer } from './panel';
 import { sendPrompt } from './pending';
 import { answerPr, recoverPrs } from './pr';
@@ -106,6 +106,7 @@ export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'star
   const seen: Seen = { panes: snapshot, first: !reconciled.get(core), cause };
   reconciled.set(core, true);
   reconnects.delete(core);
+  if (cause === 'start') orphans(core, snapshot); // before anything is ended or started again
   // First: each seat at work ends, and its retry is queued (seats.ts), so no ticket is parked for a slot one of them held.
   if (cause === 'start') await reconcileSeats(core, snapshot);
   if (cause === 'start') recoverKeepers(core); // a vault commit an earlier daemon made and did not check is checked (remember.ts)
@@ -119,6 +120,25 @@ export async function reconcile(core: Core, cause: 'start' | 'reconnect' = 'star
   if (cause === 'start') await reconcileTurns(core, snapshot); // open proposals stay as stored (spec section 14)
   // A daemon that starts writes the evidence of every ticket that has not ended once: what an earlier one recorded and did not get to write is in it.
   if (seen.first) for (const t of repo.ticketRows()) if (!['new', 'done', 'cancelled'].includes(t.state)) writeEvidence(core, t.key);
+}
+
+/**
+ * A daemon that died between a pane split and the store write that records it (a run, a seat or a supervisor turn left `starting`
+ * with no pane) may have left that pane open. Nothing proves which pane it was: herdr names no pane's maker, and the human opens panes
+ * in the same workspaces (a diff, a pull request, notes). So none is closed: each pane of such a ticket's worktrees that nothing
+ * records is named in the log (`pane.orphan`), once per daemon start, for the human to close.
+ */
+function orphans(core: Core, panes: PaneInfo[]): void {
+  const { repo } = core.deps;
+  for (const t of repo.ticketRows()) {
+    const owners = [...repo.runsFor(t.key), ...repo.seatsForTicket(t.key), ...repo.turnsForProject(t.project).filter(x => x.ticket === t.key)];
+    if (!owners.some(x => x.state === 'starting' && x.paneId === null)) continue;
+    const wts = repo.worktreesFor(t.key);
+    const recorded = new Set([...wts.map(w => w.rootPaneId), ...owners.map(x => x.paneId)]);
+    for (const pane of wts.flatMap(w => panesOf(w, panes))) {
+      if (!recorded.has(pane.paneId)) log(core, t.key, 'pane.orphan', `${pane.paneId}: no run, seat or turn records it; drover cannot tell whether it split it, so it is left open`);
+    }
+  }
 }
 
 async function reconcileTicket(core: Core, key: string, seen: Seen): Promise<void> {

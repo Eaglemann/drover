@@ -15,6 +15,7 @@ import type { AgentKind, Stage, StageRun, Ticket, Worktree } from '../types';
 import { agentFileDrift, driftError, dropCcWrites } from './agent-files';
 import { closePane } from './control';
 import type { Core } from './core';
+import { crashPoint } from './crashpoint';
 import { message } from './errors';
 import { feedbackFile } from './folder';
 import { sendLaunch } from './pending';
@@ -143,6 +144,7 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
   const unmarked = own && persona.agent === 'claude' ? trustTurnDir(o.dir) : null;
   if (unmarked) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'launch.trust', reason: `run ${run.id}: no trust mark: ${unmarked}` });
   const paneId = await herdr.splitPane(o.root, { cwd: plan.cwd, env: plan.env });
+  crashPoint('pane.split');
   repo.updateRun(run.id, { paneId });
   // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
   const split = await core.snapshot();

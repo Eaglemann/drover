@@ -18,7 +18,7 @@ import { evaluate } from '../../src/policy/evaluate';
 import { policyFor } from '../../src/policy/run-policy';
 import { FakePr } from '../../src/pr/fake';
 import type { Seat, StageRun } from '../../src/types';
-import { answer, asPanel, checks, fakeGit, liveRun, ownHome, seated, started, teardown, withSettler, withVetter } from './helpers';
+import { answer, asPanel, checks, crashable, crashAt, fakeGit, liveRun, ownHome, seated, setup, started, teardown, withSettler, withVetter } from './helpers';
 
 const channels: { stop(): unknown }[] = [];
 
@@ -140,6 +140,24 @@ test('a seat whose pane disappears ends interrupted and is retried', async () =>
   expect(repo.logFor('S-1').filter(e => e.action === 'seat.retry')).toHaveLength(1);
   expect(logged(env, 'seat.end')[0]!.reason).toBe('reviewer skeptic: interrupted: its pane is gone');
   expect(repo.seatsForRun(run.id).at(-1)!.state).toBe('working'); // started on the same pass
+});
+
+test('a daemon that dies right after it split a seat\'s pane: the seat is tried again once, and the pane it cannot prove it made is left open and named', async () => {
+  crashable();
+  const env = await setup();
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'Ticket S-1', body: 'Body' });
+  await env.engine.startTicket('S-1');
+  const run = liveRun(env.repo);
+  const panes = await paneIds(env);
+  await crashAt('pane.split', env, () => seated(env, 'S-1', 'reviewer', ['skeptic']));
+  const [first, second, ...more] = env.repo.seatsForRun(run.id);
+  expect(more).toEqual([]);
+  expect(first).toMatchObject({ state: 'ended', paneId: null, try: 1 });
+  expect(second).toMatchObject({ state: 'working', try: 2 });
+  const split = (await paneIds(env)).filter(p => !panes.includes(p) && p !== second!.paneId);
+  expect(split).toHaveLength(1);
+  expect(env.herdr.calls.some(c => c.method === 'closePane' && c.args[0] === split[0])).toBe(false);
+  expect(logged(env, 'pane.orphan').filter(e => e.reason!.includes(split[0]!))).toHaveLength(1);
 });
 
 test('a seat whose pane came back on another terminal ends interrupted, and that pane is not closed', async () => {

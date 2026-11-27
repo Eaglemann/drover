@@ -215,7 +215,7 @@ export function endRun(core: Core, run: StageRun, why: string, keepSession = fal
  * Every move to `failed` comes here. The run, when given, fails while it is still open: one that
  * already ended (its pass or reject was recorded, or `interrupt` ended it, before what followed
  * threw) is kept as recorded. The ticket fails unless it has ended, and the human is asked what to
- * do with it (`FAILED_OPTIONS`, see asks.ts), once while that ask is open. Logged as `action`:
+ * do with it (`FAILED_OPTIONS`, see asks.ts), once while that ask is open. The failed run's open asks are superseded. Logged as `action`:
  * `stage.fail` with a run or for a stage that could not start, else `ticket.fail`.
  */
 export function failTicket(core: Core, ticket: Ticket, reason: string, run?: StageRun, action: 'stage.fail' | 'ticket.fail' = run ? 'stage.fail' : 'ticket.fail'): void {
@@ -225,6 +225,7 @@ export function failTicket(core: Core, ticket: Ticket, reason: string, run?: Sta
   const ended = now === 'done' || now === 'cancelled';
   if (!ended) ticketTo(repo, ticket.key, 'failed');
   repo.log({ ticket: ticket.key, actor: 'daemon', action, reason });
+  if (run && repo.getRun(run.id)!.state === 'failed') supersede(core, ticket.key, a => a.runId === run.id, reason); // nothing can act on their answers any more
   writeEvidence(core, ticket.key);
   if (ended || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'failed')) return;
   insertAsk(core, {

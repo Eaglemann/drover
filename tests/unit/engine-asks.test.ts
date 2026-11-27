@@ -648,6 +648,20 @@ test('no timers fire while waiting on a human', async () => {
   expect(herdr.prompts(run.paneId!).at(-1)).toBe(NUDGE_61(run.id));
 });
 
+test('a ticket that fails supersedes the open asks of its failed run: none is left open to refuse every answer', async () => {
+  const env = await setup();
+  const { engine, repo } = env;
+  await engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await engine.startTicket('S-1');
+  const run = liveRun(repo);
+  await engine.raiseAsk({ runId: run.id }, { type: 'question', title: 'Which queue?' });
+  const ask = openAsk(repo, 'S-1');
+  await engine.op(core => core.failTicket(core.ticket('S-1'), 'it broke', repo.getRun(run.id)!));
+  expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'superseded' });
+  expect(repo.openAsks().filter(a => a.ticket === 'S-1').map(a => a.kind)).toEqual(['failed']);
+  expect(repo.logFor('S-1').filter(e => e.action === 'ask.supersede').map(e => e.reason)).toEqual([`ask ${ask.id}: it broke`]);
+});
+
 test('asks survive a new Engine on the same store', async () => {
   const { engine, herdr, repo, clock } = await atStage('SHOP-1', 'build');
   const run = liveRun(repo);

@@ -10,6 +10,7 @@ import { CHECK_PGID } from './check';
 import { cancel, openRun } from './control';
 import { answerWatch } from './watch';
 import type { Core } from './core';
+import { crashPoint } from './crashpoint';
 import { EngineError } from './errors';
 import { keepFile, ownDir, readKept, readRegular, runPath } from './folder';
 import type { Ahead, Checkout } from './git';
@@ -284,6 +285,7 @@ async function nextRepo(p: Pass, i: number): Promise<void> {
     repo.upsertPr(pushing);
     // The URL goes to the driver exactly as the gate showed it, and the commit is the one just checked, by its id: nothing else arrives.
     prJob(p, i, row, () => pr.push(main, REMOTE, t.branch, t.remoteUrl!, head, pgidOf(p)), () => {
+      crashPoint('pr.pushed');
       const pushed: PrRow = { ...pushing, state: 'pushed' };
       repo.upsertPr(pushed);
       repo.log({ ticket: p.key, actor: 'daemon', action: 'pr.push', reason: `${t.repo} ${t.branch} -> ${t.remoteUrl} ${head.slice(0, 12)}` });
@@ -315,6 +317,7 @@ function openPull(p: Pass, i: number, row: PrRow, main: string): void {
   keepFile(bodyFile, p.kept.body);
   repo.upsertPr({ ...row, state: 'opening' });
   const opened = (ref: { url: string; number: number }, how: string): Promise<void> => {
+    crashPoint('pr.opened');
     repo.upsertPr({ ...row, state: 'open', url: ref.url, number: ref.number });
     repo.log({ ticket: p.key, actor: 'daemon', action: 'pr.open', reason: `${t.repo} ${ref.url} (${how})` });
     return nextRepo(p, i + 1);

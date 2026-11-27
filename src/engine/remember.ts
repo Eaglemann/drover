@@ -23,6 +23,7 @@ import type { Ask, ProjectConfig, Seat, Stage, StageRun, Ticket } from '../types
 import { insertAsk } from './asks';
 import { overBudget } from './budget';
 import type { Core } from './core';
+import { crashPoint } from './crashpoint';
 import { EngineError, message } from './errors';
 import { writeEvidence } from './evidence';
 import { keepFile, ownDir, readKept } from './folder';
@@ -348,6 +349,7 @@ async function vaultWork(core: Core, seat: Seat, at: VaultAt): Promise<Found> {
     const made = await commitKeeper(core.deps, { co: ready.co, branch: at.branch, dirty: at.dirty }, at.message);
     if (made === 'none') return found;
     if ('failed' in made) return made.failed === UNREAD_BACK ? { ...failed(FAILED.commit, made.failed), unchecked: true } : { ...failed(FAILED.commit, made.failed, await leftBy(core, ticket, at, ready.co)), filtered: made.failed === FILTER_APPLIES };
+    crashPoint('vault.committed');
     keep({ at: 'committed', sha: made.sha, parent: made.parent });
   }
   const { sha, parent } = step!;
@@ -365,6 +367,7 @@ async function vaultWork(core: Core, seat: Seat, at: VaultAt): Promise<Found> {
     const undone = since?.find(c => c.drover && c.message === `Revert "${subject}"\n\n${at.message.slice(at.message.lastIndexOf('\n') + 1)}`);
     const back = undone ? { ok: true as const, sha: undone.sha } : await git.revertPaths(ready.co, sha, at.branch);
     if (!back.ok) return { ...failed(FAILED.reverted, `the revert could not be made (${back.output}): the commit ${sha} is still in the vault`), stuck: sha };
+    crashPoint('vault.reverted');
     keep({ at: 'reverted', sha, parent, revert: back.sha });
   }
   return { ...found, revert: (step as Extract<Step, { at: 'reverted' }>).revert, result: { ...found.result, vault: 'reverted', reason: FAILED.reverted, sha } };
@@ -518,7 +521,8 @@ export const settleKeeper: Settler = async (core, run) => {
  * An answer to a `vault` ask, carried out before it is recorded (asks.ts): whatever refuses here leaves the ask open. An ask with no
  * subject (ignored paths, a commit nobody checked or could undo) is only closed by either answer. For a reverted write: `reject`
  * leaves it reverted; `approve` undoes the revert, on a checkout `vaultReady` answers now, while none of its notes changed since
- * (`revertPaths` refuses otherwise: `MOVED_ON`), and the notes are listed as written again.
+ * (`revertPaths` refuses otherwise: `MOVED_ON`), and the notes are listed as written again. A restore already made for the ask (the
+ * daemon died before the answer was recorded) is found and taken, not made twice.
  */
 export async function answerVault(core: Core, ticket: Ticket, ask: Ask): Promise<void> {
   const { git } = core.deps;
@@ -528,8 +532,12 @@ export async function answerVault(core: Core, ticket: Ticket, ask: Ask): Promise
   const ready = ticket.config?.vault === undefined ? { skip: SKIP.gone } : await vaultReady(core.deps, ticket.config);
   if ('skip' in ready) throw new EngineError('bad_state', ready.skip);
   const revert = await git.droverCommit(ready.co, ask.subject);
-  const back = revert && await git.revertPaths(ready.co, ask.subject, ready.branch);
+  // A restore a killed daemon made before it recorded this answer is among the commits since, by the message `revertPaths` gives it: not made again.
+  const restore = revert && `Revert "${revert.message.slice(0, revert.message.indexOf('\n'))}"\n\n${revert.message.slice(revert.message.lastIndexOf('\n') + 1)}`;
+  const made = restore && (await git.commitsSince(ready.co, ask.subject))?.find(c => c.drover && c.message === restore);
+  const back = made ? { ok: true as const, sha: made.sha } : revert && await git.revertPaths(ready.co, ask.subject, ready.branch);
   if (!back?.ok) throw new EngineError('bad_state', MOVED_ON);
+  crashPoint('vault.restored');
   say(core, key, 'vault.restore', `${ask.subject} reverted by ${back.sha}`);
   const restored = await git.droverCommit(ready.co, back.sha); // its own parent: the vault's owner may have committed since the revert
   recordWrites(core, key, (restored && await git.changes(ready.co, restored.parent, back.sha) || []).map(c => c.path), back.sha);

@@ -21,6 +21,7 @@ import type { Seat, SeatOutcome, SeatRole, StageRun, Ticket } from '../types';
 import { overBudget, raiseBudget } from './budget';
 import { closePane, fakeRun, openRun } from './control';
 import type { Core } from './core';
+import { crashPoint } from './crashpoint';
 import { EngineError, message } from './errors';
 import { keepFile, readKept } from './folder';
 import { heldFor, seatLimited, seatMarked } from './limits'; // a cycle: used only when called
@@ -223,6 +224,7 @@ export async function closeSeatPane(core: Core, seat: Seat, panes: PaneInfo[] | 
 /** A pane split from `root` for the seat, recorded on it with its terminal, from a snapshot. */
 export async function splitSeat(core: Core, seat: Seat, root: string, opts?: { cwd: string; env: Record<string, string> }): Promise<string> {
   const paneId = await core.deps.herdr.splitPane(root, opts);
+  crashPoint('pane.split');
   const seen = await core.snapshot();
   core.deps.repo.updateSeat(seat.id, { paneId, terminalId: seen?.find(p => p.paneId === paneId)?.terminalId ?? null });
   return paneId;

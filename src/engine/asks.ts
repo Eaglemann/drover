@@ -5,6 +5,7 @@ import type { Actor, Ask, AskKind, AskType, Proof, Proposal, Stage, StageRun, Ti
 import { applyBudget, budgetGate, startHeld } from './budget';
 import { cancel, closePane, fakeRun, findRun, move, paneToTake, pause, requireAtWork, restartStage, takeOver } from './control';
 import type { Core } from './core';
+import { crashPoint } from './crashpoint';
 import { EngineError } from './errors';
 import { writeEvidence } from './evidence';
 import { note } from './folder';
@@ -349,6 +350,7 @@ async function recordAnswer(core: Core, askId: number, a: { answer: string; note
     if (open?.state === 'open') repo.updateProposal(open.id, { state: open.id === proposal?.id ? 'applied' : 'superseded' });
   });
   repo.log({ ticket: ticket.key, actor, action: 'ask.answer', reason: a.answer, source: proposal ? `proposal ${proposal.id}: ${proposal.source}` : why ?? note ?? undefined });
+  crashPoint('ask.applied');
   const answered = repo.getAsk(ask.id)!;
   if (kind === 'missing_worktree') return answerMissingWorktree(core, ticket, answered);
   if (kind === 'failed') return applyFailed(core, ticket, answered);

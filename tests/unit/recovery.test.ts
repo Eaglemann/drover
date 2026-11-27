@@ -14,7 +14,7 @@ import { PrError } from '../../src/pr/driver';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { StageRun, TicketState } from '../../src/types';
-import { answer, atStage, checks, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, started, teardown, withScriptStage } from './helpers';
+import { answer, atStage, checks, crashable, crashAt, fakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, started, teardown, withScriptStage } from './helpers';
 
 afterEach(teardown);
 
@@ -77,6 +77,74 @@ function stateOf(env: Env, ignoreNudges = false) {
 }
 
 // ---- live runs of active tickets ----
+
+test('a daemon that dies right after herdr made a worktree and before it recorded it starts the ticket in that worktree after the restart, and makes no second one', async () => {
+  crashable();
+  const env = await setup();
+  await env.engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'Ticket SHOP-1', body: 'Body' });
+  // As herdr's `worktree create` (a `git worktree add` of the branch): the checkout is on the ticket's branch, and a branch checked out once is not made again.
+  const made = new Map<string, { main: string; branch: string }>(); // by the checkout's path
+  const create = env.herdr.createWorktree.bind(env.herdr);
+  env.herdr.createWorktree = async (main, branch) => {
+    if ([...made.values()].some(m => m.main === main && m.branch === branch)) throw new Error(`fatal: '${branch}' is already checked out`);
+    const wt = await create(main, branch);
+    made.set(wt.path, { main, branch });
+    return wt;
+  };
+  const branch = env.git.branch;
+  env.git.branch = async (path, main) => (made.get(path)?.main === main ? made.get(path)!.branch : branch(path, main));
+  const engine = await crashAt('worktree.created', env, () => env.engine.startTicket('SHOP-1'));
+  await engine.idle();
+  const [first] = made.keys();
+  expect(env.herdr.calls.filter(c => c.method === 'createWorktree')).toHaveLength(2); // one per repo
+  expect(env.repo.worktreesFor('SHOP-1').map(w => w.path).sort()).toEqual([...made.keys()].sort());
+  expect(env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'api')!.path).toBe(first!);
+  expect(env.repo.logFor('SHOP-1').filter(e => e.action === 'worktree.adopt').map(e => e.reason)).toEqual([expect.stringContaining(first!)]);
+  expect(new Set((await env.herdr.snapshot()).map(p => p.workspaceId)).size).toBe(2); // no workspace left behind
+  expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
+  expect(liveRun(env.repo)).toMatchObject({ state: 'working' });
+});
+
+test('a daemon that dies right after it recorded a gate\'s answer carries that answer out after the restart, once', async () => {
+  crashable();
+  const env = await atStage('SHOP-1', 'spec');
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, pass);
+  await env.engine.idle();
+  const gate = openAsk(env.repo, 'SHOP-1');
+  expect(gate.kind).toBe('gate');
+  const engine = await crashAt('ask.applied', env, () => env.engine.answerAsk(gate.id, { answer: 'approve' }));
+  expect(env.repo.getAsk(gate.id)).toMatchObject({ state: 'answered', answer: 'approve' });
+  expect(applies(env.repo, gate.id)).toHaveLength(1);
+  expect(applyEntries(env.repo)).toEqual([`ask ${gate.id}: approve`]);
+  expect(env.repo.runsFor('SHOP-1').filter(r => r.stageId === 'build')).toHaveLength(1);
+  expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', state: 'working' });
+  await engine.reconcile(); // a second restart changes nothing
+  expect(applies(env.repo, gate.id)).toHaveLength(1);
+});
+
+/** The panes of the ticket's worktrees that no worktree, run, seat or supervisor turn records. */
+async function unrecorded(env: Env, key = 'SHOP-1'): Promise<string[]> {
+  const { repo } = env;
+  const wts = repo.worktreesFor(key);
+  const recorded = new Set<string | null>([...wts.map(w => w.rootPaneId), ...repo.runsFor(key).map(r => r.paneId), ...repo.seatsForTicket(key).map(s => s.paneId)]);
+  return (await env.herdr.snapshot()).filter(p => wts.some(w => w.workspaceId === p.workspaceId) && !recorded.has(p.paneId)).map(p => p.paneId);
+}
+
+test('a daemon that dies right after it split a run\'s pane: after the restart the stage runs once, and the pane it cannot prove it made is left open and named once', async () => {
+  crashable();
+  const env = await setup();
+  await env.engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'Ticket SHOP-1', body: 'Body' });
+  await crashAt('pane.split', env, () => env.engine.startTicket('SHOP-1'));
+  const [first, second, ...more] = env.repo.runsFor('SHOP-1');
+  expect(more).toEqual([]);
+  expect(first).toMatchObject({ state: 'interrupted', paneId: null });
+  expect(second).toMatchObject({ stageId: first!.stageId, state: 'working', round: 1 });
+  expect(env.herdr.calls.filter(c => c.method === 'runInPane')).toHaveLength(1); // the restarted run's agent only
+  const left = await unrecorded(env);
+  expect(left).toHaveLength(1); // herdr names no pane's maker: nothing proves this one is drover's
+  expect(env.herdr.calls.some(c => c.method === 'closePane' && c.args[0] === left[0])).toBe(false);
+  expect(env.repo.logFor('SHOP-1').filter(e => e.action === 'pane.orphan' && e.reason!.includes(left[0]!))).toHaveLength(1);
+});
 
 test('agent still present: nothing restarts, the working agent is nudged once', async () => {
   const env = await atStage('SHOP-1', 'build');

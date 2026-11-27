@@ -34,6 +34,7 @@ import { CHECK_PGID, normalise } from './check';
 import { type Job, rootGone } from './commands';
 import { cancel, closePane, restartStage } from './control';
 import type { Core } from './core';
+import { crashPoint } from './crashpoint';
 import { message } from './errors';
 import { keepFile, note, ownDir, readKept, runPath } from './folder';
 import { type Change, type Checkout, type Committed, type Facts, stagedTree } from './git';
@@ -65,11 +66,12 @@ interface Base extends State { head: string | null; setupDone: boolean }
  * (`trees`) the stage's check last passed on, taken in its job right before its commands (`checkedTrees`): the ones that check vouches
  * for. `stale`: the round in which a judged tree last differed from `checked` and the check was run again (`applyDiff`).
  * `committing`: per repo, the head `commitJob` saw right before it ran `git commit` there, until that commit is applied.
- * `made`: per repo, the commit the daemon made for the run (its last), kept once applied.
+ * `made`: per repo, the commit the daemon made for the run (its last), kept once applied. `closing`: the round and stop count of the
+ * run when the daemon set out to close its pane for the commit (`closeAwaited`).
  */
 interface Rec {
   base: Record<string, Base>; end?: Record<string, State>; asked?: Violation[]; hooked?: Record<string, string>; checked?: string; stale?: number;
-  committing?: Record<string, string>; made?: Record<string, string>;
+  committing?: Record<string, string>; made?: Record<string, string>; closing?: string;
 }
 /** `gone`: the worktree is no longer a folder of its own. `listed`: its watched files, to stand in for a base that has none. */
 type Found = Record<string, { diff: StageDiff; end: State; gone?: true; listed?: Record<string, string> }>;
@@ -501,7 +503,7 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
       const end = Object.fromEntries(worktrees.flatMap(wt => (found[wt.repo] ? [[wt.repo, found[wt.repo]!.end]] : [])));
       const vouched = !!stage.check && run.proof === 'verified';
       const checked = vouched ? rec.checked : undefined;
-      if (all.length) return raise(core, ticket, run, `${stage.id}: ${all.length} change(s) need your approval`, all, { base: rec.base, checked });
+      if (all.length) return raise(core, ticket, run, `${stage.id}: ${all.length} change(s) need your approval`, all, { base: rec.base, checked, closing: rec.closing });
       if (vouched && rec.checked !== trees(end)) {
         if (rec.stale === run.round) {
           writeRec(ticket, run, { ...rec, stale: undefined });
@@ -511,7 +513,7 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
         repo.updateRun(run.id, { proof: null });
         return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.stale', reason: `run ${run.id}: the worktree changed after its check started; the check runs again` });
       }
-      writeRec(ticket, run, { base: rec.base, end, checked });
+      writeRec(ticket, run, { base: rec.base, end, checked, closing: rec.closing }); // a pane meant to go is still meant to go
       markTouched(ticket, run, Object.fromEntries(worktrees.map(wt => [wt.repo, (found[wt.repo]?.diff.changes ?? []).flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])])])));
       // A stage that edits code and was sent back by the review panel must change what was rejected: the same trees stop it here,
       // before its gate, its commit or the panel that follows (kept.ts). `more rounds` comes back to this line.
@@ -697,6 +699,7 @@ function commitJob(core: Core, ticket: Ticket, run: StageRun, stage: Stage): Job
       const handed = found && (stagedTree(gitDir) ?? judged.tree);
       const r: Committed = found ? { ok: true, sha: head, tree: handed!, ...(found.tree === handed ? {} : { committed: found.tree }) }
         : await git.commit(co, message, judged.tree, wt.branch, index, pgidFile, before, { presentSkipAtBase: rec?.base[wt.repo]?.presentSkip });
+      crashPoint('commit.made');
       if (!r.ok) return { ...done, failed: { repo: wt.repo, changed: r.changed, output: r.output } };
       if (r.sha === null) continue;
       const delta = r.committed === undefined ? undefined : await hookDelta(core, run, policy, wt, co, r.tree, r.committed);
@@ -729,17 +732,23 @@ const closing = new WeakMap<Core, Map<number, number>>();
 export const closeWaitOver = (core: Core, runId: number): void => void closing.get(core)?.delete(runId);
 
 /**
- * Runs whose pane the daemon meant to close for their commit without seeing it gone, each with the
- * round and stop count it had then (memory only). Unlike the wait above this outlasts a human's answer
- * and a pause: the pane is still meant to go. It holds while the run is `checking` in that round with
- * no stop since; a run sent back to work (a diff reject, a failed check, a stop) has no agent to work
- * once its pane is gone, and is interrupted as any run whose pane went.
+ * A run whose pane the daemon set out to close for its commit and has not yet seen gone (and recorded so), with the round and stop
+ * count it had then: kept in the run's record (`closing`) before the close, so a daemon that dies right after the close goes on to
+ * the commit, as this one would. Unlike the wait above this outlasts a human's answer, a pause and a restart: the pane is still meant
+ * to go. It holds while the run is `checking` in that round with no stop since; a run sent back to work (a diff reject, a failed
+ * check, a stop) has no agent to work once its pane is gone, and is interrupted as any run whose pane went.
  */
-const meantToGo = new WeakMap<Core, Map<number, string>>();
 const mark = (run: StageRun): string => `${run.round} ${run.stops}`;
+function meanToGo(ticket: Ticket, run: StageRun, at: string | undefined): void {
+  const rec = readRec(ticket, run);
+  if (rec && rec.closing !== at) writeRec(ticket, run, { ...rec, closing: at });
+}
 
-/** A new reported pass of the run: a close meant for an earlier pass is not meant for this one (`meantToGo`). */
-export const forgetClose = (core: Core, runId: number): void => void meantToGo.get(core)?.delete(runId);
+/** A new reported pass of the run: a close meant for an earlier pass is not meant for this one (`closing`). */
+export function forgetClose(core: Core, runId: number): void {
+  const run = core.deps.repo.getRun(runId);
+  if (run) meanToGo(core.ticket(run.ticket), run, undefined);
+}
 
 /** A new reported pass of the run: a stale re-check of an earlier pass does not count towards the stop (`stale`). */
 export function forgetStale(ticket: Ticket, run: StageRun): void {
@@ -748,11 +757,10 @@ export function forgetStale(ticket: Ticket, run: StageRun): void {
   rulesReported(ticket, run); // nor are the linter jobs of an earlier pass (rules.ts)
 }
 
-/** Whether the run's pane is meant to go for its commit (`meantToGo`): a review, a resume or the scheduler finding it gone does not interrupt the run, and the next look confirms the close. */
+/** Whether the run's pane is meant to go for its commit (`closing`): a review, a resume or the scheduler finding it gone does not interrupt the run, and the next look confirms the close. */
 export function closeAwaited(core: Core, runId: number): boolean {
   const run = core.deps.repo.getRun(runId);
-  const at = meantToGo.get(core)?.get(runId);
-  return run?.state === 'checking' && at !== undefined && at === mark(run);
+  return run?.state === 'checking' && readRec(core.ticket(run.ticket), run)?.closing === mark(run);
 }
 const CLOSE_TRIES = 5;
 const CLOSE_WAIT_MS = 200;
@@ -788,23 +796,23 @@ export async function finishStage(
     });
   }
   const waits = closing.get(core) ?? closing.set(core, new Map()).get(core)!;
-  const meant = meantToGo.get(core) ?? meantToGo.set(core, new Map()).get(core)!;
   if (run.paneId !== null) {
+    meanToGo(ticket, run, mark(repo.getRun(run.id)!)); // before the close: a daemon that dies after it goes on to the commit
     // Closed for the commit only while it is the run's own pane on the run's terminal (`runPane`): under an id that herdr brought back on
     // another terminal, or handed to something else, the agent that ran there is gone all the same.
     const seen = await core.snapshot();
     if (seen && core.runPane(ticket, run, seen)) await closePane(core, ticket.key, run.paneId, seen);
+    crashPoint('commit.pane_closed');
     let panes: PaneInfo[] | null = null;
     for (let tries = 0; tries < CLOSE_TRIES && !(panes && !core.runPane(ticket, run, panes)); tries++) {
       if (tries) await Bun.sleep(CLOSE_WAIT_MS);
       panes = await core.snapshot();
     }
     if (!panes || core.runPane(ticket, run, panes)) {
-      meant.set(run.id, mark(repo.getRun(run.id)!));
       const since = waits.get(run.id) ?? waits.set(run.id, clock.now()).get(run.id)!;
       if (clock.now() - since <= stage.timeoutMin * 60_000) return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.wait', reason: `run ${run.id}: its pane could not be confirmed closed; nothing is committed while it may be open` });
       waits.delete(run.id);
-      meant.delete(run.id);
+      meanToGo(ticket, run, undefined);
       return stopStage(core, ticket, repo.getRun(run.id)!, stage, 'its pane could not be closed for the commit', '');
     }
     // Its agent is gone. Under the run's pane id herdr may show a pane brought back on a new terminal after a restart, with a fresh
@@ -814,7 +822,7 @@ export async function finishStage(
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.closed', reason: `run ${run.id}: its agent's pane is closed and gone` });
   }
   waits.delete(run.id);
-  meant.delete(run.id);
+  meanToGo(ticket, run, undefined);
   core.startJob(run.id, commitJob(core, ticket, run, stage), done => applyCommit(core, run.id, done, { proof, summary, actor }));
 }
 
