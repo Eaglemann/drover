@@ -39,11 +39,14 @@ export async function makeWorktree({ herdr, git }: Pick<Deps, 'herdr' | 'git'>, 
 
 /**
  * The store's mark (in `meta`: the store is no agent's to read or write) that drover asked herdr for the ticket's worktree of `name`:
- * the branch, and the checkouts herdr showed open right before it asked. It is kept when that create throws (a herdr that timed out
- * may have made the worktree all the same) and dropped with the record, or when the ticket is cancelled or done (`forgetMaking`).
+ * the branch, and the checkouts herdr showed open right before it first asked (`open`). Set only from a snapshot that was read, and
+ * never dropped or rewritten for want of one. When a create throws (a herdr that timed out may have made the worktree all the same) it
+ * gets `made`: the checkouts that appeared during that create, from a snapshot right after it, the only ones it can have made; kept as
+ * it was when that snapshot cannot be read. Dropped with the record, or when the ticket is cancelled or done (`forgetMaking`).
  */
 const makingKey = (key: string, name: string): string => `worktree_making ${key} ${name}`;
-interface Making { branch: string; open: string[] }
+interface Making { branch: string; open: string[]; made?: string[] }
+const openPaths = (panes: PaneInfo[]): string[] => [...new Set(panes.map(p => p.workspacePath).filter((p): p is string => !!p))];
 const making = (repo: Repo, key: string, name: string): Making | null => {
   const value = repo.getMeta(makingKey(key, name));
   return value === null ? null : JSON.parse(value) as Making;
@@ -59,7 +62,8 @@ export function forgetMaking(repo: Repo, ticket: Ticket): void {
  * `worktree create` and the record left it, and herdr would not make that branch's checkout again. Looked for only while drover's
  * mark that it set out to make that worktree is there (`making`): without it a checkout on the branch is someone else's, and is never
  * taken. Nor is one that was open already when drover asked for its own (the mark's `open`, by path, which stays what it is when herdr
- * restarts and hands its ids out again): that one was not made by that create, and is what made herdr refuse it. Taken
+ * restarts and hands its ids out again): that one was not made by that create, and is what made herdr refuse it. After a create
+ * that threw, only one that appeared during it is (the mark's `made`); after a daemon that died in one, any other. Taken
  * (`worktree.adopt`) when git says it is a checkout of `main` on `branch` whose `.git` is git's own. Any pane of its workspace serves
  * as its root pane: the root is only the pane new ones are split from (`rootPane` takes any pane of the workspace when the recorded
  * one is gone), so the order herdr lists panes in does not matter. (A review's worktree is at a path of drover's own: `makeWorktree`
@@ -72,6 +76,7 @@ async function leftBehind({ repo, git }: Pick<Deps, 'repo' | 'git'>, key: string
     if (!p.workspacePath || recorded.has(p.workspaceId) || seen.has(p.workspaceId) || samePath(p.workspacePath, main)) continue;
     seen.add(p.workspaceId);
     if (mark.open.some(o => samePath(o, p.workspacePath!))) continue;
+    if (mark.made && !mark.made.some(m => samePath(m, p.workspacePath!))) continue; // after a create that threw: only what it made
     if (!ownDir(p.workspacePath) || await git.branch(p.workspacePath, main) !== mark.branch || !await git.pointerIntact(main, p.workspacePath)) continue;
     repo.log({ ticket: key, actor: 'daemon', action: 'worktree.adopt', reason: `${p.workspacePath} on ${mark.branch}: made by herdr and recorded nowhere; it is used` });
     return { path: p.workspacePath, workspaceId: p.workspaceId, rootPaneId: p.paneId };
@@ -104,12 +109,23 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
       continue;
     }
     const before = await snapshot();
-    const mark = making(repo, ticket.key, name); // an earlier create of it that threw, or a daemon that died before it recorded it
-    const left = mark?.branch === branch && before && ticket.kind !== 'review' ? await leftBehind({ repo, git }, ticket.key, before, path, mark) : null;
-    // Without a snapshot no mark: nothing could tell a checkout open before this create from the one it makes.
-    if (!left && before) repo.setMeta(makingKey(ticket.key, name), JSON.stringify({ branch, open: [...new Set(before.map(p => p.workspacePath).filter(Boolean))] }));
-    else if (!left) repo.deleteMeta(makingKey(ticket.key, name));
-    const wt = left ?? await makeWorktree({ herdr, git }, ticket, name, branch);
+    const had = making(repo, ticket.key, name); // an earlier create of it that threw, or a daemon that died before it recorded it
+    const mark = had?.branch === branch ? had : null;
+    const left = mark && before && ticket.kind !== 'review' ? await leftBehind({ repo, git }, ticket.key, before, path, mark) : null;
+    // A first mark only from a snapshot: without one nothing could tell a checkout open before this create from the one it makes.
+    if (!mark && before) repo.setMeta(makingKey(ticket.key, name), JSON.stringify({ branch, open: openPaths(before) }));
+    let wt: WorktreeInfo;
+    try {
+      wt = left ?? await makeWorktree({ herdr, git }, ticket, name, branch);
+    } catch (e) {
+      const now = making(repo, ticket.key, name);
+      const after = now && before && await snapshot();
+      if (now && after) {
+        const appeared = openPaths(after).filter(p => !openPaths(before!).some(b => samePath(b, p)) && !now.open.some(o => samePath(o, p)));
+        repo.setMeta(makingKey(ticket.key, name), JSON.stringify({ ...now, made: [...new Set([...(now.made ?? []), ...appeared])] }));
+      }
+      throw e;
+    }
     crashPoint('worktree.created');
     repo.atomically(() => {
       repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false, kept: false });

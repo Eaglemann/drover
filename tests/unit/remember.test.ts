@@ -488,7 +488,7 @@ test('a reject of a vault ask whose restore cannot be reverted any more is refus
   write(w.vault, { 'notes/S-1.md': 'the owner changed the restored note\n' });
   const before = [status(w.vault), sh(w.vault, 'rev-parse', 'HEAD')];
   await expect(engine.answerAsk(ask.id, { answer: 'reject' })).rejects.toMatchObject({ code: 'bad_state', message: RESTORE_KEPT });
-  expect(RESTORE_KEPT).toBe('the write was restored before the daemon stopped and that restore cannot be reverted now (its notes changed since): revert it by hand with git revert, then answer again');
+  expect(RESTORE_KEPT).toBe('the write was restored before the daemon stopped and some of its notes changed since, so drover cannot revert it: leave nothing uncommitted in those notes, revert that restore commit by hand with git revert, then answer reject again');
   expect(w.repo.getAsk(ask.id)!.state).toBe('open');
   expect([status(w.vault), sh(w.vault, 'rev-parse', 'HEAD')]).toEqual(before);
   expect(w.logged('vault.reject')).toEqual([]);
@@ -502,6 +502,30 @@ async function restoredThenDied(): Promise<{ w: World; engine: Engine; askId: nu
   const engine = await crashAt('vault.restored', w, () => w.engine.answerAsk(ask.id, { answer: 'approve', why: 'not a secret' }));
   return { w, engine, askId: ask.id, restore: sh(w.vault, 'rev-parse', 'HEAD').trim() };
 }
+
+test('a restore one of whose notes another commit changed since: the reject is refused, and once the owner reverts the restore by hand as the text says, it goes through', async () => {
+  crashable();
+  const w = await atKeeper({ vault: tempVault({ 'notes/index.md': 'x\n' }) });
+  write(w.vault, { 'notes/S-1.md': SECRET_NOTE, 'notes/index.md': 'x\ny\n' }); // the secret note, and a line in a shared note
+  await w.done();
+  const ask = vaultAsks(w)[0]!;
+  expect(existsSync(join(w.vault, 'notes/S-1.md'))).toBe(false); // both reverted
+  const engine = await crashAt('vault.restored', w, () => w.engine.answerAsk(ask.id, { answer: 'approve', why: 'not a secret' }));
+  const restore = sh(w.vault, 'rev-parse', 'HEAD').trim();
+  write(w.vault, { 'notes/index.md': 'w\nx\ny\n' }); // another commit changes the shared note
+  sh(w.vault, 'commit', '-q', '-am', 'owner');
+  await expect(engine.answerAsk(ask.id, { answer: 'reject' })).rejects.toMatchObject({ code: 'bad_state', message: RESTORE_KEPT });
+  sh(w.vault, 'revert', '--no-edit', restore); // what the text says to do
+  expect(readFileSync(join(w.vault, 'notes/index.md'), 'utf8')).toBe('w\nx\n');
+  const head = sh(w.vault, 'rev-parse', 'HEAD').trim();
+  await engine.answerAsk(ask.id, { answer: 'reject' });
+  expect(w.repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'reject' });
+  expect(sh(w.vault, 'rev-parse', 'HEAD').trim()).toBe(head); // nothing more to undo
+  expect(existsSync(join(w.vault, 'notes/S-1.md'))).toBe(false);
+  expect(w.logged('vault.restore')).toEqual([]);
+  expect(w.logged('vault.reject')).toHaveLength(1);
+  expect(vaultWrites('S-1')).toEqual([]);
+});
 
 test('a restore its owner reverted by hand, as the refusal says: the reject then goes through with nothing to undo, and records no write', async () => {
   const { w, engine, askId, restore } = await restoredThenDied();

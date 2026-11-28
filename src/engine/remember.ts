@@ -69,7 +69,7 @@ export const UNLISTED_ASK_BODY = 'drover could not list the vault after Keeper w
 export const UNWRITTEN_ASK = (key: string): string => `${key}: the vault was not written`;
 export const UNWRITTEN_ASK_BODY = 'The last remember run of this ticket failed, so the vault holds nothing of how it ended, and no later run tries again. The reason is below. Either answer closes this.';
 export const MOVED_ON = 'these notes changed since the revert: restore by hand with git revert';
-export const RESTORE_KEPT = 'the write was restored before the daemon stopped and that restore cannot be reverted now (its notes changed since): revert it by hand with git revert, then answer again';
+export const RESTORE_KEPT = 'the write was restored before the daemon stopped and some of its notes changed since, so drover cannot revert it: leave nothing uncommitted in those notes, revert that restore commit by hand with git revert, then answer reject again';
 export const RESTORE_UNREAD = 'the restore was reverted, but that revert could not be read back: look at the vault\'s latest commits, then answer again';
 export { VAULT_DIRTY } from '../policy/evaluate';
 
@@ -535,12 +535,12 @@ export const settleKeeper: Settler = async (core, run) => {
  * (`revertPaths` refuses otherwise: `MOVED_ON`), and the notes are listed as written again.
  *
  * A restore already made for the ask (a daemon died after it and before the answer was recorded, so the ask is open again) is found
- * among the commits since the revert, by the message `revertPaths` gives it, and what it is now decides (`restoreNow`):
- * - in effect (none of its notes changed since): approve takes it, not made twice; reject reverts it, so the vault is again as the
- *   ask says, and when that cannot be done is refused (`RESTORE_KEPT`; `RESTORE_UNREAD` when the revert was made and not read back);
- * - undone (its notes are as the first revert left them: the owner reverted it, or a daemon did and died): reject has nothing to
- *   undo; approve is refused (`MOVED_ON`), so nothing is recorded as written that is not in the vault;
- * - anything else: reject is refused (`RESTORE_KEPT`), approve too (`MOVED_ON`).
+ * among the commits since the revert, by the message `revertPaths` gives it, and what is left of it decides (`restoreNow`):
+ * - in effect (every note as it left them): approve takes it, not made twice; reject reverts it, so the vault is again as the ask
+ *   says, and when that cannot be done is refused (`RESTORE_KEPT`; `RESTORE_UNREAD` when the revert was made and not read back);
+ * - none of it (every note changed since: the owner reverted it, or a daemon did and died, or later commits changed them): reject
+ *   has nothing to undo and goes through; approve is refused (`MOVED_ON`), so nothing is recorded as written that is not there;
+ * - some of it: reject is refused with what the owner can do so that a reject goes through (`RESTORE_KEPT`), approve too (`MOVED_ON`).
  */
 export async function answerVault(core: Core, ticket: Ticket, ask: Ask): Promise<void> {
   const { git } = core.deps;
@@ -550,15 +550,15 @@ export async function answerVault(core: Core, ticket: Ticket, ask: Ask): Promise
   const revert = 'skip' in ready ? null : await git.droverCommit(ready.co, ask.subject);
   const restore = revert && `Revert "${revert.message.slice(0, revert.message.indexOf('\n'))}"\n\n${revert.message.slice(revert.message.lastIndexOf('\n') + 1)}`;
   const made = restore && !('skip' in ready) ? (await git.commitsSince(ready.co, ask.subject))?.find(c => c.drover && c.message === restore) : undefined;
-  const now = made && !('skip' in ready) ? await restoreNow(git, ready.co, ready.head, ask.subject, made) : null;
+  const now = made && !('skip' in ready) ? await restoreNow(git, ready.co, ready.head, made) : null;
   if (ask.answer !== 'approve') {
-    if (now === 'other') throw new EngineError('bad_state', RESTORE_KEPT);
+    if (now === 'some') throw new EngineError('bad_state', RESTORE_KEPT);
     if (now === 'in effect' && !('skip' in ready)) {
       const undone = await git.revertPaths(ready.co, made!.sha, ready.branch);
       if (!undone.ok) throw new EngineError('bad_state', undone.output === REVERT_UNREAD ? RESTORE_UNREAD : RESTORE_KEPT);
       say(core, key, 'vault.revert', `restore ${made!.sha} made before the daemon stopped, reverted by ${undone.sha}`);
     }
-    return say(core, key, 'vault.reject', plain(`${ask.subject}${ask.note ? `: ${ask.note}` : ''}`));
+    return say(core, key, 'vault.reject', plain(`${ask.subject}${ask.note ? `: ${ask.note}` : ''}${now === 'none' ? ` (the restore ${made!.sha} was changed since: nothing of it was left to undo)` : ''}`));
   }
   if ('skip' in ready) throw new EngineError('bad_state', ready.skip);
   if (now !== null && now !== 'in effect') throw new EngineError('bad_state', MOVED_ON);
@@ -571,17 +571,20 @@ export async function answerVault(core: Core, ticket: Ticket, ask: Ask): Promise
 }
 
 /**
- * What a found restore (`made`, of the revert `subject`) is in the vault at `head`: `in effect` while none of the notes it restored
- * changed since it, in a commit or uncommitted; `undone` while each is as the revert left it; else `other` (also when git cannot say).
+ * What is left of a found restore (`made`) in the vault at `head`, note by note: `in effect` while every note it restored is as it
+ * left it (no commit since changed it, nothing uncommitted in it), `none` while no note is (each was changed since, by a commit),
+ * else `some` (also with anything uncommitted in one of them, or when git cannot say). drover reverts a restore only whole
+ * (`revertPaths`), so `some` cannot be undone cleanly: once its owner reverts it by hand, every note is changed since, and it is `none`.
  */
-async function restoreNow(git: GitReader, co: Checkout, head: string, subject: string, made: { sha: string; parent: string }): Promise<'in effect' | 'undone' | 'other'> {
-  const [own, since, back, dirty] = [await git.changes(co, made.parent, made.sha), await git.changes(co, made.sha, head), await git.changes(co, subject, head), await git.dirty(co)];
-  if (!own || !since || !back || !dirty) return 'other';
+async function restoreNow(git: GitReader, co: Checkout, head: string, made: { sha: string; parent: string }): Promise<'in effect' | 'none' | 'some'> {
+  const [own, since, dirty] = [await git.changes(co, made.parent, made.sha), await git.changes(co, made.sha, head), await git.dirty(co)];
+  if (!own || !since || !dirty) return 'some';
   const names = (c: { path: string; from?: string }): string[] => (c.from === undefined ? [c.path] : [c.path, c.from]);
-  const paths = new Set(own.flatMap(names));
-  const touched = (cs: { path: string; from?: string }[]): boolean => cs.some(c => names(c).some(n => paths.has(n)));
-  if (dirty.some(d => paths.has(d) || (d.endsWith('/') && [...paths].some(p => p.startsWith(d))))) return 'other';
-  return !touched(since) ? 'in effect' : !touched(back) ? 'undone' : 'other';
+  const paths = [...new Set(own.flatMap(names))];
+  if (dirty.some(d => paths.includes(d) || (d.endsWith('/') && paths.some(p => p.startsWith(d))))) return 'some';
+  const changed = new Set(since.flatMap(names));
+  const left = paths.filter(p => !changed.has(p)).length;
+  return left === paths.length ? 'in effect' : left === 0 ? 'none' : 'some';
 }
 
 settlers.keeper = settleKeeper;

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { SCOPE_LOST, STOP_OPTIONS } from '../../src/engine/asks';
 import { cliPath, ctlDir } from '../../src/agents/channel';
 import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/check';
+import { firedCrashPoints } from '../../src/engine/crashpoint';
 import { Engine } from '../../src/engine/engine';
 import { holdSpec } from '../../src/engine/gates';
 import { PANE_LOST } from '../../src/engine/stage-diff';
@@ -153,6 +154,90 @@ test('a daemon that dies right after herdr made a worktree and before it recorde
   expect(new Set((await env.herdr.snapshot()).map(p => p.workspaceId)).size).toBe(2); // no workspace left behind
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
   expect(liveRun(env.repo)).toMatchObject({ state: 'working' });
+});
+
+/**
+ * herdr's `worktree create` as git does it (a branch checked out once is not checked out again), on `env`, with git telling each
+ * checkout's branch; `throwing`: whether a create of api throws, given whether it was made (`after`) or not.
+ */
+function asGit(env: Awaited<ReturnType<typeof setup>>, throwing: (main: string, n: number) => 'before' | 'after' | null = () => null) {
+  const made = new Map<string, { main: string; branch: string }>(); // by the checkout's path
+  const create = env.herdr.createWorktree.bind(env.herdr);
+  let n = 0;
+  env.herdr.createWorktree = async (main, branch) => {
+    const when = throwing(main, ++n);
+    if (when === 'before') throw new HerdrError('failed', 'herdr did not answer in time');
+    if ([...made.values()].some(m => m.main === main && m.branch === branch)) throw new HerdrError('failed', `fatal: '${branch}' is already checked out`);
+    const wt = await create(main, branch);
+    made.set(wt.path, { main, branch });
+    if (when === 'after') throw new HerdrError('failed', 'herdr did not answer in time');
+    return wt;
+  };
+  const branch = env.git.branch;
+  env.git.branch = async (path, main) => (made.get(path)?.main === main ? made.get(path)!.branch : branch(path, main));
+  return made;
+}
+const API_FIRST = (main: string, n: number): 'before' | 'after' | null => (main.endsWith('/repos/api') && n === 1 ? 'before' : null);
+
+test('a create that threw and made nothing arms nothing: a checkout the owner makes on drover\'s branch before the retry is not taken, nor removed', async () => {
+  const env = await setup();
+  await env.engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'Ticket SHOP-1', body: 'Body' });
+  asGit(env, API_FIRST);
+  await env.engine.startTicket('SHOP-1').catch(() => {});
+  expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed');
+  const own = mkdtempSync(join(tmpdir(), 'drover-owner-checkout-'));
+  try {
+    const theirs = await env.herdr.openWorktree(own); // the owner checks out drover's branch to look into the failure
+    const branch = env.git.branch;
+    env.git.branch = async (path, main) => (path === own ? 'feat/SHOP-1-ticket-shop-1' : branch(path, main));
+    await answer(env.engine, env.repo, 'SHOP-1', 'retry').catch(() => {});
+    expect(env.repo.logFor('SHOP-1').map(e => e.action)).not.toContain('worktree.adopt');
+    expect(env.repo.worktreesFor('SHOP-1').map(w => w.path)).not.toContain(own);
+    await env.engine.cancelTicket('SHOP-1');
+    await env.engine.idle();
+    expect(env.herdr.calls.filter(c => c.method === 'removeWorktree').map(c => c.args[0])).not.toContain(theirs.workspaceId);
+    expect(existsSync(own)).toBe(true);
+  } finally {
+    rmSync(own, { recursive: true, force: true });
+  }
+});
+
+test('a create that threw after herdr made the worktree: the retry takes that worktree, and makes no second one', async () => {
+  const env = await setup();
+  await env.engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'Ticket SHOP-1', body: 'Body' });
+  const made = asGit(env, (main, n) => (main.endsWith('/repos/api') && n === 1 ? 'after' : null));
+  await env.engine.startTicket('SHOP-1').catch(() => {});
+  expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed');
+  const [first] = made.keys();
+  await answer(env.engine, env.repo, 'SHOP-1', 'retry');
+  expect(env.repo.logFor('SHOP-1').filter(e => e.action === 'worktree.adopt').map(e => e.reason)).toEqual([expect.stringContaining(first!)]);
+  expect(env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'api')!.path).toBe(first!);
+  expect(env.herdr.calls.filter(c => c.method === 'createWorktree')).toHaveLength(2); // api once, web once
+  expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
+});
+
+test('a worktree a daemon left behind when it died is still taken after one start that could not read herdr', async () => {
+  crashable();
+  const env = await setup();
+  await env.engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'Ticket SHOP-1', body: 'Body' });
+  const made = asGit(env);
+  // The first look createWorktrees takes after the restart cannot be read.
+  const snapshot = env.herdr.snapshot.bind(env.herdr);
+  let unread = false;
+  env.herdr.snapshot = async () => {
+    if (!unread && firedCrashPoints().size && new Error().stack!.includes('createWorktrees')) {
+      unread = true;
+      throw new HerdrError('failed', 'herdr could not be read');
+    }
+    return snapshot();
+  };
+  const engine = await crashAt('worktree.created', env, () => env.engine.startTicket('SHOP-1'));
+  expect(unread).toBe(true);
+  const [first] = made.keys();
+  if (env.repo.getTicket('SHOP-1')!.state === 'failed') await answer(engine, env.repo, 'SHOP-1', 'retry');
+  expect(env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'api')?.path).toBe(first!);
+  expect(env.repo.logFor('SHOP-1').filter(e => e.action === 'worktree.adopt')).toHaveLength(1);
+  expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
 });
 
 test('a daemon that dies right after it recorded a gate\'s answer carries that answer out after the restart, once', async () => {
