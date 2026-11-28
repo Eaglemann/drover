@@ -29,7 +29,7 @@ export interface Job {
  * ignored and sends the job again. `transcript`: the real path of the named transcript when it is a
  * regular file under the session folder named for the hook input's session, else null.
  */
-export type Reply = { verdict: Verdict; uses: string[]; transcript: string | null } | { need: Found };
+export type Reply = { verdict: Verdict; uses: string[]; rules?: number[]; transcript: string | null } | { need: Found };
 
 /**
  * A hook request is a file the agent can write by hand: only a regular file (no link, no FIFO) under
@@ -59,10 +59,11 @@ export function judge(job: Job): Reply {
   const policy: RunPolicy = { ...job.policy, cwd, secretFiles: found.groups === null ? null : job.known!.files, searchIgnores: found.searchIgnores === true };
   const actions: Action[] = actionsOf(job.agent, job.tool, job.input, job.cwd as string);
   const verdict = evaluateAll(policy, actions);
-  // Every grant the call used, not only the first: each is spent.
-  const uses = verdict.decision === 'allow' && verdict.uses !== undefined
-    ? [...new Set(actions.map(a => evaluate(policy, a)).flatMap(v => (v.decision === 'allow' && v.uses !== undefined ? [v.uses] : [])))] : [];
-  return { verdict, uses, transcript: transcriptOf(job.agent, job.transcript) };
+  // Every grant the call used, not only the first: each is spent. And every standing rule it was allowed by: each is logged, none spent.
+  const each = verdict.decision === 'allow' && (verdict.uses !== undefined || verdict.rule !== undefined) ? actions.map(a => evaluate(policy, a)) : [];
+  const uses = [...new Set(each.flatMap(v => (v.decision === 'allow' && v.uses !== undefined ? [v.uses] : [])))];
+  const rules = [...new Set(each.flatMap(v => (v.decision === 'allow' && v.rule !== undefined ? [v.rule] : [])))];
+  return { verdict, uses, ...(rules.length ? { rules } : {}), transcript: transcriptOf(job.agent, job.transcript) };
 }
 
 parentPort?.on('message', (job: Job) => parentPort!.postMessage(judge(job)));

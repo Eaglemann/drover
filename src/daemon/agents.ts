@@ -13,7 +13,7 @@ import { plain } from '../cli/format';
 import { EngineError, message } from '../engine/errors';
 import { ownDir, readRegular, runPath } from '../engine/folder';
 import { resumeFallback, UUID } from '../engine/resume';
-import { type GrantDetail, marked, unasked, unraised } from '../engine/grants';
+import { type GrantDetail, marked, ruleLine, unasked, unraised } from '../engine/grants';
 import { recordRepos } from '../engine/records';
 import { keeperResult } from '../engine/remember';
 import { orderedWorktrees } from '../engine/worktrees';
@@ -57,6 +57,7 @@ const TOO_LONG = 'this needs a human\'s approval, and it is too long to show a h
 const BAD_NAME = 'this needs a human\'s approval, and drover cannot record an approval for a file name like this one (too long, a control character, or a space at either end). Use another name.';
 const TOO_MANY = 'too many important changes are waiting for an ask. Raise the ask for them first, as you were told, then stop and wait.';
 const SPENT = 'the approval for this action was used by another call. Try it again; it will be asked about.';
+const RULE_GONE = 'the standing rule for this action was removed while it was judged. Try it again; it will be asked about.';
 const NOT_RESUMED = 'this resumed session named no record of its own; a fresh agent takes over. The action is denied.';
 const UNWIRED = 'no tool call of this stage run has reached drover\'s check yet, so nothing is taken from it. Run the same command again.';
 /** A Claude Code agent whose permission mode is not the one drover started it with. */
@@ -293,7 +294,13 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     const granted = repo.grantsForRun(run.id).filter(g => g.state === 'granted');
     const spent = judged.uses.map(key => granted.find(g => g.key === key));
     if (spent.includes(undefined)) return denied(SPENT, tool, 'grant');
-    repo.atomically(() => spent.forEach(g => repo.updateGrant(g!.id, { state: 'used' })));
+    // A standing rule allows the call only while it stands: one removed since the call was judged allows nothing. Each use is logged, under the run.
+    const rules = (judged.rules ?? []).map(id => repo.getRule(id));
+    if (rules.includes(null)) return denied(RULE_GONE, tool, 'rule');
+    repo.atomically(() => {
+      spent.forEach(g => repo.updateGrant(g!.id, { state: 'used' }));
+      for (const r of rules) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'rule.used', reason: ruleLine(r!), source: r!.why });
+    });
     return { decision: 'allow' };
   }
   if (v.reason === 'hard') return denied(v.message, tool, 'hard');
@@ -325,7 +332,7 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     : 'Approve allows exactly this action once, in this stage run.';
   const taken = important ? ' A human has taken over this ticket.' : '';
   const body = `${run.persona} in ${run.stageId} tried this, and was denied.${taken} ${grants}\n${tried}`;
-  const grant = insert(file ? 'file' : 'once', { title, body, ...file, category: important });
+  const grant = insert(file ? 'file' : 'once', { title, body, ...file, category: important, reason: v.reason }); // `reason`: what a standing rule may be made of (grants.ts `ruleOf`)
   void deps.engine.raiseGrantAsk(run.id, grant.id, title, body).catch(e => {
     // No ask will come: the grant must not stay on its way, or the run is told to wait for good.
     try {

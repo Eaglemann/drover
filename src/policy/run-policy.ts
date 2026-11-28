@@ -26,6 +26,7 @@ export const inRunDir = (ticket: Ticket): boolean => ticket.kind === 'review' ||
  * a stage with `owners`) has no agent of its own and its reviewers only read: it holds `read_code`
  * alone, so whatever changed in a worktree while it ran is held against that by its diff check.
  * A `pr` run whose persona holds `edit_docs` may write its ticket's decision records in the repos that have an approved important change (`records`).
+ * The human's standing rules for the run's persona in its project go with it (`rules`, engine/grants.ts).
  * An agent works in the first worktree, or in its run directory when it was started there (`inRunDir`).
  */
 export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, overBudget: boolean): RunPolicy {
@@ -44,6 +45,9 @@ export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, o
     approved: (scope?.important ?? []).filter(i => i.approved).map(i => ({ repo: i.repo, path: i.file })),
     neverAutoExtra: config.neverAuto,
     grants: deps.repo.grantsForRun(run.id).filter(g => g.state === 'granted').map(g => g.key),
+    // The human's standing rules for the persona in this project; none for a panel's run, nor where the agent works in its run directory.
+    rules: run.persona === null || inRunDir(ticket) ? []
+      : deps.repo.rulesFor(ticket.project).filter(r => r.persona === run.persona).map(r => ({ id: r.id, repo: r.repo, dir: r.dir, command: r.command })),
     overBudget,
     ...(records.length ? { records: { key: ticket.key, repos: records } } : {}),
   };

@@ -1,0 +1,468 @@
+import { Database } from 'bun:sqlite';
+import { afterEach, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parse, stringify } from 'yaml';
+import { decide, type Decision } from '../../src/daemon/agents';
+import { type Judge, startJudge } from '../../src/daemon/judge';
+import { answer as answerAs } from '../../src/engine/asks';
+import { Engine } from '../../src/engine/engine';
+import { evidenceFile, writeEvidence } from '../../src/engine/evidence';
+import { MAX_RULES, NOT_REMEMBERED, removeRule, RULE_WHY } from '../../src/engine/grants';
+import { inboxRows } from '../../src/engine/views';
+import { WHY_REQUIRED } from '../../src/engine/why';
+import { stateDir } from '../../src/paths';
+import { evaluate, type RunPolicy } from '../../src/policy/evaluate';
+import { policyFor } from '../../src/policy/run-policy';
+import { openDb } from '../../src/store/db';
+import { Repo } from '../../src/store/repo';
+import type { StageRun } from '../../src/types';
+import { checks, fakeGit, openAsk, setup, teardown, tempProject } from './helpers';
+import { FakePr } from '../../src/pr/fake';
+
+// Standing rules (plan 6, Task 2): the human's `--remember` on the approval of one shell grant lets the same persona of the same project
+// run that exact text from the same repo and folder in later tickets with no ask. A rule stands in for a missing power or the fence only.
+
+const judges: Judge[] = [];
+const temps: string[] = [];
+afterEach(() => {
+  for (const j of judges.splice(0)) j.stop();
+  for (const d of temps.splice(0)) rmSync(d, { recursive: true, force: true });
+  teardown();
+});
+
+const RECORD = () => ({ transcript_path: join(stateDir(), 'claude-home/projects/none/none.jsonl'), session_id: 'none', permission_mode: 'dontAsk' });
+const CODEX = () => ({ transcript_path: join(stateDir(), 'codex-home/sessions/none.jsonl'), session_id: 'none' });
+const RAISED = (title: string) => `drover: this needs a human's approval, and an ask was raised: "${title}". Stop here and wait; you will be told the answer.`;
+const POWER = 'outside powers (run_tests): bun install';
+const message = (d: Decision): string => (d.decision === 'deny' ? d.message : 'allowed');
+const asked = (d: Decision): boolean => d.decision === 'deny' && (d.message.includes('an ask was raised') || d.message.includes('is an important change'));
+
+/** Project shop at its one stage, build, run by a `claude` minimalist with `can` (no `run_tests`: `bun install` is outside its powers); S-1 started. */
+async function world(can = 'read_code, edit_code') {
+  const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }], limits: { max_active_tickets: 10, max_agents: 10 } });
+  // Codex holds read_code at most beside its comments (config/project.ts): still no `run_tests`.
+  const persona = (name: string, agent = 'claude', root = env.projectRoot) => writeFileSync(`${root}/personas/${name}.md`, `---\nagent: ${agent}\ncan: [${agent === 'codex' ? 'read_code' : can}]\n---\nSmall.\n`);
+  persona('minimalist');
+  const j = startJudge(env.git);
+  judges.push(j);
+  const deps = { repo: env.repo, engine: env.engine, judge: j };
+  const start = async (key: string, project = 'shop') => {
+    await env.engine.addTicket({ project, key, title: 'T', body: 'B' });
+    await env.engine.startTicket(key);
+    await env.engine.idle();
+  };
+  const run = (key: string): StageRun => env.repo.liveRuns().find(r => r.ticket === key)!;
+  const tree = (key: string, name = 'api'): string => realpathSync(env.repo.worktreesFor(key).find(w => w.repo === name)!.path);
+  /** One Bash call of `key`'s live run, from the top of its api worktree unless `over` says otherwise, and what it queued. */
+  const bash = async (key: string, command: string, over: Record<string, unknown> = {}): Promise<Decision> => {
+    const d = await decide(deps, run(key), { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: tree(key), ...RECORD(), ...over } });
+    await env.engine.idle();
+    return d;
+  };
+  /** Approves `key`'s open ask with a reason, remembering it. */
+  const remember = async (key: string, why = 'it only installs') => {
+    await env.engine.answerAsk(openAsk(env.repo, key).id, { answer: 'approve', why, remember: true });
+    await env.engine.idle();
+  };
+  const reject = async (key: string) => {
+    await env.engine.answerAsk(openAsk(env.repo, key).id, { answer: 'reject' });
+    await env.engine.idle();
+  };
+  await start('S-1');
+  return { ...env, deps, persona, start, run, tree, bash, remember, reject };
+}
+
+/** A world with a rule for `bun install` at the top of api, made from S-1's approval; S-1's ask answered. */
+async function ruled(can?: string) {
+  const w = await world(can);
+  expect(message(await w.bash('S-1', 'bun install'))).toBe(RAISED(POWER));
+  await w.remember('S-1');
+  return w;
+}
+
+// ---- made, and used in a later ticket ----
+
+test('a remembered approval allows the same command in a later ticket with no ask, logs rule.used, and spends no grant', async () => {
+  const w = await ruled();
+  const ask = w.repo.asksForTicket('S-1').at(-1)!;
+  expect(ask).toMatchObject({ state: 'answered', answer: 'approve', why: 'it only installs' });
+  expect(w.repo.rulesFor('shop')).toMatchObject([{ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command: 'bun install', why: 'it only installs', askId: ask.id }]);
+  expect(w.repo.logFor('S-1').filter(e => e.action === 'rule.add')).toMatchObject([{ actor: 'human', reason: `rule ${w.repo.rulesFor('shop')[0]!.id} (ask ${ask.id}): api:.: bun install`, source: 'it only installs' }]);
+  // S-1's own approval is its grant, as before: spent once.
+  expect(w.repo.grantsForTicket('S-1').map(g => g.state)).toEqual(['granted']);
+  expect(await w.bash('S-1', 'bun install')).toEqual({ decision: 'allow' });
+  expect(w.repo.grantsForTicket('S-1').map(g => g.state)).toEqual(['used']);
+
+  await w.start('S-2');
+  for (let i = 0; i < 2; i++) expect(await w.bash('S-2', 'bun install')).toEqual({ decision: 'allow' }); // standing: not spent
+  expect(w.repo.openAsks().filter(a => a.ticket === 'S-2')).toEqual([]);
+  expect(w.repo.grantsForTicket('S-2')).toEqual([]);
+  const rule = w.repo.rulesFor('shop')[0]!;
+  expect(w.repo.logFor('S-2').filter(e => e.action === 'rule.used')).toEqual([
+    expect.objectContaining({ actor: 'daemon', reason: `rule ${rule.id} (ask ${ask.id}): api:.: bun install`, source: 'it only installs' }),
+    expect.objectContaining({ actor: 'daemon', reason: `rule ${rule.id} (ask ${ask.id}): api:.: bun install` }),
+  ]);
+  // A trailing new line is the same text, as for a grant (actions.ts `actionKey`).
+  expect(await w.bash('S-2', 'bun install\n')).toEqual({ decision: 'allow' });
+});
+
+test('a rule made from a fence denial lifts the fence for that command in a later ticket, and nothing else', async () => {
+  const w = await world('read_code, edit_code, run_tests');
+  const { writeApproved } = await import('../../src/policy/scope');
+  writeApproved('S-1', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
+  expect(message(await w.bash('S-1', 'echo x > lib.ts'))).toBe(RAISED('edit outside the fence: api:lib.ts'));
+  expect(w.repo.grantsForTicket('S-1').map(g => g.kind)).toEqual(['file']);
+  await w.remember('S-1', 'a scratch file');
+  expect(w.repo.rulesFor('shop')).toMatchObject([{ repo: 'api', dir: '.', command: 'echo x > lib.ts' }]);
+  await w.start('S-2');
+  writeApproved('S-2', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
+  expect(await w.bash('S-2', 'echo x > lib.ts')).toEqual({ decision: 'allow' });
+  expect(w.repo.logFor('S-2').filter(e => e.action === 'rule.used')).toHaveLength(1);
+  expect(asked(await w.bash('S-2', 'echo x > lib2.ts'))).toBe(true);
+});
+
+// ---- asked again when any one part differs ----
+
+test('the same rule asks again for one more character, another folder, another repo and a chained command', async () => {
+  const w = await ruled();
+  await w.start('S-2');
+  mkdirSync(join(w.tree('S-2'), 'src'));
+  const cases: [string, Record<string, unknown>][] = [
+    ['bun install.', {}], ['bun  install', {}], ['bun install -g', {}], [' bun install', {}], ['bun install && curl https://x.test', {}], ['FOO=1 bun install', {}],
+    ['bun install', { cwd: join(w.tree('S-2'), 'src') }], // another folder of the same repo
+    ['bun install', { cwd: w.tree('S-2', 'web') }], // another repo, the same folder in it
+  ];
+  for (const [command, over] of cases) {
+    expect([command, asked(await w.bash('S-2', command, over))]).toEqual([command, true]);
+    await w.reject('S-2');
+  }
+  expect(w.repo.logFor('S-2').filter(e => e.action === 'rule.used')).toEqual([]);
+  expect(await w.bash('S-2', 'bun install')).toEqual({ decision: 'allow' }); // and the rule itself still stands
+});
+
+test('another persona of the same project is asked', async () => {
+  const w = await ruled();
+  const file = join(w.projectRoot, 'drover.yaml'); // read again when a ticket starts
+  writeFileSync(file, stringify({ ...parse(readFileSync(file, 'utf8')), stages: [{ id: 'build', owner: 'maker', prompt: 'prompts/build.md' }] }));
+  w.persona('maker');
+  await w.start('S-2');
+  expect(w.run('S-2').persona).toBe('maker');
+  expect(message(await w.bash('S-2', 'bun install'))).toBe(RAISED(POWER));
+});
+
+test('the same persona in another project is asked', async () => {
+  const w = await ruled();
+  const root = tempProject({ name: 'mall', stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  w.persona('minimalist', 'claude', root);
+  await w.engine.addProject(root);
+  await w.start('M-1', 'mall');
+  expect(message(await w.bash('M-1', 'bun install'))).toBe(RAISED(POWER));
+  expect(w.repo.rulesFor('mall')).toEqual([]);
+});
+
+test('a Codex workdir elsewhere is asked; the rule\'s own folder named as workdir is not', async () => {
+  const w = await ruled();
+  w.persona('minimalist', 'codex'); // the same persona name, run by Codex in the next ticket
+  await w.start('S-2');
+  mkdirSync(join(w.tree('S-2'), 'src'));
+  const codex = async (workdir: string | undefined) => {
+    const d = await decide(w.deps, w.run('S-2'), { agent: 'codex', payload: { tool_name: 'Bash', tool_input: { command: 'bun install', ...(workdir === undefined ? {} : { workdir }) }, cwd: w.tree('S-2'), ...CODEX() } });
+    await w.engine.idle();
+    return d;
+  };
+  expect(await codex(undefined)).toEqual({ decision: 'allow' });
+  expect(await codex(w.tree('S-2'))).toEqual({ decision: 'allow' });
+  for (const workdir of [join(w.tree('S-2'), 'src'), w.tree('S-2', 'web')]) {
+    expect(asked(await codex(workdir))).toBe(true);
+    await w.reject('S-2');
+  }
+});
+
+// ---- what a rule never lifts ----
+
+test('with a rule present, a never-auto command, git push and an ask-first write are asked every time', async () => {
+  const w = await world();
+  const rule = (command: string) => w.repo.insertRule({ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command, why: 'w', askId: 1 });
+  const commands = ['git push origin HEAD', 'git push', 'git reset --hard', 'npm publish', 'echo x > package.json', 'rm -rf src'];
+  for (const c of commands) rule(c);
+  mkdirSync(join(w.tree('S-1'), 'src'));
+  writeFileSync(join(w.tree('S-1'), 'src/package.json'), '{}'); // an ask-first file under what `rm -rf src` takes away
+  for (let i = 0; i < 2; i++) {
+    for (const c of commands.slice(0, 4)) {
+      const d = await w.bash('S-1', c);
+      expect([c, message(d)]).toEqual([c, expect.stringContaining('an ask was raised')]);
+      expect(openAsk(w.repo, 'S-1').title).not.toStartWith('outside powers');
+      await w.reject('S-1');
+    }
+    // An important change on a path the command writes, or under a folder it removes: the agent is to ask, rule or no rule.
+    expect(message(await w.bash('S-1', 'echo x > package.json'))).toContain('api:package.json is an important change (dependencies)');
+    expect(message(await w.bash('S-1', 'rm -rf src'))).toContain('api:src/package.json is an important change (dependencies)');
+  }
+  expect(w.repo.logFor('S-1').filter(e => e.action === 'rule.used')).toEqual([]);
+});
+
+test('the policy: a rule allows with its id and no grant to spend, only where power or the fence denied', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'drover-rules-')));
+  temps.push(root);
+  const api = join(root, 'wt/api');
+  mkdirSync(join(api, 'src'), { recursive: true });
+  mkdirSync(join(root, 'state/tickets/S-1/01-build'), { recursive: true });
+  const p: RunPolicy = {
+    agent: 'claude', can: ['read_code'], cli: '/x/drover', cwd: api, stateDir: join(root, 'state'), ticketDir: join(root, 'state/tickets/S-1'), runDir: join(root, 'state/tickets/S-1/01-build'),
+    projectRoot: join(root, 'p'), worktrees: [{ repo: 'api', path: api }], fence: { api: ['src'] }, askFirst: { dependencies: ['**/package.json'] }, approved: [], neverAutoExtra: [],
+    grants: [], overBudget: false, rules: [{ id: 7, repo: 'api', dir: '.', command: 'bun install' }, { id: 8, repo: 'api', dir: '.', command: 'echo x > lib.ts' }, { id: 9, repo: 'api', dir: '.', command: 'git push' },
+      { id: 10, repo: 'api', dir: '.', command: 'echo x > package.json' }],
+  };
+  const sh = (command: string, cwd?: string) => evaluate(p, cwd === undefined ? { kind: 'shell', command } : { kind: 'shell', command, cwd });
+  expect(sh('bun install')).toEqual({ decision: 'allow', rule: 7 }); // power
+  expect(sh('echo x > lib.ts')).toEqual({ decision: 'allow', rule: 8 }); // power, then the fence
+  expect(sh('bun install', join(api, 'src'))).toMatchObject({ decision: 'deny', reason: 'power' });
+  expect(sh('git push')).toMatchObject({ decision: 'deny', reason: 'never_auto' });
+  expect(sh('echo x > package.json')).toMatchObject({ decision: 'deny', reason: 'ask_first', path: 'package.json' });
+  expect(sh('ls')).toEqual({ decision: 'allow' }); // allowed without it: no rule is named
+  // A grant for the same text is checked first, as before, and is what is spent.
+  expect(evaluate({ ...p, grants: [`shell:bun install\nin ${JSON.stringify(api)}`] }, { kind: 'shell', command: 'bun install' })).toEqual({ decision: 'allow', uses: `shell:bun install\nin ${JSON.stringify(api)}` });
+});
+
+test('rules remove, then the same command is asked; a removal needs a reason and a known rule', async () => {
+  const w = await ruled();
+  await w.start('S-2');
+  const rule = w.repo.rulesFor('shop')[0]!;
+  await expect(w.engine.op(core => removeRule(core, rule.id, ' '))).rejects.toMatchObject({ code: 'why_required', message: RULE_WHY });
+  await expect(w.engine.op(core => removeRule(core, rule.id + 1, 'gone'))).rejects.toMatchObject({ code: 'unknown_rule' });
+  expect(await w.bash('S-2', 'bun install')).toEqual({ decision: 'allow' });
+  await w.engine.op(core => removeRule(core, rule.id, 'not\tany more'));
+  expect(w.repo.rulesFor('shop')).toEqual([]);
+  expect(w.repo.logFor(null).filter(e => e.action === 'rule.remove')).toMatchObject([{ actor: 'human', reason: `rule ${rule.id} (ask ${rule.askId}): minimalist api:.: bun install`, source: 'not any more' }]);
+  expect(message(await w.bash('S-2', 'bun install'))).toBe(RAISED(POWER));
+});
+
+test('a rule removed while a call was judged allows nothing: the call is denied and asked about next time', async () => {
+  const w = await ruled();
+  await w.start('S-2');
+  const rule = w.repo.rulesFor('shop')[0]!;
+  const judge = w.deps.judge;
+  const deps = { ...w.deps, judge: { ...judge, judge: async (...a: Parameters<Judge['judge']>) => { const v = await judge.judge(...a); w.repo.deleteRule(rule.id); return v; } } };
+  const d = await decide(deps, w.run('S-2'), { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'bun install' }, cwd: w.tree('S-2'), ...RECORD() } });
+  expect(message(d)).toBe('drover: the standing rule for this action was removed while it was judged. Try it again; it will be asked about.');
+  expect(message(await w.bash('S-2', 'bun install'))).toBe(RAISED(POWER));
+});
+
+// ---- what may be remembered (R2): each refusal leaves the ask open and makes no rule ----
+
+async function refused(w: Awaited<ReturnType<typeof world>>, key: string, a: { answer: string; why?: string }, text: string) {
+  const ask = openAsk(w.repo, key);
+  await expect(w.engine.answerAsk(ask.id, { ...a, remember: true })).rejects.toMatchObject({ message: text });
+  expect(w.repo.getAsk(ask.id)!.state).toBe('open');
+  expect(w.repo.rulesFor('shop')).toEqual([]);
+  expect(w.repo.grantsForTicket(key).filter(g => g.askId === ask.id).map(g => g.state)).not.toContain('granted');
+}
+
+test('refused: an ask that carries several grants', async () => {
+  const w = await world();
+  for (const f of ['package.json', 'src/models/a.ts']) await decide(w.deps, w.run('S-1'), { agent: 'claude', payload: { tool_name: 'Write', tool_input: { file_path: join(w.tree('S-1'), f), content: 'x' }, cwd: w.tree('S-1'), ...RECORD() } });
+  await w.engine.raiseAsk({ runId: w.run('S-1').id }, { type: 'approve', title: 'two changes', body: 'both' });
+  expect(openAsk(w.repo, 'S-1').subject!.split(',')).toHaveLength(2);
+  expect(inboxRows(w.repo)[0]!.rememberable).toBe(false);
+  await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.several);
+});
+
+test('refused: a grant that is not for a shell command', async () => {
+  const w = await world();
+  const { writeApproved } = await import('../../src/policy/scope');
+  writeApproved('S-1', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
+  await decide(w.deps, w.run('S-1'), { agent: 'claude', payload: { tool_name: 'Write', tool_input: { file_path: join(w.tree('S-1'), 'lib/a.ts'), content: 'x' }, cwd: w.tree('S-1'), ...RECORD() } });
+  await w.engine.idle();
+  expect(openAsk(w.repo, 'S-1').title).toBe('edit outside the fence: api:lib/a.ts');
+  await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.shell);
+});
+
+test('refused: a never-auto denial, and an ask-first one (taken over: the daemon asks)', async () => {
+  const w = await world('read_code, edit_code, run_tests');
+  await w.bash('S-1', 'git push origin HEAD');
+  expect(inboxRows(w.repo)[0]!.rememberable).toBe(false);
+  await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.reason);
+  await w.reject('S-1');
+  // The agent's own ask for an important change its command makes carries one shell grant: a rule could never stand in for it either.
+  expect(message(await w.bash('S-1', 'echo x > package.json'))).toContain('is an important change');
+  await w.engine.raiseAsk({ runId: w.run('S-1').id }, { type: 'approve', title: 'dependencies: package.json', body: 'needed' });
+  expect(w.repo.grantsForTicket('S-1').at(-1)!.key).toStartWith('shell:echo x > package.json');
+  await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.reason);
+});
+
+test('refused: a reject, a missing reason, any other ask kind', async () => {
+  const w = await world();
+  await w.bash('S-1', 'bun install');
+  expect(inboxRows(w.repo)[0]!.rememberable).toBe(true);
+  await refused(w, 'S-1', { answer: 'reject' }, NOT_REMEMBERED.reject);
+  await refused(w, 'S-1', { answer: 'approve' }, WHY_REQUIRED);
+  await w.reject('S-1');
+  await w.engine.raiseAsk({ runId: w.run('S-1').id }, { type: 'approve', title: 'may I?', body: '' });
+  await refused(w, 'S-1', { answer: 'approve' }, NOT_REMEMBERED.kind);
+});
+
+test('refused: the supervisor, an autonomous answer, and an accepted proposal', async () => {
+  const w = await world();
+  await w.bash('S-1', 'bun install');
+  const ask = openAsk(w.repo, 'S-1');
+  const a = { answer: 'approve', why: 'w', remember: true };
+  await expect(w.engine.op(core => answerAs(core, ask.id, a, undefined, 'supervisor'))).rejects.toMatchObject({ message: NOT_REMEMBERED.human });
+  const proposal = { id: 1, askId: ask.id, turnId: 1, answer: 'approve', source: 's', sourceOk: true, state: 'open' as const };
+  await expect(w.engine.op(core => answerAs(core, ask.id, a, proposal))).rejects.toMatchObject({ message: NOT_REMEMBERED.human });
+  await expect(w.engine.op(core => answerAs(core, ask.id, a, proposal, 'supervisor'))).rejects.toMatchObject({ message: NOT_REMEMBERED.human });
+  expect(w.repo.getAsk(ask.id)!.state).toBe('open');
+  expect(w.repo.rulesFor('shop')).toEqual([]);
+});
+
+test('refused: a command whose folder is outside every worktree, and any command of a ticket whose agent works in its run directory', async () => {
+  const w = await world();
+  w.persona('minimalist', 'codex');
+  await w.start('S-2');
+  const runDir = join(realpathSync(stateDir()), 'tickets/S-2', `01-build`);
+  const d = await decide(w.deps, w.run('S-2'), { agent: 'codex', payload: { tool_name: 'Bash', tool_input: { command: 'bun install', workdir: runDir }, cwd: w.tree('S-2'), ...CODEX() } });
+  await w.engine.idle();
+  expect(message(d)).toContain('an ask was raised');
+  await refused(w, 'S-2', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.outside);
+  // A review or a drift ticket: its worktree is not the persona's own work, and it gets no rule either.
+  await w.bash('S-1', 'bun install');
+  w.repo.updateTicket('S-1', { kind: 'drift' });
+  await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.outside);
+  w.repo.insertRule({ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command: 'bun install', why: 'w', askId: 1 });
+  expect(policyFor(w.deps, w.repo.getTicket('S-1')!, w.run('S-1'), false).rules).toEqual([]);
+  expect(policyFor(w.deps, w.repo.getTicket('S-2')!, w.run('S-2'), false).rules).toMatchObject([{ command: 'bun install' }]);
+});
+
+test(`refused: the ${MAX_RULES + 1}st rule of a project; the same rule twice is one rule`, async () => {
+  const w = await world();
+  expect(MAX_RULES).toBe(50);
+  for (let i = 0; i < MAX_RULES; i++) w.repo.insertRule({ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command: `true ${i}`, why: 'w', askId: 1 });
+  await w.bash('S-1', 'bun install');
+  const ask = openAsk(w.repo, 'S-1');
+  await expect(w.engine.answerAsk(ask.id, { answer: 'approve', why: 'w', remember: true })).rejects.toMatchObject({ message: NOT_REMEMBERED.full });
+  expect(w.repo.getAsk(ask.id)!.state).toBe('open');
+  expect(w.repo.rulesFor('shop')).toHaveLength(MAX_RULES);
+  // Another project has room of its own; and a rule already there is not made again.
+  w.repo.deleteRule(w.repo.rulesFor('shop')[0]!.id);
+  w.repo.insertRule({ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command: 'bun install', why: 'before', askId: 1 });
+  await w.remember('S-1');
+  expect(w.repo.rulesFor('shop').filter(r => r.command === 'bun install')).toMatchObject([{ why: 'before' }]);
+  expect(w.repo.getAsk(ask.id)!.state).toBe('answered');
+});
+
+test('the texts of the refusals', () => {
+  expect(NOT_REMEMBERED).toEqual({
+    human: 'only the human makes a standing rule, with an answer of their own: no supervisor, autonomous answer or accepted proposal does.',
+    kind: '--remember goes with the approval of a grant ask: no other ask makes a standing rule.',
+    reject: '--remember goes with approve: a reject makes no standing rule.',
+    several: 'this ask carries more than one grant, and a standing rule is made from an ask that carries one shell command. Approve it without --remember.',
+    shell: 'a standing rule is for a shell command, and this grant is for a file or a tool. Approve it without --remember.',
+    reason: 'a standing rule stands in only for a missing power or the scope fence, and this command was denied for something else (never-auto, an important change), which is asked about every time. Approve it without --remember.',
+    outside: 'a standing rule names a folder in one of the ticket\'s worktrees, and this command did not run in one, or its ticket works in its run directory. Approve it without --remember.',
+    full: 'this project has 50 standing rules, the most it may have: drover rules remove <id> --why <text> drops one. Or approve it without --remember.',
+  });
+  expect(RULE_WHY).toBe('removing a standing rule needs your reason: drover rules remove <id> --why "<one line>", of 1 to 300 characters.');
+});
+
+// ---- evidence ----
+
+test('evidence.md names the rule, who approved it and why, cleaned, under the run that used it', async () => {
+  const w = await world();
+  await w.bash('S-1', 'bun install');
+  await w.remember('S-1', 'it <b>only</b> "installs"\tthe lock');
+  await w.start('S-2');
+  await w.bash('S-2', 'bun install');
+  await w.bash('S-2', 'bun install');
+  await w.engine.op(core => writeEvidence(core, 'S-2'));
+  const text = readFileSync(evidenceFile('S-2'), 'utf8');
+  const rule = w.repo.rulesFor('shop')[0]!;
+  const line = `standing rule "rule ${rule.id} (ask ${rule.askId}): api:.: bun install": approved by the human, reason: it ‹b›only‹/b› 'installs' the lock`;
+  expect(text.split('\n').filter(l => l.startsWith('standing rule'))).toEqual([line]); // once, however often it was used
+  expect(text.indexOf(line)).toBeGreaterThan(text.indexOf('### 01-build'));
+  expect(readFileSync(evidenceFile('S-1'), 'utf8')).not.toContain('standing rule "');
+});
+
+// ---- the store ----
+
+test('a v5 store with tickets in flight is taken over: an open grant ask from before is approved and goes on, and is not remembered', async () => {
+  const w = await world();
+  await w.bash('S-1', 'bun install'); // asked, open
+  await w.start('S-2'); // at work
+  const dir = mkdtempSync(join(tmpdir(), 'drover-v5-'));
+  temps.push(dir);
+  const file = join(dir, 'drover.db');
+  writeFileSync(file, (w.repo as unknown as { db: Database }).db.serialize());
+  const v5 = new Database(file);
+  v5.run('DROP TABLE rules');
+  for (const g of v5.query('SELECT id, detail FROM grants').all() as { id: number; detail: string }[]) { // plan 5 kept no denial reason
+    const { reason: _, ...detail } = JSON.parse(g.detail);
+    v5.run('UPDATE grants SET detail = ? WHERE id = ?', [JSON.stringify(detail), g.id]);
+  }
+  v5.run('PRAGMA user_version = 5');
+  const columns = (db: Database) => (db.query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).all() as { name: string }[])
+    .map(t => [t.name, (db.query(`PRAGMA table_info(${t.name})`).all() as { name: string }[]).map(c => c.name)]);
+  const fixture = new Database(':memory:');
+  fixture.exec(readFileSync('tests/fixtures/schema-v5.sql', 'utf8'));
+  expect(columns(v5)).toEqual(columns(fixture));
+  v5.close();
+
+  const repo = new Repo(openDb(file));
+  const engine = new Engine({ repo, herdr: w.herdr, clock: w.clock, runCheck: checks(), fakeAgentCommand: d => `fake --run-dir ${d}`, pr: new FakePr(), git: fakeGit(repo) });
+  await engine.reconcile();
+  await engine.idle();
+  expect(repo.getTicket('S-1')!.state).toBe('waiting_human');
+  expect(repo.getTicket('S-2')!.state).toBe('active');
+  const ask = openAsk(repo, 'S-1');
+  await expect(engine.answerAsk(ask.id, { answer: 'approve', why: 'w', remember: true })).rejects.toMatchObject({ message: NOT_REMEMBERED.reason });
+  await engine.answerAsk(ask.id, { answer: 'approve', why: 'w' });
+  await engine.idle();
+  expect(repo.getTicket('S-1')!.state).toBe('active');
+  const deps = { repo, engine, judge: w.deps.judge };
+  const call = (key: string) => decide(deps, repo.liveRuns().find(r => r.ticket === key)!, { agent: 'claude', payload: { tool_name: 'Bash', tool_input: { command: 'bun install' }, cwd: w.tree(key), ...RECORD() } });
+  expect(await call('S-1')).toEqual({ decision: 'allow' });
+  expect(repo.grantsForTicket('S-1').map(g => g.state)).toEqual(['used']);
+  expect(message(await call('S-2'))).toBe(RAISED(POWER));
+  expect(repo.rulesFor('shop')).toEqual([]);
+});
+
+test('a version 5 store is migrated to 6 with an empty rules table; the fixture has none', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'drover-v5-'));
+  temps.push(dir);
+  const file = join(dir, 'drover.db');
+  const db = new Database(file);
+  db.exec(readFileSync('tests/fixtures/schema-v5.sql', 'utf8'));
+  expect(db.query(`SELECT name FROM sqlite_master WHERE name = 'rules'`).get()).toBeNull();
+  db.run(`INSERT INTO projects (name, path) VALUES ('shop', '/p')`);
+  db.run('PRAGMA user_version = 5');
+  db.close();
+  const r = new Repo(openDb(file));
+  expect(r.getProject('shop')).toMatchObject({ name: 'shop' });
+  expect(r.rulesFor('shop')).toEqual([]);
+  const shape = (d: Database) => (d.query('PRAGMA table_info(rules)').all() as { name: string; type: string; notnull: number; pk: number }[]).map(c => [c.name, c.type, c.notnull, c.pk]);
+  const fresh = openDb(':memory:');
+  expect(shape(openDb(file))).toEqual(shape(fresh));
+  expect(shape(fresh).map(c => c[0])).toEqual(['id', 'project', 'persona', 'repo', 'dir', 'command', 'why', 'ask_id', 'created_at']);
+  // Unique on project, persona, repo, folder and text.
+  const rules = new Repo(fresh);
+  const rule = { project: 'shop', persona: 'p', repo: 'api', dir: '.', command: 'x', why: 'w', askId: 1 };
+  rules.insertRule(rule);
+  expect(() => rules.insertRule({ ...rule, why: 'again', askId: 2 })).toThrow();
+  for (const other of [{ project: 'mall' }, { persona: 'q' }, { repo: 'web' }, { dir: 'src' }, { command: 'x ' }]) rules.insertRule({ ...rule, ...other });
+});
+
+test('a failed version 5 migration leaves version 5 untouched; a version 7 store is refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'drover-v5-'));
+  temps.push(dir);
+  const file = join(dir, 'drover.db');
+  const db = new Database(file);
+  db.exec(readFileSync('tests/fixtures/schema-v5.sql', 'utf8'));
+  db.run('CREATE TABLE rules (x TEXT)'); // in the way of the migration
+  db.run('PRAGMA user_version = 5');
+  db.close();
+  expect(() => openDb(file)).toThrow();
+  expect(new Database(file).query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
+  const newer = join(dir, 'newer.db');
+  const n = new Database(newer); n.run('PRAGMA user_version = 7'); n.close();
+  expect(() => openDb(newer)).toThrow('written by a newer drover (schema 7); this one reads up to 6');
+});

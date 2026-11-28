@@ -100,6 +100,7 @@ test('a plan 4 store with tickets in flight is taken over: each ticket ends wher
   writeFileSync(file, (first as unknown as { db: Database }).db.serialize());
   const v4 = new Database(file);
   v4.run('ALTER TABLE asks DROP COLUMN why');
+  v4.run('DROP TABLE rules'); // schema 6's
   for (const row of v4.query('SELECT key, config_json FROM tickets').all() as { key: string; config_json: string }[]) {
     const { drift: _drift, vault: _vault, ...config } = JSON.parse(row.config_json);
     v4.run('UPDATE tickets SET config_json = ? WHERE key = ?', [JSON.stringify(config), row.key]);

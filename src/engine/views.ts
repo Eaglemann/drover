@@ -8,12 +8,14 @@ import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { Ask, Proof, Proposal, ProjectConfig, Ticket, TicketState } from '../types';
 import { supervisorCap, supervisorOver, supervisorUsage } from './budget';
 import { heldReason, limitsView } from './limits';
+import { rememberable } from './grants';
 import { agentsLive } from './seats';
 import { rememberFailed } from './remember';
 
 /** `*` agent working, `^` waiting on you, `~` watching its pull requests, `=` paused, `!` failed (spec section 11's legend); `z` limited: its agent's plan limit is hit (limits.ts). */
 export type Mark = '*' | '^' | '~' | '=' | '!' | 'z' | ' ';
-export interface InboxRow extends Ask { mark: '^' | '!'; stageId: string | null; proposal: Pick<Proposal, 'id' | 'answer' | 'source' | 'sourceOk'> | null }
+/** `rememberable`: approving it may also make a standing rule (grants.ts `rememberable`). */
+export interface InboxRow extends Ask { mark: '^' | '!'; stageId: string | null; proposal: Pick<Proposal, 'id' | 'answer' | 'source' | 'sourceOk'> | null; rememberable: boolean }
 /** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended; `held`: the hold a queued ticket's next agent waits for (limits.ts), else null. */
 export interface BoardTicket { key: string; title: string; stageId: string; mark: Mark; takenOver: boolean; auto: boolean | null; prs: string[]; seats: number; held: string | null; vaultFailed: boolean }
 export interface ProjectView {
@@ -54,6 +56,7 @@ export function inboxRows(repo: Repo, project?: string): InboxRow[] {
       ...a, mark: a.kind === 'failed' ? '!' : '^',
       stageId: (a.runId === null ? null : repo.getRun(a.runId)?.stageId) ?? repo.getTicket(a.ticket)!.stageId,
       proposal: p?.state === 'open' ? { id: p.id, answer: p.answer, source: p.source, sourceOk: p.sourceOk } : null,
+      rememberable: rememberable(repo, a),
     };
   });
 }

@@ -32,7 +32,7 @@ type Failed = { failed: 'busy' | 'time' | 'error' | 'stuck' | 'jammed' };
  * Not judged: every worker is taken (`busy`), the deadline passed (`time`), the worker failed
  * (`error`), a worker of the run's is stuck (`stuck`), or too many of all are (`jammed`). Each is a denial.
  */
-export type Judged = { verdict: Verdict; uses: string[]; transcript: string | null } | Failed;
+export type Judged = { verdict: Verdict; uses: string[]; rules?: number[]; transcript: string | null } | Failed;   // `rules`: the standing rules the call was allowed by
 export interface Judge {
   judge(runId: number, job: Omit<Job, 'known'>): Promise<Judged>;
   stop(): void;

@@ -49,7 +49,7 @@ test('the tables on hot paths are indexed', () => {
   const db = openDb(':memory:');
   const names = (db.query(`SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name`).all() as { name: string }[]).map(r => r.name);
   expect(names).toEqual(['idx_asks_run', 'idx_asks_ticket_state', 'idx_grants_run', 'idx_log_ticket_action', 'idx_proposals_ask', 'idx_runs_ticket', 'idx_seats_run', 'idx_turns_ask', 'idx_turns_project']);
-  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 6 });
 });
 
 test('ticket rows without their config snapshot, and daemon-level log entries', () => {

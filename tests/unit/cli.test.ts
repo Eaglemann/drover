@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { ctlDir, prepareRun, turnCtl, turnDir } from '../../src/agents/channel';
@@ -1144,4 +1144,30 @@ test('answer --why sends the reason, and a missing one is a usage error', async 
   expect(repo.getAsk(ask.id)).toMatchObject({ state: 'answered', answer: 'approve', why: 'it is additive' });
   expect(repo.logFor('SHOP-1').findLast(e => e.action === 'ask.answer')).toMatchObject({ reason: 'approve', source: 'it is additive' });
   expect((await run('answer')).err).toContain('usage: drover answer <ask-id> <answer> [--note <text>] [--notes-file <f>] [--why <text>]');
+});
+
+test('answer --remember makes a standing rule of a shell grant; drover rules lists them and rules remove drops one, with a reason', async () => { // plan 6, Task 2
+  const { repo, engine } = await withStartedTicket();
+  const live = liveRun(repo);
+  const api = realpathSync(repo.worktreesFor('SHOP-1').find(w => w.repo === 'api')!.path);
+  const grant = repo.insertGrant({ ticket: 'SHOP-1', runId: live.id, kind: 'once', key: `shell:bun  install\nin ${JSON.stringify(api)}`, detail: JSON.stringify({ reason: 'power' }), state: 'pending', askId: null });
+  await engine.raiseGrantAsk(live.id, grant.id, 'outside powers (run_tests): bun  install', 'body');
+  const id = String(openAsk(repo, 'SHOP-1').id);
+  expect((await run('answer')).err).toContain('[--why <text>] [--remember]');
+  await expect(call('ask.answer', { id: Number(id), answer: 'approve', why: 'x', remember: 'yes' }, { autoStart: false })).rejects.toMatchObject({ message: 'remember must be true or false' });
+  expect(await run('answer', id, 'approve', '--why', 'it\tinstalls', '--remember')).toEqual({ code: 0, out: `ask ${id} answered\n`, err: '' });
+  await engine.idle();
+  const rule = repo.rulesFor('shop')[0]!;
+  expect(rule).toMatchObject({ persona: 'planner', repo: 'api', dir: '.', command: 'bun  install', why: 'it installs', askId: Number(id) });
+  const line = `${rule.id} shop planner api:. "bun  install": it installs`;
+  expect(await run('rules')).toEqual({ code: 0, out: `${line}\n`, err: '' });
+  expect(await run('rules', '--project', 'shop')).toEqual({ code: 0, out: `${line}\n`, err: '' });
+  expect(JSON.parse((await run('rules', '--project', 'shop', '--json')).out)).toEqual({ rules: [{ project: 'shop', id: rule.id, persona: 'planner', repo: 'api', dir: '.', command: 'bun  install', why: 'it installs', createdAt: rule.createdAt }] });
+  expect(await call('rules.list', { project: 'shop' }, { autoStart: false })).toEqual({ rules: [{ id: rule.id, persona: 'planner', repo: 'api', dir: '.', command: 'bun  install', why: 'it installs', createdAt: rule.createdAt }] });
+  expect(await run('rules', 'remove', String(rule.id))).toMatchObject({ code: 2, err: expect.stringContaining('missing --why') });
+  expect(await run('rules', 'remove', String(rule.id), '--why', ' ')).toMatchObject({ code: 2, err: expect.stringContaining('removing a standing rule needs your reason') });
+  expect(await run('rules', 'remove', String(rule.id + 1), '--why', 'gone')).toMatchObject({ code: 1, err: expect.stringContaining(`no standing rule ${rule.id + 1}`) });
+  expect(await run('rules', 'remove', String(rule.id), '--why', 'not any more')).toEqual({ code: 0, out: `rule ${rule.id} removed\n`, err: '' });
+  expect(repo.rulesFor('shop')).toEqual([]);
+  expect(await run('rules')).toEqual({ code: 0, out: 'no standing rules\n', err: '' });
 });

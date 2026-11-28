@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { BOARD_MAX_WHY, BOARD_WHY_KINDS, type BoardView, boardOrder, follow, PASTE, press, selection, type Ui, WHY_HINT, WHY_LONG, whyLength } from '../../src/board/keys';
+import { BOARD_MAX_WHY, BOARD_WHY_KINDS, type BoardView, boardOrder, follow, PASTE, press, REMEMBER, REMEMBER_HINT, selection, type Ui, WHY_HINT, WHY_LONG, whyLength } from '../../src/board/keys';
 import { cleanWhy, MAX_WHY, WHY_KINDS } from '../../src/engine/why';
 import { ask, project, review, reviewing, sketch, ticket, ui } from './helpers-board';
 
@@ -595,3 +595,40 @@ test('a reason too long is not sent: the line stays as typed, and the status say
     expect(press(whyLine(text), 'enter', view).send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: text } });
   }
 });
+
+// ---- a standing rule from the reason line (plan 6, Task 2) ----
+
+test('on a rememberable grant the reason line offers remembering as a typed word; one key never remembers', () => {
+  const view = viewWith({ kind: 'grant', rememberable: true });
+  expect(REMEMBER).toBe('remember:');
+  expect(REMEMBER_HINT).toBe('type your reason, then enter; start it with remember: to keep a standing rule for this command; esc leaves the ask open');
+  // enter opens the line and sends nothing, however often; from the detail too.
+  let held = press(inbox, 'enter', view);
+  for (let i = 0; i < 5; i++) {
+    expect(held.send).toBeUndefined();
+    held = press(held.ui, 'enter', view);
+  }
+  expect(held.ui).toMatchObject({ mode: { input: 'why', text: '' }, status: REMEMBER_HINT });
+  expect(press(press(inbox, 'o', view).ui, 'enter', view).send).toBeUndefined();
+  // The word typed before the reason remembers; a reason without it approves once.
+  expect(keys(inbox, view, 'enter', ...'remember: it installs', 'enter').send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: ' it installs', remember: true } });
+  expect(press(whyLine('it installs'), 'enter', view).send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: 'it installs' } });
+  for (const text of ['Remember: it installs', 'remember it installs', 'it installs remember:']) {
+    expect(press(whyLine(text), 'enter', view).send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: text } });
+  }
+  // The word alone is no reason; and a paste never sends, whatever it holds.
+  for (const text of ['remember:', 'remember:   ']) expect(press(whyLine(text), 'enter', view)).toMatchObject({ ui: { status: REMEMBER_HINT } });
+  expect(press(whyLine('remember:'), 'enter', view).send).toBeUndefined();
+  expect(press(whyLine(''), `${PASTE}remember: x\n`, view).send).toBeUndefined();
+  // What counts against the longest reason is the reason, not the word.
+  expect(press(whyLine(`remember:${'x'.repeat(BOARD_MAX_WHY)}`), 'enter', view).send).toMatchObject({ params: { remember: true } });
+  expect(press(whyLine(`remember:${'x'.repeat(BOARD_MAX_WHY + 1)}`), 'enter', view)).toMatchObject({ ui: { status: WHY_LONG } });
+});
+
+test('on an ask that cannot be remembered the word is part of the reason, and nothing remembers', () => {
+  for (const view of [viewWith({ kind: 'grant' }), viewWith({ kind: 'grant', rememberable: false }), viewWith({ kind: 'diff' }), viewWith({ kind: 'gate' })]) {
+    expect(press(whyLine('remember: it installs'), 'enter', view).send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: 'remember: it installs' } });
+    expect(press(whyLine(''), 'enter', view).ui.status).not.toBe(REMEMBER_HINT);
+  }
+});
+

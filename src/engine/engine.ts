@@ -247,7 +247,7 @@ export class Engine {
     return this.enqueue(() => raiseBudget(this.core, key));
   }
 
-  answerAsk(askId: number, a: { answer: string; note?: string; notes?: string; why?: string; warn?(text: string): void }): Promise<void> {
+  answerAsk(askId: number, a: { answer: string; note?: string; notes?: string; why?: string; remember?: boolean; warn?(text: string): void }): Promise<void> {
     return this.enqueue(() => answer(this.core, askId, a));
   }
 

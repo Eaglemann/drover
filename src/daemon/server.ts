@@ -12,6 +12,7 @@ import { takeOver } from '../engine/control';
 import type { Core } from '../engine/core';
 import { EngineError } from '../engine/errors';
 import { evidenceText } from '../engine/evidence';
+import { removeRule } from '../engine/grants';
 import { ownDir, readKept, resultFile } from '../engine/folder';
 import { keptRounds, roundsDiff } from '../engine/kept';
 import { clearHold, limitsView } from '../engine/limits';
@@ -388,10 +389,20 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     // `notes`: a human's reject notes, kept as a file for the next agent and never typed (reject-notes.ts).
     // `warning` in the answer: the reject went through, but the notes file the board's editor left for the ask could not be taken.
     // `why`: the human's reason for an approval, kept on the ask; approving a grant, a diff finding or a budget without one is refused (engine/why.ts).
+    // `remember`: the approval of a grant ask also makes a standing rule of its one shell command (engine/grants.ts `ruleOf`).
     'ask.answer': async p => {
       let warning: string | undefined;
-      await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note'), notes: optStr(p, 'notes'), why: optStr(p, 'why'), warn: text => void (warning = text) });
+      const remember = p.remember === undefined ? undefined : typeof p.remember === 'boolean' ? p.remember : bad('remember', 'true or false');
+      await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note'), notes: optStr(p, 'notes'), why: optStr(p, 'why'), remember, warn: text => void (warning = text) });
       return warning === undefined ? ok : { ...ok, warning };
+    },
+    'rules.list': p => ({
+      rules: repo.rulesFor(str(p, 'project')).map(r => ({ id: r.id, persona: r.persona, repo: r.repo, dir: r.dir, command: r.command, why: r.why, createdAt: r.createdAt })),
+    }),
+    'rules.remove': async p => {
+      const id = int(p, 'id'), why = str(p, 'why');
+      await engine.op(core => removeRule(core, id, why));
+      return ok;
     },
     // `pane`: the board's own pane, as its `n` key sends it.
     'ask.notes': p => {

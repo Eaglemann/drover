@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const SUPERVISOR_TABLES = `
 CREATE TABLE supervisor_runs (
@@ -31,6 +31,14 @@ CREATE TABLE prs (
   PRIMARY KEY (ticket, repo)
 );
 CREATE TABLE limit_holds (kind TEXT PRIMARY KEY, since INTEGER NOT NULL, resets_at INTEGER, probe_at INTEGER, asked INTEGER NOT NULL DEFAULT 0);
+`;
+
+const RULES_TABLE = `
+CREATE TABLE rules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, persona TEXT NOT NULL, repo TEXT NOT NULL, dir TEXT NOT NULL,
+  command TEXT NOT NULL, why TEXT NOT NULL, ask_id INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  UNIQUE (project, persona, repo, dir, command)
+);
 `;
 
 const SCHEMA = `
@@ -70,7 +78,7 @@ CREATE TABLE IF NOT EXISTS grants (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL, run_id INTEGER NOT NULL, kind TEXT NOT NULL,
   key TEXT NOT NULL, detail TEXT NOT NULL, state TEXT NOT NULL, ask_id INTEGER, created_at INTEGER NOT NULL
 );
-${SUPERVISOR_TABLES}${REVIEW_TABLES}
+${SUPERVISOR_TABLES}${REVIEW_TABLES}${RULES_TABLE}
 CREATE INDEX IF NOT EXISTS idx_log_ticket_action ON log (ticket, action);
 CREATE INDEX IF NOT EXISTS idx_runs_ticket ON stage_runs (ticket);
 CREATE INDEX IF NOT EXISTS idx_asks_run ON asks (run_id);
@@ -192,7 +200,12 @@ function toV5(db: Database): void {
   db.exec('ALTER TABLE asks ADD COLUMN why TEXT');
 }
 
-const MIGRATIONS: Record<number, (db: Database) => void> = { 1: toV2, 2: toV3, 3: toV4, 4: toV5 };
+/** Version 6 adds the human's standing rules for shell commands. */
+function toV6(db: Database): void {
+  db.exec(RULES_TABLE);
+}
+
+const MIGRATIONS: Record<number, (db: Database) => void> = { 1: toV2, 2: toV3, 3: toV4, 4: toV5, 5: toV6 };
 
 /**
  * Opens the store: a new one gets the current schema, an older one is migrated in one transaction,

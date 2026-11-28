@@ -416,6 +416,17 @@ test('the reason line shows as reason: <text> with its hint, and the detail of a
   expect(detail.slice(1, 5).map(l => l.slice(2, -1).trimEnd())).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', '', 'the body']);
 });
 
+test('a rememberable grant: the reason line\'s hint and its detail say how to keep a standing rule', () => { // plan 6, Task 2
+  const view = (rememberable: boolean): BoardView => ({ projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'needs you', { kind: 'grant', body: 'the body', rememberable })] })] });
+  const line = render(view(true), ui({ focus: 'inbox', mode: { input: 'why', text: 'remember: ok' } }), 200, 24);
+  expect(line.at(-1)).toBe('reason: remember: ok'.padEnd(200));
+  expect(line.at(-2)).toBe('  type your reason, then enter; start it with remember: to keep a standing rule for this command; esc leaves the ask open'.padEnd(200));
+  expect(render(view(false), ui({ focus: 'inbox', mode: { input: 'why', text: 'ok' } }), 200, 24).at(-2)).toBe('  type your reason, then enter; esc leaves the ask open'.padEnd(200));
+  const detail = (r: boolean) => render(view(r), ui({ focus: 'inbox', mode: 'detail' }), 80, 24).slice(1, 6).map(l => l.slice(2, -1).trimEnd());
+  expect(detail(true)).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', 'start the reason with remember: to keep a standing rule', '', 'the body']);
+  expect(detail(false).slice(0, 4)).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', '', 'the body']);
+});
+
 test('the key hints name w, and at 60 columns the lines still fit', () => {
   const view: BoardView = { projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'needs you', { kind: 'diff', body: 'the body' })] })] };
   for (const mode of ['list', 'detail'] as const) {

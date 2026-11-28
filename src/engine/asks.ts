@@ -10,7 +10,7 @@ import { EngineError } from './errors';
 import { writeEvidence } from './evidence';
 import { note } from './folder';
 import { gateBody, scopeKept } from './gates';
-import { applyGrant, marked, requestLine, unasked } from './grants';
+import { applyGrant, marked, requestLine, ruleLine, ruleOf, unasked } from './grants';
 import { DIFF_SENTENCE, keepRound, roundDiff } from './kept';
 import { agentReported, answerLimit } from './limits';
 import { MAX_NOTES_BYTES, NOTES_SENTENCE, notesKept, takeNotes } from './reject-notes';
@@ -291,10 +291,13 @@ const RUN_BOUND: AskKind[] = ['agent', 'block', 'grant', 'diff', 'gate', 'human_
  * `why`: the human's reason, with `approve` on an approve ask only (why.ts): kept cleaned on the ask with the answer, and never typed.
  * Approving a grant, a diff finding or a budget without one is refused (`why_required`), whoever answers.
  *
+ * `remember`: the approval of a grant ask also makes a standing rule of its one shell command (grants.ts `ruleOf`), in one step with the
+ * answer; what keeps it from one refuses the answer, before anything is recorded.
+ *
  * Once an answer is recorded, the ticket's evidence is written again when it has been carried out, or when that threw (evidence.ts):
  * an approval of a grant, a diff finding or a budget, a retry and a cancel are in the file at once, not at the next gate.
  */
-export async function answer(core: Core, askId: number, a: { answer: string; note?: string; notes?: string; why?: string; warn?(text: string): void }, proposal?: Proposal, actor: Actor = 'human'): Promise<void> {
+export async function answer(core: Core, askId: number, a: { answer: string; note?: string; notes?: string; why?: string; remember?: boolean; warn?(text: string): void }, proposal?: Proposal, actor: Actor = 'human'): Promise<void> {
   try {
     await recordAnswer(core, askId, a, proposal, actor);
   } finally {
@@ -303,7 +306,7 @@ export async function answer(core: Core, askId: number, a: { answer: string; not
   }
 }
 
-async function recordAnswer(core: Core, askId: number, a: { answer: string; note?: string; notes?: string; why?: string; warn?(text: string): void }, proposal: Proposal | undefined, actor: Actor): Promise<void> {
+async function recordAnswer(core: Core, askId: number, a: { answer: string; note?: string; notes?: string; why?: string; remember?: boolean; warn?(text: string): void }, proposal: Proposal | undefined, actor: Actor): Promise<void> {
   const { repo } = core.deps;
   const ask = repo.getAsk(askId);
   if (!ask) throw new EngineError('unknown_ask', `unknown ask: ${askId}`);
@@ -339,6 +342,7 @@ async function recordAnswer(core: Core, askId: number, a: { answer: string; note
     throw new EngineError('bad_state', `answer the missing worktree ask for ${ticket.key} first`);
   }
   const stage = run && core.stage(ticket, run.stageId);
+  const rule = a.remember === true ? ruleOf(core, ask, a.answer, why, proposal, actor) : null;
   if (kind === 'stopped_stage' && a.answer === 'take over') await paneToTake(core, ticket); // a refused take over records nothing
   const note = a.note ?? null;
   const open = repo.proposalFor(ask.id);
@@ -348,6 +352,7 @@ async function recordAnswer(core: Core, askId: number, a: { answer: string; note
   repo.atomically(() => {
     repo.answerAsk(ask.id, a.answer, note, why);
     if (open?.state === 'open') repo.updateProposal(open.id, { state: open.id === proposal?.id ? 'applied' : 'superseded' });
+    if (rule) repo.log({ ticket: ticket.key, actor, action: 'rule.add', reason: ruleLine(repo.insertRule(rule)), source: rule.why });
   });
   repo.log({ ticket: ticket.key, actor, action: 'ask.answer', reason: a.answer, source: proposal ? `proposal ${proposal.id}: ${proposal.source}` : why ?? note ?? undefined });
   crashPoint('ask.applied');

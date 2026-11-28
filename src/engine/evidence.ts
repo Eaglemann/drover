@@ -152,6 +152,12 @@ function panelLines(ticket: Ticket, run: StageRun, stage: Stage | undefined, atG
   }), ...panelWithout(ticket, run).map(persona => `panel ${bare(persona, MAX_NAME)}: did not finish; passed without it`)]; // waived by the human: it has no findings
 }
 
+/** The standing rules the run's calls were allowed by (the log's `rule.used`: the rule as it stood then), each once, with whose it is and why. */
+function ruleLines(said: LogEntry[]): string[] {
+  const used = [...new Map(said.filter(e => e.action === 'rule.used').map(e => [`${e.reason}\n${e.source}`, e])).values()];
+  return listed(used, e => [`standing rule ${quoted(e.reason)}: approved by the human, reason: ${bare(e.source)}`]);
+}
+
 /** One run: its heading, then what was checked in it; `said`: the log lines of the run. */
 function runLines(repo: Repo, ticket: Ticket, run: StageRun, said: LogEntry[], atGate: boolean): string[] {
   const stage = ticket.config?.stages.find(s => s.id === run.stageId);
@@ -167,6 +173,7 @@ function runLines(repo: Repo, ticket: Ticket, run: StageRun, said: LogEntry[], a
     `### ${String(run.n).padStart(2, '0')}-${bare(run.stageId, MAX_NAME)}: ${run.state}, proof ${proof ?? 'none'}, ${who}, round ${run.round}, ${tokens}`,
     ...loggedLines(said.filter(e => e.action.startsWith('check.') || e.action.startsWith('script.'))),
     ...readable(() => ruleWords(ticket, run).map(([name, words]) => `rules ${bare(name, MAX_NAME)}: ${words}`), [`rules: ${UNREAD}`]), // the daemon's own record of the run's linters (rules.ts)
+    ...ruleLines(said),
     ...(said.some(e => e.action === 'audit.pass') ? traceLines(ticket, run) : []),
     ...loggedLines(said.filter(e => e.action.startsWith('judge.'))),
     ...readable(() => panelLines(ticket, run, stage, atGate), [`panel: ${UNREAD}`]),

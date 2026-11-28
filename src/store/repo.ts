@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { Actor, Ask, Grant, LimitHold, LimitKind, LogEntry, ProjectConfig, Proposal, PrRow, RunState, Seat, SeatState, Stage, StageRun, SupervisorRun, Ticket, TicketKind, TicketState, TurnState, Worktree } from '../types';
+import type { Actor, Ask, Grant, LimitHold, LimitKind, LogEntry, ProjectConfig, Proposal, PrRow, Rule, RunState, Seat, SeatState, Stage, StageRun, SupervisorRun, Ticket, TicketKind, TicketState, TurnState, Worktree } from '../types';
 
 type Row = Record<string, any>;
 /** `defaultFlow`: the project's default flow as its file named it when it was added or a ticket of it last started; null when neither has happened since the column came. */
@@ -86,6 +86,9 @@ const toWorktree = (r: Row): Worktree => ({
 });
 const toGrant = (r: Row): Grant => ({
   id: r.id, ticket: r.ticket, runId: r.run_id, kind: r.kind, key: r.key, detail: r.detail, state: r.state, askId: r.ask_id,
+});
+const toRule = (r: Row): Rule => ({
+  id: r.id, project: r.project, persona: r.persona, repo: r.repo, dir: r.dir, command: r.command, why: r.why, askId: r.ask_id, createdAt: r.created_at,
 });
 
 /** A patch that carries a `state` (a spread of a whole row, say) is a mistake: states go through setTicketState, setRunState and setSeatState. */
@@ -415,6 +418,24 @@ export class Repo {
   }
   updateGrant(id: number, patch: Partial<Pick<Grant, 'state' | 'askId'>>): void {
     this.patch('grants', 'id', id, GRANT_COLS, patch);
+  }
+
+  /** A standing rule; one already there with the same project, persona, repo, folder and command is refused by the table. */
+  insertRule(r: Omit<Rule, 'id' | 'createdAt'>): Rule {
+    const createdAt = Date.now();
+    const res = this.db.query('INSERT INTO rules (project, persona, repo, dir, command, why, ask_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(r.project, r.persona, r.repo, r.dir, r.command, r.why, r.askId, createdAt);
+    return { ...r, id: Number(res.lastInsertRowid), createdAt };
+  }
+  rulesFor(project: string): Rule[] {
+    return this.all('SELECT * FROM rules WHERE project = ? ORDER BY id', project).map(toRule);
+  }
+  getRule(id: number): Rule | null {
+    const r = this.one('SELECT * FROM rules WHERE id = ?', id);
+    return r && toRule(r);
+  }
+  deleteRule(id: number): void {
+    this.db.query('DELETE FROM rules WHERE id = ?').run(id);
   }
 
   /** The decision log: written for people, never read to make a decision (the store's columns are). */

@@ -7,7 +7,7 @@
  */
 import { logLine, plain, prLine, runLine, seatLine, type TicketRow, tokensLine } from '../cli/format';
 import type { LogEntry, PrRow, Seat, StageRun } from '../types';
-import { BOARD_MAX_WHY, type BoardAsk, type BoardProject, type BoardView, columnsOf, selection, type Ui, WHY_HINT, WHY_LONG, whyAsked, whyLength } from './keys';
+import { BOARD_MAX_WHY, type BoardAsk, type BoardProject, type BoardView, columnsOf, REMEMBER, selection, type Ui, WHY_LONG, whyAsked, whyHint, whyLength, whyOf } from './keys';
 
 /** What `ticket.show` and the end of `log` give for the detail of a ticket. */
 export interface TicketDetail {
@@ -170,10 +170,13 @@ function flowLines(p: BoardProject, ui: Ui, ticketKey: string | undefined, cols:
   ];
 }
 
-function keyHint(ui: Ui): string {
+function keyHint(view: BoardView, ui: Ui): string {
   if (ui.held) return '  esc go on';
   if (ui.stale !== undefined) return '  esc close   nothing here can be sent';
-  if (typeof ui.mode === 'object' && 'input' in ui.mode && ui.mode.input === 'why') return `  ${whyLength(ui.mode.text) > BOARD_MAX_WHY ? WHY_LONG : WHY_HINT}`;
+  if (typeof ui.mode === 'object' && 'input' in ui.mode && ui.mode.input === 'why') {
+    const { ask } = selection(view, ui);
+    return `  ${whyLength(whyOf(ask, ui.mode.text).why) > BOARD_MAX_WHY ? WHY_LONG : whyHint(ask)}`;
+  }
   if (typeof ui.mode === 'object') return 'input' in ui.mode ? '  enter send   esc drop' : '  y yes   any other key no';
   if (ui.mode === 'detail') return ui.focus === 'inbox' ? '  j/k scroll  esc back  enter accept  a answer  w reason  e edit proposal  r reject/fail  q quit' : '  j/k scroll  esc back  g go to its pane  q quit';
   return ui.focus === 'board'
@@ -218,6 +221,7 @@ function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { 
         ...(ask.options.length ? [`options: ${ask.options.join(' | ')}`] : []),
         ...(p ? [`proposed: ${p.answer} (source${p.sourceOk ? '' : ' not found'}: ${p.source})`] : []),
         ...(whyAsked(ask) ? ['enter: approve with a reason'] : []),
+        ...(ask.rememberable ? [`start the reason with ${REMEMBER} to keep a standing rule`] : []),
         '',
         ...ask.body.split(/\r\n|\r|\n/),
       ],
@@ -269,7 +273,7 @@ export function render(view: BoardView | null, ui: Ui, cols: number, rows: numbe
   if (view === null) return [fit(ui.status ?? NO_DAEMON, cols)];
   if (cols < 4) return [fit('', cols)];
   const bottom = `+${'-'.repeat(cols - 2)}+`;
-  const footer = [bottom, fit(LEGEND, cols), fit(keyHint(ui), cols), statusLine(view, ui, cols)];
+  const footer = [bottom, fit(LEGEND, cols), fit(keyHint(view, ui), cols), statusLine(view, ui, cols)];
   const { project, ticket, ask, row } = selection(view, ui);
   if (!project) return [rule('+ BOARD ', '+', cols), boxed('no project yet: drover project add <path>', cols), ...footer].slice(0, rows);
   if (ui.mode === 'detail') {

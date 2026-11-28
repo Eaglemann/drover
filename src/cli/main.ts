@@ -31,6 +31,8 @@ interface Cmd {
   run(pos: string[], v: Values, io: IO): Promise<Result>;
 }
 
+type RuleRow = { id: number; project: string; persona: string; repo: string; dir: string; command: string; why: string; createdAt: number };
+
 const need = (v: Values, flag: string): string => v[flag] ?? (() => { throw new Usage(`missing --${flag}`); })();
 const num = (s: string, what: string): number => (/^\d+$/.test(s) ? Number(s) : (() => { throw new Usage(`${what} must be a number`); })());
 
@@ -287,6 +289,24 @@ const commands: Record<string, Cmd> = {
       return { data: { ok: true }, text: `${kind} limit cleared` };
     },
   },
+  rules: {
+    // The standing rules of a project, or of every project: the command text as JSON, so that every space and line of it shows.
+    usage: 'rules [--project <p>]', args: 0, options: { project: { type: 'string' } },
+    run: async (_, v) => {
+      const names = v.project !== undefined ? [v.project as string] : (await call<{ name: string }[]>('project.list', {})).map(p => p.name);
+      const rules: RuleRow[] = [];
+      for (const project of names) rules.push(...(await call<{ rules: Omit<RuleRow, 'project'>[] }>('rules.list', { project })).rules.map(r => ({ project, ...r })));
+      const text = rules.map(r => plain(`${r.id} ${r.project} ${r.persona} ${r.repo}:${r.dir} ${JSON.stringify(r.command)}: ${r.why}`));
+      return { data: { rules }, text: text.length ? text.join('\n') : 'no standing rules' };
+    },
+  },
+  'rules remove': {
+    usage: 'rules remove <id> --why <text>', args: 1, options: { why: { type: 'string' } },
+    run: async ([id], v) => {
+      await call('rules.remove', { id: num(id!, 'id'), why: need(v, 'why') });
+      return { data: { ok: true }, text: `rule ${id} removed` };
+    },
+  },
   stats: {
     usage: 'stats [--project <p>]', args: 0, options: { project: { type: 'string' } },
     run: async (_, v) => {
@@ -295,10 +315,12 @@ const commands: Record<string, Cmd> = {
     },
   },
   answer: {
-    usage: 'answer <ask-id> <answer> [--note <text>] [--notes-file <f>] [--why <text>]', args: 2, options: { note: { type: 'string' }, 'notes-file': { type: 'string' }, why: { type: 'string' } },
+    // `--remember`: the approval of a grant ask also makes a standing rule of its one shell command (`drover rules` lists them).
+    usage: 'answer <ask-id> <answer> [--note <text>] [--notes-file <f>] [--why <text>] [--remember]', args: 2,
+    options: { note: { type: 'string' }, 'notes-file': { type: 'string' }, why: { type: 'string' }, remember: { type: 'boolean' } },
     run: async ([id, answer], v) => {
       const notes = v['notes-file'] === undefined ? undefined : readNotes(v['notes-file']);
-      const r = await call<{ warning?: string }>('ask.answer', { id: num(id!, 'ask-id'), answer, note: v.note, notes, why: v.why });
+      const r = await call<{ warning?: string }>('ask.answer', { id: num(id!, 'ask-id'), answer, note: v.note, notes, why: v.why, remember: v.remember });
       return { data: r, text: [`ask ${id} answered`, ...(r.warning ? [plain(`warning: ${r.warning}`)] : [])].join('\n') };
     },
   },

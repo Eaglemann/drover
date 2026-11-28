@@ -18,6 +18,8 @@ export interface BoardAsk {
   mark: '^' | '!'; proposal: { id: number; answer: string; source: string; sourceOk: boolean } | null;
   /** What the ask is about, where it has one: on a `vault` ask, the revert its approval would undo. */
   subject?: string | null;
+  /** Approving it may also make a standing rule of its one shell command (engine/grants.ts `rememberable`): the reason line offers `REMEMBER`. */
+  rememberable?: boolean;
 }
 export interface BoardProject {
   name: string; active: number; maxActive: number; agents: number; maxAgents: number; auto: boolean;
@@ -71,6 +73,19 @@ export const WHY_LONG = `a reason is at most ${BOARD_MAX_WHY} characters; shorte
 export const WHY_NEEDED = 'this approval needs your reason: enter or w opens a line for it';
 /** The length of a typed reason as the daemon will count it (engine/why.ts `cleanWhy`): characters, runs of white space once, the ends trimmed. */
 export const whyLength = (text: string): number => [...text.replace(/\s+/g, ' ').trim()].length;
+/**
+ * The word that, typed at the very start of the reason line of a rememberable ask, also makes a standing rule (`--remember`): never a key
+ * of its own, so that no key held down or pressed by mistake keeps a rule. On any other ask it is part of the reason.
+ */
+export const REMEMBER = 'remember:';
+export const REMEMBER_HINT = `type your reason, then enter; start it with ${REMEMBER} to keep a standing rule for this command; esc leaves the ask open`;
+/** What the reason line sends for `text` on `ask`: the reason, and whether it remembers. */
+export function whyOf(ask: BoardAsk | undefined, text: string): { why: string; remember: boolean } {
+  const remember = ask?.rememberable === true && text.startsWith(REMEMBER);
+  return { why: remember ? text.slice(REMEMBER.length) : text, remember };
+}
+/** The reason line's hint for `ask`. */
+export const whyHint = (ask: BoardAsk | undefined): string => (ask?.rememberable ? REMEMBER_HINT : WHY_HINT);
 /**
  * What waits for `y`: cancelling the ticket, accepting the supervisor's proposed `cancel` of one of the daemon's own choices,
  * or turning autonomous mode on for the project or the ticket (off is one key).
@@ -143,7 +158,10 @@ function submit(kind: Line, text: string, s: ReturnType<typeof selection>): Requ
   if (kind === 'move') return ticket && text ? req('ticket.move', { key: ticket.key, stage: text }) : undefined;
   if (!ask) return undefined;
   if (kind === 'answer') return text ? req('ask.answer', { id: ask.id, answer: text }) : undefined;
-  if (kind === 'why') return ask.type === 'approve' && text.trim() ? req('ask.answer', { id: ask.id, answer: 'approve', why: text }) : undefined;
+  if (kind === 'why') {
+    const { why, remember } = whyOf(ask, text);
+    return ask.type === 'approve' && why.trim() ? req('ask.answer', { id: ask.id, answer: 'approve', why, ...(remember ? { remember } : {}) }) : undefined;
+  }
   // The supervisor's text unchanged goes as the proposal accepted (delivered as a note, never typed); only the human's own text is an answer.
   if (kind === 'edit') return !ask.proposal || !text ? undefined : text === ask.proposal.answer ? acceptOf(ask) : req('ask.answer', { id: ask.id, answer: text });
   const answer = ask.type === 'approve' ? 'reject' : 'fail';
@@ -188,8 +206,8 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
       }
       const send = submit(mode.input, mode.text, s);
       // A reason too long would be refused by the daemon with the line already closed: it stays as typed.
-      if (mode.input === 'why' && whyLength(mode.text) > BOARD_MAX_WHY) return { ui: { ...ui, status: WHY_LONG } };
-      return send ? { ui: list, send } : { ui: mode.input === 'why' ? { ...ui, status: WHY_HINT } : ui };
+      if (mode.input === 'why' && whyLength(whyOf(ask, mode.text).why) > BOARD_MAX_WHY) return { ui: { ...ui, status: WHY_LONG } };
+      return send ? { ui: list, send } : { ui: mode.input === 'why' ? { ...ui, status: whyHint(ask) } : ui };
     }
     const text = key.startsWith(PASTE) ? pasted(key.slice(PASTE.length)) : typed(key) ? key : '';
     return text ? { ui: { ...ui, mode: { ...mode, text: mode.text + text } } } : { ui };

@@ -232,6 +232,15 @@ export function real(p: string): string {
 export const inside = (dir: string, path: string): boolean => path === dir || path.startsWith(dir.endsWith('/') ? dir : `${dir}/`);
 
 /**
+ * Where a shell command runs, as a standing rule names it (engine/grants.ts): the repo of the deepest worktree that holds `cwd`, and the
+ * folder from that worktree's top (`.` at the top); null outside every worktree. All real paths.
+ */
+export function ruleSpot(worktrees: { repo: string; path: string }[], cwd: string): { repo: string; dir: string } | null {
+  const w = worktrees.filter(w => inside(w.path, cwd)).sort((x, y) => y.path.length - x.path.length)[0];
+  return w ? { repo: w.repo, dir: cwd.slice(w.path.length + 1) || '.' } : null;
+}
+
+/**
  * Every place `p` (relative: from `cwd`) may name. Usually one. Two when `..` follows a symlink: a
  * program that tidies the path first and the kernel then disagree, and both are judged. When the
  * last part is itself a symlink, the link under its own name is added to its target, so a link

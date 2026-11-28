@@ -15,9 +15,10 @@ export const MAX_LINE = 1024 * 1024;
  * `held`, the mark `z`; the methods `limits` and `limits.clear`). 7: `why` and `answeredAt` on every ask a view sends. 8: `why` in the params of
  * `ask.answer` (a client from before would approve with no reason, and a daemon from before would drop one). 9: `evidence` in the params of
  * `ticket.show`, which then answers `{ evidence }` and nothing else. 10: `offers` in the answer of `project.add`; the method `project.onboard`. 11: each board ticket's `vaultFailed`; the ask kind `vault`.
- * 12: the method `drift.start`; the ticket kind `drift`.
+ * 12: the method `drift.start`; the ticket kind `drift`. 13: `remember` in the params of `ask.answer`; `rememberable` on each inbox ask; the
+ * methods `rules.list` and `rules.remove`.
  */
-export const PROTOCOL = 12;
+export const PROTOCOL = 13;
 /** What a client says of a daemon whose `ping` gives another `PROTOCOL`, or none. */
 export const WRONG_VERSION = 'the running daemon is from another version of drover: run drover daemon stop, then try again';
 
