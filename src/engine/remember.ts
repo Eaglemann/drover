@@ -32,8 +32,9 @@ import { heldFor, limitKind } from './limits';
 import { unsafeConfig } from './repo-config';
 import { type Settler, settlers, type Vetter, vetters } from './seat-roles';
 import { openSeats } from './seats'; // a cycle (seats.ts calls into this file): each uses the other's functions only when called
-import { treesNow } from './stage-diff';
+import { lastHead, treesNow } from './stage-diff';
 import { runTo } from './transitions';
+import { orderedWorktrees } from './worktrees';
 import { checkCommit, commitKeeper, type Hit, ignoredChanges, keeperPaths, MAX_HITS_SHOWN, SKIP, type VaultAt, vaultAt, vaultAtFile, vaultMessage, vaultReady } from './vault';
 
 export type Trigger = 'after pr' | 'outcome' | 'review';
@@ -83,7 +84,7 @@ const MAX_WRITES_LOGGED = 200;
  */
 export interface KeeperResult { vault: 'none' | 'written' | 'reverted' | 'failed'; reason: string | null; detail?: string; sha?: string; n?: number; ignored?: 'not compared'; left?: number; foreign?: number }
 /** What the vault's work found, outside the queue; applied inside it (`applyKeeper`). `stuck`: a commit with hits that could not be undone; `unchecked`: one nobody could check; `unlisted`: nothing was committed and what the seat left could not be listed. */
-interface Found { result: KeeperResult; writes: string[]; hits: Hit[]; ignored: string[]; revert?: string; stuck?: string; unchecked?: boolean; changed?: string[]; left?: string[]; unlisted?: boolean; foreign?: string[]; filtered?: boolean }
+interface Found { result: KeeperResult; writes: string[]; hits: Hit[]; ignored: string[]; sources?: string[]; revert?: string; stuck?: string; unchecked?: boolean; changed?: string[]; left?: string[]; unlisted?: boolean; foreign?: string[]; filtered?: boolean }
 
 const resultFile = (seat: Pick<Seat, 'ticket' | 'id'>): string => join(ticketDir(seat.ticket), 'vault', `seat-${seat.id}.json`);
 const writtenFile = (key: string): string => join(ticketDir(key), 'vault', 'written.json');
@@ -267,9 +268,12 @@ export async function beforeKeeper(core: Core, seat: Seat): Promise<string | nul
       return refuse(ready.skip);
     }
     const run = repo.getRun(seat.runId)!;
+    // Where the notes come from, as known now: per repo of the ticket, the head drover last committed or judged there (`lastHead`).
+    const runs = repo.runsFor(ticket.key);
+    const sources = orderedWorktrees(repo, ticket).flatMap(w => [lastHead(ticket, runs, w.repo)].filter(sha => sha !== undefined).map(sha => ({ repo: w.repo, sha })));
     const at: VaultAt = {
       path, branch: ready.branch, head: ready.head, dirty: ready.dirty, ignored: await git.ignoredFiles(ready.co), trees: await treesNow(core, ticket, run),
-      message: vaultMessage(ticket.key, triggerOf(repo, ticket, run), run.id),
+      message: vaultMessage(ticket.key, triggerOf(repo, ticket, run), run.id, sources),
     };
     keepFile(vaultAtFile(seat.id), JSON.stringify(at));
     keepFile(dirtyList(ticket.key), `${JSON.stringify(ready.dirty)}\n`);
@@ -316,7 +320,9 @@ type Step = { at: 'committed' | 'checked'; sha: string; parent: string } | { at:
 async function vaultWork(core: Core, seat: Seat, at: VaultAt): Promise<Found> {
   const { repo, git } = core.deps;
   const ticket = core.ticket(seat.ticket);
-  const found: Found = { result: { vault: 'none', reason: null }, writes: [], hits: [], ignored: [] };
+  // The message's source lines (none in one an older daemon kept), said with the writes once its commit passed.
+  const sources = at.message.split('\n').filter(l => l.startsWith('drover-source: ')).map(l => l.slice('drover-source: '.length));
+  const found: Found = { result: { vault: 'none', reason: null }, writes: [], hits: [], ignored: [], sources };
   const failed = (reason: string, detail?: string, left: string[] | null = []): Found =>
     ({ ...found, left: left ?? [], unlisted: left === null, result: { ...found.result, vault: 'failed', reason, detail, ...(left?.length ? { left: left.length } : {}) } });
   const now = at.trees === null ? null : await treesNow(core, ticket, repo.getRun(seat.runId)!);
@@ -400,7 +406,10 @@ async function applyKeeper(core: Core, seat: Seat, found: Found | null): Promise
   const key = seat.ticket;
   try {
     const result = { ...found.result };
-    if (found.writes.length && result.sha !== undefined) recordWrites(core, key, found.writes, result.sha);
+    if (found.writes.length && result.sha !== undefined) {
+      recordWrites(core, key, found.writes, result.sha);
+      for (const line of found.sources ?? []) say(core, key, 'vault.source', line);
+    }
     if (found.ignored.length) {
       const lines = capped(found.ignored.map(plain), MAX_IGNORED_SHOWN);
       say(core, key, 'vault.ignored', lines.join(', '));

@@ -442,6 +442,19 @@ export function judged(ticket: Ticket, run: StageRun): string | null {
 /** The commit the daemon made for the run in `repo` (stage-diff.ts `applyCommit`), when it made one: the only commit of its own a run puts on a branch. */
 export const madeFor = (ticket: Ticket, run: StageRun, repo: string): string | undefined => readRec(ticket, run)?.made?.[repo];
 
+/**
+ * The head drover last committed or judged in `repo` among `runs` (the ticket's, oldest first): of the newest run that has one, the
+ * commit it made there, else the head its accepted end was judged at. Undefined when no run has either as a commit id.
+ */
+export function lastHead(ticket: Ticket, runs: StageRun[], repo: string): string | undefined {
+  for (const run of [...runs].reverse()) {
+    const rec = readRec(ticket, run);
+    const head = [rec?.made?.[repo], rec?.end?.[repo]?.at?.split(' ')[0]].find(h => h !== undefined && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(h));
+    if (head) return head;
+  }
+  return undefined;
+}
+
 /** Each repo's tree as one text: the JSON of `[repo, tree]` pairs sorted by repo. What a run keeps of trees is in this form (`audit.trees`, `lastTrees`, a gate's subject). */
 export const treesOf = (trees: Record<string, string | null>): string => JSON.stringify(Object.keys(trees).sort().map(name => [name, trees[name]]));
 const trees = (end: Record<string, State>): string => treesOf(Object.fromEntries(Object.entries(end).map(([name, state]) => [name, state.tree])));

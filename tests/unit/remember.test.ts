@@ -130,6 +130,61 @@ test('after the pr stage a keeper seat runs, the daemon commits, and every write
   expect(rememberFailed(repo, 'S-1')).toBeNull();
 });
 
+// Plan 6 Task 3: the vault commit says where its notes came from (Q7): per repo of the ticket, the head drover last committed or judged
+// there, as it was when the message was made, before Keeper started. The run line stays the last line, so the commit is still known by it.
+const HEAD = 'c'.repeat(40);
+/** S-1 with its Keeper at work, its worktree at `HEAD` (the fake's first head, `h0`, by a real commit's name): what the build's diff check judged. */
+async function atKeeperWithHead(): Promise<World> {
+  const w = await world();
+  const [facts, info] = [w.git.facts, w.git.commitInfo];
+  w.git.facts = async co => { const f = await facts(co); return f && co.path !== w.vault ? { ...f, head: HEAD } : f; };
+  w.git.commitInfo = async (co, sha) => info(co, sha === HEAD ? 'h0' : sha);
+  await w.add();
+  await w.toKeeper();
+  expect(w.keeper()).toMatchObject({ state: 'working', try: 1 });
+  return w;
+}
+const SOURCED = new RegExp(`^drover: S-1 notes \\(after pr\\)\\n\\ndrover-source: api ${HEAD}\\ndrover-run: S-1 \\d+ [0-9a-f]{32}$`);
+
+test('the vault commit names each repo\'s head drover judged, between its subject and its run line, and the evidence shows the same', async () => {
+  const w = await atKeeperWithHead();
+  const at = vaultAt(w.keeper().id)!;
+  expect(at.message).toMatch(SOURCED);
+  write(w.vault, { 'notes/S-1.md': 'decided: tax is added\n' });
+  await w.done();
+  expect(sh(w.vault, 'log', '-1', '--format=%B')).toBe(`${at.message}\n\n`); // byte for byte as kept
+  expect(keeperResult(w.keeper())).toMatchObject({ vault: 'written', n: 1 });
+  expect(w.logged('vault.source')).toEqual([`api ${HEAD}`]);
+  expect(readFileSync(join(ticketDir('S-1'), 'evidence.md'), 'utf8')).toMatch(new RegExp(`## Vault\\nwrite: "notes/S-1\\.md" [0-9a-f]{40}\\nsource: api ${HEAD}\\n`));
+});
+
+test('a vault commit with source lines that a killed daemon made is found again by its exact message, and not made twice', async () => {
+  crashable();
+  const w = await atKeeperWithHead();
+  expect(vaultAt(w.keeper().id)!.message).toMatch(SOURCED);
+  write(w.vault, { 'notes/a.md': 'a note\n' });
+  const seat = w.keeper();
+  await crashAt('vault.committed', w, () => w.done());
+  expect(w.commits()).toHaveLength(1);
+  expect(sh(w.vault, 'rev-list', '--count', 'HEAD').trim()).toBe('2');
+  expect(keeperResult(seat)).toMatchObject({ vault: 'written', n: 1, reason: null });
+});
+
+test('a message kept by an older daemon, with no source line, is committed, checked and found again as before', async () => {
+  const w = await atKeeperWithHead();
+  const seat = w.keeper();
+  const at = vaultAt(seat.id)!;
+  const old = at.message.replace(/\ndrover-source: .*/, '');
+  expect(old).toMatch(/^drover: S-1 notes \(after pr\)\n\ndrover-run: S-1 \d+ [0-9a-f]{32}$/);
+  writeFileSync(join(seatCtl(seat.id), 'vault.json'), JSON.stringify({ ...at, message: old }));
+  write(w.vault, { 'notes/a.md': 'a note\n' });
+  expect(await realGit.commitPaths({ path: w.vault, gitDir: join(w.vault, '.git') }, ['notes/a.md'], old, 'main', at.dirty)).toMatchObject({ ok: true }); // what that daemon did before it was killed
+  await w.done();
+  expect(w.commits()).toEqual([]);
+  expect(keeperResult(seat)).toMatchObject({ vault: 'written', n: 1, sha: sh(w.vault, 'rev-parse', 'HEAD').trim() });
+  expect(w.logged('vault.source')).toEqual([]);
+});
+
 test('a Keeper with nothing to write passes the run as reported', async () => {
   const w = await atKeeper();
   await w.done();

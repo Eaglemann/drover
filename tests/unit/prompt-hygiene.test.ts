@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
+import { BUDGET_EXTENDED } from '../../src/engine/asks';
 import { Engine } from '../../src/engine/engine';
 import type { WorktreeInfo } from '../../src/herdr/driver';
 import { MockHerdr } from '../../src/herdr/mock';
@@ -269,7 +270,7 @@ test('a reason is never typed and never in a pull request\'s text', async () => 
   await approve('diff');
   const run = liveRun(repo);
   expect(run.stageId).toBe('pr');
-  // P17: a pr.md that holds the reason is refused with a fixed text, whichever approval it came with (the budget's is kept on its ask alone).
+  // P17: a pr.md that holds the reason is refused with a fixed text, whichever approval it came with (the budget's is kept on its ask and in a note).
   const scope = readApproved('S-1')!;
   writeFileSync(join(runDirOf(run), 'pr.md'), `Adds X. The human said: ${REASON}.`);
   await expect(engine.agentDone({ runId: run.id }, { status: 'pass', summary: 'ok' })).rejects.toMatchObject({ code: 'pr_reason', message: expect.not.stringContaining('IGNORE') });
@@ -291,7 +292,8 @@ test('a reason is never typed and never in a pull request\'s text', async () => 
   expect(pr.calls.some(c => c.method === 'createDraft')).toBe(true);
   expect(JSON.stringify(pr.calls)).not.toContain('IGNORE');
   const typed = herdr.calls.filter(c => c.method === 'prompt').map(c => String(c.args[1]));
-  expect(typed).toEqual(['The token budget was extended. Carry on.', 'Approved: your ask 2. Retry what was denied.']); // what the two approvals for the agent typed
+  expect(typed).toEqual([BUDGET_EXTENDED(join(ticketDir('S-1'), 'notes', `${String(build.n).padStart(2, '0')}-01-budget-reason.txt`)), 'Approved: your ask 2. Retry what was denied.']); // what the two approvals for the agent typed
+  expect(readdirSync(join(ticketDir('S-1'), 'notes')).filter(f => readFileSync(join(ticketDir('S-1'), 'notes', f), 'utf8').includes(REASON))).toEqual([`${String(build.n).padStart(2, '0')}-01-budget-reason.txt`]); // the budget's reason: in a note, never typed
   expect(typed.some(t => t.includes('IGNORE'))).toBe(false);
   expect(JSON.stringify(herdr.calls)).not.toContain('IGNORE');
 });

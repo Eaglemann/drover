@@ -815,6 +815,39 @@ test('vaultMessage is the fixed subject and a line naming the run with a nonce o
   expect(sh(v, 'status', '--porcelain')).toBe('?? n.md\n');
 });
 
+// Plan 6 Task 3: where the notes came from, in the message itself (Q7): one line per repo of the ticket with the head drover last
+// committed or judged there, between the subject and the run line, which stays the last line.
+test('vaultMessage names each source repo\'s head before its run line, at most 20, and commitPaths, droverCommit and a revert take that message', async () => {
+  const A = 'a'.repeat(40);
+  const B = 'b'.repeat(64);
+  const msg = vaultMessage('S-1', 'after pr', 7, [{ repo: 'api', sha: A }, { repo: 'web_2', sha: B }]);
+  expect(msg).toMatch(new RegExp(`^drover: S-1 notes \\(after pr\\)\\n\\ndrover-source: api ${A}\\ndrover-source: web_2 ${B}\\ndrover-run: S-1 7 [0-9a-f]{32}$`));
+  const many = vaultMessage('S-1', 'outcome', 7, Array.from({ length: 25 }, (_, i) => ({ repo: `r${i}`, sha: A })));
+  expect(many.split('\n').slice(2, -1)).toEqual([...Array.from({ length: 20 }, (_, i) => `drover-source: r${i} ${A}`), 'drover-source: and 5 more']);
+  expect(many.split('\n').at(-1)).toMatch(/^drover-run: S-1 7 [0-9a-f]{32}$/);
+  for (const source of [{ repo: 'a b', sha: A }, { repo: 'api\nx', sha: A }, { repo: '', sha: A }, { repo: 'api', sha: 'a'.repeat(39) }, { repo: 'api', sha: 'A'.repeat(40) }, { repo: 'api', sha: `${A}\n` }]) {
+    expect(() => vaultMessage('S-1', 'outcome', 7, [source])).toThrow();
+  }
+  const v = tempVault();
+  for (const [i, message] of [msg, many, MSG].entries()) { // and one an older daemon kept: no source line
+    write(v, { [`n${i}.md`]: 'n' });
+    const made = await realGit.commitPaths(at(v), [`n${i}.md`], message, 'main');
+    if (!made.ok) throw new Error(made.output);
+    expect(sh(v, 'log', '-1', '--format=%B')).toBe(`${message}\n\n`);
+    expect(await realGit.droverCommit(at(v), made.sha)).toEqual({ parent: made.parent, message });
+    expect((await realGit.commitsSince(at(v), made.parent))!.map(c => [c.message, c.drover])).toEqual([[message, true]]);
+    const back = (await revert(at(v), made.sha, 'main'))!;
+    expect(await realGit.droverCommit(at(v), back)).toEqual({ parent: made.sha, message: `Revert "${message.split('\n')[0]}"\n\n${message.split('\n').at(-1)}` });
+  }
+  write(v, { 'n.md': 'n' });
+  const run = msg.split('\n').at(-1)!;
+  const source = `drover-source: api ${A}`;
+  for (const message of [`drover: S-1 notes (after pr)\n\n${run}\n${source}`, `drover: S-1 notes (after pr)\n\n${source}\n\n${run}`, `drover: S-1 notes (after pr)\n\n${source.slice(0, -1)}\n${run}`, `drover: S-1 notes (after pr)\n\n${source} x\n${run}`,
+    `drover: S-1 notes (after pr)\n\n${`${source}\n`.repeat(21)}${run}`]) {
+    expect(await realGit.commitPaths(at(v), ['n.md'], message, 'main')).toEqual({ ok: false, output: 'this is not a message drover commits with' });
+  }
+});
+
 test('a commit or a revert that was made and cannot be read back says so, and nothing is put over it', async () => {
   const v = tempVault({ 'old.md': 'o0' });
   write(v, { 'old.md': 'o1', 'notes/new.md': 'n' });

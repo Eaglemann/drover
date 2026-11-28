@@ -230,10 +230,11 @@ const FILTER_UNREAD = 'git could not say whether a filter applies to these paths
 const ATTRIBUTES_FILE = 'a .gitattributes is among these paths: it decides which filters apply to the others';
 const NOT_REVERTED = 'nothing was reverted: the commit is not one drover made here, or its paths changed since';
 /**
- * The whole message of a commit drover makes in a repository like the vault: a subject, an empty line, and the line that names the
+ * The whole message of a commit drover makes in a repository like the vault: a subject, an empty line, up to 20 lines that name a
+ * source repo and its head (then one with how many more; a message an older daemon made has none, and a revert's has none), and last the line that names the
  * ticket and the run with a nonce the daemon made. It is how drover knows its own commit again among an owner's.
  */
-export const DROVER_MESSAGE = /^[^\n\r]+\n\ndrover-run: [A-Za-z0-9][A-Za-z0-9._-]{0,63} \d{1,15} [0-9a-f]{32}$/;
+export const DROVER_MESSAGE = /^[^\n\r]+\n\n(?:drover-source: [A-Za-z0-9][A-Za-z0-9_-]{0,63} (?:[0-9a-f]{40}|[0-9a-f]{64})\n){0,20}(?:drover-source: and \d{1,15} more\n)?drover-run: [A-Za-z0-9][A-Za-z0-9._-]{0,63} \d{1,15} [0-9a-f]{32}$/;
 /** In a worktree's git directory: the tree drover last put in its index, and the mark of an `index.lock` that is drover's own. */
 const OURS = 'drover-staged';
 const LOCK_MARK = 'drover-index-lock';

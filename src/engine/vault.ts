@@ -28,14 +28,20 @@ export function vaultSubject(key: string, trigger: string): string {
   return `drover: ${key} notes (${trigger})`;
 }
 
+const MAX_SOURCES = 20;
+
 /**
- * The whole message of the vault's commit: the subject, and a line that names the ticket and the run with a nonce made here. By that
- * line and drover's identity the daemon knows its own commit again (git.ts `droverCommit`): a commit its owner, or an app, makes in
- * the same moment is never taken for it.
+ * The whole message of the vault's commit: the subject, one `drover-source:` line per source (a repo of the ticket by its config name,
+ * and the head drover last committed or judged there; at most `MAX_SOURCES`, then how many more), and last a line that names the ticket and the run with a nonce made here. By that line and drover's identity the daemon
+ * knows its own commit again (git.ts `droverCommit`): a commit its owner, or an app, makes in the same moment is never taken for it.
+ * It stays the last line: the commit is looked for by it, and a revert carries it alone.
  */
-export function vaultMessage(key: string, trigger: string, run: number): string {
+export function vaultMessage(key: string, trigger: string, run: number, sources: { repo: string; sha: string }[] = []): string {
   if (!Number.isSafeInteger(run) || run < 0) throw new Error('a vault commit names its run by a number');
-  return `${vaultSubject(key, trigger)}\n\ndrover-run: ${key} ${run} ${randomBytes(16).toString('hex')}`;
+  if (!sources.every(s => /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(s.repo) && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s.sha))) throw new Error('a vault commit names a source by a repo name and a commit id');
+  const lines = sources.slice(0, MAX_SOURCES).map(s => `drover-source: ${s.repo} ${s.sha}\n`).join('');
+  const more = sources.length > MAX_SOURCES ? `drover-source: and ${sources.length - MAX_SOURCES} more\n` : '';
+  return `${vaultSubject(key, trigger)}\n\n${lines}${more}drover-run: ${key} ${run} ${randomBytes(16).toString('hex')}`;
 }
 
 /*

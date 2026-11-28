@@ -261,9 +261,9 @@ function approvalLines(asks: Ask[]): string[] {
 }
 
 const COMMIT_ID = /^[0-9a-f]{40,64}$/;
-/** What drover did in the vault for the ticket, from the log (read for display only): each note written with its commit, each revert, each restore. */
+/** What drover did in the vault for the ticket, from the log (read for display only): each note written with its commit and the sources its message names, each revert, each restore. */
 function vaultLines(repo: Repo, key: string): string[] {
-  const said = repo.logFor(key).filter(e => e.action === 'vault.write' || e.action === 'vault.revert' || e.action === 'vault.restore');
+  const said = repo.logFor(key).filter(e => ['vault.write', 'vault.source', 'vault.revert', 'vault.restore'].includes(e.action));
   // A written note's line is `<path> <commit>`: the path is Keeper's choice, so it stands between quotes; the commit, and a revert's or a restore's whole line, are drover's.
   const words = (e: LogEntry): string => {
     const [reason, at] = [e.reason ?? '', (e.reason ?? '').lastIndexOf(' ')];
