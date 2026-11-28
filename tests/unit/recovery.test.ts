@@ -9,6 +9,7 @@ import { Engine } from '../../src/engine/engine';
 import { holdSpec } from '../../src/engine/gates';
 import { PANE_LOST } from '../../src/engine/stage-diff';
 import { readApproved, scopeText, widen } from '../../src/policy/scope';
+import { HerdrError } from '../../src/herdr/driver';
 import type { MockHerdr } from '../../src/herdr/mock';
 import { ticketDir } from '../../src/paths';
 import { PrError } from '../../src/pr/driver';
@@ -94,6 +95,34 @@ test('a checkout on the ticket\'s branch that drover did not set out to make is 
     await env.engine.idle();
     expect(env.herdr.calls.filter(c => c.method === 'removeWorktree').map(c => c.args[0])).not.toContain(theirs.workspaceId);
     expect(existsSync(own)).toBe(true);
+  } finally {
+    rmSync(own, { recursive: true, force: true });
+  }
+});
+
+test('a refusal that the owner\'s checkout on the ticket\'s branch causes arms nothing: after retry that checkout is not taken, and cancel removes nothing of the owner\'s', async () => {
+  const env = await setup();
+  await env.engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'Ticket SHOP-1', body: 'Body' });
+  const own = mkdtempSync(join(tmpdir(), 'drover-owner-checkout-'));
+  try {
+    const theirs = await env.herdr.openWorktree(own); // the owner's checkout of api on the ticket's branch, open in herdr
+    const branch = env.git.branch;
+    env.git.branch = async (path, main) => (path === own ? 'feat/SHOP-1-ticket-shop-1' : branch(path, main));
+    const create = env.herdr.createWorktree.bind(env.herdr);
+    env.herdr.createWorktree = async (main, b) => { // as git refuses a branch checked out elsewhere
+      if (main.endsWith('/repos/api')) throw new HerdrError('failed', `fatal: '${b}' is already checked out at '${own}'`);
+      return create(main, b);
+    };
+    await env.engine.startTicket('SHOP-1').catch(() => {});
+    expect(env.repo.getTicket('SHOP-1')!.state).toBe('failed');
+    await answer(env.engine, env.repo, 'SHOP-1', 'retry').catch(() => {});
+    expect(env.repo.logFor('SHOP-1').map(e => e.action)).not.toContain('worktree.adopt');
+    expect(env.repo.worktreesFor('SHOP-1').map(w => w.path)).not.toContain(own);
+    await env.engine.cancelTicket('SHOP-1');
+    await env.engine.idle();
+    expect(env.herdr.calls.filter(c => c.method === 'removeWorktree').map(c => c.args[0])).not.toContain(theirs.workspaceId);
+    expect(existsSync(own)).toBe(true);
+    expect(['api', 'web'].map(name => env.repo.getMeta(`worktree_making SHOP-1 ${name}`))).toEqual([null, null]); // no mark outlives the ticket
   } finally {
     rmSync(own, { recursive: true, force: true });
   }

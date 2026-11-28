@@ -38,25 +38,42 @@ export async function makeWorktree({ herdr, git }: Pick<Deps, 'herdr' | 'git'>, 
 }
 
 /**
- * The worktree herdr made of `main` on `branch` that no ticket records, as `panes` shows it open: a daemon that died between herdr's
- * `worktree create` and the record left it, and herdr would not make that branch's checkout again. Looked for only while the store
- * still holds drover's mark that it set out to make that worktree (`makingKey`): without it a checkout on the branch is someone
- * else's, and is never taken. It is taken (`worktree.adopt`) when git says it is a checkout of `main` on `branch` whose `.git` is
- * git's own. Any pane of its workspace serves as its root pane: the root is only the pane new ones are split from (`rootPane` takes
- * any pane of the workspace when the recorded one is gone), so the order herdr lists panes in does not matter. (A review's worktree
- * is at a path of drover's own: `makeWorktree` opens the one there.)
+ * The store's mark (in `meta`: the store is no agent's to read or write) that drover asked herdr for the ticket's worktree of `name`:
+ * the branch, and the checkouts herdr showed open right before it asked. It is kept when that create throws (a herdr that timed out
+ * may have made the worktree all the same) and dropped with the record, or when the ticket is cancelled or done (`forgetMaking`).
  */
-/** The store's mark (in `meta`: the store is no agent's to read or write) that drover asked herdr for the ticket's worktree of `name`; its value is the branch. */
 const makingKey = (key: string, name: string): string => `worktree_making ${key} ${name}`;
+interface Making { branch: string; open: string[] }
+const making = (repo: Repo, key: string, name: string): Making | null => {
+  const value = repo.getMeta(makingKey(key, name));
+  return value === null ? null : JSON.parse(value) as Making;
+};
 
-async function leftBehind({ repo, git }: Pick<Deps, 'repo' | 'git'>, key: string, panes: PaneInfo[], main: string, branch: string): Promise<WorktreeInfo | null> {
+/** Drops the ticket's marks (`makingKey`): it is cancelled or done, and makes no worktree any more. */
+export function forgetMaking(repo: Repo, ticket: Ticket): void {
+  for (const name of Object.keys(ticket.config?.repos ?? {})) repo.deleteMeta(makingKey(ticket.key, name));
+}
+
+/**
+ * The worktree herdr made of `main` on `branch` that no ticket records, as `panes` shows it open: a daemon that died between herdr's
+ * `worktree create` and the record left it, and herdr would not make that branch's checkout again. Looked for only while drover's
+ * mark that it set out to make that worktree is there (`making`): without it a checkout on the branch is someone else's, and is never
+ * taken. Nor is one that was open already when drover asked for its own (the mark's `open`, by path, which stays what it is when herdr
+ * restarts and hands its ids out again): that one was not made by that create, and is what made herdr refuse it. Taken
+ * (`worktree.adopt`) when git says it is a checkout of `main` on `branch` whose `.git` is git's own. Any pane of its workspace serves
+ * as its root pane: the root is only the pane new ones are split from (`rootPane` takes any pane of the workspace when the recorded
+ * one is gone), so the order herdr lists panes in does not matter. (A review's worktree is at a path of drover's own: `makeWorktree`
+ * opens the one there.)
+ */
+async function leftBehind({ repo, git }: Pick<Deps, 'repo' | 'git'>, key: string, panes: PaneInfo[], main: string, mark: Making): Promise<WorktreeInfo | null> {
   const recorded = new Set(repo.ticketRows().flatMap(t => repo.worktreesFor(t.key)).map(w => w.workspaceId));
   const seen = new Set<string>();
   for (const p of panes) {
     if (!p.workspacePath || recorded.has(p.workspaceId) || seen.has(p.workspaceId) || samePath(p.workspacePath, main)) continue;
     seen.add(p.workspaceId);
-    if (!ownDir(p.workspacePath) || await git.branch(p.workspacePath, main) !== branch || !await git.pointerIntact(main, p.workspacePath)) continue;
-    repo.log({ ticket: key, actor: 'daemon', action: 'worktree.adopt', reason: `${p.workspacePath} on ${branch}: made by herdr and recorded nowhere; it is used` });
+    if (mark.open.some(o => samePath(o, p.workspacePath!))) continue;
+    if (!ownDir(p.workspacePath) || await git.branch(p.workspacePath, main) !== mark.branch || !await git.pointerIntact(main, p.workspacePath)) continue;
+    repo.log({ ticket: key, actor: 'daemon', action: 'worktree.adopt', reason: `${p.workspacePath} on ${mark.branch}: made by herdr and recorded nowhere; it is used` });
     return { path: p.workspacePath, workspaceId: p.workspaceId, rootPaneId: p.paneId };
   }
   return null;
@@ -87,9 +104,12 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
       continue;
     }
     const before = await snapshot();
-    const cut = repo.getMeta(makingKey(ticket.key, name)) === branch; // an earlier daemon set out to make it and did not record it
-    repo.setMeta(makingKey(ticket.key, name), branch);
-    const wt = (cut && before && ticket.kind !== 'review' && await leftBehind({ repo, git }, ticket.key, before, path, branch)) || await makeWorktree({ herdr, git }, ticket, name, branch);
+    const mark = making(repo, ticket.key, name); // an earlier create of it that threw, or a daemon that died before it recorded it
+    const left = mark?.branch === branch && before && ticket.kind !== 'review' ? await leftBehind({ repo, git }, ticket.key, before, path, mark) : null;
+    // Without a snapshot no mark: nothing could tell a checkout open before this create from the one it makes.
+    if (!left && before) repo.setMeta(makingKey(ticket.key, name), JSON.stringify({ branch, open: [...new Set(before.map(p => p.workspacePath).filter(Boolean))] }));
+    else if (!left) repo.deleteMeta(makingKey(ticket.key, name));
+    const wt = left ?? await makeWorktree({ herdr, git }, ticket, name, branch);
     crashPoint('worktree.created');
     repo.atomically(() => {
       repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false, kept: false });

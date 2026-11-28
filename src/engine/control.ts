@@ -20,7 +20,7 @@ import { cancelSeats, closeSeatPane, reseat, restamp } from './seats'; // a cycl
 import { closeAwaited, forgetCarried } from './stage-diff';
 import { closeTurnPane, endTurn } from './supervisor'; // a cycle (supervisor.ts imports this file): both use the other's functions only when called, never at load
 import { RUN_TRANSITIONS, runTo, ticketTo } from './transitions';
-import { closeMainWorkspaces, createWorktrees, type Removal, removeWorktree } from './worktrees';
+import { closeMainWorkspaces, createWorktrees, forgetMaking, type Removal, removeWorktree } from './worktrees';
 
 const OPEN_RUN: RunState[] = ['starting', 'working', 'checking', 'waiting_gate'];
 
@@ -220,18 +220,20 @@ export function endRun(core: Core, run: StageRun, why: string, keepSession = fal
  */
 export function failTicket(core: Core, ticket: Ticket, reason: string, run?: StageRun, action: 'stage.fail' | 'ticket.fail' = run ? 'stage.fail' : 'ticket.fail'): void {
   const { repo, clock } = core.deps;
-  if (run && RUN_TRANSITIONS[repo.getRun(run.id)!.state].includes('failed')) runTo(repo, run.id, 'failed', { endedAt: clock.now() });
-  const now = repo.getTicket(ticket.key)!.state;
-  const ended = now === 'done' || now === 'cancelled';
-  if (!ended) ticketTo(repo, ticket.key, 'failed');
-  repo.log({ ticket: ticket.key, actor: 'daemon', action, reason });
-  if (run && repo.getRun(run.id)!.state === 'failed') supersede(core, ticket.key, a => a.runId === run.id, reason); // nothing can act on their answers any more
+  repo.atomically(() => { // one step: a daemon that dies in it leaves the ticket as it was, or failed with its ask
+    if (run && RUN_TRANSITIONS[repo.getRun(run.id)!.state].includes('failed')) runTo(repo, run.id, 'failed', { endedAt: clock.now() });
+    const now = repo.getTicket(ticket.key)!.state;
+    const ended = now === 'done' || now === 'cancelled';
+    if (!ended) ticketTo(repo, ticket.key, 'failed');
+    repo.log({ ticket: ticket.key, actor: 'daemon', action, reason });
+    if (run && repo.getRun(run.id)!.state === 'failed') supersede(core, ticket.key, a => a.runId === run.id, reason); // nothing can act on their answers any more
+    if (ended || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'failed')) return;
+    insertAsk(core, {
+      ticket: ticket.key, runId: null, type: 'choice', title: `${ticket.key} failed`, body: reason, options: [...FAILED_OPTIONS],
+      kind: 'failed', subject: null,
+    }, 'daemon');
+  });
   writeEvidence(core, ticket.key);
-  if (ended || repo.openAsks().some(a => a.ticket === ticket.key && a.kind === 'failed')) return;
-  insertAsk(core, {
-    ticket: ticket.key, runId: null, type: 'choice', title: `${ticket.key} failed`, body: reason, options: [...FAILED_OPTIONS],
-    kind: 'failed', subject: null,
-  }, 'daemon');
 }
 
 /** The run's pane is gone: the run ends and its stage starts again on a fresh run. `keepSession`: as `endRun`'s. */
@@ -410,6 +412,7 @@ export async function cancel(core: Core, ticket: Ticket, answered?: Ask): Promis
   discardPendingFeedback(ticket.key);
   ticketTo(repo, ticket.key, 'cancelled');
   markPrune(ticket.key);
+  forgetMaking(repo, ticket);
   cancelSeats(core, ticket.key, 'ticket cancelled');
   repo.log({ ticket: ticket.key, actor: 'human', action: 'ticket.cancel' });
   if (answered) logApplied(repo, answered);
@@ -437,6 +440,7 @@ export async function finishTicket(core: Core, key: string): Promise<void> {
   const { repo } = core.deps;
   const ticket = core.ticket(key);
   markPrune(key); // the refs of its kept rounds go with the pass that follows (kept.ts)
+  forgetMaking(repo, ticket);
   // A one-off loop leaves a note for the inbox, raised in the step that ended it, before anything is waited for: it never ends silently.
   if (ticket.kind === 'loop') {
     const { owner } = ticket.config!.stages[0]!;

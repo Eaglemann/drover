@@ -222,6 +222,8 @@ const NOT_MESSAGE = 'this is not a message drover commits with';
 const OWNERS = 'one of the paths is its owner\'s: staged, or uncommitted before the seat';
 /** `commitPaths`: git made the commit and drover could not find it again. It is in the repository, and nobody checked it. */
 export const UNREAD_BACK = 'the commit was made, but could not be read back';
+/** What `revertPaths` says when the revert was made and its commit could not be read back: the vault is left as the revert made it. */
+export const REVERT_UNREAD = 'the revert was made, but its commit could not be read back';
 /** `commitPaths`: a `filter` attribute applies to one of the paths. Nothing was staged. */
 export const FILTER_APPLIES = 'a git filter applies to these paths, and drover does not run filters';
 const FILTER_UNREAD = 'git could not say whether a filter applies to these paths';
@@ -1193,7 +1195,7 @@ export const realGit: GitReader = {
     if (others.length && (await git(['restore', `--source=${made.parent}`, '--staged', '--worktree', ...FROM_STDIN], { stdin: nul(others) })).code !== 0) return back();
     const subject = made.message.slice(0, made.message.indexOf('\n'));
     const undone = await commitOnly(git, before, all, `Revert "${subject}"\n\n${made.message.slice(made.message.lastIndexOf('\n') + 1)}`);
-    if (undone === 'unread') return { ok: false, output: 'the revert was made, but its commit could not be read back' }; // left as the revert made it
+    if (undone === 'unread') return { ok: false, output: REVERT_UNREAD }; // left as the revert made it
     return undone === 'refused' ? back() : { ok: true, sha: undone.sha };
   },
 };
