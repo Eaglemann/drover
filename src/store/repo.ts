@@ -143,6 +143,9 @@ export class Repo {
   setMeta(key: string, value: string): void {
     this.db.query('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
   }
+  deleteMeta(key: string): void {
+    this.db.query('DELETE FROM meta WHERE key = ?').run(key);
+  }
 
   insertTicket(t: Ticket): void {
     this.db.query('INSERT INTO tickets (key, project, title, state, stage_id, dry, config_json, created_at, queued_seq, budget_grants, auto, taken_over, kind, flow) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')

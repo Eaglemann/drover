@@ -9,7 +9,7 @@ import { MAX_TURNS_PER_ASK, TURN_TIMEOUT_MS } from '../../src/engine/supervisor'
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
 import type { SupervisorRun } from '../../src/types';
-import { atStage, checks, fakeGit, liveRun, started, teardown, tempProject, withSupervisor } from './helpers';
+import { atStage, checks, crashable, crashAt, fakeGit, liveRun, started, teardown, tempProject, withSupervisor } from './helpers';
 
 afterEach(teardown);
 
@@ -45,6 +45,21 @@ test('a question ask starts one turn in the ticket\'s workspace', async () => {
   expect(herdr.commands(turn!.paneId!)).toEqual([`fake --run-dir ${turnDir('S-1', turn!.id)}`]);
   expect(readFileSync(askFile('S-1', ask.id), 'utf8')).toBe(`Ask ${ask.id} (question, agent)\nTitle: Which queue?\nBody:\n\n`);
   expect(repo.logFor('S-1').find(e => e.action === 'supervisor.start')).toMatchObject({ actor: 'daemon', reason: `ask ${ask.id}` });
+});
+
+test('a daemon that dies right after it split a supervisor turn\'s pane: the turn ends at the restart, and the pane it cannot prove it made is left open and named', async () => {
+  crashable();
+  const env = await atStage('S-1', 'build', undefined, withSupervisor());
+  const before = (await env.herdr.snapshot()).map(p => p.paneId);
+  let ask = 0;
+  await crashAt('pane.split', env, async () => (ask = (await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' })).id));
+  const [first, ...more] = turnOf(env.repo, ask);
+  expect(first).toMatchObject({ state: 'ended', outcome: 'interrupted', paneId: null });
+  const recorded = more.map(t => t.paneId);
+  const split = (await env.herdr.snapshot()).map(p => p.paneId).filter(p => !before.includes(p) && !recorded.includes(p));
+  expect(split).toHaveLength(1);
+  expect(env.herdr.calls.some(c => c.method === 'closePane' && c.args[0] === split[0])).toBe(false);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'pane.orphan' && e.reason!.includes(split[0]!))).toHaveLength(1);
 });
 
 test('a choice ask file lists its options', async () => {

@@ -39,10 +39,16 @@ export async function makeWorktree({ herdr, git }: Pick<Deps, 'herdr' | 'git'>, 
 
 /**
  * The worktree herdr made of `main` on `branch` that no ticket records, as `panes` shows it open: a daemon that died between herdr's
- * `worktree create` and the record left it, and herdr would not make that branch's checkout again. It is taken (`worktree.adopt`),
- * when git says it is a checkout of `main` on `branch` whose `.git` is git's own. (A review's worktree is at a path of drover's own:
- * `makeWorktree` opens the one there.)
+ * `worktree create` and the record left it, and herdr would not make that branch's checkout again. Looked for only while the store
+ * still holds drover's mark that it set out to make that worktree (`makingKey`): without it a checkout on the branch is someone
+ * else's, and is never taken. It is taken (`worktree.adopt`) when git says it is a checkout of `main` on `branch` whose `.git` is
+ * git's own. Any pane of its workspace serves as its root pane: the root is only the pane new ones are split from (`rootPane` takes
+ * any pane of the workspace when the recorded one is gone), so the order herdr lists panes in does not matter. (A review's worktree
+ * is at a path of drover's own: `makeWorktree` opens the one there.)
  */
+/** The store's mark (in `meta`: the store is no agent's to read or write) that drover asked herdr for the ticket's worktree of `name`; its value is the branch. */
+const makingKey = (key: string, name: string): string => `worktree_making ${key} ${name}`;
+
 async function leftBehind({ repo, git }: Pick<Deps, 'repo' | 'git'>, key: string, panes: PaneInfo[], main: string, branch: string): Promise<WorktreeInfo | null> {
   const recorded = new Set(repo.ticketRows().flatMap(t => repo.worktreesFor(t.key)).map(w => w.workspaceId));
   const seen = new Set<string>();
@@ -81,9 +87,14 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
       continue;
     }
     const before = await snapshot();
-    const wt = (before && ticket.kind !== 'review' && await leftBehind({ repo, git }, ticket.key, before, path, branch)) || await makeWorktree({ herdr, git }, ticket, name, branch);
+    const cut = repo.getMeta(makingKey(ticket.key, name)) === branch; // an earlier daemon set out to make it and did not record it
+    repo.setMeta(makingKey(ticket.key, name), branch);
+    const wt = (cut && before && ticket.kind !== 'review' && await leftBehind({ repo, git }, ticket.key, before, path, branch)) || await makeWorktree({ herdr, git }, ticket, name, branch);
     crashPoint('worktree.created');
-    repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false, kept: false });
+    repo.atomically(() => {
+      repo.upsertWorktree({ ticket: ticket.key, repo: name, ...wt, branch, setupDone: false, kept: false });
+      repo.deleteMeta(makingKey(ticket.key, name));
+    });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${wt.path} on ${branch}` });
     const after = before && await snapshot();
     const opened = after?.find(p => p.workspacePath && samePath(p.workspacePath, path) && !before!.some(b => b.workspaceId === p.workspaceId));

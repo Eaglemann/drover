@@ -1084,6 +1084,24 @@ test('a real agent is split in its worktree, started with its arguments, then pr
   expect(run.state).toBe('working');
 });
 
+test('a daemon that dies right after it split a real agent\'s pane: after the restart the stage runs once, and the pane it cannot prove it made is left open and named', async () => {
+  crashable();
+  const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE);
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await crashAt('pane.split', env, () => env.engine.startTicket('S-1'));
+  const [first, second, ...more] = env.repo.runsFor('S-1');
+  expect(more).toEqual([]);
+  expect(first).toMatchObject({ state: 'interrupted', paneId: null });
+  expect(second).toMatchObject({ state: 'working', round: 1 });
+  expect(env.herdr.calls.filter(c => c.method === 'startAgent').map(c => c.args[0])).toEqual([second!.paneId]); // no agent in the pane split before the crash
+  const roots = env.repo.worktreesFor('S-1').map(w => w.rootPaneId);
+  const split = (await env.herdr.snapshot()).map(p => p.paneId).filter(p => !roots.includes(p) && p !== second!.paneId);
+  expect(split).toHaveLength(1);
+  expect(env.herdr.calls.some(c => c.method === 'closePane' && c.args[0] === split[0])).toBe(false);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'pane.orphan' && e.reason!.includes(split[0]!))).toHaveLength(1);
+});
+
 test('a daemon that dies right after it typed a real agent\'s launch prompt: after the restart that pane is closed and the stage starts once more, in its first round', async () => {
   crashable();
   const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });

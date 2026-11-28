@@ -42,6 +42,13 @@ test('nothing under src/ but crashpoint.ts can arm a point', () => {
 });
 
 test('every crash point has a test that armed it and saw it fire', () => { // plan 6, Q2: `crashAt` fails a test whose point did not fire
-  const armed = crashedAt(files('tests/unit').filter(f => f.endsWith('.test.ts') && !f.endsWith('crashpoint.test.ts')).map(f => readFileSync(join(ROOT, f), 'utf8')));
+  const armed = crashedAt(files('tests/unit').filter(f => f.endsWith('.test.ts') && !f.endsWith('crashpoint.test.ts')).map(f => ({ name: f, text: readFileSync(join(ROOT, f), 'utf8') })));
   expect(CRASH_POINTS.filter(name => !armed.has(name))).toEqual([]);
+});
+
+test('the gate counts no crashAt in a comment, and refuses a file whose crashAt may sit in a test that does not run', () => {
+  expect([...crashedAt([{ name: 'a', text: "// crashAt('pr.opened', env, drive)\n/* crashAt('pane.split', env, drive) */\nconst url = 'https://x'; crashAt('commit.made', env, drive);" }])]).toEqual(['commit.made']);
+  for (const skipped of ['test.skip', 'test.todo', 'test.if(false)', 'test.only', "test.each([1]).skip", 'describe.skip', 'it.skipIf(true)']) {
+    expect(() => crashedAt([{ name: 'b.test.ts', text: `${skipped}('x', async () => { await crashAt('pane.split', env, drive); });` }])).toThrow('b.test.ts calls crashAt and holds a test that may not run');
+  }
 });

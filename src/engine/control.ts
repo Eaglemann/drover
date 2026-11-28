@@ -514,7 +514,7 @@ export async function move(core: Core, ticket: Ticket, stageId: string, answered
   unparked(repo, ticket, run); // a limited ticket: its run is no longer one that waits for its limit
   if (run?.paneId) await closePane(core, ticket.key, run.paneId);
   if (run) endRun(core, run, `ticket moved to ${stageId}`);
-  // A budget ask is over with its hold or its run (one that failed keeps its asks open); a target still held asks again (`holdForBudget`).
+  // A budget ask is over with its hold or its run (a run that failed had its asks superseded then: `failTicket`); a target still held asks again (`holdForBudget`).
   // Any ask of a run that has ended (it failed) is over too: nothing can act on its answer.
   const over = (a: Ask) => a.kind === 'failed' || a.kind === 'reject_limit' || a.kind === 'budget'
     || (a.runId !== null && !OPEN_RUN.includes(repo.getRun(a.runId)!.state));

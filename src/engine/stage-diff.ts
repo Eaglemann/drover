@@ -66,12 +66,12 @@ interface Base extends State { head: string | null; setupDone: boolean }
  * (`trees`) the stage's check last passed on, taken in its job right before its commands (`checkedTrees`): the ones that check vouches
  * for. `stale`: the round in which a judged tree last differed from `checked` and the check was run again (`applyDiff`).
  * `committing`: per repo, the head `commitJob` saw right before it ran `git commit` there, until that commit is applied.
- * `made`: per repo, the commit the daemon made for the run (its last), kept once applied. `closing`: the round and stop count of the
+ * `made`: per repo, the commit the daemon made for the run (its last), kept once applied. `meantToGo`: the round and stop count of the
  * run when the daemon set out to close its pane for the commit (`closeAwaited`).
  */
 interface Rec {
   base: Record<string, Base>; end?: Record<string, State>; asked?: Violation[]; hooked?: Record<string, string>; checked?: string; stale?: number;
-  committing?: Record<string, string>; made?: Record<string, string>; closing?: string;
+  committing?: Record<string, string>; made?: Record<string, string>; meantToGo?: string;
 }
 /** `gone`: the worktree is no longer a folder of its own. `listed`: its watched files, to stand in for a base that has none. */
 type Found = Record<string, { diff: StageDiff; end: State; gone?: true; listed?: Record<string, string> }>;
@@ -503,7 +503,7 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
       const end = Object.fromEntries(worktrees.flatMap(wt => (found[wt.repo] ? [[wt.repo, found[wt.repo]!.end]] : [])));
       const vouched = !!stage.check && run.proof === 'verified';
       const checked = vouched ? rec.checked : undefined;
-      if (all.length) return raise(core, ticket, run, `${stage.id}: ${all.length} change(s) need your approval`, all, { base: rec.base, checked, closing: rec.closing });
+      if (all.length) return raise(core, ticket, run, `${stage.id}: ${all.length} change(s) need your approval`, all, { base: rec.base, checked, meantToGo: rec.meantToGo });
       if (vouched && rec.checked !== trees(end)) {
         if (rec.stale === run.round) {
           writeRec(ticket, run, { ...rec, stale: undefined });
@@ -513,7 +513,7 @@ async function applyDiff(core: Core, runId: number, round: number, found: Read |
         repo.updateRun(run.id, { proof: null });
         return repo.log({ ticket: ticket.key, actor: 'daemon', action: 'check.stale', reason: `run ${run.id}: the worktree changed after its check started; the check runs again` });
       }
-      writeRec(ticket, run, { base: rec.base, end, checked, closing: rec.closing }); // a pane meant to go is still meant to go
+      writeRec(ticket, run, { base: rec.base, end, checked, meantToGo: rec.meantToGo }); // a pane meant to go is still meant to go
       markTouched(ticket, run, Object.fromEntries(worktrees.map(wt => [wt.repo, (found[wt.repo]?.diff.changes ?? []).flatMap(c => [c.path, ...(c.from === undefined ? [] : [c.from])])])));
       // A stage that edits code and was sent back by the review panel must change what was rejected: the same trees stop it here,
       // before its gate, its commit or the panel that follows (kept.ts). `more rounds` comes back to this line.
@@ -733,7 +733,7 @@ export const closeWaitOver = (core: Core, runId: number): void => void closing.g
 
 /**
  * A run whose pane the daemon set out to close for its commit and has not yet seen gone (and recorded so), with the round and stop
- * count it had then: kept in the run's record (`closing`) before the close, so a daemon that dies right after the close goes on to
+ * count it had then: kept in the run's record (`meantToGo`) before the close, so a daemon that dies right after the close goes on to
  * the commit, as this one would. Unlike the wait above this outlasts a human's answer, a pause and a restart: the pane is still meant
  * to go. It holds while the run is `checking` in that round with no stop since; a run sent back to work (a diff reject, a failed
  * check, a stop) has no agent to work once its pane is gone, and is interrupted as any run whose pane went.
@@ -741,10 +741,11 @@ export const closeWaitOver = (core: Core, runId: number): void => void closing.g
 const mark = (run: StageRun): string => `${run.round} ${run.stops}`;
 function meanToGo(ticket: Ticket, run: StageRun, at: string | undefined): void {
   const rec = readRec(ticket, run);
-  if (rec && rec.closing !== at) writeRec(ticket, run, { ...rec, closing: at });
+  // A run with no record yet gets one holding the mark alone: whatever reads a record takes a missing base and end as it takes no record.
+  if (rec?.meantToGo !== at && (rec || at !== undefined)) writeRec(ticket, run, { ...(rec ?? { base: {} }), meantToGo: at });
 }
 
-/** A new reported pass of the run: a close meant for an earlier pass is not meant for this one (`closing`). */
+/** A new reported pass of the run: a close meant for an earlier pass is not meant for this one (`meantToGo`). */
 export function forgetClose(core: Core, runId: number): void {
   const run = core.deps.repo.getRun(runId);
   if (run) meanToGo(core.ticket(run.ticket), run, undefined);
@@ -757,10 +758,10 @@ export function forgetStale(ticket: Ticket, run: StageRun): void {
   rulesReported(ticket, run); // nor are the linter jobs of an earlier pass (rules.ts)
 }
 
-/** Whether the run's pane is meant to go for its commit (`closing`): a review, a resume or the scheduler finding it gone does not interrupt the run, and the next look confirms the close. */
+/** Whether the run's pane is meant to go for its commit (`meantToGo`): a review, a resume or the scheduler finding it gone does not interrupt the run, and the next look confirms the close. */
 export function closeAwaited(core: Core, runId: number): boolean {
   const run = core.deps.repo.getRun(runId);
-  return run?.state === 'checking' && readRec(core.ticket(run.ticket), run)?.closing === mark(run);
+  return run?.state === 'checking' && readRec(core.ticket(run.ticket), run)?.meantToGo === mark(run);
 }
 const CLOSE_TRIES = 5;
 const CLOSE_WAIT_MS = 200;

@@ -68,6 +68,7 @@ export const UNLISTED_ASK_BODY = 'drover could not list the vault after Keeper w
 export const UNWRITTEN_ASK = (key: string): string => `${key}: the vault was not written`;
 export const UNWRITTEN_ASK_BODY = 'The last remember run of this ticket failed, so the vault holds nothing of how it ended, and no later run tries again. The reason is below. Either answer closes this.';
 export const MOVED_ON = 'these notes changed since the revert: restore by hand with git revert';
+export const RESTORE_KEPT = 'the write was restored before the daemon stopped and that restore cannot be reverted now (its notes changed since): revert it by hand with git revert, or approve to keep it';
 export { VAULT_DIRTY } from '../policy/evaluate';
 
 const MAX_IGNORED_SHOWN = 50;
@@ -521,20 +522,29 @@ export const settleKeeper: Settler = async (core, run) => {
  * An answer to a `vault` ask, carried out before it is recorded (asks.ts): whatever refuses here leaves the ask open. An ask with no
  * subject (ignored paths, a commit nobody checked or could undo) is only closed by either answer. For a reverted write: `reject`
  * leaves it reverted; `approve` undoes the revert, on a checkout `vaultReady` answers now, while none of its notes changed since
- * (`revertPaths` refuses otherwise: `MOVED_ON`), and the notes are listed as written again. A restore already made for the ask (the
- * daemon died before the answer was recorded) is found and taken, not made twice.
+ * (`revertPaths` refuses otherwise: `MOVED_ON`), and the notes are listed as written again.
+ *
+ * A restore already made for the ask (a daemon died after it and before the answer was recorded, so the ask is open again) is found
+ * among the commits since the revert, by the message `revertPaths` gives it. Approved, it is taken, not made twice. Rejected, it is
+ * reverted in turn, so the vault is again as the ask says; when that cannot be done the reject is refused (`RESTORE_KEPT`).
  */
 export async function answerVault(core: Core, ticket: Ticket, ask: Ask): Promise<void> {
   const { git } = core.deps;
   const key = ticket.key;
   if (ask.subject === null) return say(core, key, ask.title === IGNORED_ASK(key) ? 'vault.ignored.seen' : 'vault.seen', `ask ${ask.id}: ${ask.answer}`);
-  if (ask.answer !== 'approve') return say(core, key, 'vault.reject', plain(`${ask.subject}${ask.note ? `: ${ask.note}` : ''}`));
   const ready = ticket.config?.vault === undefined ? { skip: SKIP.gone } : await vaultReady(core.deps, ticket.config);
-  if ('skip' in ready) throw new EngineError('bad_state', ready.skip);
-  const revert = await git.droverCommit(ready.co, ask.subject);
-  // A restore a killed daemon made before it recorded this answer is among the commits since, by the message `revertPaths` gives it: not made again.
+  const revert = 'skip' in ready ? null : await git.droverCommit(ready.co, ask.subject);
   const restore = revert && `Revert "${revert.message.slice(0, revert.message.indexOf('\n'))}"\n\n${revert.message.slice(revert.message.lastIndexOf('\n') + 1)}`;
-  const made = restore && (await git.commitsSince(ready.co, ask.subject))?.find(c => c.drover && c.message === restore);
+  const made = restore && !('skip' in ready) ? (await git.commitsSince(ready.co, ask.subject))?.find(c => c.drover && c.message === restore) : undefined;
+  if (ask.answer !== 'approve') {
+    if (made && !('skip' in ready)) {
+      const undone = await git.revertPaths(ready.co, made.sha, ready.branch);
+      if (!undone.ok) throw new EngineError('bad_state', RESTORE_KEPT);
+      say(core, key, 'vault.revert', `${made.sha} reverted by ${undone.sha}`);
+    }
+    return say(core, key, 'vault.reject', plain(`${ask.subject}${ask.note ? `: ${ask.note}` : ''}`));
+  }
+  if ('skip' in ready) throw new EngineError('bad_state', ready.skip);
   const back = made ? { ok: true as const, sha: made.sha } : revert && await git.revertPaths(ready.co, ask.subject, ready.branch);
   if (!back?.ok) throw new EngineError('bad_state', MOVED_ON);
   crashPoint('vault.restored');

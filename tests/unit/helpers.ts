@@ -291,8 +291,21 @@ export async function crashAt(
   return engine;
 }
 
-/** The crash points the test files' texts arm through `crashAt`. */
-export const crashedAt = (texts: string[]): Set<string> => new Set(texts.flatMap(t => [...t.matchAll(/crashAt\('([a-z_.]+)'/g)].map(m => m[1]!)));
+/**
+ * The crash points the test files' texts arm through `crashAt`, comments taken out first. A file that calls `crashAt` and holds a test
+ * that may not run (`skip`, `todo`, `if`, `skipIf`, `todoIf`, `failing`, or an `only` that leaves the others out) throws, naming it:
+ * its points would count without being seen to fire.
+ */
+export function crashedAt(files: { name: string; text: string }[]): Set<string> {
+  const names = new Set<string>();
+  for (const { name, text } of files) {
+    const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`\\])\/\/.*$/gm, '$1');
+    if (!code.includes('crashAt(')) continue;
+    if (/\b(test|it|describe)(\.each\([^)]*\))?\.(skip|todo|if|skipIf|todoIf|failing|only)\b/.test(code)) throw new Error(`${name} calls crashAt and holds a test that may not run`);
+    for (const m of code.matchAll(/crashAt\('([a-z_.]+)'/g)) names.add(m[1]!);
+  }
+  return names;
+}
 
 /**
  * A real agent's launch looks at the worktrees outside the engine's queue (launching.ts), so the

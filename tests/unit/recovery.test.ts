@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SCOPE_LOST, STOP_OPTIONS } from '../../src/engine/asks';
 import { cliPath, ctlDir } from '../../src/agents/channel';
@@ -77,6 +78,26 @@ function stateOf(env: Env, ignoreNudges = false) {
 }
 
 // ---- live runs of active tickets ----
+
+test('a checkout on the ticket\'s branch that drover did not set out to make is never taken as its worktree, nor removed with the ticket', async () => {
+  const env = await setup();
+  await env.engine.addTicket({ project: 'shop', key: 'SHOP-1', title: 'Ticket SHOP-1', body: 'Body' });
+  const own = mkdtempSync(join(tmpdir(), 'drover-owner-checkout-'));
+  try {
+    const theirs = await env.herdr.openWorktree(own); // the owner's checkout, open in herdr
+    const branch = env.git.branch;
+    env.git.branch = async (path, main) => (path === own ? 'feat/SHOP-1-ticket-shop-1' : branch(path, main));
+    await env.engine.startTicket('SHOP-1');
+    expect(env.repo.logFor('SHOP-1').map(e => e.action)).not.toContain('worktree.adopt');
+    expect(env.repo.worktreesFor('SHOP-1').map(w => w.path)).not.toContain(own);
+    await env.engine.cancelTicket('SHOP-1');
+    await env.engine.idle();
+    expect(env.herdr.calls.filter(c => c.method === 'removeWorktree').map(c => c.args[0])).not.toContain(theirs.workspaceId);
+    expect(existsSync(own)).toBe(true);
+  } finally {
+    rmSync(own, { recursive: true, force: true });
+  }
+});
 
 test('a daemon that dies right after herdr made a worktree and before it recorded it starts the ticket in that worktree after the restart, and makes no second one', async () => {
   crashable();

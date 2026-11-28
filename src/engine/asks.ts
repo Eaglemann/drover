@@ -354,7 +354,7 @@ async function recordAnswer(core: Core, askId: number, a: { answer: string; note
   const answered = repo.getAsk(ask.id)!;
   if (kind === 'missing_worktree') return answerMissingWorktree(core, ticket, answered);
   if (kind === 'failed') return applyFailed(core, ticket, answered);
-  // A budget ask without a run (a held stage), or of a run that ended since (it failed): never delivered into an ended run.
+  // A budget ask without a run (a held stage), or of a run that ended since (one that failed had it superseded: `failTicket`): never delivered into an ended run.
   if (kind === 'budget' && (!run || !LIVE_RUN_STATES.includes(run.state))) return startHeld(core, answered);
   if (!run || !stage) return; // a note: answering it closes it, and nothing else
 

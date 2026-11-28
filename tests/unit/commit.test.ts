@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { cliPath } from '../../src/agents/channel';
 import { Engine } from '../../src/engine/engine';
 import type { CheckRunner } from '../../src/engine/check';
@@ -8,7 +8,7 @@ import type { Change, Committed } from '../../src/engine/git';
 import { ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
-import { answer, atStage, checks, crashable, crashAt, type FakeGit, feedbackPath, liveRun, openAsk, setup, teardown } from './helpers';
+import { answer, atStage, checks, crashable, crashAt, type FakeGit, feedbackPath, liveRun, openAsk, runDirOf, setup, teardown } from './helpers';
 
 // The stage's commit in the engine, git scripted (`fakeGit`); the commit itself is tested on real repositories in git.test.ts.
 
@@ -356,6 +356,21 @@ test.each(['no gate', 'gate'])('a daemon that dies right after it closed the age
   expect(env.repo.logFor('S-1').filter(e => e.action === 'gate.wait' && e.reason === 'build')).toHaveLength(kind === 'gate' ? 1 : 0);
   expect(liveRun(env.repo).stageId).toBe('review');
   expect(env.herdr.calls.filter(c => c.method === 'runInPane').length).toBe(starts + 1); // review's agent only
+});
+
+test('a run whose diff record is gone when its pane is closed for the commit is still not taken for one whose pane vanished after a restart', async () => {
+  crashable();
+  const env = await at('build', GATED);
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  await done(env);
+  rmSync(join(ticketDir('S-1'), 'diffs', `${basename(runDirOf(env.run))}.json`)); // the record `finishStage` would keep its mark in
+  const engine = await crashAt('commit.pane_closed', env, () => answer(env.engine, env.repo, 'S-1', 'approve'));
+  await engine.tick();
+  await engine.idle();
+  expect(actions(env.repo)).not.toContain('recover.interrupt');
+  expect(env.repo.runsFor('S-1').filter(r => r.stageId === 'build')).toHaveLength(1);
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ round: 1 });
+  expect(env.repo.getRun(env.run.id)!.state).not.toBe('interrupted');
 });
 
 test('a daemon that dies right after git made the stage\'s commit finds that commit after the restart and makes none twice', async () => {
