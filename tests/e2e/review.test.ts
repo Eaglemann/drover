@@ -282,7 +282,7 @@ describe.skipIf(Boolean(skip))('review, pull requests and loops', () => {
       const pushed = git('--git-dir', w.bares.api!, 'rev-parse', `refs/heads/${branch}`);
       const stale = await w.killDaemon();
       w.gh.sleepCreate(null); // the next daemon's gh does not sleep
-      expect(await w.drover('daemon', 'ensure')).toMatch(/^running \(pid \d+\)\n$/);
+      expect(await w.drover('daemon', 'ensure')).toMatch(/^OK\nrunning \(pid \d+\)\n$/);
       await w.daemonUp(stale);
 
       const unsure = await w.whenAsked('S-1', 'pr: api: the daemon stopped during a push or a pull request', 30_000);

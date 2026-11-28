@@ -54,6 +54,8 @@ export const diffCommand = (base: string, end: string): string | null =>
   (TREE_ID.test(base) && TREE_ID.test(end) ? `git --no-pager diff --no-color --no-ext-diff --no-textconv ${base} ${end} | cat -v` : null);
 
 const SOCKET_PATH_LIMIT = 100; // bytes; macOS allows 104, Linux 108
+const HERDR_HEALTH_MS = 2_000; // herdr's own calls take no timeout (30 s): `health` gives it this long
+const DAY_MS = 86_400_000;
 
 /** Accepting a question or choice names the proposal accepted, so that only one the human was shown is. */
 export const PROPOSAL_NEEDED = 'a question or choice is accepted with the id of its proposal, as drover inbox shows it: drover accept <ask-id> <proposal-id>';
@@ -270,6 +272,24 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
 
   const methods: Record<string, (p: Params) => unknown> = {
     ping: () => ({ type: 'pong', protocol: PROTOCOL }),
+    // What `drover daemon status` says first: FAILING when herdr does not answer within `HERDR_HEALTH_MS` (one `ensureReady`), else
+    // DEGRADED for each kind held by a limit, failed tickets and asks open more than 24 hours, else OK. The reasons are drover's own words.
+    health: async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const answers = await Promise.race([
+        deps.herdr.ensureReady().then(() => true, () => false),
+        new Promise<boolean>(r => void (timer = setTimeout(() => r(false), HERDR_HEALTH_MS))),
+      ]).finally(() => clearTimeout(timer));
+      const failed = repo.ticketRows().filter(t => t.state === 'failed').length;
+      const waiting = repo.openAsksBefore(Date.now() - DAY_MS);
+      const reasons = [
+        ...(answers ? [] : ['herdr does not answer']),
+        ...repo.holds().map(h => `${h.kind} held by a limit`),
+        ...(failed ? [`${failed} ticket${failed === 1 ? '' : 's'} failed`] : []),
+        ...(waiting ? [`${waiting} ask${waiting === 1 ? '' : 's'} waiting more than 24 hours`] : []),
+      ];
+      return { verdict: !answers ? 'FAILING' : reasons.length ? 'DEGRADED' : 'OK', reasons, waiting, failed };
+    },
     'project.add': async p => {
       const c = await engine.addProject(str(p, 'path'));
       let offers: string[] = [];

@@ -884,8 +884,44 @@ test('ask.notes opens an editor on the ask\'s notes file beside the board, and a
   expect(existsSync(join(stateDirOf(), 'tickets', 'SHOP-1', 'reject.human.json'))).toBe(false);
 });
 
-test('the socket protocol is at the version that has standing rules', () => { // 10: project.add answers offers; 11: plan 5, Task 9 (board tickets carry vaultFailed); 12: Task 11; 13: plan 6, Task 2
-  expect(PROTOCOL).toBe(13);
+test('the socket protocol is at the version that has the health method', () => { // 10: project.add answers offers; 11: plan 5, Task 9 (board tickets carry vaultFailed); 12: Task 11; 13: plan 6, Task 2; 14: Task 4
+  expect(PROTOCOL).toBe(14);
+});
+
+// Plan 6 Task 4: `health`, what `drover daemon status` says first. FAILING: herdr does not answer within its bound. DEGRADED: a kind held by
+// a limit, a failed ticket, an ask waiting more than a day. `ping` answers as it did.
+test('health is OK, DEGRADED for each of a limit hold, failed tickets and asks waiting over a day, and FAILING when herdr does not answer', async () => {
+  const { repo, herdr } = await serve();
+  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong', protocol: PROTOCOL });
+  expect(await call('health', {}, noAuto)).toEqual({ verdict: 'OK', reasons: [], waiting: 0, failed: 0 });
+  repo.setHold({ kind: 'claude', since: Date.now(), resetsAt: null, probeAt: null, asked: false });
+  expect(await call('health', {}, noAuto)).toEqual({ verdict: 'DEGRADED', reasons: ['claude held by a limit'], waiting: 0, failed: 0 });
+  repo.dropHold('claude');
+  const ticket = (key: string, state: 'failed' | 'waiting_human') => repo.insertTicket({ key, project: 'shop', title: 't', state, stageId: 'build', dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null });
+  ticket('F-1', 'failed');
+  ticket('F-2', 'failed');
+  ticket('W-1', 'waiting_human');
+  const ask = () => repo.insertAsk({ ticket: 'W-1', runId: null, type: 'approve', title: 'x', body: '', options: [], kind: 'vault', subject: null });
+  const old = ask();
+  ask(); // just raised: not counted
+  const aged = repo.insertAsk({ ticket: 'W-1', runId: null, type: 'approve', title: 'y', body: '', options: [], kind: 'vault', subject: null });
+  const setCreated = (id: number, at: number) => (repo as unknown as { db: { query(sql: string): { run(...a: unknown[]): void } } }).db.query('UPDATE asks SET created_at = ? WHERE id = ?').run(at, id);
+  setCreated(old.id, Date.now() - 25 * 3_600_000);
+  setCreated(aged.id, Date.now() - 23 * 3_600_000); // under a day
+  const degraded = await call('health', {}, noAuto);
+  expect(degraded).toEqual({ verdict: 'DEGRADED', reasons: expect.arrayContaining(['2 tickets failed', '1 ask waiting more than 24 hours']), waiting: 1, failed: 2 });
+  setCreated(aged.id, Date.now() - 48 * 3_600_000);
+  repo.answerAsk(old.id, 'approve', null, null); // answered: no longer waiting
+  expect(await call('health', {}, noAuto)).toMatchObject({ waiting: 1, failed: 2 });
+  herdr.failNext('ensureReady');
+  expect(await call('health', {}, noAuto)).toEqual({ verdict: 'FAILING', reasons: ['herdr does not answer', '2 tickets failed', '1 ask waiting more than 24 hours'], waiting: 1, failed: 2 });
+  // A herdr that never answers is given 2 s, not its own 30.
+  herdr.ensureReady = () => new Promise<void>(() => {});
+  const t0 = Date.now();
+  expect(await call('health', {}, noAuto)).toMatchObject({ verdict: 'FAILING', reasons: ['herdr does not answer', '2 tickets failed', '1 ask waiting more than 24 hours'] });
+  expect(Date.now() - t0).toBeGreaterThanOrEqual(1900);
+  expect(Date.now() - t0).toBeLessThan(4000);
+  expect(await call('ping', {}, noAuto)).toEqual({ type: 'pong', protocol: PROTOCOL });
 });
 
 test('project.add answers the offers, and project.onboard adds a ticket that is not started', async () => {

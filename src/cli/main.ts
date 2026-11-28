@@ -104,7 +104,12 @@ async function status(): Promise<Result> {
   if (Number.isNaN(pid)) return { data: { running: false }, text: 'not running', code: 1 };
   // The limit holds and near-limit warnings, as the board's header has them; a daemon that does not answer that (another version) is running all the same.
   const limits = await call<LimitsData>('limits', {}, { autoStart: false }).then(limitTexts, () => []);
-  return { data: { running: true, pid, limits }, text: [`running (pid ${pid})`, ...limits].join('; ') };
+  const text = [`running (pid ${pid})`, ...limits].join('; ');
+  // The verdict first (server.ts `health`); a daemon that does not answer it (another version) is shown as before, with no verdict.
+  const health = await call<{ verdict: string; reasons: string[]; waiting: number; failed: number }>('health', {}, { autoStart: false }).catch(() => null);
+  if (!health) return { data: { running: true, pid, limits }, text };
+  const verdict = plain(health.verdict === 'OK' ? 'OK' : `${health.verdict}: ${health.reasons.join('; ')}`);
+  return { data: { running: true, pid, limits, ...health }, text: `${verdict}\n${text}`, code: health.verdict === 'FAILING' ? 1 : 0 };
 }
 
 const LOOP_USAGE = 'loop "<goal>" [--until <command>] [--judge <persona>] --persona <p> --repo <r> [--project <p>] [--paths <a,b>] [--rounds <n>] [--dry]';

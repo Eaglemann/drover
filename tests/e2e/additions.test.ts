@@ -141,7 +141,7 @@ describe.skipIf(Boolean(skip))('the addendum\'s five items', () => {
       const [run] = (await w.show('S-1')).runs;
       expect(run).toMatchObject({ stageId: 'build', state: 'working', round: 1 });
       expect((await w.drover('limits')).trimEnd().split('\n')).toEqual(['fake limit, reset unknown', `limited: S-1 (run ${run!.id}, fake)`]);
-      expect((await w.drover('daemon', 'status')).trimEnd()).toMatch(/^running \(pid \d+\); fake limit, reset unknown$/);
+      expect((await w.drover('daemon', 'status')).trimEnd()).toMatch(/^DEGRADED: fake held by a limit\nrunning \(pid \d+\); fake limit, reset unknown$/);
 
       const pane = await w.board();
       const shown = (await waitForPane(pane, ['+ BOARD - shop', 'S-1 z'], 30_000)).split('\n');

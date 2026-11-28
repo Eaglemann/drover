@@ -315,7 +315,7 @@ test('daemon status and stop', async () => {
   const stops: number[] = [];
   const { server, dir } = await serve({}, () => stops.push(1));
   const lock = acquireLock(dir); // what the daemon process would hold
-  expect(await run('daemon', 'status')).toEqual({ code: 0, out: `running (pid ${process.pid})\n`, err: '' });
+  expect(await run('daemon', 'status')).toEqual({ code: 0, out: `OK\nrunning (pid ${process.pid})\n`, err: '' });
   lock.release();
   expect(await run('daemon', 'stop')).toEqual({ code: 0, out: 'stopped\n', err: '' });
   expect(stops).toEqual([1]);
@@ -473,7 +473,30 @@ test('daemon ensure prints the daemon status', async () => {
   const { dir } = await serve();
   const lock = acquireLock(dir);
   try {
-    expect(await run('daemon', 'ensure')).toEqual({ code: 0, out: `running (pid ${process.pid})\n`, err: '' });
+    expect(await run('daemon', 'ensure')).toEqual({ code: 0, out: `OK\nrunning (pid ${process.pid})\n`, err: '' });
+  } finally {
+    lock.release();
+  }
+});
+
+// Plan 6 Task 4: the verdict first, from the daemon's `health`; exit 0 for OK and DEGRADED, 1 for FAILING and when nothing runs.
+test('daemon status says OK, DEGRADED or FAILING first, exits 1 only when FAILING or not running, and --json carries the verdict', async () => {
+  const { repo, herdr, dir } = await serve();
+  const lock = acquireLock(dir);
+  try {
+    expect(JSON.parse((await run('daemon', 'status', '--json')).out)).toEqual({ running: true, pid: process.pid, limits: [], verdict: 'OK', reasons: [], waiting: 0, failed: 0 });
+    repo.insertTicket({ key: 'F-1', project: 'shop', title: 't', state: 'failed', stageId: 'build', dry: false, config: null, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null });
+    const ask = repo.insertAsk({ ticket: 'F-1', runId: null, type: 'approve', title: 'x', body: '', options: [], kind: 'vault', subject: null });
+    (repo as unknown as { db: { query(sql: string): { run(...a: unknown[]): void } } }).db.query('UPDATE asks SET created_at = ? WHERE id = ?').run(Date.now() - 2 * 86_400_000, ask.id);
+    expect(await run('daemon', 'status')).toEqual({ code: 0, out: `DEGRADED: 1 ticket failed; 1 ask waiting more than 24 hours\nrunning (pid ${process.pid})\n`, err: '' });
+    herdr.failNext('ensureReady');
+    expect(await run('daemon', 'status')).toEqual({ code: 1, out: `FAILING: herdr does not answer; 1 ticket failed; 1 ask waiting more than 24 hours\nrunning (pid ${process.pid})\n`, err: '' });
+    herdr.failNext('ensureReady');
+    const json = await run('daemon', 'status', '--json');
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.out)).toEqual({ running: true, pid: process.pid, limits: [], verdict: 'FAILING', reasons: ['herdr does not answer', '1 ticket failed', '1 ask waiting more than 24 hours'], waiting: 1, failed: 1 });
+    herdr.failNext('ensureReady');
+    expect(await run('daemon', 'ensure')).toMatchObject({ code: 1, out: expect.stringMatching(/^FAILING: herdr does not answer;/) });
   } finally {
     lock.release();
   }
@@ -1099,7 +1122,7 @@ test('drover limits lists holds; limits clear names a kind; daemon status shows 
   const { repo, dir } = await serve();
   const lock = acquireLock(dir);
   expect(await run('limits')).toEqual({ code: 0, out: 'no limit is in effect\n', err: '' });
-  expect(await run('daemon', 'status')).toEqual({ code: 0, out: `running (pid ${process.pid})\n`, err: '' });
+  expect(await run('daemon', 'status')).toEqual({ code: 0, out: `OK\nrunning (pid ${process.pid})\n`, err: '' });
   const now = new Date();
   const at = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 14, 10).getTime(); // 14:10 tomorrow, local
   repo.setHold({ kind: 'claude', since: Date.now(), resetsAt: at, probeAt: null, asked: false });
@@ -1111,7 +1134,7 @@ test('drover limits lists holds; limits clear names a kind; daemon status shows 
   expect(listed.code).toBe(0);
   expect(listed.out).toBe(`claude limit, resets 14:10\ncodex 5h 83% resets 14:10\nlimited: S-1 (run ${liveRun(repo).id}, fake)\n`);
   expect(JSON.parse((await run('limits', '--json')).out)).toMatchObject({ holds: [{ kind: 'claude', text: 'claude limit, resets 14:10' }], limited: [{ ticket: 'S-1', kind: 'fake' }], warnings: ['codex 5h 83% resets 14:10'] });
-  expect(await run('daemon', 'status')).toEqual({ code: 0, out: `running (pid ${process.pid}); claude limit, resets 14:10; codex 5h 83% resets 14:10\n`, err: '' });
+  expect(await run('daemon', 'status')).toEqual({ code: 0, out: `DEGRADED: claude held by a limit\nrunning (pid ${process.pid}); claude limit, resets 14:10; codex 5h 83% resets 14:10\n`, err: '' });
   expect(await run('limits', 'clear', 'gpt')).toMatchObject({ code: 2, err: expect.stringContaining('claude, codex or fake') });
   expect(repo.getHold('claude')).not.toBeNull();
   expect(await run('limits', 'clear', 'claude')).toEqual({ code: 0, out: 'claude limit cleared\n', err: '' });

@@ -238,6 +238,10 @@ export class Repo {
   openAsks(): Ask[] {
     return this.all(`SELECT * FROM asks WHERE state = 'open' ORDER BY id`).map(toAsk);
   }
+  /** How many asks are open that were raised before `time` (wall clock, as `insertAsk` stamps them). */
+  openAsksBefore(time: number): number {
+    return Number(this.one(`SELECT COUNT(*) AS n FROM asks WHERE state = 'open' AND created_at < ?`, time)!.n);
+  }
   asksFor(runId: number): Ask[] {
     return this.all('SELECT * FROM asks WHERE run_id = ? ORDER BY id', runId).map(toAsk);
   }
