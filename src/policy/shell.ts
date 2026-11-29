@@ -43,8 +43,6 @@ export interface Target {
   only?: string;
   /** Committed content is put back (`git restore x`, `git checkout -- x`): no change a human has not seen can come of it. */
   restores?: true;
-  /** `path` is not where the written word leads by its spelling: a symbolic link on the way took it elsewhere. */
-  through?: true;
 }
 
 /** A read of everything under `roots`. `all`: files git ignores are read too. `hidden`: so are dot files. `filter`: only names matching one of these. */
@@ -360,10 +358,7 @@ function parseInto(out: Parsed, command: string, cli: string, cwd: string, runDi
         return [];
       }
       if (DEV.test(word)) return [];
-      // where each spelling leads with no link followed: a real path that is none of them came through a link
-      const spelled = (w: string): string[] => (isAbsolute(expand(w)) ? ['/'] : bases).map(b => join(b, expand(w)).replace(/(.)\/+$/, '$1'));
-      return [...new Set([word, expand(word)])].flatMap(w => resolve(w, bases).map(path => ({ path, via: spelled(w).includes(path) })))
-        .map(({ path, via }) => ({ path, remove, ...(within ? { within } : {}), ...(via ? {} : { through: true as const }) }));
+      return [...new Set([word, expand(word)])].flatMap(w => resolve(w, bases)).map(path => (within ? { path, remove, within } : { path, remove }));
     };
     const end = args.indexOf('--');
     const ops = args.map((w, k) => ({ w, v: av[k]!, k })).filter(o => (end >= 0 && o.k >= end ? o.k > end : o.v || !o.w.startsWith('-')));

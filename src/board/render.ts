@@ -222,9 +222,10 @@ function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { 
         ...(ask.options.length ? [`options: ${ask.options.join(' | ')}`] : []),
         ...(p ? [`proposed: ${p.answer} (source${p.sourceOk ? '' : ' not found'}: ${p.source})`] : []),
         ...(whyAsked(ask) ? ['enter: approve with a reason'] : []),
-        ...(ask.rememberable ? [`to keep a standing rule: start the reason with ${REMEMBER}. ${RULE_LASTS}`] : []),
         '',
         ...ask.body.split(/\r\n|\r|\n/),
+        // Below the body: what it means never pushes the command off a short pane (`commandOnScreen`).
+        ...(ask.rememberable ? ['', `to keep a standing rule: start the reason with ${REMEMBER}. ${RULE_LASTS}`] : []),
       ],
     };
   }

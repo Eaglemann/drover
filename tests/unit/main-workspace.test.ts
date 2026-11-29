@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { HerdrError } from '../../src/herdr/driver';
-import { liveRun, setup, teardown } from './helpers';
+import { crashable, crashAt, liveRun, setup, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -152,4 +152,30 @@ test('herdr refusing to close it while another worktree workspace is linked to i
   expect(e.repo.mainWorkspaces().map(m => m.workspaceId)).toEqual([api.workspaceId]);
   expect(e.logged('workspace.keep').map(l => l.reason)).toEqual([expect.stringContaining(api.path)]);
   expect(e.logged('herdr.error')).toEqual([]);
+});
+
+test('after a daemon died right after herdr made a worktree, the main checkout workspace herdr opened for it is recorded, and closed with the ticket (C2)', async () => {
+  crashable();
+  const e = await env();
+  // As herdr's `worktree create` does it with git: a branch checked out once is not made again, and git tells each checkout's branch.
+  const made = new Map<string, { main: string; branch: string }>();
+  const create = e.herdr.createWorktree.bind(e.herdr);
+  e.herdr.createWorktree = async (main, branch) => {
+    if ([...made.values()].some(m => m.main === main && m.branch === branch)) throw new Error(`fatal: '${branch}' is already checked out`);
+    const wt = await create(main, branch);
+    made.set(wt.path, { main, branch });
+    return wt;
+  };
+  const branch = e.git.branch;
+  e.git.branch = async (path, main) => (made.get(path)?.main === main ? made.get(path)!.branch : branch(path, main));
+  await e.add('S-1');
+  const engine = await crashAt('worktree.created', e, () => e.engine.startTicket('S-1'));
+  expect(e.repo.logFor('S-1').filter(l => l.action === 'worktree.adopt')).toHaveLength(1);
+  const [api, web] = [await e.main('api'), await e.main('web')];
+  expect(e.repo.mainWorkspaces().map(m => m.workspaceId).sort()).toEqual([api.workspaceId, web.workspaceId].sort());
+  await engine.agentDone({ runId: e.repo.runsFor('S-1').at(-1)!.id }, { status: 'pass', summary: 'ok' });
+  await engine.idle();
+  await engine.closeTicket('S-1');
+  expect(e.closed().sort()).toEqual([api.workspaceId, web.workspaceId].sort());
+  expect((await e.herdr.snapshot()).some(p => p.workspacePath === api.path)).toBe(false);
 });

@@ -80,18 +80,25 @@ export const whyLength = (text: string): number => [...text.replace(/\s+/g, ' ')
  */
 export const REMEMBER = 'remember:';
 export const REMEMBER_HINT = `type your reason, then enter; start it with ${REMEMBER} to keep a standing rule; esc leaves the ask open. ${RULE_LASTS}`;
-/** What a reason line that cannot take the word says once it is typed there: it sends nothing. */
-export const REMEMBER_UNSEEN = `${REMEMBER} is taken only on a reason line opened from the ask's detail (o, then w) with the whole command on screen; nothing was sent`;
+/** What a reason line that cannot take the word says once it is typed there: it sends nothing. Whole at 80 columns, as the hint line shows it. */
+export const REMEMBER_UNSEEN = `${REMEMBER} needs the whole command on screen: esc, o, j/k, w; nothing sent`;
+/** What a reason line says, and sends nothing, when it starts with the word in another case or after a space: the human meant to remember. */
+export const REMEMBER_SPELLED = `write ${REMEMBER} in lower case, first on the line; nothing sent`;
 /** Whether `text` on the reason line asks to remember, on an ask that may be remembered. */
 const remembers = (ask: BoardAsk | undefined, text: string): boolean => ask?.rememberable === true && text.startsWith(REMEMBER);
+/** Whether `text` starts with the word, but not as it is written (`REMEMBER_SPELLED`), on an ask that may be remembered. */
+const misspelled = (ask: BoardAsk | undefined, text: string): boolean => ask?.rememberable === true && !text.startsWith(REMEMBER) && /^\s*remember:/i.test(text);
 /** What the reason line sends for `text` on `ask`: the reason, and whether it remembers (only on a `seen` line). */
 export function whyOf(ask: BoardAsk | undefined, text: string, seen = false): { why: string; remember: boolean } {
   const remember = seen && remembers(ask, text);
   return { why: remember ? text.slice(REMEMBER.length) : text, remember };
 }
-/** The reason line's hint for `ask`: on a `seen` line of a rememberable ask, how to remember and what it means; elsewhere, once the word is typed, that it is not taken there. */
+/**
+ * The reason line's hint for `ask`: the word misspelled, how it is written; on a `seen` line of a rememberable ask, how to remember and what
+ * it means; elsewhere, once the word is typed, that it is not taken there.
+ */
 export const whyHint = (ask: BoardAsk | undefined, text: string, seen = false): string =>
-  (ask?.rememberable && seen ? REMEMBER_HINT : remembers(ask, text) ? REMEMBER_UNSEEN : WHY_HINT);
+  (misspelled(ask, text) ? REMEMBER_SPELLED : ask?.rememberable && seen ? REMEMBER_HINT : remembers(ask, text) ? REMEMBER_UNSEEN : WHY_HINT);
 /**
  * What waits for `y`: cancelling the ticket, accepting the supervisor's proposed `cancel` of one of the daemon's own choices,
  * or turning autonomous mode on for the project or the ticket (off is one key).
@@ -165,8 +172,8 @@ function submit(kind: Line, text: string, s: ReturnType<typeof selection>, seen 
   if (!ask) return undefined;
   if (kind === 'answer') return text ? req('ask.answer', { id: ask.id, answer: text }) : undefined;
   if (kind === 'why') {
-    // The word on a line that cannot take it sends nothing: the human meant to remember, and an approval once is not that.
-    if (!seen && remembers(ask, text)) return undefined;
+    // The word on a line that cannot take it, or misspelled, sends nothing: the human meant to remember, and an approval once is not that.
+    if ((!seen && remembers(ask, text)) || misspelled(ask, text)) return undefined;
     const { why, remember } = whyOf(ask, text, seen);
     return ask.type === 'approve' && why.trim() ? req('ask.answer', { id: ask.id, answer: 'approve', why, ...(remember ? { remember } : {}) }) : undefined;
   }

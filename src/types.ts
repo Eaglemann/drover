@@ -66,8 +66,11 @@ export interface Grant { id: number; ticket: string; runId: number; kind: 'once'
   state: 'pending' | 'granted' | 'used' | 'rejected'; askId: number | null }
 /**
  * A standing rule (engine/grants.ts): one exact shell command text, for one persona of one project, run from `dir` (from the top of the
- * worktree of `repo`, `.` at the top). `lifts`: what it stands in for, the denial it was made from: a power's name, or `fence`. `root`: the
- * project's folder, by real path, when it was made; it applies only while the project is there.
+ * worktree of `repo`, `.` at the top). `lifts`: what it stands in for, the denial it was made from: one of `RULE_POWERS` (a rule an
+ * earlier drover kept for `fence`, `edit_code` or `edit_docs` never applies). `root`: the project's folder, by real path, when it was
+ * made; it applies only while the project is there.
  */
 export interface Rule { id: number; project: string; persona: string; repo: string; dir: string; command: string; lifts: string; root: string; why: string; askId: number; createdAt: number }
+/** The powers a standing rule stands in for: those whose command writes no tracked file. A write outside them is the diff check's to ask about. */
+export const RULE_POWERS: readonly string[] = ['run_tests', 'read_code'];
 export interface LogEntry { id: number; ts: number; ticket: string | null; actor: Actor; action: string; reason: string | null; source: string | null }

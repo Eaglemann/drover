@@ -421,15 +421,15 @@ test('the reason line shows as reason: <text> with its hint, and the detail of a
 
 test('a rememberable grant: the reason line\'s hint and its detail say how to keep a standing rule, and what it means', () => { // plan 6, Task 2; fix round A1, A2
   const view = (rememberable: boolean): BoardView => ({ projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'needs you', { kind: 'grant', body: 'the body', rememberable })] })] });
-  const seen = render(view(true), ui({ focus: 'inbox', mode: { input: 'why', text: 'remember: ok', seen: true } }), 400, 24);
-  expect(seen.at(-1)).toBe('reason: remember: ok'.padEnd(400));
-  expect(seen.at(-2)).toBe(`  ${REMEMBER_HINT}`.padEnd(400));
+  const seen = render(view(true), ui({ focus: 'inbox', mode: { input: 'why', text: 'remember: ok', seen: true } }), 600, 24);
+  expect(seen.at(-1)).toBe('reason: remember: ok'.padEnd(600));
+  expect(seen.at(-2)).toBe(`  ${REMEMBER_HINT}`.padEnd(600));
   // A line opened from the list does not take the word, and says so once it is typed.
   expect(render(view(true), ui({ focus: 'inbox', mode: { input: 'why', text: 'ok' } }), 400, 24).at(-2)).toBe('  type your reason, then enter; esc leaves the ask open'.padEnd(400));
   expect(render(view(true), ui({ focus: 'inbox', mode: { input: 'why', text: 'remember: ok' } }), 400, 24).at(-2)).toBe(`  ${REMEMBER_UNSEEN}`.padEnd(400));
   expect(render(view(false), ui({ focus: 'inbox', mode: { input: 'why', text: 'ok', seen: true } }), 400, 24).at(-2)).toBe('  type your reason, then enter; esc leaves the ask open'.padEnd(400));
-  const detail = (r: boolean) => render(view(r), ui({ focus: 'inbox', mode: 'detail' }), 400, 24).slice(1, 6).map(l => l.slice(2, -1).trimEnd());
-  expect(detail(true)).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', `to keep a standing rule: start the reason with remember:. ${RULE_LASTS}`, '', 'the body']);
+  const detail = (r: boolean) => render(view(r), ui({ focus: 'inbox', mode: 'detail' }), 600, 24).slice(1, 7).map(l => l.slice(2, -1).trimEnd());
+  expect(detail(true)).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', '', 'the body', '', `to keep a standing rule: start the reason with remember:. ${RULE_LASTS}`]); // below the body (F4)
   expect(detail(false).slice(0, 4)).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', '', 'the body']);
 });
 
@@ -442,8 +442,9 @@ test('the detail shows a grant\'s whole command, wrapped; remembering is taken o
   expect(lines.map(l => l.slice(2, -1)).join('').replace(/\s+/g, ' ')).toContain(`| shell:${command}`.replace(/\s+/g, ' ')); // wrapped, none of it cut
   expect(at(80, 40)).toBe(true);
   expect(at(80, 14)).toBe(false); // below what the pane shows
-  expect(at(80, 14, 100)).toBe(true); // scrolled to it
-  expect(at(80, 8, 100)).toBe(false); // the pane is too short to hold it whole, however it is scrolled
+  const scrolls = [...Array(40).keys()];
+  expect(scrolls.some(n => at(80, 14, n))).toBe(true); // scrolled to it
+  expect(scrolls.some(n => at(80, 8, n))).toBe(false); // the pane is too short to hold it whole, however it is scrolled
   expect(commandOnScreen(view, ui({ focus: 'inbox', mode: 'list' }), 80, 40)).toBe(false); // only the detail shows it
   // The board keeps the line's `seen` only when the detail it was opened from showed all of the command.
   const line = { ...ui({ focus: 'inbox' }), mode: { input: 'why' as const, text: '', seen: true as const } };

@@ -133,7 +133,11 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
     });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${wt.path} on ${branch}` });
     const after = before && await snapshot();
-    const opened = after?.find(p => p.workspacePath && samePath(p.workspacePath, path) && !before!.some(b => b.workspaceId === p.workspaceId));
+    // An adopted worktree's create opened the main checkout's workspace before this snapshot: drover's when it appeared during that
+    // create (the mark's `made`), or, after a daemon that died in it, when it was not open before drover first asked (`open`).
+    const mine = mark && (mark.made ? mark.made.some(m => samePath(m, path)) : !mark.open.some(o => samePath(o, path)));
+    const opened = left ? (mine ? before!.find(p => p.workspacePath && samePath(p.workspacePath, path)) : undefined)
+      : after?.find(p => p.workspacePath && samePath(p.workspacePath, path) && !before!.some(b => b.workspaceId === p.workspaceId));
     if (opened?.terminalId) repo.recordMainWorkspace(path, opened.workspaceId, opened.terminalId);
     await safe(name, path);
   }

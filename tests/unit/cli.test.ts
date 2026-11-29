@@ -1242,6 +1242,10 @@ test('answer --remember makes a standing rule of a shell grant and prints it who
   repo.addProject('shop', elsewhere);
   expect(await run('rules')).toEqual({ code: 0, out: `${line}  [not applying: shop is not at ${realpathSync(projectRoot)} now]\n`, err: '' });
   repo.addProject('shop', projectRoot);
+  // A rule an earlier drover kept for the fence or an edit power stands in for nothing now (F1): listed as not applying, with why.
+  const fence = repo.insertRule({ project: 'shop', persona: 'planner', repo: 'api', dir: '.', command: 'echo x > a.ts', lifts: 'fence', root: realpathSync(projectRoot), why: 'old', askId: 1 });
+  expect((await run('rules')).out).toBe(`${line}\n${fence.id} shop planner api:. "echo x > a.ts" (fence): old  [not applying: a standing rule stands in only for run_tests or read_code now]\n`);
+  repo.deleteRule(fence.id);
   expect(await run('rules', 'remove', String(rule.id))).toMatchObject({ code: 2, err: expect.stringContaining('missing --why') });
   expect(await run('rules', 'remove', String(rule.id), '--why', ' ')).toMatchObject({ code: 2, err: expect.stringContaining('removing a standing rule needs your reason') });
   expect(await run('rules', 'remove', String(rule.id + 1), '--why', 'gone')).toMatchObject({ code: 1, err: expect.stringContaining(`no standing rule ${rule.id + 1}`) });

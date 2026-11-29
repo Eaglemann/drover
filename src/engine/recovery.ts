@@ -23,7 +23,7 @@ import { panesOf, present } from './ownership';
 import { answerReviewer } from './panel';
 import { sendPrompt } from './pending';
 import { answerPr, recoverPrs } from './pr';
-import { answerDiff, closeAwaited, PANE_LOST, resumeCommit } from './stage-diff';
+import { answerDiff, closeAwaited, NOT_STARTED, PANE_LOST, resumeCommit } from './stage-diff';
 import { discardPendingFeedback, park, pendingFeedback, slotFree } from './schedule';
 import { answerScript, scriptUnsure } from './scripts';
 import { recoverKeepers } from './remember';
@@ -316,6 +316,11 @@ async function settleLive(core: Core, ticket: Ticket, run: StageRun, { panes, fi
   if (run.state === 'starting' && core.hasCheck(run.id)) return; // its setup, in flight in this engine, goes on
   if (await resumeCommit(core, ticket, run)) return; // its pane was closed for its commit (stage-diff.ts): the commit goes on, no agent is restarted
   const there = core.runPane(ticket, run, panes) !== undefined;
+  // A stop's answer that waits, for a run whose pane is gone: delivering it starts the stage again (asks.ts `deliver`), no second stop.
+  if (!there && answers.some(isStopAsk)) {
+    recoverDeliver();
+    return deliverAll(core, ticket, run, answers);
+  }
   // A run still `starting` with its pane there may be one whose launch prompt waited for a dialog
   // to close (pending.ts): that prompt was in the old daemon's memory, so the run is restarted too.
   if ((!there && !closeAwaited(core, run.id)) || run.state === 'starting') { // (a pane being closed for the commit is meant to go: the next review confirms it)
@@ -476,6 +481,11 @@ export function paneLost(core: Core, run: StageRun): void {
   if (!run.lastOutput?.startsWith(PANE_LOST)) core.deps.repo.updateRun(run.id, { lastOutput: `${PANE_LOST}${run.lastOutput ?? ''}` });
 }
 
+/** Marks a run cut while still `starting` (stage-diff.ts `NOT_STARTED`), once: the run that follows it is in the same round, with its limit count. */
+export function notStarted(core: Core, run: StageRun): void {
+  if (!run.lastOutput?.startsWith(NOT_STARTED)) core.deps.repo.updateRun(run.id, { lastOutput: `${NOT_STARTED}${run.lastOutput ?? ''}` });
+}
+
 export async function interrupt(
   core: Core, ticket: Ticket, run: StageRun, present: boolean, when: 'daemon_restarted' | 'herdr_restarted' | 'running', panes?: PaneInfo[],
 ): Promise<void> {
@@ -495,8 +505,9 @@ export async function interrupt(
     });
   }
   // The interruption uses this round: the run that follows is in the next one (stage-diff.ts `carried`). Marked once, also when a daemon died right here.
-  // A run still `starting` never had its prompt: it worked on nothing, and uses no attempt.
+  // A run still `starting` never had its prompt: it worked on nothing, and uses no attempt (the same round goes on).
   if (run.state !== 'starting') paneLost(core, run);
+  else notStarted(core, run);
   log(core, ticket.key, 'recover.interrupt', why);
   log(core, ticket.key, 'recover.restart', stage.id);
   const at = when === 'daemon_restarted' ? ' at daemon restart' : when === 'herdr_restarted' ? ' at herdr restart' : '';

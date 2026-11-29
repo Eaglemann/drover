@@ -16,6 +16,7 @@
 import { lstatSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { plain } from '../cli/format';
+import { loadProject } from '../config/project';
 import { seatCtl, ticketDir } from '../paths';
 import { dirtyList } from '../policy/run-policy';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
@@ -35,7 +36,7 @@ import { openSeats } from './seats'; // a cycle (seats.ts calls into this file):
 import { lastHead, treesNow } from './stage-diff';
 import { runTo } from './transitions';
 import { orderedWorktrees } from './worktrees';
-import { checkCommit, commitKeeper, type Hit, ignoredChanges, keeperPaths, MAX_HITS_SHOWN, SKIP, type VaultAt, vaultAt, vaultAtFile, vaultMessage, vaultReady } from './vault';
+import { checkCommit, commitKeeper, type Hit, ignoredChanges, keeperPaths, MAX_HITS_SHOWN, SKIP, type VaultAt, vaultAt, vaultAtFile, vaultHistory, vaultMessage, vaultReady } from './vault';
 
 export type Trigger = 'after pr' | 'outcome' | 'review';
 
@@ -71,8 +72,10 @@ export const UNWRITTEN_ASK_BODY = 'The last remember run of this ticket failed, 
 export const MOVED_ON = 'these notes changed since the revert: restore by hand with git revert';
 export const RESTORE_KEPT = 'the write was restored before the daemon stopped and some of its notes changed since, so drover cannot revert it: leave nothing uncommitted in those notes, revert that restore commit by hand with git revert, then answer reject again';
 export const RESTORE_UNREAD = 'the restore was reverted, but that revert could not be read back: look at the vault\'s latest commits, then answer again';
-/** A reject while drover cannot read the vault (a refusal of `vaultReady` but `gone`, a git read that failed): it cannot look for a restore it made before it stopped. */
+/** A reject while git cannot read the vault's history (or drover may not: its path or git config refused): it cannot look for a restore it made before it stopped. */
 export const RESTORE_UNKNOWN = 'drover cannot read the vault now, so it cannot tell whether a restore it made before it stopped is in it: answer again once the vault can be read';
+/** A reject that finds a restore still in effect in a vault that is not ready for drover's revert of it (`skip`: `vaultReady`'s fixed reason). */
+export const RESTORE_WAITS = (skip: string): string => `the write was restored before the daemon stopped and is still in the vault, and drover cannot revert it now: ${skip}. End that, or revert that restore commit by hand with git revert, then answer reject again`;
 /** A restore found, and git could not read what changed in it, or after it, or what is uncommitted (`restoreNow` `unread`). */
 export const RESTORE_UNSURE = 'the write was restored before the daemon stopped, but git could not read what changed in the vault since that restore: answer again once it can';
 export { VAULT_DIRTY } from '../policy/evaluate';
@@ -535,44 +538,25 @@ export const settleKeeper: Settler = async (core, run) => {
 /**
  * An answer to a `vault` ask, carried out before it is recorded (asks.ts): whatever refuses here leaves the ask open. An ask with no
  * subject (ignored paths, a commit nobody checked or could undo) is only closed by either answer. For a reverted write: `reject`
- * leaves it reverted; `approve` undoes the revert, on a checkout `vaultReady` answers now, while none of its notes changed since
- * (`revertPaths` refuses otherwise: `MOVED_ON`), and the notes are listed as written again.
+ * leaves it reverted (`rejectVault`); `approve` undoes the revert, on a checkout `vaultReady` answers now, while none of its notes changed
+ * since (`revertPaths` refuses otherwise: `MOVED_ON`), and the notes are listed as written again, with the sources the reverted commit named.
  *
  * A restore already made for the ask (a daemon died after it and before the answer was recorded, so the ask is open again) is found
- * among the commits since the revert, by the message `revertPaths` gives it, and what is left of it decides (`restoreNow`):
- * - in effect (every note as it left them): approve takes it, not made twice; reject reverts it, so the vault is again as the ask
- *   says, and when that cannot be done is refused (`RESTORE_KEPT`; `RESTORE_UNREAD` when the revert was made and not read back);
- * - none of it (every note changed since: the owner reverted it, or a daemon did and died, or later commits changed them): reject
- *   has nothing to undo and goes through; approve is refused (`MOVED_ON`), so nothing is recorded as written that is not there;
- * - some of it: reject is refused with what the owner can do so that a reject goes through (`RESTORE_KEPT`), approve too (`MOVED_ON`);
- * - git cannot say: both are refused (`RESTORE_UNSURE`).
- * A reject is refused too while drover cannot look for such a restore at all (`RESTORE_UNKNOWN`): the vault refused by `vaultReady` for
- * any reason but a folder that is gone, or the revert or the commits since it not read. It never closes the ask without having looked.
+ * among the commits since the revert, by the message `revertPaths` gives it, and what is left of it decides (`restoreNow`): in effect,
+ * approve takes it, not made twice; none or some of it, approve is refused (`MOVED_ON`), so nothing is recorded as written that is not
+ * there; git cannot say, refused (`RESTORE_UNSURE`).
  */
 export async function answerVault(core: Core, ticket: Ticket, ask: Ask): Promise<void> {
   const { git } = core.deps;
   const key = ticket.key;
   if (ask.subject === null) return say(core, key, ask.title === IGNORED_ASK(key) ? 'vault.ignored.seen' : 'vault.seen', `ask ${ask.id}: ${ask.answer}`);
+  if (ask.answer !== 'approve') return rejectVault(core, ticket, ask);
   const ready = ticket.config?.vault === undefined ? { skip: SKIP.gone } : await vaultReady(core.deps, ticket.config);
-  const revert = 'skip' in ready ? null : await git.droverCommit(ready.co, ask.subject);
-  const restore = revert && `Revert "${revert.message.slice(0, revert.message.indexOf('\n'))}"\n\n${revert.message.slice(revert.message.lastIndexOf('\n') + 1)}`;
-  const since = restore && !('skip' in ready) ? await git.commitsSince(ready.co, ask.subject) : undefined;
-  const made = since?.find(c => c.drover && c.message === restore);
-  const now = made && !('skip' in ready) ? await restoreNow(git, ready.co, ready.head, made) : null;
-  if (now === 'unread') throw new EngineError('bad_state', RESTORE_UNSURE);
-  if (ask.answer !== 'approve') {
-    // A reject never closes the ask without having looked for a restore drover made before it stopped: only a vault folder that is gone
-    // has none to look in. Every other refusal of the vault, and a git read that failed, is a state its owner can end.
-    if ('skip' in ready ? ready.skip !== SKIP.gone : revert === null || since === null) throw new EngineError('bad_state', RESTORE_UNKNOWN);
-    if (now === 'some') throw new EngineError('bad_state', RESTORE_KEPT);
-    if (now === 'in effect' && !('skip' in ready)) {
-      const undone = await git.revertPaths(ready.co, made!.sha, ready.branch);
-      if (!undone.ok) throw new EngineError('bad_state', undone.output === REVERT_UNREAD ? RESTORE_UNREAD : RESTORE_KEPT);
-      say(core, key, 'vault.revert', `restore ${made!.sha} made before the daemon stopped, reverted by ${undone.sha}`);
-    }
-    return say(core, key, 'vault.reject', plain(`${ask.subject}${ask.note ? `: ${ask.note}` : ''}${now === 'none' ? ` (the restore ${made!.sha} was changed since: nothing of it was left to undo)` : ''}`));
-  }
   if ('skip' in ready) throw new EngineError('bad_state', ready.skip);
+  const revert = await git.droverCommit(ready.co, ask.subject);
+  const made = revert ? await restoreOf(git, ready.co, ask.subject, revert.message) : undefined;
+  const now = made ? await restoreNow(git, ready.co, ready.head, made) : null;
+  if (now === 'unread') throw new EngineError('bad_state', RESTORE_UNSURE);
   if (now !== null && now !== 'in effect') throw new EngineError('bad_state', MOVED_ON);
   const back = made ? { ok: true as const, sha: made.sha } : revert && await git.revertPaths(ready.co, ask.subject, ready.branch);
   if (!back?.ok) throw new EngineError('bad_state', MOVED_ON);
@@ -580,6 +564,72 @@ export async function answerVault(core: Core, ticket: Ticket, ask: Ask): Promise
   say(core, key, 'vault.restore', `${ask.subject} reverted by ${back.sha}`);
   const restored = await git.droverCommit(ready.co, back.sha); // its own parent: the vault's owner may have committed since the revert
   recordWrites(core, key, (restored && await git.changes(ready.co, restored.parent, back.sha) || []).map(c => c.path), back.sha);
+  // The commits the restored notes describe: the source lines of the commit the revert undid (none in one an older daemon made).
+  const wrote = revert && await git.droverCommit(ready.co, revert.parent);
+  for (const line of (wrote?.message ?? '').split('\n').filter(l => l.startsWith('drover-source: '))) say(core, key, 'vault.source', line.slice('drover-source: '.length));
+}
+
+/**
+ * The restore drover made of the revert `subject` (whose message is `message`) among the commits since it, by the message `revertPaths`
+ * gives it; undefined when there is none, null when those commits cannot be read.
+ */
+async function restoreOf(git: GitReader, co: Checkout, subject: string, message: string): Promise<{ sha: string; parent: string } | null | undefined> {
+  const restore = `Revert "${message.slice(0, message.indexOf('\n'))}"\n\n${message.slice(message.lastIndexOf('\n') + 1)}`;
+  const since = await git.commitsSince(co, subject);
+  return since && since.find(c => c.drover && c.message === restore);
+}
+
+/**
+ * A reject of a reverted write: it leaves the revert as it is, and never closes the ask without having looked for a restore drover made
+ * before it stopped. The vault's history is read whatever its readiness (`vaultHistory`); nothing is looked at, and the reject goes
+ * through, when the vault is no longer the one the project names, or no repository is there. The revert not in that history (it was
+ * rewritten) has no restore to look for: through, and the log says so. A restore found:
+ * - in effect (every note as it left them): reverted, so the vault is again as the ask says; refused when that cannot be done
+ *   (`RESTORE_KEPT`; `RESTORE_UNREAD` when the revert was made and not read back), or while the vault is not ready for it (`RESTORE_WAITS`);
+ * - none of it (every note changed since: the owner reverted it, or a daemon did and died, or later commits changed them): through;
+ * - some of it: refused with what the owner can do so that a reject goes through (`RESTORE_KEPT`);
+ * - git cannot say: refused (`RESTORE_UNSURE`).
+ * No restore found: through, ready or not. Refused while git cannot read what it must, or drover may not read the vault (`RESTORE_UNKNOWN`).
+ */
+async function rejectVault(core: Core, ticket: Ticket, ask: Ask): Promise<void> {
+  const { git } = core.deps;
+  const key = ticket.key;
+  const subject = ask.subject!;
+  const through = (why = ''): void => say(core, key, 'vault.reject', plain(`${subject}${ask.note ? `: ${ask.note}` : ''}${why}`));
+  const unknown = (): never => { throw new EngineError('bad_state', RESTORE_UNKNOWN); };
+  const config = ticket.config;
+  if (config?.vault === undefined || vaultNamed(core, ticket) !== config.vault.path) return through(' (the vault is no longer the project\'s: nothing in it was looked at)');
+  const ready = await vaultReady(core.deps, config);
+  const co = 'skip' in ready ? await vaultHistory(core.deps, config) : ready.co;
+  if (co === null) return unknown();
+  if ('gone' in co) return through(` (${co.gone}: nothing in it was looked at)`);
+  const revert = await git.droverCommit(co, subject);
+  if (!revert) return await git.hasCommit(co, subject) === false ? through(' (the revert was not found in the vault\'s history, so no restore of it was looked for)') : unknown();
+  const made = await restoreOf(git, co, subject, revert.message);
+  if (made === null) return unknown();
+  if (!made) return through();
+  const head = 'skip' in ready ? (await git.facts(co))?.head : ready.head;
+  if (!head) return unknown();
+  const now = await restoreNow(git, co, head, made);
+  if (now === 'unread') throw new EngineError('bad_state', RESTORE_UNSURE);
+  if (now === 'some') throw new EngineError('bad_state', RESTORE_KEPT);
+  if (now === 'in effect') {
+    if ('skip' in ready) throw new EngineError('bad_state', RESTORE_WAITS(ready.skip));
+    const undone = await git.revertPaths(ready.co, made.sha, ready.branch);
+    if (!undone.ok) throw new EngineError('bad_state', undone.output === REVERT_UNREAD ? RESTORE_UNREAD : RESTORE_KEPT);
+    say(core, key, 'vault.revert', `restore ${made.sha} made before the daemon stopped, reverted by ${undone.sha}`);
+  }
+  through(now === 'none' ? ` (the restore ${made.sha} was changed since: nothing of it was left to undo)` : '');
+}
+
+/** The vault path the ticket's project names now, from its drover.yaml; the ticket's own when that cannot be read. Undefined: none. */
+function vaultNamed(core: Core, ticket: Ticket): string | undefined {
+  const project = core.deps.repo.getProject(ticket.project);
+  try {
+    return project ? loadProject(project.path).vault?.path : undefined;
+  } catch {
+    return ticket.config?.vault?.path;
+  }
 }
 
 /**

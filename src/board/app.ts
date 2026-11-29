@@ -255,15 +255,25 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
     })();
     return polling;
   };
-  const send = async (method: string, params: object) => {
+  // `grant`: an approval of a grant ask, after which the status says whether a standing rule was kept (`rule`), was there already, or none was.
+  const send = async (method: string, params: object, grant = false) => {
+    let outcome: string | null = null;
     try {
-      const warning = (await io.call(method, params) as { warning?: unknown } | null)?.warning; // a reject that could not take its notes file
-      if (typeof warning === 'string') say(new RpcError('warning', warning));
+      const r = await io.call(method, params) as { warning?: unknown; rule?: { id?: unknown; kept?: unknown } } | null;
+      if (typeof r?.warning === 'string') say(new RpcError('warning', r.warning)); // a reject that could not take its notes file
+      else if (grant && (params as { answer?: unknown }).answer === 'approve') {
+        outcome = !r?.rule ? 'approved once: no standing rule was kept'
+          : r.rule.kept === 'already' ? `standing rule ${Number(r.rule.id)} was kept already` : `standing rule ${Number(r.rule.id)} kept: drover rules lists it`;
+      }
     } catch (e) {
       say(e);
       draw();
     }
     await poll();
+    if (outcome === null) return;
+    // Said after the poll, before what it says of the answered ask that went.
+    set({ ...ui, status: ui.status ? `${outcome}; ${ui.status}` : outcome });
+    draw();
   };
 
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -318,7 +328,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
       set(r.ui.mode === 'detail' && view ? { ...r.ui, scroll: Math.min(r.ui.scroll ?? 0, detailMax(view, r.ui, cols, rows, detail)) } : seenOnly(r.ui, ui, view, cols, rows));
       draw();
       if (r.quit) break;
-      if (r.send) void send(r.send.method, r.send.params);
+      if (r.send) void send(r.send.method, r.send.params, ask?.kind === 'grant');
       else if (opened && ui.mode === 'detail') void poll();
     }
   } finally {

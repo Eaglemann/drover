@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { BOARD_MAX_WHY, BOARD_WHY_KINDS, type BoardView, boardOrder, follow, PASTE, press, REMEMBER, REMEMBER_HINT, REMEMBER_UNSEEN, selection, type Ui, WHY_HINT, WHY_LONG, whyLength } from '../../src/board/keys';
+import { BOARD_MAX_WHY, BOARD_WHY_KINDS, type BoardView, boardOrder, follow, PASTE, press, REMEMBER, REMEMBER_HINT, REMEMBER_SPELLED, REMEMBER_UNSEEN, selection, type Ui, WHY_HINT, WHY_LONG, whyLength } from '../../src/board/keys';
 import { cleanWhy, MAX_WHY, WHY_KINDS } from '../../src/engine/why';
 import { RULE_LASTS } from '../../src/cli/format';
 import { ask, project, review, reviewing, sketch, ticket, ui } from './helpers-board';
@@ -604,7 +604,7 @@ test('on a rememberable grant the reason line opened from its detail offers reme
   const view = viewWith({ kind: 'grant', rememberable: true });
   expect(REMEMBER).toBe('remember:');
   expect(REMEMBER_HINT).toBe(`type your reason, then enter; start it with remember: to keep a standing rule; esc leaves the ask open. ${RULE_LASTS}`);
-  expect(RULE_LASTS).toBe('A standing rule outlasts this ticket: it lets this persona run this exact command from this repo and folder in every later ticket of the project, with no ask, and it runs whatever the files hold then; drover rules remove <id> --why <text> drops it.');
+  expect(RULE_LASTS).toBe('A standing rule outlasts this ticket: in every later ticket of the project it lets this persona, lacking run_tests or read_code, run this exact command from this repo and folder with no ask for that power; never-auto commands, important changes, the scope fence and the stage\'s diff check still ask, and it runs whatever the files hold then. drover rules remove <id> --why <text> drops it.');
   // From the detail (o), enter or w opens a line that may remember; enter held down there still sends nothing.
   const detail = press(inbox, 'o', view).ui;
   let held = press(detail, 'enter', view);
@@ -618,8 +618,13 @@ test('on a rememberable grant the reason line opened from its detail offers reme
   // The word typed before the reason remembers; a reason without it approves once.
   expect(keys(inbox, view, 'o', 'w', ...'remember: it installs', 'enter').send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: ' it installs', remember: true } });
   expect(press(seenLine('it installs'), 'enter', view).send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: 'it installs' } });
-  for (const text of ['Remember: it installs', 'remember it installs', 'it installs remember:']) {
+  for (const text of ['remember it installs', 'it installs remember:']) {
     expect(press(seenLine(text), 'enter', view).send).toEqual({ method: 'ask.answer', params: { id: 7, answer: 'approve', why: text } });
+  }
+  // The word in another case or after a space is the human meaning to remember: nothing is sent, and the line says how it is written.
+  for (const text of ['Remember: it installs', ' remember: it installs']) {
+    const r = press(seenLine(text), 'enter', view);
+    expect([r.send, r.ui.status]).toEqual([undefined, REMEMBER_SPELLED]);
   }
   // The word alone is no reason; and a paste never sends, whatever it holds.
   for (const text of ['remember:', 'remember:   ']) expect(press(seenLine(text), 'enter', view)).toMatchObject({ ui: { status: REMEMBER_HINT } });
@@ -632,7 +637,8 @@ test('on a rememberable grant the reason line opened from its detail offers reme
 
 test('a reason line opened from the inbox list, where the command is not shown, refuses remember: and sends nothing (fix round, A1)', () => {
   const view = viewWith({ kind: 'grant', rememberable: true });
-  expect(REMEMBER_UNSEEN).toBe('remember: is taken only on a reason line opened from the ask\'s detail (o, then w) with the whole command on screen; nothing was sent');
+  expect(REMEMBER_UNSEEN).toBe('remember: needs the whole command on screen: esc, o, j/k, w; nothing sent');
+  expect(REMEMBER_SPELLED).toBe('write remember: in lower case, first on the line; nothing sent');
   const line = press(inbox, 'enter', view).ui;
   expect(line.mode).toEqual({ input: 'why', text: '' });
   const r = keys(inbox, view, 'enter', ...'remember: it installs', 'enter');

@@ -119,6 +119,22 @@ export async function vaultReady(deps: { git: GitReader }, config: ProjectConfig
 }
 
 /**
+ * The vault's checkout as far as its history may be read, ready or not (in the middle of a merge, on no branch, too dirty for a
+ * Keeper): the folder its own, its `.git` a directory of its own, and its git config held to the allow-list, as `vaultReady` asks
+ * first. `gone`: no repository is there to read (no folder, or no `.git` folder of its own), with the reason. Null when drover may
+ * not read it: its path or its git config is refused.
+ */
+export async function vaultHistory(deps: { git: GitReader }, config: ProjectConfig): Promise<Checkout | { gone: string } | null> {
+  const path = config.vault?.path;
+  if (path === undefined) return { gone: SKIP.gone };
+  if ((vaultTempProblem(path) ?? vaultPathProblem(path, { root: config.root, repos: Object.values(config.repos), state: stateDir() })) !== null) return null;
+  if (!ownDir(path)) return { gone: SKIP.gone };
+  if (!lstatSync(join(path, '.git'), { throwIfNoEntry: false })?.isDirectory()) return { gone: SKIP.notRepo };
+  const co: Checkout = { path, gitDir: join(path, '.git') };
+  return await unsafeConfig(deps.git, 'vault', co, { trusted: config.trustedGitPrograms ?? [], trees: [path] }) === null ? co : null;
+}
+
+/**
  * What the daemon keeps of the vault when a Keeper seat is about to start, in the seat's control directory, which no agent reaches
  * (remember.ts `beforeKeeper`): the checkout it was found ready at, what its owner had uncommitted there (`dirty`, as `vaultReady`
  * gives it), its ignored files (null: not compared), the trees of the ticket's worktrees (null: not taken), and the whole message

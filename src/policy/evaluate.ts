@@ -39,7 +39,7 @@
 import { basename, dirname, join, resolve } from 'node:path';
 import { realVault, underTest } from '../config/vault';
 import { seatIdOf, turnIdOf } from '../paths';
-import type { AgentKind, Power } from '../types';
+import { type AgentKind, type Power, RULE_POWERS } from '../types';
 import { type Action, actionKey, findUnder, inside, kindOf, looksInto, lookups, MAX_COMMAND, Over, patchActions, real, realNearest, realPaths, ruleSpot } from './actions';
 import { fold, globBase, matches } from './glob';
 import { neverAuto, type SecretFile } from './never';
@@ -58,9 +58,9 @@ export interface RunPolicy {
   /**
    * The human's standing rules for this run's persona in its project (engine/grants.ts): each one exact shell command text, run from `dir`
    * of the worktree of `repo` (actions.ts `ruleSpot`). Weaker than a grant: judged after the hard denials, the never-auto rules and every
-   * ask-first rule the command meets, it stands in only for what it was made from: one missing power, or writes outside the fence. Left out: none.
+   * ask-first rule the command meets, it stands in only for what it was made from: a missing `run_tests` or `read_code`. Left out: none.
    */
-  rules?: { id: number; repo: string; dir: string; command: string; lifts: string }[];   // `lifts`: the one power it stands in for, or `fence`
+  rules?: { id: number; repo: string; dir: string; command: string; lifts: string }[];   // `lifts`: the one power it stands in for
   overBudget: boolean;
   /** A judge is seated on what this run reported (daemon/agents.ts `decide`): until its verdict is in, the run's agent is denied everything but its own drover command. */
   reviewed?: boolean;
@@ -280,11 +280,8 @@ function judge(p: RunPolicy, a: Action): Verdict {
     return category !== undefined && !p.approved.some(e => e.repo === repo && tidy(e.path) === rel) ? category : undefined;
   };
 
-  /**
-   * Steps 6 to 9 for a write of the real path `path`, under the grant key `key`; `subject` is what a title shows. `remove`: it takes the path away.
-   * `lifts`: a command's write judged again under standing rules (see the end of `judge`): the powers they name, and the fence when one names it, deny nothing; all else is judged as ever.
-   */
-  const judgeWrite = (path: string, key: string, subject: string, whole = false, remove = false, restores = false, lifts: ReadonlySet<string> = NONE): Verdict => {
+  /** Steps 6 to 9 for a write of the real path `path`, under the grant key `key`; `subject` is what a title shows. `remove`: it takes the path away. */
+  const judgeWrite = (path: string, key: string, subject: string, whole = false, remove = false, restores = false): Verdict => {
     const worktree = worktreeOf(path, whole);
     // The vault, for the seat that keeps it: a file strictly inside it (what it may not write there was refused before this: `vaultDenied`, the never-auto rules).
     if (!worktree && vault !== null && p.can.includes('write_vault') && path !== vault && inside(vault, path) && !whole && !remove) return { decision: 'allow' };
@@ -293,7 +290,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
     const { repo } = worktree;
     if (!p.can.includes('edit_code')) {
       const power: Power = rel === 'ARCHITECTURE.md' || rel.startsWith('docs/decisions/') ? 'edit_docs' : 'edit_code';
-      if (!p.can.includes(power) && !lifts.has(power)) return { decision: 'deny', reason: 'power', key, title: `outside powers (${power}): ${subject}`, power };
+      if (!p.can.includes(power)) return { decision: 'deny', reason: 'power', key, title: `outside powers (${power}): ${subject}`, power };
     }
     // A decision record of the ticket, made or changed by the pr stage's persona in a repo with an approved important change: no ask, and
     // outside the fence (spec section 12, layer 4). Its removal, and everything else that persona writes, is judged as any write is.
@@ -305,7 +302,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
     // a new top-level folder is made only by creating something in it: taking away what is not there makes none
     const newFolder = !remove && top !== rel && kindOf(join(worktree.path, top)) === null;
     const fenced = rel === '.' ? fence.includes('.') : fence.some(e => e === '.' || covers(e, rel));
-    if (!lifts.has('fence') && (!fenced || (newFolder && !fence.some(e => e !== '.' && inside(top, tidy(e)))))) {
+    if (!fenced || (newFolder && !fence.some(e => e !== '.' && inside(top, tidy(e))))) {
       return { decision: 'deny', reason: 'fence', key, title: `edit outside the fence: ${repo}:${rel}`, repo, path: rel };
     }
     return { decision: 'allow' };
@@ -453,7 +450,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
   if (rule === 'outside') return { decision: 'deny', reason: 'never_auto', key, title: `outside: ${subject}: writes outside the worktrees; scratch files belong in ${run}` };
   if (rule) return { decision: 'deny', reason: 'never_auto', key, title: `${rule}: ${subject}` };
 
-  /** Steps 8 and 9: the class or power, then what the command writes. `lifts`: judged again under standing rules, with what they stand in for denying nothing. */
+  /** Steps 8 and 9: the class or power, then what the command writes. `lifts`: judged again under a standing rule, the class's power it stands in for. */
   const powerAndWrites = (lifts: ReadonlySet<string>): Verdict => {
     // A `cd`, or a `git -C`, is reading only when it stays in the worktrees or the ticket folder.
     // And `git` reads only in a worktree of the ticket: anywhere else the folder's own `.git/config` decides what it runs.
@@ -465,8 +462,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
     // What the command itself says it writes or deletes in a worktree is judged as that write.
     for (const t of parsed.commands.flatMap(c => c.writes)) {
       if (inside(run, t.path)) continue;
-      // A path the command reaches through a symbolic link is not what its text named: no rule lifts the fence for it.
-      const v = judgeWrite(t.path, key, subject, t.within, t.remove, t.restores, t.through ? new Set([...lifts].filter(l => l !== 'fence')) : lifts);
+      const v = judgeWrite(t.path, key, subject, t.within, t.remove, t.restores);
       if (v.decision === 'deny' || t.restores) {
         if (v.decision === 'deny') return v;
         continue; // committed content put back: nothing in the folder to ask about
@@ -481,7 +477,7 @@ function judge(p: RunPolicy, a: Action): Verdict {
           && (t.only === undefined || matches(fold(t.only), fold(basename(file)))) && important(worktree.repo, file.slice(worktree.path.length + 1)) !== undefined;
       };
       const found = findUnder(dir, asks);
-      if (found !== null && found !== dir) return judgeWrite(found, key, subject, false, true, false, lifts);
+      if (found !== null && found !== dir) return judgeWrite(found, key, subject, false, true);
       // too large to look through: taken to hold one
       const worktree = worktreeOf(dir, true);
       const category = Object.keys(p.askFirst)[0];
@@ -491,14 +487,14 @@ function judge(p: RunPolicy, a: Action): Verdict {
   };
   const verdict = powerAndWrites(NONE);
   // The standing rules of the human's for this exact text, run from this folder of this repo (RunPolicy `rules`). They are weaker than a
-  // grant: they come after every hard denial and the never-auto rules above, and each stands in only for what it was made from, one power
-  // or the fence. So where nothing but those denied, steps 8 and 9 are judged again with only those lifted: an ask-first file the command
-  // writes, or one under what it removes, still asks (the first pass stops at the first denial, so it may not have looked), and so does any
-  // other power or the fence when no rule names it. Their allow spends nothing (`rules`, not `uses`).
-  if (verdict.decision !== 'deny' || (verdict.reason !== 'power' && verdict.reason !== 'fence')) return verdict;
+  // grant: they come after every hard denial and the never-auto rules above, and each stands in only for what it was made from, a missing
+  // `run_tests` or `read_code` (types.ts `RULE_POWERS`): the power of the command's class. So where that power denied, steps 8 and 9 are
+  // judged again with it lifted: every write the command makes is judged as ever (the edit powers, an ask-first file, one under what it
+  // removes, the fence: the first pass stops at the first denial, so it may not have looked). Their allow spends nothing (`rules`, not `uses`).
+  if (verdict.decision !== 'deny' || verdict.reason !== 'power' || !RULE_POWERS.includes(verdict.power)) return verdict;
   const spot = ruleSpot(worktrees, cwd);
-  const standing = spot ? (p.rules ?? []).filter(r => r.repo === spot.repo && r.dir === spot.dir && r.command === a.command.replace(/\n$/, '')) : [];
+  const standing = spot ? (p.rules ?? []).filter(r => r.repo === spot.repo && r.dir === spot.dir && r.command === a.command.replace(/\n$/, '') && r.lifts === verdict.power) : [];
   if (!standing.length) return verdict;
-  const again = powerAndWrites(new Set(standing.map(r => r.lifts)));
+  const again = powerAndWrites(new Set([verdict.power]));
   return again.decision === 'allow' ? { decision: 'allow', rules: standing.map(r => r.id) } : again;
 }

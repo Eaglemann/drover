@@ -5,6 +5,7 @@ import { cliPath } from '../../src/agents/channel';
 import { Engine } from '../../src/engine/engine';
 import type { CheckRunner } from '../../src/engine/check';
 import type { Change, Committed } from '../../src/engine/git';
+import { madeFor } from '../../src/engine/stage-diff';
 import { ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { Repo } from '../../src/store/repo';
@@ -369,8 +370,9 @@ test('a run whose diff record is gone when its pane is closed for the commit is 
   await engine.idle();
   expect(actions(env.repo)).not.toContain('recover.interrupt');
   expect(env.repo.runsFor('S-1').filter(r => r.stageId === 'build')).toHaveLength(1);
-  expect(env.repo.getRun(env.run.id)).toMatchObject({ round: 1 });
-  expect(env.repo.getRun(env.run.id)!.state).not.toBe('interrupted');
+  // With no record of what was judged, the diff check judges the stage's changes again, and asks the human about them (C8).
+  expect(env.repo.getRun(env.run.id)).toMatchObject({ round: 1, state: 'checking' });
+  expect(env.repo.openAsks().map(a => [a.kind, a.title, a.runId])).toEqual([['diff', 'build: 2 change(s) need your approval', env.run.id]]);
 });
 
 test('a daemon that dies right after git made the stage\'s commit finds that commit after the restart and makes none twice', async () => {
@@ -603,6 +605,18 @@ test('what a commit hook changed and needs a human is asked about before the sta
   expect(env.repo.getRun(env.run.id)!.state).toBe('passed');
   expect(env.repo.logFor('S-1').filter(e => e.action === 'stage.commit')).toHaveLength(1);
   expect(liveRun(env.repo).stageId).toBe('review');
+});
+
+test('drover\'s own commit stays the run\'s when a hook changed it: kept while the hook\'s changes are asked about, and after they are approved (C6)', async () => {
+  const env = await at('build');
+  env.git.edit(env.api, [{ path: 'src/a.ts', status: 'M' }]);
+  hooked(env, [{ path: 'package.json', status: 'M' }]);
+  await done(env);
+  const sha = env.repo.logFor('S-1').find(e => e.action === 'stage.commit')!.reason!.split(' ')[1];
+  const made = () => madeFor(env.repo.getTicket('S-1')!, env.repo.getRun(env.run.id)!, 'api');
+  expect(made()).toBe(sha); // what `lastHead` names for the vault's source line
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(made()).toBe(sha);
 });
 
 test('rejecting what a commit hook changed stops the stage for the human: no agent can undo a commit', async () => {

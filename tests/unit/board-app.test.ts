@@ -992,9 +992,81 @@ test('from a detail that did not show the whole command, the remember word sends
   await until(() => io.screen().includes('line 0'), 'the detail');
   expect(io.screen()).not.toContain('| shell:bun install');
   io.press('w', ...'remember: ok', 'enter');
-  await until(() => io.screen().includes('remember: is taken only'), 'the refusal');
+  await until(() => io.screen().includes('remember: needs the whole command on screen'), 'the refusal');
   await tick(60);
   expect(io.calls.some(c => c[0] === 'ask.answer')).toBe(false);
   io.press('ctrl-c'); // q is text in an open line
   expect(await done).toBe(0);
+});
+
+// ---- what the board says after remembering, and how it refuses (final fix wave, part 2: F3, F4) ----
+
+/** The board of `rememberView` until an answer is sent, then an empty inbox (the answered ask is gone); `rule`: what the answer says it kept. */
+function answering(rule?: { id: number; kept: 'new' | 'already' }) {
+  let answered = false;
+  return scripted((method) => {
+    if (method === 'ask.answer') return (answered = true, rule ? { ok: true, rule: { ...rule, persona: 'p', repo: 'api', dir: '.', command: 'bun install', lifts: 'run_tests' } } : { ok: true });
+    return method === 'board' ? (answered ? { projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [] })] } : rememberView()) : { ok: true };
+  });
+}
+
+test.each<[string, { id: number; kept: 'new' | 'already' } | undefined, string, string]>([
+  ['a rule kept', { id: 3, kept: 'new' }, 'remember: ok', 'standing rule 3 kept: drover rules lists it'],
+  ['a rule there already', { id: 3, kept: 'already' }, 'remember: ok', 'standing rule 3 was kept already'],
+  ['an approval once', undefined, 'ok', 'approved once: no standing rule was kept'],
+])('after a grant approval the board says what became of it: %s (F3)', async (_n, rule, typed, said) => {
+  const io = answering(rule);
+  const done = runBoard(io, { intervalMs: 1000 });
+  await until(() => io.screen().includes('+ INBOX (1)'), 'the first frame');
+  io.press('tab', 'o');
+  await until(() => io.screen().includes('| shell:bun install'), 'the detail');
+  io.press('w', ...typed, 'enter');
+  await until(() => io.screen().includes(said), 'the outcome');
+  expect(io.calls.find(c => c[0] === 'ask.answer')![1]).toMatchObject({ id: 7, answer: 'approve', ...(typed.startsWith('remember:') ? { remember: true } : {}) });
+  io.press('ctrl-c');
+  expect(await done).toBe(0);
+});
+
+test('a reason that starts with the remember word misspelled (other case, a space before) sends nothing, and the line says how it is written (F3)', async () => {
+  for (const typed of ['Remember: ok', ' remember: ok', 'REMEMBER: ok']) {
+    const io = answering();
+    const done = runBoard(io, { intervalMs: 1000 });
+    await until(() => io.screen().includes('+ INBOX (1)'), 'the first frame');
+    io.press('tab', 'o');
+    await until(() => io.screen().includes('| shell:bun install'), 'the detail');
+    io.press('w', ...typed, 'enter');
+    await until(() => io.screen().includes('write remember: in lower case, first on the line; nothing sent'), 'the refusal');
+    await tick(60);
+    expect(io.calls.some(c => c[0] === 'ask.answer')).toBe(false);
+    io.press('ctrl-c');
+    await done;
+  }
+});
+
+test('the refusal of the remember word is shown whole at 80 columns, and the standing-rule line stands below the command (F4)', async () => {
+  const unseen = answering();
+  unseen.size = () => ({ cols: 80, rows: 16 });
+  (unseen as { call: BoardIO['call'] }).call = async <T>(method: string, params: object) => (unseen.calls.push([method, params]), (method === 'board' ? rememberView(30) : { ok: true }) as T);
+  const done = runBoard(unseen, { intervalMs: 1000 });
+  await until(() => unseen.screen().includes('+ INBOX (1)'), 'the first frame');
+  unseen.press('tab', 'o');
+  await until(() => unseen.screen().includes('line 0'), 'the detail');
+  unseen.press('w', ...'remember: ok', 'enter');
+  await until(() => unseen.lines().some(l => l.includes('remember: needs the whole command on screen: esc, o, j/k, w; nothing sent')), 'the whole refusal');
+  unseen.press('ctrl-c');
+  await done;
+  // A narrow pane with a short command: the command is on screen first, and remembering is taken.
+  const narrow = answering({ id: 3, kept: 'new' });
+  narrow.size = () => ({ cols: 30, rows: 24 });
+  const running = runBoard(narrow, { intervalMs: 1000 });
+  await until(() => narrow.screen().includes('INBOX (1)'), 'the first frame');
+  narrow.press('tab', 'o');
+  await until(() => narrow.screen().includes('| shell:bun install'), 'the detail');
+  const lines = narrow.lines();
+  expect(lines.findIndex(l => l.includes('| in "/wt/api"'))).toBeLessThan(lines.findIndex(l => l.includes('to keep a standing')));
+  narrow.press('w', ...'remember: ok', 'enter');
+  await until(() => narrow.calls.some(c => c[0] === 'ask.answer'), 'the answer');
+  expect(narrow.calls.find(c => c[0] === 'ask.answer')![1]).toEqual({ id: 7, answer: 'approve', why: ' ok', remember: true });
+  narrow.press('ctrl-c');
+  await running;
 });

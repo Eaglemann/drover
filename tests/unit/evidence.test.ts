@@ -595,3 +595,13 @@ test('the Vault part keeps its source lines above its cap: sources first, then t
   expect(text).toContain(`## Vault\nsource: api ${'c'.repeat(40)}\nwrite: "notes/n0.md" ${'a'.repeat(40)}\n`);
   expect(text).toContain(`write: "notes/n199.md" ${'a'.repeat(40)}\nand 1 more\n`);
 });
+
+test('a worktree drover adopted after a crash, and a pane it left open, are in evidence.md, after the vault (C7)', async () => {
+  const env = await flowEnv();
+  await atSpec(env);
+  expect(textOf(env)).not.toContain('## Crash recovery'); // none: no section
+  env.repo.log({ ticket: 'S-1', actor: 'daemon', action: 'worktree.adopt', reason: '/wt/api on drover/s-1: made by herdr and recorded nowhere; it is used' });
+  env.repo.log({ ticket: 'S-1', actor: 'daemon', action: 'pane.orphan', reason: 'p9: no run, seat or turn records it; drover cannot tell whether it split it, so it is left open' });
+  expect(textOf(env)).toEndWith('\n## Vault\nno vault write\n\n## Crash recovery\nworktree adopted: /wt/api on drover/s-1: made by herdr and recorded nowhere; it is used\n'
+    + 'pane left open: p9: no run, seat or turn records it; drover cannot tell whether it split it, so it is left open\n');
+});

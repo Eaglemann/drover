@@ -1102,7 +1102,7 @@ test('a daemon that dies right after it split a real agent\'s pane: after the re
   expect(env.repo.logFor('S-1').filter(e => e.action === 'pane.orphan' && e.reason!.includes(split[0]!))).toHaveLength(1);
 });
 
-test('a daemon that dies right after it typed a real agent\'s launch prompt: after the restart that pane is closed and the stage starts once more, in its first round', async () => {
+test('a daemon that dies right after it typed a real agent\'s launch prompt: after the restart that pane is closed and the stage starts once more, in the same round', async () => {
   crashable();
   const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
   writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE);
@@ -1115,6 +1115,23 @@ test('a daemon that dies right after it typed a real agent\'s launch prompt: aft
   expect((await env.herdr.snapshot()).some(p => p.paneId === first!.paneId)).toBe(false);
   expect(second).toMatchObject({ state: 'working', round: 1 }); // a run still starting worked on nothing: no attempt used
   expect(env.herdr.calls.filter(c => c.method === 'prompt').map(c => c.args[0])).toEqual([first!.paneId, second!.paneId]);
+});
+
+test('a launch cut at its prompt in round 2 hands its successor round 2 and its limit count, not round 1 (C3)', async () => {
+  crashable();
+  const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE);
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  await env.engine.idle();
+  const run = env.repo.liveRuns()[0]!;
+  env.repo.updateRun(run.id, { limited: 1 });
+  env.herdr.killPane(run.paneId!); // lost: its successor is in round 2, and that one's launch is cut at its prompt
+  await crashAt('prompt.typed', env, async () => {
+    await env.engine.tick();
+    await env.engine.idle();
+  });
+  expect(env.repo.runsFor('S-1').map(r => [r.n, r.state, r.round, r.limited])).toEqual([[1, 'interrupted', 1, 1], [2, 'interrupted', 2, 1], [3, 'working', 2, 1]]);
 });
 
 test('a claude stage whose pane shows the trust dialog fails, and nothing is typed into the dialog', async () => {

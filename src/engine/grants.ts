@@ -10,7 +10,7 @@ import { real, ruleSpot } from '../policy/actions';
 import { inRunDir } from '../policy/run-policy';
 import { widen, widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
-import type { Actor, Ask, Grant, Proposal, Rule } from '../types';
+import { type Actor, type Ask, type Grant, type Proposal, type Rule, RULE_POWERS } from '../types';
 import { insertAsk, logApplied } from './asks';
 import type { Core } from './core';
 import { EngineError } from './errors';
@@ -121,7 +121,9 @@ export function applyGrant(core: Core, ask: Ask): void {
 /*
  * Standing rules (plan 6). The human's `--remember` on the approval of a grant ask makes one: the exact text of the one shell command the
  * ask carries, for the run's persona in the ticket's project, run from the same repo and folder (policy/evaluate.ts judges it). A rule
- * stands in only for what a missing power or the fence denied: so only such a denial is remembered, and only by the human's own answer.
+ * stands in only for a missing `run_tests` or `read_code` (`RULE_POWERS`): so only such a denial is remembered, and only by the human's
+ * own answer. A command the fence or a missing edit power denied writes files, which the stage's diff check asks about in every ticket
+ * whatever a rule says: it is never remembered.
  * It outlives the ticket in which the human read the command, and what the text runs may be files an agent wrote (`bun install` runs
  * package.json's scripts): `drover rules` lists them and `drover rules remove` drops one.
  */
@@ -132,11 +134,13 @@ export const NOT_REMEMBERED = {
   reject: '--remember goes with approve: a reject makes no standing rule.',
   several: 'this ask carries more than one grant, and a standing rule is made from an ask that carries one shell command. Approve it without --remember.',
   shell: 'a standing rule is for a shell command, and this grant is for a file or a tool. Approve it without --remember.',
-  reason: 'a standing rule stands in only for a missing power or the scope fence, and this command was denied for something else (never-auto, an important change), which is asked about every time. Approve it without --remember.',
+  reason: 'a standing rule stands in only for a missing run_tests or read_code power, and this command was denied for something else (never-auto, an important change), which is asked about every time. Approve it without --remember.',
+  writes: 'a standing rule stands in only for a missing run_tests or read_code power: this command was denied by the scope fence or for edit_code or edit_docs, so it writes files, which the stage\'s diff check asks about all the same. Approve it without --remember.',
   outside: 'a standing rule names a folder in one of the ticket\'s worktrees, and this command did not run in one, or its ticket works in its run directory. Approve it without --remember.',
   full: `this project has ${MAX_RULES} standing rules, the most it may have: drover rules remove <id> --why <text> drops one. Or approve it without --remember.`,
   long: 'a standing rule is kept only for a command of one line and at most 300 characters, which can be read whole where it is approved. Approve it without --remember.',
-  unprintable: 'a standing rule is kept only for a command whose every character prints as itself, and this one holds a control, format or line-separator character. Approve it without --remember.',
+  unprintable: 'a standing rule is kept only for a command, folder and repo whose every character prints as itself, and this one holds a control, format or line-separator character. Approve it without --remember.',
+  worktree: 'this command names the ticket\'s own worktree, which no later ticket has, so a standing rule for it would never apply again. Approve it without --remember.',
 };
 export const RULE_WHY = `removing a standing rule needs your reason: drover rules remove <id> --why "<one line>", of 1 to ${MAX_WHY} characters.`;
 
@@ -147,8 +151,8 @@ export const ruleLine = (r: Rule, who = false): string => `rule ${r.id} (ask ${r
 export const MAX_RULE_COMMAND = 300;
 
 /**
- * What the approval of `ask` would keep as a standing rule, from the ask alone: its one shell grant, denied for one missing power or by
- * the fence, of a command of one line and at most `MAX_RULE_COMMAND` characters, run in one of the ticket's worktrees by a stage persona of
+ * What the approval of `ask` would keep as a standing rule, from the ask alone: its one shell grant, denied for a missing `run_tests` or
+ * `read_code`, of a command of one line and at most `MAX_RULE_COMMAND` characters, run in one of the ticket's worktrees by a stage persona of
  * a ticket that works there, in a project with room for one more; with the rule already kept for it, if there is one. Else what keeps it
  * from one (a key of `NOT_REMEMBERED`). The board offers remembering by this (`rememberable`), and the answer is refused by it (`ruleOf`).
  */
@@ -160,19 +164,25 @@ function ruleFrom(repo: Repo, ask: Ask): { rule: Omit<Rule, 'id' | 'createdAt' |
   const m = g && /^shell:([\s\S]*)\nin ("[^\n]*")$/.exec(g.key); // actions.ts `actionKey`: the real folder is its last line
   if (!g || !m) return 'shell';
   const { reason, power } = detailOf(g);
-  const lifts = reason === 'fence' ? 'fence' : reason === 'power' && typeof power === 'string' ? power : null;
+  if (reason === 'fence' || (reason === 'power' && (power === 'edit_code' || power === 'edit_docs'))) return 'writes';
+  const lifts = reason === 'power' && typeof power === 'string' && RULE_POWERS.includes(power) ? power : null;
   if (lifts === null) return 'reason';
   const command = m[1]!;
-  // What the ask shows, the board wraps and the CLI prints is then the text kept: no character there splits a line (CR, U+2028), hides
-  // (U+200B), turns text around (U+202E) or prints as `?` (cli/format.ts `plain`).
-  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(command)) return 'unprintable';
+  // What the ask shows, the board wraps and the CLI prints is then the text kept, its folder and repo too: no character there splits a line
+  // (CR, U+2028), hides (U+200B), turns text around (U+202E) or prints as `?` (cli/format.ts `plain`).
+  const unprintable = (text: string): boolean => /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text);
+  if (unprintable(command)) return 'unprintable';
   if ([...command].length > MAX_RULE_COMMAND) return 'long';
   const ticket = repo.getTicket(ask.ticket)!;
   const { persona } = repo.getRun(ask.runId)!;
   // A review's or a drift report's agent works in its run directory: its worktree is not the persona's own work, and gets no rule.
-  const spot = inRunDir(ticket) ? null : ruleSpot(repo.worktreesFor(ticket.key).map(w => ({ repo: w.repo, path: real(w.path) })), JSON.parse(m[2]!) as string);
+  const worktrees = repo.worktreesFor(ticket.key);
+  const spot = inRunDir(ticket) ? null : ruleSpot(worktrees.map(w => ({ repo: w.repo, path: real(w.path) })), JSON.parse(m[2]!) as string);
   const project = repo.getProject(ticket.project);
   if (!spot || persona === null || !project) return 'outside';
+  if (unprintable(spot.repo) || unprintable(spot.dir)) return 'unprintable';
+  // The ticket's own worktree, named in the text, is a path no later ticket has: such a rule would never match again.
+  if (worktrees.some(w => command.includes(w.path) || command.includes(real(w.path)))) return 'worktree';
   const rule = { project: ticket.project, persona, ...spot, command, lifts, root: real(project.path), askId: ask.id };
   const rules = repo.rulesFor(ticket.project);
   const kept = rules.find(r => r.persona === persona && r.repo === spot.repo && r.dir === spot.dir && r.command === command && r.lifts === lifts) ?? null;

@@ -193,6 +193,11 @@ export interface GitReader {
    */
   droverCommit(co: Checkout, sha: string): Promise<{ parent: string; message: string } | null>;
   /**
+   * Whether the object `sha` is in the repository at all: false when git says it is not there (a history rewritten, its commits
+   * pruned), null when git could not tell (it failed, or `sha` is no object id). What `droverCommit`'s null cannot say.
+   */
+  hasCommit(co: Checkout, sha: string): Promise<boolean | null>;
+  /**
    * The commits that are in the head's history and not in `from`'s, newest first, at most 1000: each with whether it is one drover made
    * (as `droverCommit` judges), its first parent and its whole message. Null when git fails or `from` is no commit id.
    */
@@ -1095,6 +1100,13 @@ export const realGit: GitReader = {
   async droverCommit(co, sha) {
     const git = await inVault(co);
     return git && droverCommit(git, sha);
+  },
+
+  // `cat-file -e`: 0 there, 1 not there, anything else git failing.
+  async hasCommit(co, sha) {
+    const git = OBJECT_ID.test(sha) ? await inVault(co) : null;
+    const { code } = git ? await git(['cat-file', '-e', sha]) : { code: -1 };
+    return code === 0 ? true : code === 1 ? false : null;
   },
 
   // Each entry is `<origin>\0<key>\n<value>\0`; an origin that is no file (the command line, a blob) names no path.

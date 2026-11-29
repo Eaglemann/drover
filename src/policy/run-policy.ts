@@ -7,7 +7,7 @@ import { vaultAt } from '../engine/vault';
 import { orderedWorktrees } from '../engine/worktrees';
 import { stateDir, ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
-import type { Persona, Rule, Seat, StageRun, SupervisorRun, Ticket } from '../types';
+import { type Persona, type Rule, RULE_POWERS, type Seat, type StageRun, type SupervisorRun, type Ticket } from '../types';
 import { real } from './actions';
 import type { RunPolicy } from './evaluate';
 import { readApproved } from './scope';
@@ -20,12 +20,13 @@ import { readApproved } from './scope';
 export const inRunDir = (ticket: Ticket): boolean => ticket.kind === 'review' || ticket.kind === 'drift';
 
 /**
- * Whether a standing rule applies: its project is still at the folder it was made in (by real path). Another folder added under the
- * project's name is another codebase, and the rule waits until the project is back there. Persona and repo are matched by name only.
+ * Whether a standing rule applies: it stands in for one of `RULE_POWERS` (one an earlier drover kept for the fence or an edit power never
+ * does), and its project is still at the folder it was made in (by real path). Another folder added under the project's name is another
+ * codebase, and the rule waits until the project is back there. Persona and repo are matched by name only.
  */
 export const ruleApplies = (repo: Repo, rule: Rule): boolean => {
   const project = repo.getProject(rule.project);
-  return project !== null && real(project.path) === rule.root;
+  return RULE_POWERS.includes(rule.lifts) && project !== null && real(project.path) === rule.root;
 };
 
 /**

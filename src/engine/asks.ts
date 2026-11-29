@@ -21,7 +21,7 @@ import { driftTask } from './drift';
 import { briefTask } from './prreview';
 import { answerDiff, finishStage, judged } from './stage-diff';
 import { answerMissingWorktree, missingWorktreeOpen } from './worktree-recovery';
-import { hasOpenAsk, interrupt, notReconciled, paneLost } from './recovery';
+import { hasOpenAsk, interrupt, notReconciled, notStarted, paneLost } from './recovery';
 import { deferAnswer, keepFeedback, pendingFeedback, slotFree } from './schedule';
 import { answerScript } from './scripts';
 import { answerVault } from './remember'; // a cycle: used only when called
@@ -355,7 +355,7 @@ async function recordAnswer(core: Core, askId: number, a: { answer: string; note
     if (open?.state === 'open') repo.updateProposal(open.id, { state: open.id === proposal?.id ? 'applied' : 'superseded' });
     if (rule && !rule.kept) {
       made = repo.insertRule(rule.rule);
-      repo.log({ ticket: ticket.key, actor, action: 'rule.add', reason: ruleLine(made), source: made.why });
+      repo.log({ ticket: ticket.key, actor, action: 'rule.add', reason: `${ruleLine(made, true)} (standing in for ${made.lifts})`, source: made.why }); // evidence.ts shows it
     }
   });
   if (rule) a.kept?.(made ?? rule.kept!, made === null);
@@ -613,11 +613,11 @@ export async function deliver(core: Core, ticket: Ticket, run: StageRun, ask: As
   if (!pane || lost) {
     // A pane that went while its agent waited on its own ask is an interruption (recovery.ts): it uses the round, and in the last
     // round the stage stops for the human, this answer kept for the run that follows. Not so the answer `more rounds` to a stop (the
-    // human starts the stage over), nor a run that never had its prompt.
+    // human starts the stage over), nor a run that never had its prompt: that one hands its round on as it is.
     if (!lost && !stopped && run.state !== 'starting') {
       if (run.round >= core.stage(ticket, run.stageId).maxAttempts) return interrupt(core, ticket, run, false, 'running', panes);
       paneLost(core, run);
-    }
+    } else if (!stopped && run.state === 'starting') notStarted(core, run);
     const feedback = answersAsFeedback(core, ticket, run); // this answer with any other one waiting
     if (lost) await closePane(core, ticket.key, run.paneId!, panes);
     return restartStage(core, ticket, run, lost ? 'its launch prompt was never sent' : 'pane gone when the answer came', feedback);

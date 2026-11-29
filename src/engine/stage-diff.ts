@@ -624,7 +624,7 @@ export async function answerDiff(core: Core, ticket: Ticket, run: StageRun, stag
   // What the hook committed is now the stage's end: the next stage starts from it.
   if (rec?.hooked && rec.end) {
     for (const [name, tree] of Object.entries(rec.hooked)) if (rec.end[name]) rec.end[name] = { ...rec.end[name]!, tree };
-    writeRec(ticket, run, { base: rec.base, end: rec.end });
+    writeRec(ticket, run, { base: rec.base, end: rec.end, made: rec.made }); // drover's own commit stays the run's (`lastHead`)
   }
   const have = repo.grantsForRun(run.id).filter(g => g.askId === ask.id).map(g => g.key);
   repo.atomically(() => {
@@ -909,9 +909,9 @@ const SENT_BACK = 'sent back from its commit\n';
 export function carried(repo: Repo, key: string, stageId: string, now: number): { round: number; lastOutput: string | null; limited: number; limitUntil: number | null } {
   const last = repo.runsFor(key).at(-1);
   const of = last?.stageId === stageId && last.state === 'interrupted' ? last.lastOutput : null;
-  // A run ended because its limit was over and its pane could not be continued (limits.ts), or a resumed run that did not come up
-  // (resume.ts): the same round goes on, with its limit count.
-  const same = [LIMIT_OVER, NOT_RESUMED].find(m => of?.startsWith(m));
+  // A run ended because its limit was over and its pane could not be continued (limits.ts), a resumed run that did not come up
+  // (resume.ts), or one cut while it was still starting (recovery.ts `notStarted`): the same round goes on, with its limit count.
+  const same = [LIMIT_OVER, NOT_RESUMED, NOT_STARTED].find(m => of?.startsWith(m));
   // After a limit this run is the try the hold waits for (limits.ts), whenever it is recorded: `now` is the time of that try.
   if (same) return { round: last!.round, lastOutput: of!.slice(same.length) || null, limited: last!.limited, limitUntil: same === LIMIT_OVER ? now : null };
   // An interruption (recovery.ts `interrupt`) used an attempt: the next round, from the same output, with its limit count.
@@ -927,15 +927,18 @@ export const LIMIT_OVER = 'its limit is over\n';
 export const NOT_RESUMED = 'its session could not be resumed\n';
 
 /**
- * The first line of the last output of a run whose pane was lost, or whose launch never completed (recovery.ts `interrupt`); as
- * `LIMIT_OVER`. The run that follows is in the next round, resumed or not: an interruption hands no round back.
+ * The first line of the last output of a run whose pane was lost (recovery.ts `interrupt`); as `LIMIT_OVER`. The run that follows is in
+ * the next round, resumed or not: an interruption hands no round back.
  */
 export const PANE_LOST = 'its pane was lost\n';
+
+/** The first line of the last output of a run cut while it was still `starting` (recovery.ts `notStarted`): it worked on nothing; as `LIMIT_OVER`. */
+export const NOT_STARTED = 'its launch never completed\n';
 
 /** The ticket's latest run hands no round on (`carried`): its last output is kept without the mark. */
 export function forgetCarried(repo: Repo, key: string): void {
   const last = repo.runsFor(key).at(-1);
-  const mark = [SENT_BACK, LIMIT_OVER, NOT_RESUMED, PANE_LOST].find(m => last?.lastOutput?.startsWith(m));
+  const mark = [SENT_BACK, LIMIT_OVER, NOT_RESUMED, PANE_LOST, NOT_STARTED].find(m => last?.lastOutput?.startsWith(m));
   if (mark) repo.updateRun(last!.id, { lastOutput: last!.lastOutput!.slice(mark.length) || null });
 }
 
@@ -986,7 +989,7 @@ async function applyCommit(core: Core, runId: number, done: Made | null, c: { pr
     const stage = core.stage(ticket, run.stageId);
     if (done.gone !== undefined) return rootGone(core, ticket, run, done.gone);
     const { failed } = done;
-    if (findings.length && rec) return raise(core, ticket, run, `${stage.id}: a commit hook made ${findings.length} change(s) that need your approval`, findings, { base: rec.base, end: rec.end, hooked });
+    if (findings.length && rec) return raise(core, ticket, run, `${stage.id}: a commit hook made ${findings.length} change(s) that need your approval`, findings, { base: rec.base, end: rec.end, hooked, made: rec.made });
     if (!failed) return await pass(core, ticket, run, stage, c.proof, c.summary, c.actor);
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'commit.fail', reason: `${failed.repo}: ${failed.changed ? 'the worktree changed after it was judged' : 'refused'}` });
     if (failed.changed) {

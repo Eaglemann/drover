@@ -152,10 +152,17 @@ function panelLines(ticket: Ticket, run: StageRun, stage: Stage | undefined, atG
   }), ...panelWithout(ticket, run).map(persona => `panel ${bare(persona, MAX_NAME)}: did not finish; passed without it`)]; // waived by the human: it has no findings
 }
 
-/** The standing rules the run's calls were allowed by (the log's `rule.used`: the rule as it stood then), each once, with whose it is and why. */
+/**
+ * The standing rules the human made from an approval in the run (the log's `rule.add`: the rule whole, with its persona and the power it
+ * stands in for), and those the run's calls were allowed by (`rule.used`: the rule as it stood then), each once, with whose it is and why.
+ */
 function ruleLines(said: LogEntry[]): string[] {
+  const made = said.filter(e => e.action === 'rule.add');
   const used = [...new Map(said.filter(e => e.action === 'rule.used').map(e => [`${e.reason}\n${e.source}`, e])).values()];
-  return listed(used, e => [`standing rule ${quoted(e.reason)}: approved by the human, reason: ${bare(e.source)}`]);
+  return [
+    ...listed(made, e => [`standing rule made ${quoted(e.reason)}: by the human, reason: ${bare(e.source)}`]),
+    ...listed(used, e => [`standing rule ${quoted(e.reason)}: approved by the human, reason: ${bare(e.source)}`]),
+  ];
 }
 
 /** One run: its heading, then what was checked in it; `said`: the log lines of the run. */
@@ -262,8 +269,8 @@ function approvalLines(asks: Ask[]): string[] {
 
 const COMMIT_ID = /^[0-9a-f]{40,64}$/;
 /** What drover did in the vault for the ticket, from the log (read for display only): each note written with its commit and the sources its message names, each revert, each restore. */
-function vaultLines(repo: Repo, key: string): string[] {
-  const said = repo.logFor(key).filter(e => ['vault.write', 'vault.source', 'vault.revert', 'vault.restore'].includes(e.action));
+function vaultLines(log: LogEntry[]): string[] {
+  const said = log.filter(e => ['vault.write', 'vault.source', 'vault.revert', 'vault.restore'].includes(e.action));
   // A written note's line is `<path> <commit>`: the path is Keeper's choice, so it stands between quotes; the commit, and a revert's or a restore's whole line, are drover's.
   const words = (e: LogEntry): string => {
     const [reason, at] = [e.reason ?? '', (e.reason ?? '').lastIndexOf(' ')];
@@ -275,6 +282,16 @@ function vaultLines(repo: Repo, key: string): string[] {
   const sources = said.filter(e => e.action === 'vault.source').map(line);
   const lines = said.filter(e => e.action !== 'vault.source').map(line);
   return !said.length ? ['no vault write'] : [...sources, ...(lines.length > MAX_LISTED ? [...lines.slice(0, MAX_LISTED), `and ${lines.length - MAX_LISTED} more`] : lines)];
+}
+
+/**
+ * What a restarted daemon did of its own for the ticket, from the log (read for display only): each worktree it adopted (`worktree.adopt`)
+ * and each pane it left open because it could not tell whether it split it (`pane.orphan`). None: no section.
+ */
+function recoveryLines(log: LogEntry[]): string[] {
+  const said = log.filter(e => e.action === 'worktree.adopt' || e.action === 'pane.orphan');
+  const lines = listed(said, e => [`${e.action === 'worktree.adopt' ? 'worktree adopted' : 'pane left open'}: ${bare(e.reason)}`]);
+  return lines.length ? ['', '## Crash recovery', ...lines] : [];
 }
 
 /** The evidence of the ticket as it is at `now`, from the store and the daemon's kept files; writes nothing. */
@@ -297,7 +314,8 @@ export function evidenceText(repo: Repo, ticket: Ticket, now: number): string {
     '',
     '## Stage runs',
   ];
-  const tail = ['', '## Important changes and fence', ...readable(() => scopeLines(ticket.key), [UNREAD]), '', '## Vault', ...vaultLines(repo, ticket.key)];
+  const log = repo.logFor(ticket.key);
+  const tail = ['', '## Important changes and fence', ...readable(() => scopeLines(ticket.key), [UNREAD]), '', '## Vault', ...vaultLines(log), ...recoveryLines(log)];
   // The runs get what the rest leaves, less the cut line and a last `and <n> more`.
   const text = `${[...head, ...runSection(repo, ticket, asks, MAX_EVIDENCE - size(head) - size(tail) - size([EVIDENCE_CUT]) - 32), ...tail].join('\n')}\n`;
   if (Buffer.byteLength(text) <= MAX_EVIDENCE) return text;

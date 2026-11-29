@@ -10,7 +10,7 @@ import { RpcError } from '../daemon/protocol';
 import { readRegular, realInside } from '../engine/folder';
 import { InitRefused, initProject } from '../init/init';
 import { stateDir } from '../paths';
-import type { Ask } from '../types';
+import { type Ask, RULE_POWERS } from '../types';
 import {
   type CloseRow, closeText, type FailedRow, failedLine, type InboxLineRow, inboxLine, type LimitsData, limitsText, limitTexts, logLine, plain, projectLine, RULE_LASTS, showText, type StatsData, statsText,
   type TicketRow, ticketLine,
@@ -306,7 +306,9 @@ const commands: Record<string, Cmd> = {
       const names = v.project !== undefined ? [v.project as string] : (await call<{ name: string }[]>('project.list', {})).map(p => p.name);
       const rules: RuleRow[] = [];
       for (const project of names) rules.push(...(await call<{ rules: Omit<RuleRow, 'project'>[] }>('rules.list', { project })).rules.map(r => ({ project, ...r })));
-      const text = rules.map(r => plain(`${r.id} ${r.project} ${r.persona} ${r.repo}:${r.dir} ${JSON.stringify(r.command)} (${r.lifts}): ${r.why}${r.applies ? '' : `  [not applying: ${r.project} is not at ${r.root} now]`}`));
+      // Not applying: a rule an earlier drover kept for the fence or an edit power (types.ts `RULE_POWERS`), or a project at another folder.
+      const why = (r: RuleRow): string => (RULE_POWERS.includes(r.lifts) ? `${r.project} is not at ${r.root} now` : 'a standing rule stands in only for run_tests or read_code now');
+      const text = rules.map(r => plain(`${r.id} ${r.project} ${r.persona} ${r.repo}:${r.dir} ${JSON.stringify(r.command)} (${r.lifts}): ${r.why}${r.applies ? '' : `  [not applying: ${why(r)}]`}`));
       return { data: { rules }, text: text.length ? text.join('\n') : 'no standing rules' };
     },
   },

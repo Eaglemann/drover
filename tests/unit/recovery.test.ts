@@ -8,7 +8,7 @@ import { CHECK_PGID, type CheckRunner, recordCheck } from '../../src/engine/chec
 import { firedCrashPoints } from '../../src/engine/crashpoint';
 import { Engine } from '../../src/engine/engine';
 import { holdSpec } from '../../src/engine/gates';
-import { PANE_LOST } from '../../src/engine/stage-diff';
+import { NOT_STARTED as LAUNCH_CUT, PANE_LOST } from '../../src/engine/stage-diff';
 import { readApproved, scopeText, widen } from '../../src/policy/scope';
 import { HerdrError } from '../../src/herdr/driver';
 import type { MockHerdr } from '../../src/herdr/mock';
@@ -340,7 +340,7 @@ test('a starting run with no pane is interrupted and restarted', async () => {
   await reconciled(env);
   expect(env.repo.getRun(run.id)!.state).toBe('interrupted');
   expect(env.repo.runsFor('SHOP-1').at(-1)).toMatchObject({ stageId: 'build', n: run.n + 1, state: 'working', round: 1 }); // EN-F5.3: its agent never had a prompt: no attempt was used
-  expect(env.repo.getRun(run.id)!.lastOutput).toBeNull();
+  expect(env.repo.getRun(run.id)!.lastOutput).toBe(LAUNCH_CUT); // marked: the run that follows is in its round, with its limit count (C3)
 });
 
 // EN-F5.1 (K5): a pane lost while its agent waited on its own ask is an interruption like any other.
@@ -1976,6 +1976,26 @@ test('a more-rounds answer whose note cannot be written while restarting is not 
   expect(fresh).toMatchObject({ stageId: 'build', n: run.n + 1 });
   expect(feedbackOf(fresh)).toContain(`You have 3 more rounds. The last output is in ${join(notes, `0${run.n}-01-check-output.txt`)}.`);
   expect(delivers(env.repo, stop.id)).toHaveLength(1);
+});
+
+test('a more-rounds answer to the stop of a run whose pane went in its last round, recorded by a daemon that died before it was carried out, is delivered after the restart: no second stop (C1)', async () => {
+  crashable();
+  const env = await atStage('SHOP-1', 'build');
+  const run = liveRun(env.repo);
+  env.repo.updateRun(run.id, { round: 3 });
+  env.herdr.killPane(run.paneId!);
+  await env.engine.reconcile();
+  await env.engine.idle();
+  const stop = openAsk(env.repo, 'SHOP-1');
+  expect(stop).toMatchObject({ kind: 'stopped_stage', title: 'build stopped: interrupted' });
+  await crashAt('ask.applied', env, () => env.engine.answerAsk(stop.id, { answer: 'more rounds' }));
+  expect(env.repo.getAsk(stop.id)).toMatchObject({ state: 'answered', answer: 'more rounds' });
+  expect(env.repo.getAsk(stop.id)!.deliveredAt).not.toBeNull();
+  expect(env.repo.openAsks()).toEqual([]);
+  expect(env.repo.getRun(run.id)!.stops).toBe(1);
+  const fresh = liveRun(env.repo);
+  expect(fresh).toMatchObject({ stageId: 'build', n: run.n + 1, round: 1, state: 'working' });
+  expect(feedbackOf(fresh).match(/You have 3 more rounds/g)).toHaveLength(1);
 });
 
 // ---- script stages and runs without a persona (C8) ----

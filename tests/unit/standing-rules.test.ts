@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
@@ -19,7 +19,7 @@ import { policyFor, ruleApplies } from '../../src/policy/run-policy';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
 import type { Rule, StageRun } from '../../src/types';
-import { checks, fakeGit, openAsk, setup, teardown, tempProject } from './helpers';
+import { checks, fakeGit, openAsk, passAudited, setup, teardown, tempProject } from './helpers';
 import { FakePr } from '../../src/pr/fake';
 
 // Standing rules (plan 6, Task 2): the human's `--remember` on the approval of one shell grant lets the same persona of the same project
@@ -94,7 +94,7 @@ test('a remembered approval allows the same command in a later ticket with no as
   const ask = w.repo.asksForTicket('S-1').at(-1)!;
   expect(ask).toMatchObject({ state: 'answered', answer: 'approve', why: 'it only installs' });
   expect(w.repo.rulesFor('shop')).toMatchObject([{ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command: 'bun install', lifts: 'run_tests', root: realpathSync(w.projectRoot), why: 'it only installs', askId: ask.id }]);
-  expect(w.repo.logFor('S-1').filter(e => e.action === 'rule.add')).toMatchObject([{ actor: 'human', reason: `rule ${w.repo.rulesFor('shop')[0]!.id} (ask ${ask.id}): api:.: bun install`, source: 'it only installs' }]);
+  expect(w.repo.logFor('S-1').filter(e => e.action === 'rule.add')).toMatchObject([{ actor: 'human', reason: `rule ${w.repo.rulesFor('shop')[0]!.id} (ask ${ask.id}): minimalist api:.: bun install (standing in for run_tests)`, source: 'it only installs' }]);
   // S-1's own approval is its grant, as before: spent once.
   expect(w.repo.grantsForTicket('S-1').map(g => g.state)).toEqual(['granted']);
   expect(await w.bash('S-1', 'bun install')).toEqual({ decision: 'allow' });
@@ -113,19 +113,35 @@ test('a remembered approval allows the same command in a later ticket with no as
   expect(await w.bash('S-2', 'bun install\n')).toEqual({ decision: 'allow' });
 });
 
-test('a rule made from a fence denial lifts the fence for that command in a later ticket, and nothing else', async () => {
+test('a fence denial is never remembered: the diff check would ask about what the command writes anyway (F1, the reviewer\'s probe)', async () => {
   const w = await world('read_code, edit_code, run_tests');
   const { writeApproved } = await import('../../src/policy/scope');
   writeApproved('S-1', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
   expect(message(await w.bash('S-1', 'echo x > lib.ts'))).toBe(RAISED('edit outside the fence: api:lib.ts'));
   expect(w.repo.grantsForTicket('S-1').map(g => g.kind)).toEqual(['file']);
-  await w.remember('S-1', 'a scratch file');
-  expect(w.repo.rulesFor('shop')).toMatchObject([{ repo: 'api', dir: '.', command: 'echo x > lib.ts', lifts: 'fence' }]);
+  expect(inboxRows(w.repo)[0]!.rememberable).toBe(false);
+  await refused(w, 'S-1', { answer: 'approve', why: 'a scratch file' }, NOT_REMEMBERED.writes);
+  expect(NOT_REMEMBERED.writes).toBe('a standing rule stands in only for a missing run_tests or read_code power: this command was denied by the scope fence or for edit_code or edit_docs, so it writes files, which the stage\'s diff check asks about all the same. Approve it without --remember.');
+});
+
+test('an edit_code or edit_docs denial is never remembered (F1)', async () => {
+  const w = await world('read_code, run_tests');
+  for (const [command, power] of [['echo x > lib.ts', 'edit_code'], ['echo x > ARCHITECTURE.md', 'edit_docs']]) {
+    expect(message(await w.bash('S-1', command!))).toBe(RAISED(`outside powers (${power}): ${command}`));
+    expect(inboxRows(w.repo)[0]!.rememberable).toBe(false);
+    await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.writes);
+    await w.reject('S-1');
+  }
+});
+
+test('a run_tests rule gives no ask at the hook in a later ticket and none at its diff check: the stage passes (F1, the reviewer\'s probe)', async () => {
+  const w = await ruled();
   await w.start('S-2');
-  writeApproved('S-2', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
-  expect(await w.bash('S-2', 'echo x > lib.ts')).toEqual({ decision: 'allow' });
-  expect(w.repo.logFor('S-2').filter(e => e.action === 'rule.used')).toHaveLength(1);
-  expect(asked(await w.bash('S-2', 'echo x > lib2.ts'))).toBe(true);
+  expect(await w.bash('S-2', 'bun install')).toEqual({ decision: 'allow' });
+  await w.engine.cancelTicket('S-1'); // S-2's is then the one live run
+  await passAudited(w);
+  expect(w.repo.openAsks().filter(a => a.ticket === 'S-2')).toEqual([]);
+  expect(w.repo.runsFor('S-2').map(r => r.state)).toEqual(['passed']);
 });
 
 // ---- asked again when any one part differs ----
@@ -207,7 +223,7 @@ test('with a rule present, a never-auto command, git push and an ask-first write
   expect(w.repo.logFor('S-1').filter(e => e.action === 'rule.used')).toEqual([]);
 });
 
-test('the policy: a rule allows with its id and no grant to spend, only where power or the fence denied', () => {
+test('the policy: a rule allows with its id and no grant to spend, only where a missing run_tests or read_code denied', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'drover-rules-')));
   temps.push(root);
   const api = join(root, 'wt/api');
@@ -222,10 +238,13 @@ test('the policy: a rule allows with its id and no grant to spend, only where po
   };
   const sh = (command: string, cwd?: string) => evaluate(p, cwd === undefined ? { kind: 'shell', command } : { kind: 'shell', command, cwd });
   expect(sh('bun install')).toEqual({ decision: 'allow', rules: [7] }); // power
-  expect(sh('echo x > lib.ts')).toEqual({ decision: 'allow', rules: [20, 21, 22] }); // two powers, then the fence: a rule for each
+  // run_tests stood in for, then edit_code is missing: a rule made for edit_code or the fence stands in for nothing (F1).
+  expect(sh('echo x > lib.ts')).toMatchObject({ decision: 'deny', reason: 'power', power: 'edit_code' });
+  expect(evaluate({ ...p, can: ['read_code', 'edit_code'] }, { kind: 'shell', command: 'echo x > lib.ts' })).toMatchObject({ decision: 'deny', reason: 'fence' });
   expect(sh('bun install', join(api, 'src'))).toMatchObject({ decision: 'deny', reason: 'power' });
   expect(sh('git push')).toMatchObject({ decision: 'deny', reason: 'never_auto' });
-  expect(sh('echo x > package.json')).toMatchObject({ decision: 'deny', reason: 'ask_first', path: 'package.json' });
+  expect(sh('echo x > package.json')).toMatchObject({ decision: 'deny', reason: 'power', power: 'edit_code' });
+  expect(evaluate({ ...p, can: ['read_code', 'edit_code'] }, { kind: 'shell', command: 'echo x > package.json' })).toMatchObject({ decision: 'deny', reason: 'ask_first', path: 'package.json' });
   expect(sh('ls')).toEqual({ decision: 'allow' }); // allowed without it: no rule is named
   // A grant for the same text is checked first, as before, and is what is spent.
   expect(evaluate({ ...p, grants: [`shell:bun install\nin ${JSON.stringify(api)}`] }, { kind: 'shell', command: 'bun install' })).toEqual({ decision: 'allow', uses: `shell:bun install\nin ${JSON.stringify(api)}` });
@@ -366,11 +385,13 @@ test('the texts of the refusals', () => {
     reject: '--remember goes with approve: a reject makes no standing rule.',
     several: 'this ask carries more than one grant, and a standing rule is made from an ask that carries one shell command. Approve it without --remember.',
     shell: 'a standing rule is for a shell command, and this grant is for a file or a tool. Approve it without --remember.',
-    reason: 'a standing rule stands in only for a missing power or the scope fence, and this command was denied for something else (never-auto, an important change), which is asked about every time. Approve it without --remember.',
+    reason: 'a standing rule stands in only for a missing run_tests or read_code power, and this command was denied for something else (never-auto, an important change), which is asked about every time. Approve it without --remember.',
+    writes: 'a standing rule stands in only for a missing run_tests or read_code power: this command was denied by the scope fence or for edit_code or edit_docs, so it writes files, which the stage\'s diff check asks about all the same. Approve it without --remember.',
     outside: 'a standing rule names a folder in one of the ticket\'s worktrees, and this command did not run in one, or its ticket works in its run directory. Approve it without --remember.',
     full: 'this project has 50 standing rules, the most it may have: drover rules remove <id> --why <text> drops one. Or approve it without --remember.',
     long: 'a standing rule is kept only for a command of one line and at most 300 characters, which can be read whole where it is approved. Approve it without --remember.',
-    unprintable: 'a standing rule is kept only for a command whose every character prints as itself, and this one holds a control, format or line-separator character. Approve it without --remember.',
+    unprintable: 'a standing rule is kept only for a command, folder and repo whose every character prints as itself, and this one holds a control, format or line-separator character. Approve it without --remember.',
+    worktree: 'this command names the ticket\'s own worktree, which no later ticket has, so a standing rule for it would never apply again. Approve it without --remember.',
   });
   expect(RULE_WHY).toBe('removing a standing rule needs your reason: drover rules remove <id> --why "<one line>", of 1 to 300 characters.');
 });
@@ -391,6 +412,13 @@ test('evidence.md names the rule, who approved it and why, cleaned, under the ru
   expect(text.split('\n').filter(l => l.startsWith('standing rule'))).toEqual([line]); // once, however often it was used
   expect(text.indexOf(line)).toBeGreaterThan(text.indexOf('### 01-build'));
   expect(readFileSync(evidenceFile('S-1'), 'utf8')).not.toContain('standing rule "');
+  // The ticket in which it was made says so: who made it, why, and the rule whole (F5).
+  await w.engine.op(core => writeEvidence(core, 'S-1'));
+  const made = `standing rule made "rule ${rule.id} (ask ${rule.askId}): minimalist api:.: bun install (standing in for run_tests)": by the human, reason: it ‹b›only‹/b› 'installs' the lock`;
+  const first = readFileSync(evidenceFile('S-1'), 'utf8');
+  expect(first.split('\n').filter(l => l.startsWith('standing rule'))).toEqual([made]);
+  expect(first.indexOf(made)).toBeGreaterThan(first.indexOf('### 01-build'));
+  expect(text).not.toContain('standing rule made');
 });
 
 // ---- the store ----
@@ -518,7 +546,7 @@ test('the answer tells what it kept: the rule, or that it was kept already (A1, 
   expect(w.repo.rulesFor('shop')).toHaveLength(2);
 });
 
-test('a rule lifts only what it was made from: the power it stood in for, or the fence (A3, the reviewer\'s probe)', () => {
+test('a rule lifts only what it was made from, run_tests or read_code: never an edit power or the fence (A3, F1)', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'drover-rules-')));
   temps.push(root);
   const api = join(root, 'wt/api');
@@ -534,15 +562,19 @@ test('a rule lifts only what it was made from: the power it stood in for, or the
   const under = (lifts: string[], can = base.can) => evaluate({ ...base, can, rules: lifts.map((l, i) => ({ id: i + 1, repo: 'api', dir: '.', command: cp, lifts: l })) }, { kind: 'shell', command: cp });
   expect(under([])).toMatchObject({ decision: 'deny', reason: 'power', title: `outside powers (run_tests): ${cp}` });
   expect(under(['run_tests'])).toMatchObject({ decision: 'deny', reason: 'power', title: `outside powers (edit_docs): ${cp}` }); // not edit_docs, not the fence
-  expect(under(['run_tests', 'edit_docs'])).toMatchObject({ decision: 'deny', reason: 'fence', title: 'edit outside the fence: api:docs/decisions/0002.md' });
-  expect(under(['fence'])).toMatchObject({ decision: 'deny', reason: 'power' });
-  expect(under(['run_tests', 'edit_docs', 'fence'])).toEqual({ decision: 'allow', rules: [1, 2, 3] });
-  // The persona gains the powers: nothing else is lifted. It loses one the rule never stood in for: that is asked.
-  expect(under(['fence'], ['read_code', 'run_tests', 'edit_code'])).toEqual({ decision: 'allow', rules: [1] });
+  for (const lifts of [['run_tests', 'edit_docs'], ['run_tests', 'edit_docs', 'fence']]) expect(under(lifts)).toMatchObject({ decision: 'deny', reason: 'power', title: `outside powers (edit_docs): ${cp}` });
+  expect(under(['fence'])).toMatchObject({ decision: 'deny', reason: 'power', title: `outside powers (run_tests): ${cp}` });
+  // The persona gains the powers: the fence still denies, rule or no rule. It loses one the rule never stood in for: that is asked.
+  expect(under(['fence'], ['read_code', 'run_tests', 'edit_code'])).toMatchObject({ decision: 'deny', reason: 'fence', title: 'edit outside the fence: api:docs/decisions/0002.md' });
   expect(under(['fence', 'edit_docs'], ['read_code', 'edit_code'])).toMatchObject({ decision: 'deny', reason: 'power', title: `outside powers (run_tests): ${cp}` });
+  // A read by a persona without read_code: the rule made from that stands in for it.
+  const cat = (lifts: string[]) => evaluate({ ...base, can: ['run_tests'], rules: lifts.map((l, i) => ({ id: i + 1, repo: 'api', dir: '.', command: 'cat src/a.ts', lifts: l })) }, { kind: 'shell', command: 'cat src/a.ts' });
+  expect(cat([])).toMatchObject({ decision: 'deny', reason: 'power', title: 'outside powers (read_code): cat src/a.ts' });
+  expect(cat(['read_code'])).toEqual({ decision: 'allow', rules: [1] });
+  expect(cat(['run_tests'])).toMatchObject({ decision: 'deny', reason: 'power' });
 });
 
-test('a rule made from a missing run_tests does not lift the fence in a later ticket: that is asked, and remembered as its own rule (A3)', async () => {
+test('a rule made from a missing run_tests does not lift the fence in a later ticket: that is asked, and is not remembered (A3, F1)', async () => {
   const w = await world();
   const { writeApproved } = await import('../../src/policy/scope');
   expect(message(await w.bash('S-1', 'echo x > lib.ts'))).toBe(RAISED('outside powers (run_tests): echo x > lib.ts'));
@@ -551,30 +583,19 @@ test('a rule made from a missing run_tests does not lift the fence in a later ti
   await w.start('S-2');
   writeApproved('S-2', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
   expect(message(await w.bash('S-2', 'echo x > lib.ts'))).toBe(RAISED('edit outside the fence: api:lib.ts'));
-  await w.remember('S-2', 'a scratch file');
-  expect(w.repo.rulesFor('shop').map(r => r.lifts)).toEqual(['run_tests', 'fence']);
-  await w.start('S-3');
-  writeApproved('S-3', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
-  expect(await w.bash('S-3', 'echo x > lib.ts')).toEqual({ decision: 'allow' });
-  expect(w.repo.logFor('S-3').filter(e => e.action === 'rule.used')).toHaveLength(2);
+  const ask = openAsk(w.repo, 'S-2');
+  await expect(w.engine.answerAsk(ask.id, { answer: 'approve', why: 'a scratch file', remember: true })).rejects.toMatchObject({ message: NOT_REMEMBERED.writes });
+  expect(w.repo.rulesFor('shop').map(r => r.lifts)).toEqual(['run_tests']);
 });
 
-test('the lifted fence never follows a symbolic link in the worktree (A4, the reviewer\'s probe)', () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'drover-rules-')));
-  temps.push(root);
-  const api = join(root, 'wt/api');
-  for (const d of ['src', 'lib', 'out']) mkdirSync(join(api, d), { recursive: true });
-  mkdirSync(join(root, 'state/tickets/S-1/01-build'), { recursive: true });
-  const p: RunPolicy = {
-    agent: 'claude', can: ['read_code', 'edit_code', 'run_tests'], cli: '/x/drover', cwd: api, stateDir: join(root, 'state'), ticketDir: join(root, 'state/tickets/S-1'),
-    runDir: join(root, 'state/tickets/S-1/01-build'), projectRoot: join(root, 'p'), worktrees: [{ repo: 'api', path: api }], fence: { api: ['src'] }, askFirst: {}, approved: [],
-    neverAutoExtra: [], grants: [], overBudget: false, rules: [{ id: 1, repo: 'api', dir: '.', command: 'echo x > out/a.txt', lifts: 'fence' }],
-  };
-  const sh = () => evaluate(p, { kind: 'shell', command: 'echo x > out/a.txt' });
-  expect(sh()).toEqual({ decision: 'allow', rules: [1] }); // `out` a folder of its own, as when the rule was made
-  rmSync(join(api, 'out'), { recursive: true });
-  symlinkSync(join(api, 'lib'), join(api, 'out')); // re-pointed by an agent
-  expect(sh()).toMatchObject({ decision: 'deny', reason: 'fence', title: 'edit outside the fence: api:lib/a.txt' });
+test('a stored rule that stands in for the fence or an edit power never applies, and drover rules says so (F1)', async () => {
+  const w = await world();
+  for (const lifts of ['fence', 'edit_code', 'edit_docs']) {
+    const rule = stand(w, 'echo x > lib.ts', lifts);
+    expect(ruleApplies(w.repo, rule)).toBe(false);
+  }
+  expect(ruleApplies(w.repo, stand(w, 'cat a', 'read_code'))).toBe(true);
+  expect(policyFor(w.deps, w.repo.getTicket('S-1')!, w.run('S-1'), false).rules!.map(r => r.lifts)).toEqual(['read_code']);
 });
 
 test('a rule applies only while its project is at the folder it was made in; drover rules says so (A5)', async () => {
@@ -625,11 +646,37 @@ test('a command holding a character that does not print as itself is never remem
     await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.unprintable);
     await w.reject('S-1');
   }
-  expect(NOT_REMEMBERED.unprintable).toBe('a standing rule is kept only for a command whose every character prints as itself, and this one holds a control, format or line-separator character. Approve it without --remember.');
+  expect(NOT_REMEMBERED.unprintable).toBe('a standing rule is kept only for a command, folder and repo whose every character prints as itself, and this one holds a control, format or line-separator character. Approve it without --remember.');
   // So every rule kept prints exactly as it is stored.
   await w.bash('S-1', 'bun install "a\\b"');
   await w.remember('S-1');
   const kept = w.repo.rulesFor('shop')[0]!;
   expect(kept.command).toBe('bun install "a\\b"');
   expect(plain(kept.command)).toBe(kept.command);
+});
+
+// ---- final fix wave, part 2 ----
+
+test('a command that names the ticket\'s own worktree is never remembered: no later ticket has that path (F2)', async () => {
+  const w = await world();
+  const stored = w.repo.worktreesFor('S-1').find(x => x.repo === 'api')!.path;
+  for (const command of [`cd ${w.tree('S-1')} && bun install`, `bun install --cwd ${w.tree('S-1')}`, `bun install --cwd ${stored}/`]) {
+    expect(message(await w.bash('S-1', command))).toContain('an ask was raised');
+    expect(inboxRows(w.repo)[0]!.rememberable).toBe(false);
+    await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.worktree);
+    await w.reject('S-1');
+  }
+  expect(NOT_REMEMBERED.worktree).toBe('this command names the ticket\'s own worktree, which no later ticket has, so a standing rule for it would never apply again. Approve it without --remember.');
+});
+
+test('a folder whose name holds a character that does not print as itself is never remembered either: the whole key is checked (F6)', async () => {
+  const w = await world();
+  for (const name of ['a b', 'a\u0085b', 'a​b']) {
+    const dir = join(w.tree('S-1'), name);
+    mkdirSync(dir);
+    expect(message(await w.bash('S-1', 'bun install', { cwd: dir }))).toBe(RAISED(POWER));
+    expect(inboxRows(w.repo)[0]!.rememberable).toBe(false);
+    await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.unprintable);
+    await w.reject('S-1');
+  }
 });

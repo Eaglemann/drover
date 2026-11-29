@@ -15,7 +15,7 @@ export const plain = (text: string): string => String(text).replace(/[\x00-\x1f\
  * What remembering an approval means, said wherever it is offered or confirmed (the board's reason line and an ask's detail, `drover answer`'s
  * usage and what it prints after `--remember`).
  */
-export const RULE_LASTS = 'A standing rule outlasts this ticket: it lets this persona run this exact command from this repo and folder in every later ticket of the project, with no ask, and it runs whatever the files hold then; drover rules remove <id> --why <text> drops it.';
+export const RULE_LASTS = 'A standing rule outlasts this ticket: in every later ticket of the project it lets this persona, lacking run_tests or read_code, run this exact command from this repo and folder with no ask for that power; never-auto commands, important changes, the scope fence and the stage\'s diff check still ask, and it runs whatever the files hold then. drover rules remove <id> --why <text> drops it.';
 
 const stateLabel = (t: TicketRow): string => (t.state === 'queued' && t.runCount ? 'queued (slot)' : t.state);
 

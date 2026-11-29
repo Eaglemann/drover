@@ -108,6 +108,7 @@ export function fakeGit(repo: Repo, overrides: Partial<GitReader> = {}): FakeGit
     unlisted: async co => (calls.push(`unlisted ${co.path}`), [...git.unlistedNow]),
     // A commit made here by `commitPaths` or `revertPaths`, and no other.
     droverCommit: async (_co, sha) => (vaultMade.has(sha) ? { parent: made.get(sha)!.parents[0]!, message: vaultMade.get(sha)! } : null),
+    hasCommit: async (_co, sha) => vaultMade.has(sha),
     commitsSince: async () => [],
     configSources: async () => ({ files: [], named: [] }),
     dirty: async co => (calls.push(`dirty ${co.path}`), [...git.dirtyNow]),
