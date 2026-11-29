@@ -88,7 +88,7 @@ const toGrant = (r: Row): Grant => ({
   id: r.id, ticket: r.ticket, runId: r.run_id, kind: r.kind, key: r.key, detail: r.detail, state: r.state, askId: r.ask_id,
 });
 const toRule = (r: Row): Rule => ({
-  id: r.id, project: r.project, persona: r.persona, repo: r.repo, dir: r.dir, command: r.command, why: r.why, askId: r.ask_id, createdAt: r.created_at,
+  id: r.id, project: r.project, persona: r.persona, repo: r.repo, dir: r.dir, command: r.command, lifts: r.lifts, root: r.root, why: r.why, askId: r.ask_id, createdAt: r.created_at,
 });
 
 /** A patch that carries a `state` (a spread of a whole row, say) is a mistake: states go through setTicketState, setRunState and setSeatState. */
@@ -424,11 +424,11 @@ export class Repo {
     this.patch('grants', 'id', id, GRANT_COLS, patch);
   }
 
-  /** A standing rule; one already there with the same project, persona, repo, folder and command is refused by the table. */
+  /** A standing rule; one already there with the same project, persona, repo, folder, command and lift is refused by the table. */
   insertRule(r: Omit<Rule, 'id' | 'createdAt'>): Rule {
     const createdAt = Date.now();
-    const res = this.db.query('INSERT INTO rules (project, persona, repo, dir, command, why, ask_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(r.project, r.persona, r.repo, r.dir, r.command, r.why, r.askId, createdAt);
+    const res = this.db.query('INSERT INTO rules (project, persona, repo, dir, command, lifts, root, why, ask_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(r.project, r.persona, r.repo, r.dir, r.command, r.lifts, r.root, r.why, r.askId, createdAt);
     return { ...r, id: Number(res.lastInsertRowid), createdAt };
   }
   rulesFor(project: string): Rule[] {

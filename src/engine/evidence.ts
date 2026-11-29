@@ -270,8 +270,11 @@ function vaultLines(repo: Repo, key: string): string[] {
     return e.action === 'vault.write' && at > 0 && COMMIT_ID.test(reason.slice(at + 1)) ? `${quoted(reason.slice(0, at))} ${reason.slice(at + 1)}` : bare(reason, MAX_EVIDENCE_LINE);
   };
   // Above the log's own bound of written notes its last entry is the count of the rest (`and <n> more`): drover's words, on a line of their own.
-  const lines = said.map(e => (e.action === 'vault.write' && /^and \d+ more$/.test(e.reason ?? '') ? e.reason! : `${e.action.slice('vault.'.length)}: ${words(e)}`));
-  return !lines.length ? ['no vault write'] : lines.length > MAX_LISTED ? [...lines.slice(0, MAX_LISTED), `and ${lines.length - MAX_LISTED} more`] : lines;
+  const line = (e: LogEntry): string => (e.action === 'vault.write' && /^and \d+ more$/.test(e.reason ?? '') ? e.reason! : `${e.action.slice('vault.'.length)}: ${words(e)}`);
+  // The commits the notes describe (`vault.source`) come first and outside the cap: a commit of 200 notes keeps them.
+  const sources = said.filter(e => e.action === 'vault.source').map(line);
+  const lines = said.filter(e => e.action !== 'vault.source').map(line);
+  return !said.length ? ['no vault write'] : [...sources, ...(lines.length > MAX_LISTED ? [...lines.slice(0, MAX_LISTED), `and ${lines.length - MAX_LISTED} more`] : lines)];
 }
 
 /** The evidence of the ticket as it is at `now`, from the store and the daemon's kept files; writes nothing. */

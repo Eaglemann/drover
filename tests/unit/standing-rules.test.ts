@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
@@ -14,10 +14,10 @@ import { inboxRows } from '../../src/engine/views';
 import { WHY_REQUIRED } from '../../src/engine/why';
 import { stateDir } from '../../src/paths';
 import { evaluate, type RunPolicy } from '../../src/policy/evaluate';
-import { policyFor } from '../../src/policy/run-policy';
+import { policyFor, ruleApplies } from '../../src/policy/run-policy';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
-import type { StageRun } from '../../src/types';
+import type { Rule, StageRun } from '../../src/types';
 import { checks, fakeGit, openAsk, setup, teardown, tempProject } from './helpers';
 import { FakePr } from '../../src/pr/fake';
 
@@ -74,6 +74,10 @@ async function world(can = 'read_code, edit_code') {
   return { ...env, deps, persona, start, run, tree, bash, remember, reject };
 }
 
+/** A rule of the minimalist in shop's api at its top, put straight in the store: lifting `lifts` (a power, or `fence`), for the project where it is now. */
+const stand = (w: { repo: Repo; projectRoot: string }, command: string, lifts = 'run_tests', extra: Partial<Rule> = {}) =>
+  w.repo.insertRule({ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command, lifts, root: realpathSync(w.projectRoot), why: 'w', askId: 1, ...extra });
+
 /** A world with a rule for `bun install` at the top of api, made from S-1's approval; S-1's ask answered. */
 async function ruled(can?: string) {
   const w = await world(can);
@@ -88,7 +92,7 @@ test('a remembered approval allows the same command in a later ticket with no as
   const w = await ruled();
   const ask = w.repo.asksForTicket('S-1').at(-1)!;
   expect(ask).toMatchObject({ state: 'answered', answer: 'approve', why: 'it only installs' });
-  expect(w.repo.rulesFor('shop')).toMatchObject([{ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command: 'bun install', why: 'it only installs', askId: ask.id }]);
+  expect(w.repo.rulesFor('shop')).toMatchObject([{ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command: 'bun install', lifts: 'run_tests', root: realpathSync(w.projectRoot), why: 'it only installs', askId: ask.id }]);
   expect(w.repo.logFor('S-1').filter(e => e.action === 'rule.add')).toMatchObject([{ actor: 'human', reason: `rule ${w.repo.rulesFor('shop')[0]!.id} (ask ${ask.id}): api:.: bun install`, source: 'it only installs' }]);
   // S-1's own approval is its grant, as before: spent once.
   expect(w.repo.grantsForTicket('S-1').map(g => g.state)).toEqual(['granted']);
@@ -115,7 +119,7 @@ test('a rule made from a fence denial lifts the fence for that command in a late
   expect(message(await w.bash('S-1', 'echo x > lib.ts'))).toBe(RAISED('edit outside the fence: api:lib.ts'));
   expect(w.repo.grantsForTicket('S-1').map(g => g.kind)).toEqual(['file']);
   await w.remember('S-1', 'a scratch file');
-  expect(w.repo.rulesFor('shop')).toMatchObject([{ repo: 'api', dir: '.', command: 'echo x > lib.ts' }]);
+  expect(w.repo.rulesFor('shop')).toMatchObject([{ repo: 'api', dir: '.', command: 'echo x > lib.ts', lifts: 'fence' }]);
   await w.start('S-2');
   writeApproved('S-2', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
   expect(await w.bash('S-2', 'echo x > lib.ts')).toEqual({ decision: 'allow' });
@@ -184,9 +188,8 @@ test('a Codex workdir elsewhere is asked; the rule\'s own folder named as workdi
 
 test('with a rule present, a never-auto command, git push and an ask-first write are asked every time', async () => {
   const w = await world();
-  const rule = (command: string) => w.repo.insertRule({ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command, why: 'w', askId: 1 });
   const commands = ['git push origin HEAD', 'git push', 'git reset --hard', 'npm publish', 'echo x > package.json', 'rm -rf src'];
-  for (const c of commands) rule(c);
+  for (const c of commands) for (const lifts of ['run_tests', 'edit_code', 'fence']) stand(w, c, lifts); // whatever it lifts
   mkdirSync(join(w.tree('S-1'), 'src'));
   writeFileSync(join(w.tree('S-1'), 'src/package.json'), '{}'); // an ask-first file under what `rm -rf src` takes away
   for (let i = 0; i < 2; i++) {
@@ -212,12 +215,13 @@ test('the policy: a rule allows with its id and no grant to spend, only where po
   const p: RunPolicy = {
     agent: 'claude', can: ['read_code'], cli: '/x/drover', cwd: api, stateDir: join(root, 'state'), ticketDir: join(root, 'state/tickets/S-1'), runDir: join(root, 'state/tickets/S-1/01-build'),
     projectRoot: join(root, 'p'), worktrees: [{ repo: 'api', path: api }], fence: { api: ['src'] }, askFirst: { dependencies: ['**/package.json'] }, approved: [], neverAutoExtra: [],
-    grants: [], overBudget: false, rules: [{ id: 7, repo: 'api', dir: '.', command: 'bun install' }, { id: 8, repo: 'api', dir: '.', command: 'echo x > lib.ts' }, { id: 9, repo: 'api', dir: '.', command: 'git push' },
-      { id: 10, repo: 'api', dir: '.', command: 'echo x > package.json' }],
+    grants: [], overBudget: false, rules: [{ id: 7, repo: 'api', dir: '.', command: 'bun install', lifts: 'run_tests' }, { id: 9, repo: 'api', dir: '.', command: 'git push', lifts: 'run_tests' },
+      { id: 10, repo: 'api', dir: '.', command: 'echo x > package.json', lifts: 'run_tests' }, { id: 11, repo: 'api', dir: '.', command: 'echo x > package.json', lifts: 'edit_code' },
+      ...['run_tests', 'edit_code', 'fence'].map((lifts, i) => ({ id: 20 + i, repo: 'api', dir: '.', command: 'echo x > lib.ts', lifts }))],
   };
   const sh = (command: string, cwd?: string) => evaluate(p, cwd === undefined ? { kind: 'shell', command } : { kind: 'shell', command, cwd });
-  expect(sh('bun install')).toEqual({ decision: 'allow', rule: 7 }); // power
-  expect(sh('echo x > lib.ts')).toEqual({ decision: 'allow', rule: 8 }); // power, then the fence
+  expect(sh('bun install')).toEqual({ decision: 'allow', rules: [7] }); // power
+  expect(sh('echo x > lib.ts')).toEqual({ decision: 'allow', rules: [20, 21, 22] }); // two powers, then the fence: a rule for each
   expect(sh('bun install', join(api, 'src'))).toMatchObject({ decision: 'deny', reason: 'power' });
   expect(sh('git push')).toMatchObject({ decision: 'deny', reason: 'never_auto' });
   expect(sh('echo x > package.json')).toMatchObject({ decision: 'deny', reason: 'ask_first', path: 'package.json' });
@@ -246,7 +250,7 @@ test('a rule removed while a call was judged allows nothing: the call is denied 
   const judge = w.deps.judge;
   const deps = { ...w.deps, judge: { ...judge, judge: async (...a: Parameters<Judge['judge']>) => { const v = await judge.judge(...a); w.repo.deleteRule(rule.id); return v; } } };
   const d = await decide(deps, w.run('S-2'), { agent: 'claude', payload: { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'bun install' }, cwd: w.tree('S-2'), ...RECORD() } });
-  expect(message(d)).toBe('drover: the standing rule for this action was removed while it was judged. Try it again; it will be asked about.');
+  expect(message(d)).toBe('drover: the standing rule for this action was removed, or stopped applying, while it was judged. Try it again; it will be asked about.');
   expect(message(await w.bash('S-2', 'bun install'))).toBe(RAISED(POWER));
 });
 
@@ -329,7 +333,8 @@ test('refused: a command whose folder is outside every worktree, and any command
   await w.bash('S-1', 'bun install');
   w.repo.updateTicket('S-1', { kind: 'drift' });
   await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.outside);
-  w.repo.insertRule({ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command: 'bun install', why: 'w', askId: 1 });
+  expect(inboxRows(w.repo).find(a => a.ticket === 'S-1')!.rememberable).toBe(false); // the board offers what the answer takes, no more
+  stand(w, 'bun install');
   expect(policyFor(w.deps, w.repo.getTicket('S-1')!, w.run('S-1'), false).rules).toEqual([]);
   expect(policyFor(w.deps, w.repo.getTicket('S-2')!, w.run('S-2'), false).rules).toMatchObject([{ command: 'bun install' }]);
 });
@@ -337,15 +342,17 @@ test('refused: a command whose folder is outside every worktree, and any command
 test(`refused: the ${MAX_RULES + 1}st rule of a project; the same rule twice is one rule`, async () => {
   const w = await world();
   expect(MAX_RULES).toBe(50);
-  for (let i = 0; i < MAX_RULES; i++) w.repo.insertRule({ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command: `true ${i}`, why: 'w', askId: 1 });
+  for (let i = 0; i < MAX_RULES; i++) stand(w, `true ${i}`);
   await w.bash('S-1', 'bun install');
   const ask = openAsk(w.repo, 'S-1');
+  expect(inboxRows(w.repo)[0]!.rememberable).toBe(false);
   await expect(w.engine.answerAsk(ask.id, { answer: 'approve', why: 'w', remember: true })).rejects.toMatchObject({ message: NOT_REMEMBERED.full });
   expect(w.repo.getAsk(ask.id)!.state).toBe('open');
   expect(w.repo.rulesFor('shop')).toHaveLength(MAX_RULES);
   // Another project has room of its own; and a rule already there is not made again.
   w.repo.deleteRule(w.repo.rulesFor('shop')[0]!.id);
-  w.repo.insertRule({ project: 'shop', persona: 'minimalist', repo: 'api', dir: '.', command: 'bun install', why: 'before', askId: 1 });
+  stand(w, 'bun install', 'run_tests', { why: 'before' });
+  expect(inboxRows(w.repo)[0]!.rememberable).toBe(true); // offered: the answer says it was kept already
   await w.remember('S-1');
   expect(w.repo.rulesFor('shop').filter(r => r.command === 'bun install')).toMatchObject([{ why: 'before' }]);
   expect(w.repo.getAsk(ask.id)!.state).toBe('answered');
@@ -361,6 +368,7 @@ test('the texts of the refusals', () => {
     reason: 'a standing rule stands in only for a missing power or the scope fence, and this command was denied for something else (never-auto, an important change), which is asked about every time. Approve it without --remember.',
     outside: 'a standing rule names a folder in one of the ticket\'s worktrees, and this command did not run in one, or its ticket works in its run directory. Approve it without --remember.',
     full: 'this project has 50 standing rules, the most it may have: drover rules remove <id> --why <text> drops one. Or approve it without --remember.',
+    long: 'a standing rule is kept only for a command of one line and at most 300 characters, which can be read whole where it is approved. Approve it without --remember.',
   });
   expect(RULE_WHY).toBe('removing a standing rule needs your reason: drover rules remove <id> --why "<one line>", of 1 to 300 characters.');
 });
@@ -442,13 +450,14 @@ test('a version 5 store is migrated to 6 with an empty rules table; the fixture 
   const shape = (d: Database) => (d.query('PRAGMA table_info(rules)').all() as { name: string; type: string; notnull: number; pk: number }[]).map(c => [c.name, c.type, c.notnull, c.pk]);
   const fresh = openDb(':memory:');
   expect(shape(openDb(file))).toEqual(shape(fresh));
-  expect(shape(fresh).map(c => c[0])).toEqual(['id', 'project', 'persona', 'repo', 'dir', 'command', 'why', 'ask_id', 'created_at']);
-  // Unique on project, persona, repo, folder and text.
+  expect(shape(fresh).map(c => c[0])).toEqual(['id', 'project', 'persona', 'repo', 'dir', 'command', 'lifts', 'root', 'why', 'ask_id', 'created_at']);
+  // Unique on project, persona, repo, folder, text and what it lifts.
   const rules = new Repo(fresh);
-  const rule = { project: 'shop', persona: 'p', repo: 'api', dir: '.', command: 'x', why: 'w', askId: 1 };
+  const rule = { project: 'shop', persona: 'p', repo: 'api', dir: '.', command: 'x', lifts: 'run_tests', root: '/p', why: 'w', askId: 1 };
   rules.insertRule(rule);
-  expect(() => rules.insertRule({ ...rule, why: 'again', askId: 2 })).toThrow();
-  for (const other of [{ project: 'mall' }, { persona: 'q' }, { repo: 'web' }, { dir: 'src' }, { command: 'x ' }]) rules.insertRule({ ...rule, ...other });
+  expect(() => rules.insertRule({ ...rule, why: 'again', askId: 2, root: '/q' })).toThrow();
+  for (const other of [{ project: 'mall' }, { persona: 'q' }, { repo: 'web' }, { dir: 'src' }, { command: 'x ' }, { lifts: 'fence' }]) rules.insertRule({ ...rule, ...other });
+  expect(rules.getRule(1)).toMatchObject({ lifts: 'run_tests', root: '/p' });
 });
 
 test('a failed version 5 migration leaves version 5 untouched; a version 7 store is refused', () => {
@@ -465,4 +474,138 @@ test('a failed version 5 migration leaves version 5 untouched; a version 7 store
   const newer = join(dir, 'newer.db');
   const n = new Database(newer); n.run('PRAGMA user_version = 7'); n.close();
   expect(() => openDb(newer)).toThrow('written by a newer drover (schema 7); this one reads up to 6');
+});
+
+// ---- fix round 1 (task-2-review.md) ----
+
+test('a cut command ends its title with an ellipsis; over 300 characters or with a new line it is never remembered (A1)', async () => {
+  const w = await world();
+  const padded = `bun install${' '.repeat(70)}&& bun run ./scripts/anything.ts`;
+  expect(message(await w.bash('S-1', padded))).toBe(RAISED(`outside powers (run_tests): ${[...padded].slice(0, 79).join('')}…`));
+  expect(inboxRows(w.repo)[0]!.rememberable).toBe(true);
+  await w.reject('S-1');
+  const at = `bun install ${'x'.repeat(288)}`; // 300 characters
+  expect(at).toHaveLength(300);
+  await w.bash('S-1', at);
+  expect(inboxRows(w.repo)[0]!.rememberable).toBe(true);
+  await w.reject('S-1');
+  for (const long of [`${at}x`, 'bun install\nbun test']) {
+    await w.bash('S-1', long);
+    expect(inboxRows(w.repo)[0]!.rememberable).toBe(false);
+    await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.long);
+    await w.reject('S-1');
+  }
+});
+
+test('the answer tells what it kept: the rule, or that it was kept already (A1, A6)', async () => {
+  const w = await world();
+  const told: [number, string, string, boolean][] = [];
+  const kept = (r: Rule, already: boolean) => void told.push([r.id, r.dir, r.command, already]);
+  await w.bash('S-1', 'bun install');
+  await w.engine.answerAsk(openAsk(w.repo, 'S-1').id, { answer: 'approve', why: 'w', remember: true, kept });
+  await w.engine.idle();
+  const rule = w.repo.rulesFor('shop')[0]!;
+  expect(told).toEqual([[rule.id, '.', 'bun install', false]]);
+  // Asked from another folder, and the same rule made there meanwhile: the answer says it is kept already, and makes none.
+  mkdirSync(join(w.tree('S-1'), 'src'));
+  await w.bash('S-1', 'bun install'); // the grant is spent
+  await w.bash('S-1', 'bun install', { cwd: join(w.tree('S-1'), 'src') });
+  const meanwhile = stand(w, 'bun install', 'run_tests', { dir: 'src' });
+  await w.engine.answerAsk(openAsk(w.repo, 'S-1').id, { answer: 'approve', why: 'w', remember: true, kept });
+  expect(told.at(-1)).toEqual([meanwhile.id, 'src', 'bun install', true]);
+  expect(w.repo.rulesFor('shop')).toHaveLength(2);
+});
+
+test('a rule lifts only what it was made from: the power it stood in for, or the fence (A3, the reviewer\'s probe)', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'drover-rules-')));
+  temps.push(root);
+  const api = join(root, 'wt/api');
+  mkdirSync(join(api, 'src'), { recursive: true });
+  writeFileSync(join(api, 'src/a.ts'), 'x');
+  mkdirSync(join(api, 'docs/decisions'), { recursive: true });
+  mkdirSync(join(root, 'state/tickets/S-1/01-build'), { recursive: true });
+  const base: RunPolicy = {
+    agent: 'claude', can: ['read_code'], cli: '/x/drover', cwd: api, stateDir: join(root, 'state'), ticketDir: join(root, 'state/tickets/S-1'), runDir: join(root, 'state/tickets/S-1/01-build'),
+    projectRoot: join(root, 'p'), worktrees: [{ repo: 'api', path: api }], fence: { api: ['src'] }, askFirst: {}, approved: [], neverAutoExtra: [], grants: [], overBudget: false,
+  };
+  const cp = 'cp src/a.ts docs/decisions/0002.md';
+  const under = (lifts: string[], can = base.can) => evaluate({ ...base, can, rules: lifts.map((l, i) => ({ id: i + 1, repo: 'api', dir: '.', command: cp, lifts: l })) }, { kind: 'shell', command: cp });
+  expect(under([])).toMatchObject({ decision: 'deny', reason: 'power', title: `outside powers (run_tests): ${cp}` });
+  expect(under(['run_tests'])).toMatchObject({ decision: 'deny', reason: 'power', title: `outside powers (edit_docs): ${cp}` }); // not edit_docs, not the fence
+  expect(under(['run_tests', 'edit_docs'])).toMatchObject({ decision: 'deny', reason: 'fence', title: 'edit outside the fence: api:docs/decisions/0002.md' });
+  expect(under(['fence'])).toMatchObject({ decision: 'deny', reason: 'power' });
+  expect(under(['run_tests', 'edit_docs', 'fence'])).toEqual({ decision: 'allow', rules: [1, 2, 3] });
+  // The persona gains the powers: nothing else is lifted. It loses one the rule never stood in for: that is asked.
+  expect(under(['fence'], ['read_code', 'run_tests', 'edit_code'])).toEqual({ decision: 'allow', rules: [1] });
+  expect(under(['fence', 'edit_docs'], ['read_code', 'edit_code'])).toMatchObject({ decision: 'deny', reason: 'power', title: `outside powers (run_tests): ${cp}` });
+});
+
+test('a rule made from a missing run_tests does not lift the fence in a later ticket: that is asked, and remembered as its own rule (A3)', async () => {
+  const w = await world();
+  const { writeApproved } = await import('../../src/policy/scope');
+  expect(message(await w.bash('S-1', 'echo x > lib.ts'))).toBe(RAISED('outside powers (run_tests): echo x > lib.ts'));
+  await w.remember('S-1');
+  expect(w.repo.rulesFor('shop').map(r => r.lifts)).toEqual(['run_tests']);
+  await w.start('S-2');
+  writeApproved('S-2', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
+  expect(message(await w.bash('S-2', 'echo x > lib.ts'))).toBe(RAISED('edit outside the fence: api:lib.ts'));
+  await w.remember('S-2', 'a scratch file');
+  expect(w.repo.rulesFor('shop').map(r => r.lifts)).toEqual(['run_tests', 'fence']);
+  await w.start('S-3');
+  writeApproved('S-3', { fence: { api: ['src'], web: ['.'] }, important: [], widened: {}, declared: true });
+  expect(await w.bash('S-3', 'echo x > lib.ts')).toEqual({ decision: 'allow' });
+  expect(w.repo.logFor('S-3').filter(e => e.action === 'rule.used')).toHaveLength(2);
+});
+
+test('the lifted fence never follows a symbolic link in the worktree (A4, the reviewer\'s probe)', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'drover-rules-')));
+  temps.push(root);
+  const api = join(root, 'wt/api');
+  for (const d of ['src', 'lib', 'out']) mkdirSync(join(api, d), { recursive: true });
+  mkdirSync(join(root, 'state/tickets/S-1/01-build'), { recursive: true });
+  const p: RunPolicy = {
+    agent: 'claude', can: ['read_code', 'edit_code', 'run_tests'], cli: '/x/drover', cwd: api, stateDir: join(root, 'state'), ticketDir: join(root, 'state/tickets/S-1'),
+    runDir: join(root, 'state/tickets/S-1/01-build'), projectRoot: join(root, 'p'), worktrees: [{ repo: 'api', path: api }], fence: { api: ['src'] }, askFirst: {}, approved: [],
+    neverAutoExtra: [], grants: [], overBudget: false, rules: [{ id: 1, repo: 'api', dir: '.', command: 'echo x > out/a.txt', lifts: 'fence' }],
+  };
+  const sh = () => evaluate(p, { kind: 'shell', command: 'echo x > out/a.txt' });
+  expect(sh()).toEqual({ decision: 'allow', rules: [1] }); // `out` a folder of its own, as when the rule was made
+  rmSync(join(api, 'out'), { recursive: true });
+  symlinkSync(join(api, 'lib'), join(api, 'out')); // re-pointed by an agent
+  expect(sh()).toMatchObject({ decision: 'deny', reason: 'fence', title: 'edit outside the fence: api:lib/a.txt' });
+});
+
+test('a rule applies only while its project is at the folder it was made in; drover rules says so (A5)', async () => {
+  const w = await ruled();
+  const rule = w.repo.rulesFor('shop')[0]!;
+  // The project's name at another folder (the engine refuses that from `project add`; the store has it so, as after a folder swapped
+  // behind its path): the rule is the old folder's, and stops applying.
+  await w.start('S-2');
+  const other = tempProject();
+  w.repo.addProject('shop', other);
+  expect(policyFor(w.deps, w.repo.getTicket('S-2')!, w.run('S-2'), false).rules).toEqual([]);
+  expect(message(await w.bash('S-2', 'bun install'))).toBe(RAISED(POWER));
+  await w.reject('S-2');
+  expect(ruleApplies(w.repo, rule)).toBe(false);
+  // Back at its folder, it applies again.
+  w.repo.addProject('shop', w.projectRoot);
+  expect(ruleApplies(w.repo, rule)).toBe(true);
+  expect(await w.bash('S-2', 'bun install')).toEqual({ decision: 'allow' });
+});
+
+test('the judge carries the rule ids with its verdict; a rule that stopped applying while the call was judged allows nothing (A7)', async () => {
+  const w = await ruled();
+  await w.start('S-2');
+  const judge = w.deps.judge;
+  let seen: unknown;
+  const watching = { ...judge, judge: async (...a: Parameters<Judge['judge']>) => { const v = await judge.judge(...a); seen = v; return v; } };
+  expect(await decide({ ...w.deps, judge: watching }, w.run('S-2'), { agent: 'claude', payload: { tool_name: 'Bash', tool_input: { command: 'bun install' }, cwd: w.tree('S-2'), ...RECORD() } })).toEqual({ decision: 'allow' });
+  const rule = w.repo.rulesFor('shop')[0]!;
+  expect(seen).toMatchObject({ verdict: { decision: 'allow', rules: [rule.id] }, rules: [rule.id] });
+  // The project re-pointed while the call was judged: the rule stands in the store, but no longer applies.
+  const other = tempProject({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
+  const moving = { ...judge, judge: async (...a: Parameters<Judge['judge']>) => { const v = await judge.judge(...a); w.repo.addProject('shop', other); return v; } };
+  const d = await decide({ ...w.deps, judge: moving }, w.run('S-2'), { agent: 'claude', payload: { tool_name: 'Bash', tool_input: { command: 'bun install' }, cwd: w.tree('S-2'), ...RECORD() } });
+  expect(message(d)).toBe('drover: the standing rule for this action was removed, or stopped applying, while it was judged. Try it again; it will be asked about.');
+  expect(w.repo.logFor('S-2').filter(e => e.action === 'rule.used')).toHaveLength(1);
 });

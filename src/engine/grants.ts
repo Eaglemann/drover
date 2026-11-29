@@ -18,8 +18,8 @@ import { cleanWhy, MAX_WHY } from './why';
 import { ticketTo } from './transitions';
 import { hasOpenAsk } from './recovery'; // a cycle: used only when called
 
-/** What a grant's `detail` holds: the ask to raise for it (`title`, `body`), for a `file` grant what to widen, and the policy's denial (`reason`: none before plan 6). */
-export interface GrantDetail { title?: string; body?: string; repo?: string; path?: string; category?: string; reason?: string }
+/** What a grant's `detail` holds: the ask to raise for it (`title`, `body`), for a `file` grant what to widen, and the policy's denial (`reason`, and for `power` the one missing: none before plan 6). */
+export interface GrantDetail { title?: string; body?: string; repo?: string; path?: string; category?: string; reason?: string; power?: string }
 
 export function detailOf(g: Grant): GrantDetail {
   try {
@@ -135,47 +135,62 @@ export const NOT_REMEMBERED = {
   reason: 'a standing rule stands in only for a missing power or the scope fence, and this command was denied for something else (never-auto, an important change), which is asked about every time. Approve it without --remember.',
   outside: 'a standing rule names a folder in one of the ticket\'s worktrees, and this command did not run in one, or its ticket works in its run directory. Approve it without --remember.',
   full: `this project has ${MAX_RULES} standing rules, the most it may have: drover rules remove <id> --why <text> drops one. Or approve it without --remember.`,
+  long: 'a standing rule is kept only for a command of one line and at most 300 characters, which can be read whole where it is approved. Approve it without --remember.',
 };
 export const RULE_WHY = `removing a standing rule needs your reason: drover rules remove <id> --why "<one line>", of 1 to ${MAX_WHY} characters.`;
 
 /** A rule as the log and the evidence name it; `who`: with its persona (a removal is logged with no ticket). */
 export const ruleLine = (r: Rule, who = false): string => `rule ${r.id} (ask ${r.askId}): ${who ? `${r.persona} ` : ''}${r.repo}:${r.dir}: ${r.command}`;
 
-/** The one shell command a grant ask carries, from its grant's key (actions.ts `actionKey`: the real folder is its last line), or what keeps it from a rule. */
-function shellGrant(repo: Repo, ask: Ask): { command: string; cwd: string } | 'several' | 'shell' | 'reason' {
-  const ids = (ask.subject ?? '').split(',');
-  if (ids.length !== 1) return 'several';
-  const g = repo.grantsForRun(ask.runId!).find(g => g.id === Number(ids[0]) && g.askId === ask.id);
-  const m = g && /^shell:([\s\S]*)\nin ("[^\n]*")$/.exec(g.key);
-  if (!g || !m) return 'shell';
-  const reason = detailOf(g).reason;
-  return reason === 'power' || reason === 'fence' ? { command: m[1]!, cwd: JSON.parse(m[2]!) as string } : 'reason';
-}
-
-/** Whether approving `ask` may make a standing rule, as far as its grant shows (the board offers it): `ruleOf` says the rest. */
-export const rememberable = (repo: Repo, ask: Ask): boolean => ask.kind === 'grant' && ask.runId !== null && typeof shellGrant(repo, ask) === 'object';
+/** The longest command a rule is kept for: one a human reads whole where it is approved (and on one line). */
+export const MAX_RULE_COMMAND = 300;
 
 /**
- * The rule an approval with `--remember` makes, checked before the answer is recorded: a refusal (`NOT_REMEMBERED`) leaves the ask open.
- * Null when the same rule is there already. `why` is the answer's reason, cleaned (an approval of a grant ask has one: why.ts).
+ * What the approval of `ask` would keep as a standing rule, from the ask alone: its one shell grant, denied for one missing power or by
+ * the fence, of a command of one line and at most `MAX_RULE_COMMAND` characters, run in one of the ticket's worktrees by a stage persona of
+ * a ticket that works there, in a project with room for one more; with the rule already kept for it, if there is one. Else what keeps it
+ * from one (a key of `NOT_REMEMBERED`). The board offers remembering by this (`rememberable`), and the answer is refused by it (`ruleOf`).
  */
-export function ruleOf(core: Core, ask: Ask, answer: string, why: string | null, proposal: Proposal | undefined, actor: Actor): Omit<Rule, 'id' | 'createdAt'> | null {
-  const { repo } = core.deps;
+function ruleFrom(repo: Repo, ask: Ask): { rule: Omit<Rule, 'id' | 'createdAt' | 'why'>; kept: Rule | null } | keyof typeof NOT_REMEMBERED {
+  if (ask.kind !== 'grant' || ask.runId === null) return 'kind';
+  const ids = (ask.subject ?? '').split(',');
+  if (ids.length !== 1) return 'several';
+  const g = repo.grantsForRun(ask.runId).find(g => g.id === Number(ids[0]) && g.askId === ask.id);
+  const m = g && /^shell:([\s\S]*)\nin ("[^\n]*")$/.exec(g.key); // actions.ts `actionKey`: the real folder is its last line
+  if (!g || !m) return 'shell';
+  const { reason, power } = detailOf(g);
+  const lifts = reason === 'fence' ? 'fence' : reason === 'power' && typeof power === 'string' ? power : null;
+  if (lifts === null) return 'reason';
+  const command = m[1]!;
+  if (command.includes('\n') || [...command].length > MAX_RULE_COMMAND) return 'long';
+  const ticket = repo.getTicket(ask.ticket)!;
+  const { persona } = repo.getRun(ask.runId)!;
+  // A review's or a drift report's agent works in its run directory: its worktree is not the persona's own work, and gets no rule.
+  const spot = inRunDir(ticket) ? null : ruleSpot(repo.worktreesFor(ticket.key).map(w => ({ repo: w.repo, path: real(w.path) })), JSON.parse(m[2]!) as string);
+  const project = repo.getProject(ticket.project);
+  if (!spot || persona === null || !project) return 'outside';
+  const rule = { project: ticket.project, persona, ...spot, command, lifts, root: real(project.path), askId: ask.id };
+  const rules = repo.rulesFor(ticket.project);
+  const kept = rules.find(r => r.persona === persona && r.repo === spot.repo && r.dir === spot.dir && r.command === command && r.lifts === lifts) ?? null;
+  return !kept && rules.length >= MAX_RULES ? 'full' : { rule, kept };
+}
+
+/** Whether approving `ask` may keep a standing rule: exactly when an approval with `--remember` would not be refused for what the ask is (`ruleFrom`). */
+export const rememberable = (repo: Repo, ask: Ask): boolean => typeof ruleFrom(repo, ask) === 'object';
+
+/**
+ * The rule an approval with `--remember` keeps, checked before the answer is recorded: a refusal (`NOT_REMEMBERED`) leaves the ask open.
+ * `kept`: the rule already there for it, when there is one (none is made again). `why` is the answer's reason, cleaned (an approval of a
+ * grant ask has one: why.ts).
+ */
+export function ruleOf(core: Core, ask: Ask, answer: string, why: string | null, proposal: Proposal | undefined, actor: Actor): { rule: Omit<Rule, 'id' | 'createdAt'>; kept: Rule | null } {
   const refuse = (text: string): never => { throw new EngineError('bad_answer', text); };
   if (actor !== 'human' || proposal !== undefined) refuse(NOT_REMEMBERED.human);
-  if (ask.kind !== 'grant' || ask.runId === null) refuse(NOT_REMEMBERED.kind);
+  if (ask.kind !== 'grant') refuse(NOT_REMEMBERED.kind);
   if (answer !== 'approve') refuse(NOT_REMEMBERED.reject);
-  const shell = shellGrant(repo, ask);
-  if (typeof shell === 'string') return refuse(NOT_REMEMBERED[shell]);
-  const ticket = core.ticket(ask.ticket);
-  const { persona } = repo.getRun(ask.runId!)!;
-  // A review's or a drift report's agent works in its run directory: its worktree is not the persona's own work, and gets no rule.
-  const spot = inRunDir(ticket) ? null : ruleSpot(repo.worktreesFor(ticket.key).map(w => ({ repo: w.repo, path: real(w.path) })), shell.cwd);
-  if (!spot || persona === null) return refuse(NOT_REMEMBERED.outside);
-  const rule = { project: ticket.project, persona, ...spot, command: shell.command, why: why!, askId: ask.id };
-  const rules = repo.rulesFor(ticket.project);
-  if (rules.some(r => r.persona === rule.persona && r.repo === rule.repo && r.dir === rule.dir && r.command === rule.command)) return null;
-  return rules.length >= MAX_RULES ? refuse(NOT_REMEMBERED.full) : rule;
+  const from = ruleFrom(core.deps.repo, ask);
+  if (typeof from === 'string') return refuse(NOT_REMEMBERED[from]);
+  return { rule: { ...from.rule, why: why! }, kept: from.kept };
 }
 
 /** The human's `drover rules remove`: the rule is gone at the next call judged, logged with the reason. */

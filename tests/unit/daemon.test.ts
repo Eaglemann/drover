@@ -884,8 +884,25 @@ test('ask.notes opens an editor on the ask\'s notes file beside the board, and a
   expect(existsSync(join(stateDirOf(), 'tickets', 'SHOP-1', 'reject.human.json'))).toBe(false);
 });
 
-test('the socket protocol is at the version that has the health method', () => { // 10: project.add answers offers; 11: plan 5, Task 9 (board tickets carry vaultFailed); 12: Task 11; 13: plan 6, Task 2; 14: Task 4
-  expect(PROTOCOL).toBe(14);
+test('the socket protocol is at the version whose ask.answer names the rule it kept', () => { // 10: project.add answers offers; 11: plan 5, Task 9 (board tickets carry vaultFailed); 12: Task 11; 13: plan 6, Task 2; 14: Task 4; 15: Task 2's fix round
+  expect(PROTOCOL).toBe(15);
+});
+
+test('concurrent health calls share one herdr check in flight; the next call after it settles starts another', async () => { // plan 6 fix round, Task 4 M1
+  const { herdr } = await serve();
+  let started = 0;
+  let settle!: () => void;
+  herdr.ensureReady = () => { started++; return new Promise<void>(r => { settle = r; }); };
+  const all = await Promise.all(Array.from({ length: 5 }, () => call<{ verdict: string }>('health', {}, noAuto)));
+  expect(all.map(h => h.verdict)).toEqual(Array(5).fill('FAILING'));
+  expect(started).toBe(1);
+  expect((await call<{ verdict: string }>('health', {}, noAuto)).verdict).toBe('FAILING'); // still that one check
+  expect(started).toBe(1);
+  settle();
+  await new Promise(r => setTimeout(r, 0));
+  herdr.ensureReady = async () => { started++; };
+  expect((await call<{ verdict: string }>('health', {}, noAuto)).verdict).toBe('OK');
+  expect(started).toBe(2);
 });
 
 // Plan 6 Task 4: `health`, what `drover daemon status` says first. FAILING: herdr does not answer within its bound. DEGRADED: a kind held by

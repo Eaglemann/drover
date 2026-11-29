@@ -11,7 +11,18 @@ import { call } from '../daemon/client';
 import { RpcError } from '../daemon/protocol';
 import type { LogEntry } from '../types';
 import { type BoardView, follow, PASTE, press, selection, staled, type Ui, WHY_NEEDED } from './keys';
-import { detailMax, EDIT_TOO_LONG, editFits, proposalFits, proposalOnScreen, render, type TicketDetail } from './render';
+import { commandOnScreen, detailMax, EDIT_TOO_LONG, editFits, proposalFits, proposalOnScreen, render, type TicketDetail } from './render';
+
+/**
+ * A reason line opened from an ask's detail takes `remember:` (keys.ts `seen`) only when the detail showed the whole command as it was left
+ * (`commandOnScreen`): else the line is an ordinary one, which refuses the word.
+ */
+export function seenOnly(next: Ui, before: Ui, view: BoardView | null, cols: number, rows: number): Ui {
+  const mode = next.mode;
+  if (typeof mode !== 'object' || !('input' in mode) || mode.seen !== true || (view && commandOnScreen(view, before, cols, rows))) return next;
+  const { seen: _seen, ...line } = mode;
+  return { ...next, mode: line };
+}
 
 export interface BoardIO { call<T>(method: string, params: object): Promise<T>; out(s: string): void; keys: AsyncIterable<string>; size(): { cols: number; rows: number } }
 
@@ -302,7 +313,7 @@ export async function runBoard(io: BoardIO, opts: { project?: string; intervalMs
       }
       const opened = ui.mode !== 'detail';
       const r = press(ui, key, view ?? NO_PROJECTS);
-      set(r.ui.mode === 'detail' && view ? { ...r.ui, scroll: Math.min(r.ui.scroll ?? 0, detailMax(view, r.ui, cols, rows, detail)) } : r.ui);
+      set(r.ui.mode === 'detail' && view ? { ...r.ui, scroll: Math.min(r.ui.scroll ?? 0, detailMax(view, r.ui, cols, rows, detail)) } : seenOnly(r.ui, ui, view, cols, rows));
       draw();
       if (r.quit) break;
       if (r.send) void send(r.send.method, r.send.params);

@@ -13,6 +13,7 @@ import type { Core } from '../engine/core';
 import { EngineError } from '../engine/errors';
 import { evidenceText } from '../engine/evidence';
 import { removeRule } from '../engine/grants';
+import { ruleApplies } from '../policy/run-policy';
 import { ownDir, readKept, resultFile } from '../engine/folder';
 import { keptRounds, roundsDiff } from '../engine/kept';
 import { clearHold, limitsView } from '../engine/limits';
@@ -270,14 +271,17 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     return given.length === key.length && timingSafeEqual(given, key);
   };
 
+  let herdrCheck: Promise<boolean> | null = null; // `health`'s herdr check in flight
   const methods: Record<string, (p: Params) => unknown> = {
     ping: () => ({ type: 'pong', protocol: PROTOCOL }),
     // What `drover daemon status` says first: FAILING when herdr does not answer within `HERDR_HEALTH_MS` (one `ensureReady`), else
     // DEGRADED for each kind held by a limit, failed tickets and asks open more than 24 hours, else OK. The reasons are drover's own words.
     health: async () => {
       let timer: ReturnType<typeof setTimeout> | undefined;
+      // One herdr check at a time: every `health` meanwhile waits on that one (a check that lost the race goes on until herdr's own timeout).
+      herdrCheck ??= deps.herdr.ensureReady().then(() => true, () => false).finally(() => { herdrCheck = null; });
       const answers = await Promise.race([
-        deps.herdr.ensureReady().then(() => true, () => false),
+        herdrCheck,
         new Promise<boolean>(r => void (timer = setTimeout(() => r(false), HERDR_HEALTH_MS))),
       ]).finally(() => clearTimeout(timer));
       const failed = repo.ticketRows().filter(t => t.state === 'failed').length;
@@ -412,12 +416,19 @@ export function startServer(deps: ServerDeps, socket: string): Promise<{ close()
     // `remember`: the approval of a grant ask also makes a standing rule of its one shell command (engine/grants.ts `ruleOf`).
     'ask.answer': async p => {
       let warning: string | undefined;
+      let rule: { id: number; persona: string; repo: string; dir: string; command: string; lifts: string; kept: 'new' | 'already' } | undefined;
       const remember = p.remember === undefined ? undefined : typeof p.remember === 'boolean' ? p.remember : bad('remember', 'true or false');
-      await engine.answerAsk(int(p, 'id'), { answer: str(p, 'answer'), note: optStr(p, 'note'), notes: optStr(p, 'notes'), why: optStr(p, 'why'), remember, warn: text => void (warning = text) });
-      return warning === undefined ? ok : { ...ok, warning };
+      await engine.answerAsk(int(p, 'id'), {
+        answer: str(p, 'answer'), note: optStr(p, 'note'), notes: optStr(p, 'notes'), why: optStr(p, 'why'), remember, warn: text => void (warning = text),
+        kept: (r, already) => void (rule = { id: r.id, persona: r.persona, repo: r.repo, dir: r.dir, command: r.command, lifts: r.lifts, kept: already ? 'already' : 'new' }),
+      });
+      return { ...ok, ...(warning === undefined ? {} : { warning }), ...(rule === undefined ? {} : { rule }) };
     },
+    // `applies`: the project is still at the folder the rule was made in (run-policy.ts `ruleApplies`).
     'rules.list': p => ({
-      rules: repo.rulesFor(str(p, 'project')).map(r => ({ id: r.id, persona: r.persona, repo: r.repo, dir: r.dir, command: r.command, why: r.why, createdAt: r.createdAt })),
+      rules: repo.rulesFor(str(p, 'project')).map(r => ({
+        id: r.id, persona: r.persona, repo: r.repo, dir: r.dir, command: r.command, lifts: r.lifts, root: r.root, applies: ruleApplies(repo, r), why: r.why, createdAt: r.createdAt,
+      })),
     }),
     'rules.remove': async p => {
       const id = int(p, 'id'), why = str(p, 'why');

@@ -1,7 +1,10 @@
 import { expect, test } from 'bun:test';
 import { type BoardView, boardOrder } from '../../src/board/keys';
 import type * as Board from '../../src/board/keys';
-import { detailMax, fit, proposalFits, render, type TicketDetail } from '../../src/board/render';
+import { commandOnScreen, detailMax, fit, proposalFits, render, type TicketDetail } from '../../src/board/render';
+import { REMEMBER_HINT, REMEMBER_UNSEEN } from '../../src/board/keys';
+import { seenOnly } from '../../src/board/app';
+import { RULE_LASTS } from '../../src/cli/format';
 import type * as Views from '../../src/engine/views';
 import { ask, project, review, reviewing, sketch, ticket, ui } from './helpers-board';
 
@@ -416,15 +419,39 @@ test('the reason line shows as reason: <text> with its hint, and the detail of a
   expect(detail.slice(1, 5).map(l => l.slice(2, -1).trimEnd())).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', '', 'the body']);
 });
 
-test('a rememberable grant: the reason line\'s hint and its detail say how to keep a standing rule', () => { // plan 6, Task 2
+test('a rememberable grant: the reason line\'s hint and its detail say how to keep a standing rule, and what it means', () => { // plan 6, Task 2; fix round A1, A2
   const view = (rememberable: boolean): BoardView => ({ projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'needs you', { kind: 'grant', body: 'the body', rememberable })] })] });
-  const line = render(view(true), ui({ focus: 'inbox', mode: { input: 'why', text: 'remember: ok' } }), 200, 24);
-  expect(line.at(-1)).toBe('reason: remember: ok'.padEnd(200));
-  expect(line.at(-2)).toBe('  type your reason, then enter; start it with remember: to keep a standing rule for this command; esc leaves the ask open'.padEnd(200));
-  expect(render(view(false), ui({ focus: 'inbox', mode: { input: 'why', text: 'ok' } }), 200, 24).at(-2)).toBe('  type your reason, then enter; esc leaves the ask open'.padEnd(200));
-  const detail = (r: boolean) => render(view(r), ui({ focus: 'inbox', mode: 'detail' }), 80, 24).slice(1, 6).map(l => l.slice(2, -1).trimEnd());
-  expect(detail(true)).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', 'start the reason with remember: to keep a standing rule', '', 'the body']);
+  const seen = render(view(true), ui({ focus: 'inbox', mode: { input: 'why', text: 'remember: ok', seen: true } }), 400, 24);
+  expect(seen.at(-1)).toBe('reason: remember: ok'.padEnd(400));
+  expect(seen.at(-2)).toBe(`  ${REMEMBER_HINT}`.padEnd(400));
+  // A line opened from the list does not take the word, and says so once it is typed.
+  expect(render(view(true), ui({ focus: 'inbox', mode: { input: 'why', text: 'ok' } }), 400, 24).at(-2)).toBe('  type your reason, then enter; esc leaves the ask open'.padEnd(400));
+  expect(render(view(true), ui({ focus: 'inbox', mode: { input: 'why', text: 'remember: ok' } }), 400, 24).at(-2)).toBe(`  ${REMEMBER_UNSEEN}`.padEnd(400));
+  expect(render(view(false), ui({ focus: 'inbox', mode: { input: 'why', text: 'ok', seen: true } }), 400, 24).at(-2)).toBe('  type your reason, then enter; esc leaves the ask open'.padEnd(400));
+  const detail = (r: boolean) => render(view(r), ui({ focus: 'inbox', mode: 'detail' }), 400, 24).slice(1, 6).map(l => l.slice(2, -1).trimEnd());
+  expect(detail(true)).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', `to keep a standing rule: start the reason with remember:. ${RULE_LASTS}`, '', 'the body']);
   expect(detail(false).slice(0, 4)).toEqual(['^ S-1 approve  needs you', 'enter: approve with a reason', '', 'the body']);
+});
+
+test('the detail shows a grant\'s whole command, wrapped; remembering is taken only while all of it is on screen (fix round, A1)', () => {
+  const command = `bun install${' '.repeat(70)}&& bun run ./scripts/${'a'.repeat(200)}.ts`; // at most 300: a rule may be kept for it
+  const body = `minimalist in build tried this, and was denied. Approve allows exactly this action once, in this stage run.\n| tool: Bash\n| shell:${command}\n| in "/wt/api"`;
+  const view: BoardView = { projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'outside powers (run_tests): bun install…', { kind: 'grant', body, rememberable: true })] })] };
+  const at = (cols: number, rows: number, scroll = 0) => commandOnScreen(view, ui({ focus: 'inbox', mode: 'detail', scroll }), cols, rows);
+  const lines = render(view, ui({ focus: 'inbox', mode: 'detail' }), 80, 40);
+  expect(lines.map(l => l.slice(2, -1)).join('').replace(/\s+/g, ' ')).toContain(`| shell:${command}`.replace(/\s+/g, ' ')); // wrapped, none of it cut
+  expect(at(80, 40)).toBe(true);
+  expect(at(80, 14)).toBe(false); // below what the pane shows
+  expect(at(80, 14, 100)).toBe(true); // scrolled to it
+  expect(at(80, 8, 100)).toBe(false); // the pane is too short to hold it whole, however it is scrolled
+  expect(commandOnScreen(view, ui({ focus: 'inbox', mode: 'list' }), 80, 40)).toBe(false); // only the detail shows it
+  // The board keeps the line's `seen` only when the detail it was opened from showed all of the command.
+  const line = { ...ui({ focus: 'inbox' }), mode: { input: 'why' as const, text: '', seen: true as const } };
+  expect(seenOnly(line, ui({ focus: 'inbox', mode: 'detail' }), view, 80, 40).mode).toEqual({ input: 'why', text: '', seen: true });
+  expect(seenOnly(line, ui({ focus: 'inbox', mode: 'detail' }), view, 80, 14).mode).toEqual({ input: 'why', text: '' });
+  expect(seenOnly(line, ui({ focus: 'inbox', mode: 'detail' }), null, 80, 40).mode).toEqual({ input: 'why', text: '' });
+  const plainAsk: BoardView = { projects: [project({ inbox: [ask(7, 'S-1', 'approve', 'x', { kind: 'grant', body: 'no command here', rememberable: true })] })] };
+  expect(commandOnScreen(plainAsk, ui({ focus: 'inbox', mode: 'detail' }), 80, 40)).toBe(false);
 });
 
 test('the key hints name w, and at 60 columns the lines still fit', () => {

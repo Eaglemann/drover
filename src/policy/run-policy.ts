@@ -7,7 +7,7 @@ import { vaultAt } from '../engine/vault';
 import { orderedWorktrees } from '../engine/worktrees';
 import { stateDir, ticketDir } from '../paths';
 import type { Repo } from '../store/repo';
-import type { Persona, Seat, StageRun, SupervisorRun, Ticket } from '../types';
+import type { Persona, Rule, Seat, StageRun, SupervisorRun, Ticket } from '../types';
 import { real } from './actions';
 import type { RunPolicy } from './evaluate';
 import { readApproved } from './scope';
@@ -18,6 +18,15 @@ import { readApproved } from './scope';
  * in a drift report, whose reader changes nothing (engine/drift.ts).
  */
 export const inRunDir = (ticket: Ticket): boolean => ticket.kind === 'review' || ticket.kind === 'drift';
+
+/**
+ * Whether a standing rule applies: its project is still at the folder it was made in (by real path). Another folder added under the
+ * project's name is another codebase, and the rule waits until the project is back there. Persona and repo are matched by name only.
+ */
+export const ruleApplies = (repo: Repo, rule: Rule): boolean => {
+  const project = repo.getProject(rule.project);
+  return project !== null && real(project.path) === rule.root;
+};
 
 /**
  * The policy of one persona run, from the store and the ticket's approved scope. A ticket without
@@ -47,7 +56,7 @@ export function policyFor(deps: { repo: Repo }, ticket: Ticket, run: StageRun, o
     grants: deps.repo.grantsForRun(run.id).filter(g => g.state === 'granted').map(g => g.key),
     // The human's standing rules for the persona in this project; none for a panel's run, nor where the agent works in its run directory.
     rules: run.persona === null || inRunDir(ticket) ? []
-      : deps.repo.rulesFor(ticket.project).filter(r => r.persona === run.persona).map(r => ({ id: r.id, repo: r.repo, dir: r.dir, command: r.command })),
+      : deps.repo.rulesFor(ticket.project).filter(r => r.persona === run.persona && ruleApplies(deps.repo, r)).map(r => ({ id: r.id, repo: r.repo, dir: r.dir, command: r.command, lifts: r.lifts })),
     overBudget,
     ...(records.length ? { records: { key: ticket.key, repos: records } } : {}),
   };

@@ -11,6 +11,12 @@ export type TicketRow = Omit<Ticket, 'config'> & { runCount?: number; otherFlow?
  */
 export const plain = (text: string): string => String(text).replace(/[\x00-\x1f\x7f-\x9f\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
 
+/**
+ * What remembering an approval means, said wherever it is offered or confirmed (the board's reason line and an ask's detail, `drover answer`'s
+ * usage and what it prints after `--remember`).
+ */
+export const RULE_LASTS = 'A standing rule outlasts this ticket: it lets this persona run this exact command from this repo and folder in every later ticket of the project, with no ask, and it runs whatever the files hold then; drover rules remove <id> --why <text> drops it.';
+
 const stateLabel = (t: TicketRow): string => (t.state === 'queued' && t.runCount ? 'queued (slot)' : t.state);
 
 /** A ticket's key, state and stage; its kind too when it is a one-off loop or a review, and its flow when that is another than its project's default one. */

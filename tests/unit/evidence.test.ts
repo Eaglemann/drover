@@ -585,3 +585,13 @@ test('above 200 notes in one commit the log\'s count of the rest is a line of it
   env.repo.log({ ticket: 'S-1', actor: 'daemon', action: 'vault.write', reason: `and 12 ${'b'.repeat(40)}` }); // a note that is really named so
   expect(textOf(env)).toContain(`## Vault\nwrite: "notes/n199.md" ${'a'.repeat(40)}\nand 12 more\nwrite: "and 12" ${'b'.repeat(40)}\n`);
 });
+
+test('the Vault part keeps its source lines above its cap: sources first, then the capped writes', async () => { // plan 6 fix round, Task 3 M3
+  const env = await atPrGate();
+  for (let i = 0; i < 200; i++) env.repo.log({ ticket: 'S-1', actor: 'daemon', action: 'vault.write', reason: `notes/n${i}.md ${'a'.repeat(40)}` });
+  env.repo.log({ ticket: 'S-1', actor: 'daemon', action: 'vault.source', reason: `api ${'c'.repeat(40)}` });
+  env.repo.log({ ticket: 'S-1', actor: 'daemon', action: 'vault.write', reason: `notes/late.md ${'d'.repeat(40)}` });
+  const text = textOf(env);
+  expect(text).toContain(`## Vault\nsource: api ${'c'.repeat(40)}\nwrite: "notes/n0.md" ${'a'.repeat(40)}\n`);
+  expect(text).toContain(`write: "notes/n199.md" ${'a'.repeat(40)}\nand 1 more\n`);
+});

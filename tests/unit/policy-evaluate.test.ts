@@ -384,7 +384,7 @@ test('never-auto holds for every power and names its rule', () => {
   const all = policy({ can: ['read_code', 'edit_code', 'edit_docs', 'write_vault', 'run_tests', 'commit', 'comment', 'reject_stage', 'nudge_agent', 'restart_agent', 'pause_ticket'], fence: { api: ['.'] } });
   expect(evaluate(all, shell('git push origin HEAD'))).toEqual({ decision: 'deny', reason: 'never_auto', key: sk('git push origin HEAD'), title: 'push: git push origin HEAD' });
   const long = `git push origin ${'x'.repeat(200)}`;
-  expect((evaluate(all, shell(long)) as { title: string }).title).toBe(`push: ${long.slice(0, 80)}`);
+  expect((evaluate(all, shell(long)) as { title: string }).title).toBe(`push: ${long.slice(0, 79)}…`); // a cut command says it is cut
   for (const [c, rule] of [['git -C . push', 'push'], ['bash -c "git push"', 'push'], ['gh pr create', 'pr'], ['git merge main', 'merge'], ['git reset --hard', 'reset'],
     ['terraform apply', 'deploy'], ['rm -rf /tmp/other', 'delete-outside'], ['cat .env', 'secrets'], ['echo x >> CLAUDE.md', 'config'], ['git rm src/a.test.ts', 'tests']]) {
     expect(evaluate(all, shell(c!))).toMatchObject({ reason: 'never_auto', title: `${rule}: ${c}` });
@@ -908,7 +908,7 @@ test('the read class as widened, for a persona that only reads', () => {   // ru
   }
   for (const c of ['cut -d, -f1 --output-delimiter=x a.csv', 'git branch new', 'git tag v1', 'cd .. && ls', 'cd /tmp && ls', 'git cat-file -p abc1234', 'git show abc1234', 'git ls-files -s',
     'cat x 2>err.log', 'ls > out', 'npm test -- aws', 'bun test tests/aws.test.ts', `wc -l ${ticketDir}/ticket.md && npm test`]) {
-    expect(evaluate(reader, shell(c))).toMatchObject({ reason: 'power', title: `outside powers (run_tests): ${c.slice(0, 80)}` });
+    expect(evaluate(reader, shell(c))).toMatchObject({ reason: 'power', title: `outside powers (run_tests): ${c.length > 80 ? `${c.slice(0, 79)}…` : c}` });
   }
   for (const c of ['env', 'printenv', 'jq -n env']) expect(evaluate(reader, shell(c))).toMatchObject({ reason: 'never_auto', title: `secrets: ${c}` });
   expect(evaluate(policy(), shell(`wc -l ${ticketDir}/ticket.md && npm test`))).toEqual({ decision: 'allow' });

@@ -975,11 +975,11 @@ test('a title is cut between code points', async () => {
   await env.call('Write', { file_path: `${root}/${'d'.repeat(250)}.txt`, content: 'x' });
   const prefix = openAsk(env.repo, 'S-1').title.indexOf(root); // the title's own words before the path
   await answer(env.engine, env.repo, 'S-1', 'reject');
-  // The 200th character of the title is the first half of an emoji.
-  await env.call('Write', { file_path: `${root}/${'d'.repeat(199 - prefix - root.length - 1)}\u{1F600}${'e'.repeat(50)}.txt`, content: 'x' });
+  // The 200th character of the title is the second half of an emoji, which is the last kept before the ellipsis of a cut title.
+  await env.call('Write', { file_path: `${root}/${'d'.repeat(199 - prefix - root.length - 2)}\u{1F600}${'e'.repeat(50)}.txt`, content: 'x' });
   const title = openAsk(env.repo, 'S-1').title;
   expect(title.isWellFormed()).toBe(true);
-  expect(title.endsWith('d\u{1F600}')).toBe(true);
+  expect(title.endsWith('d\u{1F600}…')).toBe(true);
   expect([...title]).toHaveLength(200);
 });
 

@@ -59,10 +59,11 @@ export function judge(job: Job): Reply {
   const policy: RunPolicy = { ...job.policy, cwd, secretFiles: found.groups === null ? null : job.known!.files, searchIgnores: found.searchIgnores === true };
   const actions: Action[] = actionsOf(job.agent, job.tool, job.input, job.cwd as string);
   const verdict = evaluateAll(policy, actions);
-  // Every grant the call used, not only the first: each is spent. And every standing rule it was allowed by: each is logged, none spent.
-  const each = verdict.decision === 'allow' && (verdict.uses !== undefined || verdict.rule !== undefined) ? actions.map(a => evaluate(policy, a)) : [];
-  const uses = [...new Set(each.flatMap(v => (v.decision === 'allow' && v.uses !== undefined ? [v.uses] : [])))];
-  const rules = [...new Set(each.flatMap(v => (v.decision === 'allow' && v.rule !== undefined ? [v.rule] : [])))];
+  // Every grant the call used, not only the first: each is spent.
+  const uses = verdict.decision === 'allow' && verdict.uses !== undefined
+    ? [...new Set(actions.map(a => evaluate(policy, a)).flatMap(v => (v.decision === 'allow' && v.uses !== undefined ? [v.uses] : [])))] : [];
+  // Every standing rule it was allowed by, as the verdict names them (evaluateAll): each is checked again and logged, none spent.
+  const rules = verdict.decision === 'allow' ? verdict.rules ?? [] : [];
   return { verdict, uses, ...(rules.length ? { rules } : {}), transcript: transcriptOf(job.agent, job.transcript) };
 }
 

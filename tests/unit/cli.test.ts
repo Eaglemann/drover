@@ -8,7 +8,7 @@ import { main } from '../../src/cli/main';
 import { call } from '../../src/daemon/client';
 import { PROPOSAL_NEEDED } from '../../src/daemon/server';
 import { ticketDir } from '../../src/paths';
-import { inboxLine, plain, showText, ticketLine } from '../../src/cli/format';
+import { inboxLine, plain, RULE_LASTS, showText, ticketLine } from '../../src/cli/format';
 import { propose } from '../../src/engine/proposals';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { turnHandlers } from '../../src/daemon/turns';
@@ -479,7 +479,7 @@ test('daemon ensure prints the daemon status', async () => {
   }
 });
 
-// Plan 6 Task 4: the verdict first, from the daemon's `health`; exit 0 for OK and DEGRADED, 1 for FAILING and when nothing runs.
+// Plan 6 Task 4: the verdict first, from the daemon's `health`; exit 0 for OK and DEGRADED, 1 for FAILING and when nothing runs (`daemon ensure`: 0 whenever the daemon runs).
 test('daemon status says OK, DEGRADED or FAILING first, exits 1 only when FAILING or not running, and --json carries the verdict', async () => {
   const { repo, herdr, dir } = await serve();
   const lock = acquireLock(dir);
@@ -496,7 +496,23 @@ test('daemon status says OK, DEGRADED or FAILING first, exits 1 only when FAILIN
     expect(json.code).toBe(1);
     expect(JSON.parse(json.out)).toEqual({ running: true, pid: process.pid, limits: [], verdict: 'FAILING', reasons: ['herdr does not answer', '1 ticket failed', '1 ask waiting more than 24 hours'], waiting: 1, failed: 1 });
     herdr.failNext('ensureReady');
-    expect(await run('daemon', 'ensure')).toMatchObject({ code: 1, out: expect.stringMatching(/^FAILING: herdr does not answer;/) });
+    // `daemon ensure` (herdr's plugin start command) did its job when the daemon runs: exit 0 whatever the verdict says.
+    expect(await run('daemon', 'ensure')).toMatchObject({ code: 0, out: expect.stringMatching(/^FAILING: herdr does not answer;/) });
+  } finally {
+    lock.release();
+  }
+});
+
+test('a health call that fails is shown as FAILING: the daemon could not answer, exit 1; ensure still exits 0', async () => { // plan 6 fix round, Task 4 M2
+  const { repo, dir } = await serve();
+  const lock = acquireLock(dir);
+  try {
+    repo.openAsksBefore = () => { throw new Error('the store failed'); };
+    expect(await run('daemon', 'status')).toEqual({ code: 1, out: `FAILING: the daemon could not answer\nrunning (pid ${process.pid})\n`, err: '' });
+    const json = await run('daemon', 'status', '--json');
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.out)).toEqual({ running: true, pid: process.pid, limits: [], verdict: 'FAILING', reasons: ['the daemon could not answer'] });
+    expect(await run('daemon', 'ensure')).toEqual({ code: 0, out: `FAILING: the daemon could not answer\nrunning (pid ${process.pid})\n`, err: '' });
   } finally {
     lock.release();
   }
@@ -1169,24 +1185,45 @@ test('answer --why sends the reason, and a missing one is a usage error', async 
   expect((await run('answer')).err).toContain('usage: drover answer <ask-id> <answer> [--note <text>] [--notes-file <f>] [--why <text>]');
 });
 
-test('answer --remember makes a standing rule of a shell grant; drover rules lists them and rules remove drops one, with a reason', async () => { // plan 6, Task 2
-  const { repo, engine } = await withStartedTicket();
+test('answer --remember makes a standing rule of a shell grant and prints it whole; drover rules lists them and rules remove drops one, with a reason', async () => { // plan 6, Task 2; fix round A1, A2, A5, A6
+  const { repo, engine, projectRoot } = await withStartedTicket();
   const live = liveRun(repo);
   const api = realpathSync(repo.worktreesFor('SHOP-1').find(w => w.repo === 'api')!.path);
-  const grant = repo.insertGrant({ ticket: 'SHOP-1', runId: live.id, kind: 'once', key: `shell:bun  install\nin ${JSON.stringify(api)}`, detail: JSON.stringify({ reason: 'power' }), state: 'pending', askId: null });
-  await engine.raiseGrantAsk(live.id, grant.id, 'outside powers (run_tests): bun  install', 'body');
-  const id = String(openAsk(repo, 'SHOP-1').id);
-  expect((await run('answer')).err).toContain('[--why <text>] [--remember]');
+  const asked = async (command: string) => {
+    const grant = repo.insertGrant({ ticket: 'SHOP-1', runId: live.id, kind: 'once', key: `shell:${command}\nin ${JSON.stringify(api)}`, detail: JSON.stringify({ reason: 'power', power: 'run_tests' }), state: 'pending', askId: null });
+    await engine.raiseGrantAsk(live.id, grant.id, `outside powers (run_tests): ${command}`, 'body');
+    return String(openAsk(repo, 'SHOP-1').id);
+  };
+  const id = await asked('bun  install');
+  const usage = (await run('answer')).err;
+  expect(usage).toContain('[--why <text>] [--remember]');
+  expect(usage).toContain(RULE_LASTS); // what remembering means, where it is offered
   await expect(call('ask.answer', { id: Number(id), answer: 'approve', why: 'x', remember: 'yes' }, { autoStart: false })).rejects.toMatchObject({ message: 'remember must be true or false' });
-  expect(await run('answer', id, 'approve', '--why', 'it\tinstalls', '--remember')).toEqual({ code: 0, out: `ask ${id} answered\n`, err: '' });
+  const answered = await run('answer', id, 'approve', '--why', 'it\tinstalls', '--remember');
   await engine.idle();
   const rule = repo.rulesFor('shop')[0]!;
-  expect(rule).toMatchObject({ persona: 'planner', repo: 'api', dir: '.', command: 'bun  install', why: 'it installs', askId: Number(id) });
-  const line = `${rule.id} shop planner api:. "bun  install": it installs`;
+  expect(answered).toEqual({ code: 0, out: `ask ${id} answered\nstanding rule ${rule.id} kept: planner api:. "bun  install", standing in for run_tests\n${RULE_LASTS}\n`, err: '' });
+  expect(rule).toMatchObject({ persona: 'planner', repo: 'api', dir: '.', command: 'bun  install', lifts: 'run_tests', root: realpathSync(projectRoot), why: 'it installs', askId: Number(id) });
+  // Asked again, and remembered again: the answer says it was kept already, and keeps no second one.
+  const again = await asked('bun  install');
+  expect(JSON.parse((await run('answer', again, 'approve', '--why', 'again', '--remember', '--json')).out)).toEqual({
+    ok: true, rule: { id: rule.id, persona: 'planner', repo: 'api', dir: '.', command: 'bun  install', lifts: 'run_tests', kept: 'already' },
+  });
+  await engine.idle();
+  const once = await asked('bun test');
+  expect(await run('answer', once, 'approve', '--why', 'once')).toEqual({ code: 0, out: `ask ${once} answered\n`, err: '' }); // no --remember: nothing more said
+  await engine.idle();
+  const line = `${rule.id} shop planner api:. "bun  install" (run_tests): it installs`;
   expect(await run('rules')).toEqual({ code: 0, out: `${line}\n`, err: '' });
   expect(await run('rules', '--project', 'shop')).toEqual({ code: 0, out: `${line}\n`, err: '' });
-  expect(JSON.parse((await run('rules', '--project', 'shop', '--json')).out)).toEqual({ rules: [{ project: 'shop', id: rule.id, persona: 'planner', repo: 'api', dir: '.', command: 'bun  install', why: 'it installs', createdAt: rule.createdAt }] });
-  expect(await call('rules.list', { project: 'shop' }, { autoStart: false })).toEqual({ rules: [{ id: rule.id, persona: 'planner', repo: 'api', dir: '.', command: 'bun  install', why: 'it installs', createdAt: rule.createdAt }] });
+  const row = { id: rule.id, persona: 'planner', repo: 'api', dir: '.', command: 'bun  install', lifts: 'run_tests', root: realpathSync(projectRoot), applies: true, why: 'it installs', createdAt: rule.createdAt };
+  expect(JSON.parse((await run('rules', '--project', 'shop', '--json')).out)).toEqual({ rules: [{ project: 'shop', ...row }] });
+  expect(await call('rules.list', { project: 'shop' }, { autoStart: false })).toEqual({ rules: [row] });
+  // The project's name at another folder: the rule is listed as not applying.
+  const elsewhere = tempProject();
+  repo.addProject('shop', elsewhere);
+  expect(await run('rules')).toEqual({ code: 0, out: `${line}  [not applying: shop is not at ${realpathSync(projectRoot)} now]\n`, err: '' });
+  repo.addProject('shop', projectRoot);
   expect(await run('rules', 'remove', String(rule.id))).toMatchObject({ code: 2, err: expect.stringContaining('missing --why') });
   expect(await run('rules', 'remove', String(rule.id), '--why', ' ')).toMatchObject({ code: 2, err: expect.stringContaining('removing a standing rule needs your reason') });
   expect(await run('rules', 'remove', String(rule.id + 1), '--why', 'gone')).toMatchObject({ code: 1, err: expect.stringContaining(`no standing rule ${rule.id + 1}`) });

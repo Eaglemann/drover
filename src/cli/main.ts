@@ -12,7 +12,7 @@ import { InitRefused, initProject } from '../init/init';
 import { stateDir } from '../paths';
 import type { Ask } from '../types';
 import {
-  type CloseRow, closeText, type FailedRow, failedLine, type InboxLineRow, inboxLine, type LimitsData, limitsText, limitTexts, logLine, plain, projectLine, showText, type StatsData, statsText,
+  type CloseRow, closeText, type FailedRow, failedLine, type InboxLineRow, inboxLine, type LimitsData, limitsText, limitTexts, logLine, plain, projectLine, RULE_LASTS, showText, type StatsData, statsText,
   type TicketRow, ticketLine,
 } from './format';
 
@@ -31,7 +31,7 @@ interface Cmd {
   run(pos: string[], v: Values, io: IO): Promise<Result>;
 }
 
-type RuleRow = { id: number; project: string; persona: string; repo: string; dir: string; command: string; why: string; createdAt: number };
+type RuleRow = { id: number; project: string; persona: string; repo: string; dir: string; command: string; lifts: string; root: string; applies: boolean; why: string; createdAt: number };
 
 const need = (v: Values, flag: string): string => v[flag] ?? (() => { throw new Usage(`missing --${flag}`); })();
 const num = (s: string, what: string): number => (/^\d+$/.test(s) ? Number(s) : (() => { throw new Usage(`${what} must be a number`); })());
@@ -93,6 +93,8 @@ const ticketCmd = (usage: string, method: string, past: string, args = 1): Cmd =
   usage, args, run: async ([key]) => (await call(method, { key }), { data: { ok: true }, text: `${key} ${past}` }),
 });
 
+const HEALTH_FAILED = 'the daemon could not answer';
+
 async function status(): Promise<Result> {
   try {
     await call('ping', {}, { autoStart: false });
@@ -105,8 +107,9 @@ async function status(): Promise<Result> {
   // The limit holds and near-limit warnings, as the board's header has them; a daemon that does not answer that (another version) is running all the same.
   const limits = await call<LimitsData>('limits', {}, { autoStart: false }).then(limitTexts, () => []);
   const text = [`running (pid ${pid})`, ...limits].join('; ');
-  // The verdict first (server.ts `health`); a daemon that does not answer it (another version) is shown as before, with no verdict.
-  const health = await call<{ verdict: string; reasons: string[]; waiting: number; failed: number }>('health', {}, { autoStart: false }).catch(() => null);
+  // The verdict first (server.ts `health`); a daemon of another version is shown as before, with no verdict. Any other failure of `health` is a verdict of its own.
+  const health = await call<{ verdict: string; reasons: string[]; waiting?: number; failed?: number }>('health', {}, { autoStart: false })
+    .catch(e => (e instanceof RpcError && e.code === 'wrong_version' ? null : { verdict: 'FAILING', reasons: [HEALTH_FAILED] }));
   if (!health) return { data: { running: true, pid, limits }, text };
   const verdict = plain(health.verdict === 'OK' ? 'OK' : `${health.verdict}: ${health.reasons.join('; ')}`);
   return { data: { running: true, pid, limits, ...health }, text: `${verdict}\n${text}`, code: health.verdict === 'FAILING' ? 1 : 0 };
@@ -162,9 +165,11 @@ const commands: Record<string, Cmd> = {
   },
   'daemon ensure': {
     usage: 'daemon ensure', args: 0,
+    // herdr's plugin start command: it did its job when the daemon runs, whatever the verdict says.
     run: async () => {
       await call('ping', {});
-      return status();
+      const r = await status();
+      return (r.data as { running: boolean }).running ? { ...r, code: 0 } : r;
     },
   },
   'daemon status': { usage: 'daemon status', args: 0, run: status },
@@ -301,7 +306,7 @@ const commands: Record<string, Cmd> = {
       const names = v.project !== undefined ? [v.project as string] : (await call<{ name: string }[]>('project.list', {})).map(p => p.name);
       const rules: RuleRow[] = [];
       for (const project of names) rules.push(...(await call<{ rules: Omit<RuleRow, 'project'>[] }>('rules.list', { project })).rules.map(r => ({ project, ...r })));
-      const text = rules.map(r => plain(`${r.id} ${r.project} ${r.persona} ${r.repo}:${r.dir} ${JSON.stringify(r.command)}: ${r.why}`));
+      const text = rules.map(r => plain(`${r.id} ${r.project} ${r.persona} ${r.repo}:${r.dir} ${JSON.stringify(r.command)} (${r.lifts}): ${r.why}${r.applies ? '' : `  [not applying: ${r.project} is not at ${r.root} now]`}`));
       return { data: { rules }, text: text.length ? text.join('\n') : 'no standing rules' };
     },
   },
@@ -321,12 +326,15 @@ const commands: Record<string, Cmd> = {
   },
   answer: {
     // `--remember`: the approval of a grant ask also makes a standing rule of its one shell command (`drover rules` lists them).
-    usage: 'answer <ask-id> <answer> [--note <text>] [--notes-file <f>] [--why <text>] [--remember]', args: 2,
+    usage: `answer <ask-id> <answer> [--note <text>] [--notes-file <f>] [--why <text>] [--remember] (--remember: ${RULE_LASTS})`, args: 2,
     options: { note: { type: 'string' }, 'notes-file': { type: 'string' }, why: { type: 'string' }, remember: { type: 'boolean' } },
     run: async ([id, answer], v) => {
       const notes = v['notes-file'] === undefined ? undefined : readNotes(v['notes-file']);
-      const r = await call<{ warning?: string }>('ask.answer', { id: num(id!, 'ask-id'), answer, note: v.note, notes, why: v.why, remember: v.remember });
-      return { data: r, text: [`ask ${id} answered`, ...(r.warning ? [plain(`warning: ${r.warning}`)] : [])].join('\n') };
+      const r = await call<{ warning?: string; rule?: { id: number; persona: string; repo: string; dir: string; command: string; lifts: string; kept: string } }>(
+        'ask.answer', { id: num(id!, 'ask-id'), answer, note: v.note, notes, why: v.why, remember: v.remember });
+      // The rule as kept, its command whole: what the human approved for every later ticket.
+      const kept = r.rule && [plain(`standing rule ${r.rule.id} ${r.rule.kept === 'new' ? 'kept' : 'was kept already'}: ${r.rule.persona} ${r.rule.repo}:${r.rule.dir} ${JSON.stringify(r.rule.command)}, standing in for ${r.rule.lifts}`), RULE_LASTS];
+      return { data: r, text: [`ask ${id} answered`, ...(r.warning ? [plain(`warning: ${r.warning}`)] : []), ...(kept ?? [])].join('\n') };
     },
   },
   accept: {

@@ -155,7 +155,7 @@ test('the vault commit names each repo\'s head drover judged, between its subjec
   expect(sh(w.vault, 'log', '-1', '--format=%B')).toBe(`${at.message}\n\n`); // byte for byte as kept
   expect(keeperResult(w.keeper())).toMatchObject({ vault: 'written', n: 1 });
   expect(w.logged('vault.source')).toEqual([`api ${HEAD}`]);
-  expect(readFileSync(join(ticketDir('S-1'), 'evidence.md'), 'utf8')).toMatch(new RegExp(`## Vault\\nwrite: "notes/S-1\\.md" [0-9a-f]{40}\\nsource: api ${HEAD}\\n`));
+  expect(readFileSync(join(ticketDir('S-1'), 'evidence.md'), 'utf8')).toMatch(new RegExp(`## Vault\\nsource: api ${HEAD}\\nwrite: "notes/S-1\\.md" [0-9a-f]{40}\\n`)); // sources first, outside the cap
 });
 
 test('a vault commit with source lines that a killed daemon made is found again by its exact message, and not made twice', async () => {

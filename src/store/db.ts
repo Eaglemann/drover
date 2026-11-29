@@ -36,8 +36,8 @@ CREATE TABLE limit_holds (kind TEXT PRIMARY KEY, since INTEGER NOT NULL, resets_
 const RULES_TABLE = `
 CREATE TABLE rules (
   id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, persona TEXT NOT NULL, repo TEXT NOT NULL, dir TEXT NOT NULL,
-  command TEXT NOT NULL, why TEXT NOT NULL, ask_id INTEGER NOT NULL, created_at INTEGER NOT NULL,
-  UNIQUE (project, persona, repo, dir, command)
+  command TEXT NOT NULL, lifts TEXT NOT NULL, root TEXT NOT NULL, why TEXT NOT NULL, ask_id INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  UNIQUE (project, persona, repo, dir, command, lifts)
 );
 `;
 

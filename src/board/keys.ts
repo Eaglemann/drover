@@ -6,7 +6,7 @@
  * The view's shape is declared here, not imported from engine/views.ts: the CLI loads this module,
  * and the CLI an agent runs loads no engine code (a type test holds the two shapes together).
  */
-import { plain } from '../cli/format';
+import { plain, RULE_LASTS } from '../cli/format';
 
 export type Mark = '*' | '^' | '~' | '=' | '!' | 'z' | ' ';
 /** `prs`: the links of the ticket's open pull requests; `seats`: its reviewers and judges that have not ended; `held`: the limit hold a queued ticket waits for, else null. */
@@ -33,7 +33,8 @@ export interface BoardView { projects: BoardProject[] }
 
 export interface Ui {
   project: number; focus: 'board' | 'inbox'; row: number;
-  mode: 'list' | 'detail' | { input: Line; text: string } | { confirm: Confirm }; status: string | null;
+  /** `seen`, on a reason line: it was opened from the ask's detail, with the whole command on screen (app.ts holds that): only such a line takes `REMEMBER`. */
+  mode: 'list' | 'detail' | { input: Line; text: string; seen?: true } | { confirm: Confirm }; status: string | null;
   /** In the detail, the first line shown. */
   scroll?: number;
   /**
@@ -78,14 +79,19 @@ export const whyLength = (text: string): number => [...text.replace(/\s+/g, ' ')
  * of its own, so that no key held down or pressed by mistake keeps a rule. On any other ask it is part of the reason.
  */
 export const REMEMBER = 'remember:';
-export const REMEMBER_HINT = `type your reason, then enter; start it with ${REMEMBER} to keep a standing rule for this command; esc leaves the ask open`;
-/** What the reason line sends for `text` on `ask`: the reason, and whether it remembers. */
-export function whyOf(ask: BoardAsk | undefined, text: string): { why: string; remember: boolean } {
-  const remember = ask?.rememberable === true && text.startsWith(REMEMBER);
+export const REMEMBER_HINT = `type your reason, then enter; start it with ${REMEMBER} to keep a standing rule; esc leaves the ask open. ${RULE_LASTS}`;
+/** What a reason line that cannot take the word says once it is typed there: it sends nothing. */
+export const REMEMBER_UNSEEN = `${REMEMBER} is taken only on a reason line opened from the ask's detail (o, then w) with the whole command on screen; nothing was sent`;
+/** Whether `text` on the reason line asks to remember, on an ask that may be remembered. */
+const remembers = (ask: BoardAsk | undefined, text: string): boolean => ask?.rememberable === true && text.startsWith(REMEMBER);
+/** What the reason line sends for `text` on `ask`: the reason, and whether it remembers (only on a `seen` line). */
+export function whyOf(ask: BoardAsk | undefined, text: string, seen = false): { why: string; remember: boolean } {
+  const remember = seen && remembers(ask, text);
   return { why: remember ? text.slice(REMEMBER.length) : text, remember };
 }
-/** The reason line's hint for `ask`. */
-export const whyHint = (ask: BoardAsk | undefined): string => (ask?.rememberable ? REMEMBER_HINT : WHY_HINT);
+/** The reason line's hint for `ask`: on a `seen` line of a rememberable ask, how to remember and what it means; elsewhere, once the word is typed, that it is not taken there. */
+export const whyHint = (ask: BoardAsk | undefined, text: string, seen = false): string =>
+  (ask?.rememberable && seen ? REMEMBER_HINT : remembers(ask, text) ? REMEMBER_UNSEEN : WHY_HINT);
 /**
  * What waits for `y`: cancelling the ticket, accepting the supervisor's proposed `cancel` of one of the daemon's own choices,
  * or turning autonomous mode on for the project or the ticket (off is one key).
@@ -153,13 +159,15 @@ export function staled(ui: Ui, why: string): Ui {
 }
 
 /** The request `enter` makes of a line input, or none when it does not apply. */
-function submit(kind: Line, text: string, s: ReturnType<typeof selection>): Request | undefined {
+function submit(kind: Line, text: string, s: ReturnType<typeof selection>, seen = false): Request | undefined {
   const { ask, ticket } = s;
   if (kind === 'move') return ticket && text ? req('ticket.move', { key: ticket.key, stage: text }) : undefined;
   if (!ask) return undefined;
   if (kind === 'answer') return text ? req('ask.answer', { id: ask.id, answer: text }) : undefined;
   if (kind === 'why') {
-    const { why, remember } = whyOf(ask, text);
+    // The word on a line that cannot take it sends nothing: the human meant to remember, and an approval once is not that.
+    if (!seen && remembers(ask, text)) return undefined;
+    const { why, remember } = whyOf(ask, text, seen);
     return ask.type === 'approve' && why.trim() ? req('ask.answer', { id: ask.id, answer: 'approve', why, ...(remember ? { remember } : {}) }) : undefined;
   }
   // The supervisor's text unchanged goes as the proposal accepted (delivered as a note, never typed); only the human's own text is an answer.
@@ -204,10 +212,11 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
       if (mode.input === 'edit' && p && mode.text === p.answer && p.answer === 'cancel' && ask!.kind !== 'agent') {
         return { ui: { ...list, mode: { confirm: 'accept-cancel' }, shown: p.id } };
       }
-      const send = submit(mode.input, mode.text, s);
+      const seen = mode.seen === true;
+      const send = submit(mode.input, mode.text, s, seen);
       // A reason too long would be refused by the daemon with the line already closed: it stays as typed.
-      if (mode.input === 'why' && whyLength(whyOf(ask, mode.text).why) > BOARD_MAX_WHY) return { ui: { ...ui, status: WHY_LONG } };
-      return send ? { ui: list, send } : { ui: mode.input === 'why' ? { ...ui, status: whyHint(ask) } : ui };
+      if (mode.input === 'why' && whyLength(whyOf(ask, mode.text, seen).why) > BOARD_MAX_WHY) return { ui: { ...ui, status: WHY_LONG } };
+      return send ? { ui: list, send } : { ui: mode.input === 'why' ? { ...ui, status: whyHint(ask, mode.text, seen) } : ui };
     }
     const text = key.startsWith(PASTE) ? pasted(key.slice(PASTE.length)) : typed(key) ? key : '';
     return text ? { ui: { ...ui, mode: { ...mode, text: mode.text + text } } } : { ui };
@@ -236,7 +245,8 @@ function act(ui: Ui, key: string, view: BoardView): { ui: Ui; send?: Request; qu
     // A proposed cancel of a stopped stage, a stage stopped for its rejects or a failed ticket waits for `y`, as `x` does.
     if (key === 'enter' && ask.proposal?.answer === 'cancel' && ask.kind !== 'agent') return { ui: { ...ui, mode: { confirm: 'accept-cancel' }, shown: ask.proposal.id } };
     // Approving a grant, a diff finding, a budget or the restore of a reverted vault write needs the human's reason: `enter` opens its line and sends nothing; the `enter` that sends is another key, typed in the line.
-    if (ask.type === 'approve' && ((key === 'enter' && whyAsked(ask)) || key === 'w')) return input('why');
+    // From the ask's detail the line may remember (`seen`); app.ts takes that back when the whole command is not on screen.
+    if (ask.type === 'approve' && ((key === 'enter' && whyAsked(ask)) || key === 'w')) return mode === 'detail' ? { ui: { ...ui, mode: { input: 'why' as const, text: '', seen: true as const } } } : input('why');
     if (key === 'enter' && (ask.type === 'approve' || ask.type === 'task' || ask.proposal)) return { ui, send: acceptOf(ask) };
     if (key === 'a') return input('answer');
     if (key === 'e' && ask.proposal) return input('edit', ask.proposal.answer);

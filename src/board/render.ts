@@ -5,7 +5,7 @@
  * and cuts it to its cell, so the only escape sequences printed are the reverse video of the
  * selection and its reset.
  */
-import { logLine, plain, prLine, runLine, seatLine, type TicketRow, tokensLine } from '../cli/format';
+import { logLine, plain, prLine, RULE_LASTS, runLine, seatLine, type TicketRow, tokensLine } from '../cli/format';
 import type { LogEntry, PrRow, Seat, StageRun } from '../types';
 import { BOARD_MAX_WHY, type BoardAsk, type BoardProject, type BoardView, columnsOf, REMEMBER, selection, type Ui, WHY_LONG, whyAsked, whyHint, whyLength, whyOf } from './keys';
 
@@ -175,7 +175,8 @@ function keyHint(view: BoardView, ui: Ui): string {
   if (ui.stale !== undefined) return '  esc close   nothing here can be sent';
   if (typeof ui.mode === 'object' && 'input' in ui.mode && ui.mode.input === 'why') {
     const { ask } = selection(view, ui);
-    return `  ${whyLength(whyOf(ask, ui.mode.text).why) > BOARD_MAX_WHY ? WHY_LONG : whyHint(ask)}`;
+    const seen = ui.mode.seen === true;
+    return `  ${whyLength(whyOf(ask, ui.mode.text, seen).why) > BOARD_MAX_WHY ? WHY_LONG : whyHint(ask, ui.mode.text, seen)}`;
   }
   if (typeof ui.mode === 'object') return 'input' in ui.mode ? '  enter send   esc drop' : '  y yes   any other key no';
   if (ui.mode === 'detail') return ui.focus === 'inbox' ? '  j/k scroll  esc back  enter accept  a answer  w reason  e edit proposal  r reject/fail  q quit' : '  j/k scroll  esc back  g go to its pane  q quit';
@@ -221,7 +222,7 @@ function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { 
         ...(ask.options.length ? [`options: ${ask.options.join(' | ')}`] : []),
         ...(p ? [`proposed: ${p.answer} (source${p.sourceOk ? '' : ' not found'}: ${p.source})`] : []),
         ...(whyAsked(ask) ? ['enter: approve with a reason'] : []),
-        ...(ask.rememberable ? [`start the reason with ${REMEMBER} to keep a standing rule`] : []),
+        ...(ask.rememberable ? [`to keep a standing rule: start the reason with ${REMEMBER}. ${RULE_LASTS}`] : []),
         '',
         ...ask.body.split(/\r\n|\r|\n/),
       ],
@@ -265,6 +266,26 @@ export function proposalOnScreen(view: BoardView, ui: Ui, cols: number, rows: nu
   const room = Math.max(0, rows - 5);
   const from = Math.min(ui.scroll ?? 0, Math.max(0, wrapped.reduce((a, b) => a + b, 0) - room));
   return from <= start && start + wrapped[at]! <= from + room;
+}
+
+/**
+ * Whether the detail of a grant ask shows all of its command now, as `render` draws it: its `shell:` line and the `in` line that ends it,
+ * wrapped to the pane, all within the rows shown. A command is shown whole in the detail, wrapped and scrolled (j/k); only while all of it
+ * is on screen does the reason line opened there take `remember:` (app.ts). A rule is never kept for one of more than one line or 300 characters.
+ */
+export function commandOnScreen(view: BoardView, ui: Ui, cols: number, rows: number): boolean {
+  const { ask } = selection(view, ui);
+  if (!ask || ui.mode !== 'detail' || ui.focus !== 'inbox' || ui.stale !== undefined) return false;
+  const lines = detailOf(view, ui, undefined).lines;
+  const first = lines.findIndex(l => l.startsWith('| shell:'));
+  const last = lines.findIndex((l, i) => i > first && l.startsWith('| in "'));
+  if (first < 0 || last < 0) return false;
+  const wrapped = lines.map(l => wrap(l, cols - 3).length);
+  const start = wrapped.slice(0, first).reduce((a, b) => a + b, 0);
+  const end = start + wrapped.slice(first, last + 1).reduce((a, b) => a + b, 0);
+  const room = Math.max(0, rows - 5);
+  const from = Math.min(ui.scroll ?? 0, Math.max(0, wrapped.reduce((a, b) => a + b, 0) - room));
+  return from <= start && end <= from + room;
 }
 
 export function render(view: BoardView | null, ui: Ui, cols: number, rows: number, detail?: unknown): string[] {

@@ -20,7 +20,7 @@ import { orderedWorktrees } from '../engine/worktrees';
 import { stateDir, ticketDir } from '../paths';
 import { realNearest } from '../policy/actions';
 import type { RunPolicy } from '../policy/evaluate';
-import { inRunDir, policyFor } from '../policy/run-policy';
+import { inRunDir, policyFor, ruleApplies } from '../policy/run-policy';
 import { readApproved, widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
 import type { AgentKind, Seat, StageRun, SupervisorRun, Ticket } from '../types';
@@ -57,7 +57,7 @@ const TOO_LONG = 'this needs a human\'s approval, and it is too long to show a h
 const BAD_NAME = 'this needs a human\'s approval, and drover cannot record an approval for a file name like this one (too long, a control character, or a space at either end). Use another name.';
 const TOO_MANY = 'too many important changes are waiting for an ask. Raise the ask for them first, as you were told, then stop and wait.';
 const SPENT = 'the approval for this action was used by another call. Try it again; it will be asked about.';
-const RULE_GONE = 'the standing rule for this action was removed while it was judged. Try it again; it will be asked about.';
+const RULE_GONE = 'the standing rule for this action was removed, or stopped applying, while it was judged. Try it again; it will be asked about.';
 const NOT_RESUMED = 'this resumed session named no record of its own; a fresh agent takes over. The action is denied.';
 const UNWIRED = 'no tool call of this stage run has reached drover\'s check yet, so nothing is taken from it. Run the same command again.';
 /** A Claude Code agent whose permission mode is not the one drover started it with. */
@@ -294,9 +294,10 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
     const granted = repo.grantsForRun(run.id).filter(g => g.state === 'granted');
     const spent = judged.uses.map(key => granted.find(g => g.key === key));
     if (spent.includes(undefined)) return denied(SPENT, tool, 'grant');
-    // A standing rule allows the call only while it stands: one removed since the call was judged allows nothing. Each use is logged, under the run.
+    // A standing rule allows the call only while it stands and applies, for this run (run-policy.ts `ruleApplies`): one removed or moved since
+    // the call was judged allows nothing. Each use is logged, under the run.
     const rules = (judged.rules ?? []).map(id => repo.getRule(id));
-    if (rules.includes(null)) return denied(RULE_GONE, tool, 'rule');
+    if (rules.some(r => r === null || r.project !== ticket.project || r.persona !== run.persona || !ruleApplies(repo, r))) return denied(RULE_GONE, tool, 'rule');
     repo.atomically(() => {
       spent.forEach(g => repo.updateGrant(g!.id, { state: 'used' }));
       for (const r of rules) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'rule.used', reason: ruleLine(r!), source: r!.why });
@@ -325,14 +326,16 @@ export async function decide(deps: HookDeps, called: StageRun, params: Params): 
   if (file && widenProblem(file)) return denied(BAD_NAME, v.key, v.reason);
   const tried = shown(tool, v.key);
   if (tried === null) return denied(TOO_LONG, v.key, v.reason);
-  const title = [...(v.reason === 'ask_first' ? `${v.category}: ${v.path}` : v.title).replace(UNPRINTABLE, ' ')].slice(0, MAX_TITLE).join(''); // cut between code points
+  const whole = [...(v.reason === 'ask_first' ? `${v.category}: ${v.path}` : v.title).replace(UNPRINTABLE, ' ')];
+  const title = whole.length > MAX_TITLE ? `${whole.slice(0, MAX_TITLE - 1).join('')}…` : whole.join(''); // cut between code points, and said to be cut
   // A command's grant is the command itself: what else it writes is not judged when it runs on that grant (the diff check still is).
   const grants = file ? `Approve adds this to the ticket's scope fence${important ? ` as an important change (${important})` : ''}, for the rest of the ticket: ${file.repo}:${file.path}`
     + (v.key.startsWith('shell:') ? ', and allows exactly this command once, in this stage run.' : '')
     : 'Approve allows exactly this action once, in this stage run.';
   const taken = important ? ' A human has taken over this ticket.' : '';
   const body = `${run.persona} in ${run.stageId} tried this, and was denied.${taken} ${grants}\n${tried}`;
-  const grant = insert(file ? 'file' : 'once', { title, body, ...file, category: important, reason: v.reason }); // `reason`: what a standing rule may be made of (grants.ts `ruleOf`)
+  // `reason`, and `power` for one outside the powers: what a standing rule may be made of, and what it stands in for (grants.ts `ruleFrom`)
+  const grant = insert(file ? 'file' : 'once', { title, body, ...file, category: important, reason: v.reason, ...(v.reason === 'power' ? { power: v.power } : {}) });
   void deps.engine.raiseGrantAsk(run.id, grant.id, title, body).catch(e => {
     // No ask will come: the grant must not stay on its way, or the run is told to wait for good.
     try {
