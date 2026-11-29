@@ -134,8 +134,9 @@ Never shift+tab Claude Code's mode there: next call fails the run, pane closed. 
 - Lifts only its own denial (two denials: two rules). Never: hard denials, never-auto, ask-first of any written path, writes outside every worktree,
   a fence through a symlink. Applies only while the project is at that folder. Removed mid-judging: allows nothing.
 - None for panel runs, review or drift tickets, seats, Keeper, supervisor.
-- Refused, ask open: reject; no `--why`; not a grant; several grants; file or tool grant; never-auto or ask-first denial; over 300 chars or
-  multi-line; folder outside worktrees; review or drift ticket; supervisor, autonomous or accepted-proposal answer; 51st rule (max 50 per project).
+- Refused, ask open: reject; no `--why`; not a grant; several grants; file or tool grant; never-auto or ask-first denial; over 300 chars;
+  a control, format or line-separator char (new line, CR, tab, U+200B, U+202E, U+2028); folder outside worktrees; review or drift ticket;
+  supervisor, autonomous or accepted-proposal answer; 51st rule (max 50 per project).
 - Titles cut at 80 chars end in `…`. Board: detail (`o`), `w`, reason starting `remember:`; only with the whole command on screen; not from the list.
 - Prints `standing rule <id> kept: <persona> <repo>:<dir> "<command>", standing in for <lifts>` (or `was kept already`), then:
 
@@ -708,6 +709,9 @@ config program of the vault started, and never pushed. Your vault's own commit c
   passes. Some: both refused; reject says
   `... leave nothing uncommitted in those notes, revert that restore commit by hand with git revert, then answer reject again`.
   Unread revert: `the restore was reverted, but that revert could not be read back: look at the vault's latest commits, then answer again`.
+  Git cannot read since the restore: both refused, `... git could not read what changed in the vault since that restore: answer again once it can`.
+- A reject while the vault cannot be read (any refusal but a folder that is gone, or a git read that fails) is refused, ask open:
+  `drover cannot read the vault now, so it cannot tell whether a restore it made before it stopped is in it: answer again once the vault can be read`.
 - Look-only asks: `Keeper wrote paths the vault ignores`, `Keeper's writes were not committed` (first 50),
   `the vault could not be listed after Keeper`, `the vault was not written`, `a vault write was not checked`, a hit not undone.
 

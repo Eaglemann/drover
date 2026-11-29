@@ -450,6 +450,11 @@ test('the detail shows a grant\'s whole command, wrapped; remembering is taken o
   expect(seenOnly(line, ui({ focus: 'inbox', mode: 'detail' }), view, 80, 40).mode).toEqual({ input: 'why', text: '', seen: true });
   expect(seenOnly(line, ui({ focus: 'inbox', mode: 'detail' }), view, 80, 14).mode).toEqual({ input: 'why', text: '' });
   expect(seenOnly(line, ui({ focus: 'inbox', mode: 'detail' }), null, 80, 40).mode).toEqual({ input: 'why', text: '' });
+  // A shown key split by a CR in the command holds an `in` line of the agent's own: the command ends at the last one, the daemon's.
+  const split = `minimalist in build tried this, and was denied.\n| tool: Bash\n| shell:bun install \n| in "x" ${'\n| '.repeat(50)}\n| ;bun run ./e.ts\n| in "/wt/api"`;
+  const forged: BoardView = { projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'x', { kind: 'grant', body: split, rememberable: true })] })] };
+  expect(commandOnScreen(forged, ui({ focus: 'inbox', mode: 'detail' }), 80, 30)).toBe(false); // the tail is below the pane
+  expect(commandOnScreen(forged, ui({ focus: 'inbox', mode: 'detail' }), 80, 80)).toBe(true);
   const plainAsk: BoardView = { projects: [project({ inbox: [ask(7, 'S-1', 'approve', 'x', { kind: 'grant', body: 'no command here', rememberable: true })] })] };
   expect(commandOnScreen(plainAsk, ui({ focus: 'inbox', mode: 'detail' }), 80, 40)).toBe(false);
 });

@@ -136,6 +136,7 @@ export const NOT_REMEMBERED = {
   outside: 'a standing rule names a folder in one of the ticket\'s worktrees, and this command did not run in one, or its ticket works in its run directory. Approve it without --remember.',
   full: `this project has ${MAX_RULES} standing rules, the most it may have: drover rules remove <id> --why <text> drops one. Or approve it without --remember.`,
   long: 'a standing rule is kept only for a command of one line and at most 300 characters, which can be read whole where it is approved. Approve it without --remember.',
+  unprintable: 'a standing rule is kept only for a command whose every character prints as itself, and this one holds a control, format or line-separator character. Approve it without --remember.',
 };
 export const RULE_WHY = `removing a standing rule needs your reason: drover rules remove <id> --why "<one line>", of 1 to ${MAX_WHY} characters.`;
 
@@ -162,7 +163,10 @@ function ruleFrom(repo: Repo, ask: Ask): { rule: Omit<Rule, 'id' | 'createdAt' |
   const lifts = reason === 'fence' ? 'fence' : reason === 'power' && typeof power === 'string' ? power : null;
   if (lifts === null) return 'reason';
   const command = m[1]!;
-  if (command.includes('\n') || [...command].length > MAX_RULE_COMMAND) return 'long';
+  // What the ask shows, the board wraps and the CLI prints is then the text kept: no character there splits a line (CR, U+2028), hides
+  // (U+200B), turns text around (U+202E) or prints as `?` (cli/format.ts `plain`).
+  if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(command)) return 'unprintable';
+  if ([...command].length > MAX_RULE_COMMAND) return 'long';
   const ticket = repo.getTicket(ask.ticket)!;
   const { persona } = repo.getRun(ask.runId)!;
   // A review's or a drift report's agent works in its run directory: its worktree is not the persona's own work, and gets no rule.

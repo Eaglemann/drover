@@ -271,15 +271,16 @@ export function proposalOnScreen(view: BoardView, ui: Ui, cols: number, rows: nu
 /**
  * Whether the detail of a grant ask shows all of its command now, as `render` draws it: its `shell:` line and the `in` line that ends it,
  * wrapped to the pane, all within the rows shown. A command is shown whole in the detail, wrapped and scrolled (j/k); only while all of it
- * is on screen does the reason line opened there take `remember:` (app.ts). A rule is never kept for one of more than one line or 300 characters.
+ * is on screen does the reason line opened there take `remember:` (app.ts). A rule is never kept for one of more than 300 characters, or holding a character that does not print as itself.
  */
 export function commandOnScreen(view: BoardView, ui: Ui, cols: number, rows: number): boolean {
   const { ask } = selection(view, ui);
   if (!ask || ui.mode !== 'detail' || ui.focus !== 'inbox' || ui.stale !== undefined) return false;
   const lines = detailOf(view, ui, undefined).lines;
   const first = lines.findIndex(l => l.startsWith('| shell:'));
-  const last = lines.findIndex((l, i) => i > first && l.startsWith('| in "'));
-  if (first < 0 || last < 0) return false;
+  // The last `in` line is the daemon's (actions.ts `actionKey`): one before it is the agent's text, split where the shown key breaks lines.
+  const last = lines.findLastIndex(l => l.startsWith('| in "'));
+  if (first < 0 || last <= first) return false;
   const wrapped = lines.map(l => wrap(l, cols - 3).length);
   const start = wrapped.slice(0, first).reduce((a, b) => a + b, 0);
   const end = start + wrapped.slice(first, last + 1).reduce((a, b) => a + b, 0);

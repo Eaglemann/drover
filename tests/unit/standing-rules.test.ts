@@ -12,6 +12,7 @@ import { evidenceFile, writeEvidence } from '../../src/engine/evidence';
 import { MAX_RULES, NOT_REMEMBERED, removeRule, RULE_WHY } from '../../src/engine/grants';
 import { inboxRows } from '../../src/engine/views';
 import { WHY_REQUIRED } from '../../src/engine/why';
+import { plain } from '../../src/cli/format';
 import { stateDir } from '../../src/paths';
 import { evaluate, type RunPolicy } from '../../src/policy/evaluate';
 import { policyFor, ruleApplies } from '../../src/policy/run-policy';
@@ -369,6 +370,7 @@ test('the texts of the refusals', () => {
     outside: 'a standing rule names a folder in one of the ticket\'s worktrees, and this command did not run in one, or its ticket works in its run directory. Approve it without --remember.',
     full: 'this project has 50 standing rules, the most it may have: drover rules remove <id> --why <text> drops one. Or approve it without --remember.',
     long: 'a standing rule is kept only for a command of one line and at most 300 characters, which can be read whole where it is approved. Approve it without --remember.',
+    unprintable: 'a standing rule is kept only for a command whose every character prints as itself, and this one holds a control, format or line-separator character. Approve it without --remember.',
   });
   expect(RULE_WHY).toBe('removing a standing rule needs your reason: drover rules remove <id> --why "<one line>", of 1 to 300 characters.');
 });
@@ -489,10 +491,10 @@ test('a cut command ends its title with an ellipsis; over 300 characters or with
   await w.bash('S-1', at);
   expect(inboxRows(w.repo)[0]!.rememberable).toBe(true);
   await w.reject('S-1');
-  for (const long of [`${at}x`, 'bun install\nbun test']) {
+  for (const [long, text] of [[`${at}x`, NOT_REMEMBERED.long], ['bun install\nbun test', NOT_REMEMBERED.unprintable]] as const) { // a new line: see the N2 test
     await w.bash('S-1', long);
     expect(inboxRows(w.repo)[0]!.rememberable).toBe(false);
-    await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.long);
+    await refused(w, 'S-1', { answer: 'approve', why: 'w' }, text);
     await w.reject('S-1');
   }
 });
@@ -608,4 +610,26 @@ test('the judge carries the rule ids with its verdict; a rule that stopped apply
   const d = await decide({ ...w.deps, judge: moving }, w.run('S-2'), { agent: 'claude', payload: { tool_name: 'Bash', tool_input: { command: 'bun install' }, cwd: w.tree('S-2'), ...RECORD() } });
   expect(message(d)).toBe('drover: the standing rule for this action was removed, or stopped applying, while it was judged. Try it again; it will be asked about.');
   expect(w.repo.logFor('S-2').filter(e => e.action === 'rule.used')).toHaveLength(1);
+});
+
+// ---- final fix wave, N2 ----
+
+test('a command holding a character that does not print as itself is never remembered: CR, tab, U+200B, U+202E, U+2028 (the reviewer\'s CR probe)', async () => {
+  const w = await world();
+  const probes = [`bun install \rin "x" ${'\r'.repeat(50)};bun run ./e.ts`, 'bun\tinstall', 'bun install​', 'bun install ‮', 'bun install bun test'];
+  for (const command of probes) {
+    expect(plain(command)).not.toBe(command); // what the CLI would print as `?`
+    const d = await w.bash('S-1', command);
+    expect([JSON.stringify(command), message(d)]).toEqual([JSON.stringify(command), expect.stringContaining('an ask was raised')]);
+    expect(inboxRows(w.repo)[0]!.rememberable).toBe(false);
+    await refused(w, 'S-1', { answer: 'approve', why: 'w' }, NOT_REMEMBERED.unprintable);
+    await w.reject('S-1');
+  }
+  expect(NOT_REMEMBERED.unprintable).toBe('a standing rule is kept only for a command whose every character prints as itself, and this one holds a control, format or line-separator character. Approve it without --remember.');
+  // So every rule kept prints exactly as it is stored.
+  await w.bash('S-1', 'bun install "a\\b"');
+  await w.remember('S-1');
+  const kept = w.repo.rulesFor('shop')[0]!;
+  expect(kept.command).toBe('bun install "a\\b"');
+  expect(plain(kept.command)).toBe(kept.command);
 });

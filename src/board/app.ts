@@ -15,11 +15,13 @@ import { commandOnScreen, detailMax, EDIT_TOO_LONG, editFits, proposalFits, prop
 
 /**
  * A reason line opened from an ask's detail takes `remember:` (keys.ts `seen`) only when the detail showed the whole command as it was left
- * (`commandOnScreen`): else the line is an ordinary one, which refuses the word.
+ * (`commandOnScreen`): else the line is an ordinary one, which refuses the word. A line that had it keeps it while it stays open (each key
+ * typed in it, a paste): `follow` stales the line when its ask goes.
  */
 export function seenOnly(next: Ui, before: Ui, view: BoardView | null, cols: number, rows: number): Ui {
   const mode = next.mode;
-  if (typeof mode !== 'object' || !('input' in mode) || mode.seen !== true || (view && commandOnScreen(view, before, cols, rows))) return next;
+  const kept = typeof before.mode === 'object' && 'input' in before.mode && before.mode.seen === true;
+  if (typeof mode !== 'object' || !('input' in mode) || mode.seen !== true || kept || (view && commandOnScreen(view, before, cols, rows))) return next;
   const { seen: _seen, ...line } = mode;
   return { ...next, mode: line };
 }

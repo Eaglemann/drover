@@ -12,7 +12,7 @@ import { Engine } from '../../src/engine/engine';
 import { type GitReader, realGit, REVERT_UNREAD, UNREAD_BACK } from '../../src/engine/git';
 import { hasOpenAsk } from '../../src/engine/recovery';
 import {
-  FAILED, FILTER_LINE, FOREIGN_ASK_BODY, IGNORED_ASK_BODY, keeperBusy, keeperResult, MOVED_ON, nextStage, NOT_ABSOLUTE, rememberFailed, RESTORE_KEPT, RESTORE_UNREAD, SKIPPED, UNCHECKED_ASK_BODY, UNCOMMITTED_ASK_BODY, UNLISTED_ASK_BODY, UNWRITTEN_ASK_BODY, VAULT_ASK_BODY, vaultWarnings, vaultWrites,
+  FAILED, FILTER_LINE, FOREIGN_ASK_BODY, IGNORED_ASK_BODY, keeperBusy, keeperResult, MOVED_ON, nextStage, NOT_ABSOLUTE, rememberFailed, RESTORE_KEPT, RESTORE_UNKNOWN, RESTORE_UNREAD, RESTORE_UNSURE, SKIPPED, UNCHECKED_ASK_BODY, UNCOMMITTED_ASK_BODY, UNLISTED_ASK_BODY, UNWRITTEN_ASK_BODY, VAULT_ASK_BODY, vaultWarnings, vaultWrites,
 } from '../../src/engine/remember';
 import { keeperPrompt } from '../../src/engine/seat-launch';
 import { seatDone } from '../../src/engine/seats';
@@ -573,6 +573,54 @@ test('a revert of the restore that was made but could not be read back is not ca
   expect(RESTORE_UNREAD).toBe('the restore was reverted, but that revert could not be read back: look at the vault\'s latest commits, then answer again');
   expect(w.repo.getAsk(askId)!.state).toBe('open');
   w.git.revertPaths = revert;
+});
+
+test('a reject while drover cannot read the vault is refused and the ask stays open, so a restore made before the daemon stopped is never left unsaid: mid-merge (V1)', async () => {
+  const { w, engine, askId, restore } = await restoredThenDied();
+  writeFileSync(join(w.vault, '.git/MERGE_HEAD'), `${restore}\n`); // the vault is in the middle of a merge
+  await expect(engine.answerAsk(askId, { answer: 'reject' })).rejects.toMatchObject({ code: 'bad_state', message: RESTORE_UNKNOWN });
+  expect(RESTORE_UNKNOWN).toBe('drover cannot read the vault now, so it cannot tell whether a restore it made before it stopped is in it: answer again once the vault can be read');
+  expect(w.repo.getAsk(askId)!.state).toBe('open');
+  expect(existsSync(join(w.vault, 'notes/S-1.md'))).toBe(true);
+  expect(w.logged('vault.reject')).toEqual([]);
+  rmSync(join(w.vault, '.git/MERGE_HEAD'));
+  await engine.answerAsk(askId, { answer: 'reject' }); // once it can be read, the restore is found and undone
+  expect(w.repo.getAsk(askId)).toMatchObject({ state: 'answered', answer: 'reject' });
+  expect(existsSync(join(w.vault, 'notes/S-1.md'))).toBe(false);
+  expect(w.logged('vault.revert').at(-1)).toStartWith(`restore ${restore} made before the daemon stopped`);
+});
+
+test('a reject while the vault\'s commits since the revert cannot be read is refused, and goes through once they can (V1)', async () => {
+  const { w, engine, askId } = await restoredThenDied();
+  const since = w.git.commitsSince;
+  w.git.commitsSince = async () => null;
+  await expect(engine.answerAsk(askId, { answer: 'reject' })).rejects.toMatchObject({ code: 'bad_state', message: RESTORE_UNKNOWN });
+  expect(w.repo.getAsk(askId)!.state).toBe('open');
+  expect(existsSync(join(w.vault, 'notes/S-1.md'))).toBe(true);
+  w.git.commitsSince = since;
+  await engine.answerAsk(askId, { answer: 'reject' });
+  expect(existsSync(join(w.vault, 'notes/S-1.md'))).toBe(false);
+});
+
+test('a vault ask whose folder is gone is still rejected: nothing is there to look in (V1)', async () => {
+  const { w, engine, askId } = await restoredThenDied();
+  rmSync(w.vault, { recursive: true, force: true });
+  await engine.answerAsk(askId, { answer: 'reject' });
+  expect(w.repo.getAsk(askId)).toMatchObject({ state: 'answered', answer: 'reject' });
+});
+
+test('a found restore whose notes git cannot read since is refused with what is true, both ways, and the ask stays open (V2)', async () => {
+  const { w, engine, askId } = await restoredThenDied();
+  const changes = w.git.changes;
+  w.git.changes = async () => null;
+  for (const answer of [{ answer: 'reject' }, { answer: 'approve', why: 'not a secret' }]) {
+    await expect(engine.answerAsk(askId, answer)).rejects.toMatchObject({ code: 'bad_state', message: RESTORE_UNSURE });
+  }
+  expect(RESTORE_UNSURE).toBe('the write was restored before the daemon stopped, but git could not read what changed in the vault since that restore: answer again once it can');
+  expect(w.repo.getAsk(askId)!.state).toBe('open');
+  w.git.changes = changes;
+  await engine.answerAsk(askId, { answer: 'reject' });
+  expect(w.repo.getAsk(askId)).toMatchObject({ state: 'answered', answer: 'reject' });
 });
 
 test('a commit a killed daemon made and never recorded is found at the head by its message, and is not made again', async () => {

@@ -1185,6 +1185,24 @@ test('answer --why sends the reason, and a missing one is a usage error', async 
   expect((await run('answer')).err).toContain('usage: drover answer <ask-id> <answer> [--note <text>] [--notes-file <f>] [--why <text>]');
 });
 
+test('a kept rule is printed as stored: quotes and backslashes as JSON, and no character that prints as ?', async () => { // final fix wave, N2
+  const { repo, engine } = await withStartedTicket();
+  const live = liveRun(repo);
+  const api = realpathSync(repo.worktreesFor('SHOP-1').find(w => w.repo === 'api')!.path);
+  const command = 'echo "a\\b" é 漢';
+  const grant = repo.insertGrant({ ticket: 'SHOP-1', runId: live.id, kind: 'once', key: `shell:${command}\nin ${JSON.stringify(api)}`, detail: JSON.stringify({ reason: 'power', power: 'run_tests' }), state: 'pending', askId: null });
+  await engine.raiseGrantAsk(live.id, grant.id, 'x', 'body');
+  const id = String(openAsk(repo, 'SHOP-1').id);
+  const out = (await run('answer', id, 'approve', '--why', 'w', '--remember')).out;
+  await engine.idle();
+  const rule = repo.rulesFor('shop')[0]!;
+  expect(rule.command).toBe(command);
+  const line = out.split('\n')[1]!;
+  expect(line).toBe(`standing rule ${rule.id} kept: planner api:. ${JSON.stringify(command)}, standing in for run_tests`);
+  expect(plain(line)).toBe(line);
+  expect(JSON.parse(line.slice(line.indexOf('"'), line.lastIndexOf('"') + 1))).toBe(command); // read back, it is the text kept
+});
+
 test('answer --remember makes a standing rule of a shell grant and prints it whole; drover rules lists them and rules remove drops one, with a reason', async () => { // plan 6, Task 2; fix round A1, A2, A5, A6
   const { repo, engine, projectRoot } = await withStartedTicket();
   const live = liveRun(repo);

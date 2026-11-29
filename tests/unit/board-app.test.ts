@@ -962,3 +962,39 @@ test('a daemon\'s refusal for a missing reason is said in the board\'s keys, not
   io.press('ctrl-c');
   await done;
 });
+
+// ---- remembering from the board, as a user does it (final fix wave, N1) ----
+
+/** One grant ask that may be remembered: its body holds the command (`| shell:`) and where it ran (`| in`), after `before` lines of other text. */
+const rememberView = (before = 0): BoardView => ({ projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'outside powers (run_tests): bun install', {
+  kind: 'grant', rememberable: true, body: [...Array.from({ length: before }, (_, i) => `line ${i}`), '| tool: Bash', '| shell:bun install', '| in "/wt/api"'].join('\n'),
+})] })] });
+
+test('from the ask\'s detail with the whole command on screen, a reason typed with the remember word is sent with remember: true', async () => {
+  const io = scripted(method => (method === 'board' ? rememberView() : { ok: true }));
+  const done = runBoard(io, { intervalMs: 1000 });
+  await until(() => io.screen().includes('+ INBOX (1)'), 'the first frame');
+  io.press('tab', 'o');
+  await until(() => io.screen().includes('| shell:bun install'), 'the detail');
+  io.press('w', ...'remember: ok', 'enter');
+  await until(() => io.calls.some(c => c[0] === 'ask.answer'), 'the answer');
+  expect(io.calls.find(c => c[0] === 'ask.answer')![1]).toEqual({ id: 7, answer: 'approve', why: ' ok', remember: true });
+  io.press('ctrl-c'); // q is text in an open line
+  expect(await done).toBe(0);
+});
+
+test('from a detail that did not show the whole command, the remember word sends nothing and the line says why', async () => {
+  const io = scripted(method => (method === 'board' ? rememberView(30) : { ok: true }));
+  io.size = () => ({ cols: 80, rows: 16 }); // the command is below what the detail shows
+  const done = runBoard(io, { intervalMs: 1000 });
+  await until(() => io.screen().includes('+ INBOX (1)'), 'the first frame');
+  io.press('tab', 'o');
+  await until(() => io.screen().includes('line 0'), 'the detail');
+  expect(io.screen()).not.toContain('| shell:bun install');
+  io.press('w', ...'remember: ok', 'enter');
+  await until(() => io.screen().includes('remember: is taken only'), 'the refusal');
+  await tick(60);
+  expect(io.calls.some(c => c[0] === 'ask.answer')).toBe(false);
+  io.press('ctrl-c'); // q is text in an open line
+  expect(await done).toBe(0);
+});
