@@ -399,7 +399,7 @@ test('an audience outside the three, or on a stage with no human gate or owner, 
   expect(problemsOf(project(withStage('test', s => ({ ...s, audience: ['product'] }))))).toEqual([`stage test: ${VALUES}`]);
   expect(problemsOf(project(build({ audience: 'product' })))).toEqual([`stage build: ${WHERE}`]);
   expect(problemsOf(project({ stages: [...six(), { ...WATCH, audience: 'product' }] }))).toEqual([
-    "stage watch: is drover's own: it takes on_reject and nothing else", `stage watch: ${WHERE}`,
+    "stage watch: is drover's own: it takes on_reject and nothing else",
   ]);
   expect(problemsOf(project(twoFlows([{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', audience: 'design' }]))))
     .toEqual([`flow bug: stage build: ${WHERE}`]);

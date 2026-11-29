@@ -110,6 +110,7 @@ function holdWhy(core: Core, proposal: Proposal, ask: Ask): string | null {
   if (!autoOn(core.deps.repo, ticket)) return 'autonomous mode is off';
   // A daemon's own choice (`more rounds` alone would make a stop unbounded: spec section 10) is the human's.
   if (ask.kind !== 'agent') return 'asked by the daemon: a human decides';
+  if (ask.audience !== 'engineering') return 'a product or design question: a human decides';
   if (!proposal.sourceOk) return 'its source is not a file drover can find in the ticket, its worktrees or the project';
   if (ticket.state !== 'waiting_human' || ticket.takenOver) return NOT_WAITING;
   return null;

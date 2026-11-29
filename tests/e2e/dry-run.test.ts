@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { parse, stringify } from 'yaml';
 import { call } from '../../src/daemon/client';
 import { RealHerdr } from '../../src/herdr/real';
+import { initProject } from '../../src/init/init';
 import type { Ask, StageRun, Ticket, TicketState, Worktree } from '../../src/types';
 import { writeTempProject } from '../unit/helpers-config';
 import { HERDR, isolated } from './isolate';
@@ -263,6 +264,49 @@ describe.skipIf(Boolean(skip))('dry run', () => {
     expect(log.filter(l => l.action === 'stage.commit').map(l => l.reason!.split(' ')[0])).toEqual(['api']);
     expect(log.filter(l => l.action === 'diff.hold')).toEqual([]);
     await expectPanesClosed(['SHOP-1']);
+  }), 180_000);
+
+  test('a ticket of the luumo template, intake to done, with a product question and the product sign-off', () => explained(async () => {
+    const dir = join(root, 'luumo-shop');
+    initProject(dir, 'luumo');
+    const repo = join(dir, 'api');
+    const local = [['user.name', 'test'], ['user.email', 'test@example.com']].map(([k, v]) => ['git', '-C', repo, 'config', k!, v!]);
+    for (const cmd of [['git', 'init', '-q', '-b', 'main', repo], ...local, [...git, '-C', repo, 'commit', '-q', '--allow-empty', '-m', 'init']]) {
+      if (Bun.spawnSync(cmd, { timeout: GIT_MS, env: isolated() }).exitCode !== 0) throw new Error(`${cmd.join(' ')} failed`);
+    }
+    writeFileSync(join(dir, 'drover.yaml'), readFileSync(join(dir, 'drover.yaml'), 'utf8').replace('repos: {}', 'repos:\n  api: ./api'));
+    await rpc('project.add', { path: dir }, HOOK_RPC_MS);
+    keys.push('LUU-1');
+    await rpc('ticket.add', { project: 'luumo-shop', key: 'LUU-1', title: 'Dry LUU-1' });
+    writeFileSync(join(state, 'tickets', 'LUU-1', 'fake.json'), JSON.stringify({
+      intake: [{ ask: { type: 'question', title: 'EU or US?', audience: 'product' } }, { write: { file: 'intake.md', text: 'class: bounded\n' } }, 'pass'],
+      spec: [{ ask: { type: 'approve', title: 'spec: product sign-off', audience: 'product' } }, 'pass'],
+      plan: [{ write: { file: 'plan.md', text: '- [ ] task 1\n' } }, 'pass'],
+      testing: [{ write: { file: 'testing.md', text: '1. open the page -> expect it\n' } }, 'pass'],
+    }));
+    await rpc('ticket.start', { key: 'LUU-1', dry: true });
+    const seen: string[] = [];
+    const take = async (title: string, reply: string) => {
+      const ask = await whenAsked('LUU-1', title);
+      seen.push(`${ask.type} ${ask.title} ${ask.audience}`);
+      await rpc('ask.answer', { id: ask.id, answer: reply });
+    };
+    await take('EU or US?', 'EU only');
+    await take('spec: product sign-off', 'approve');
+    await take('spec ready', 'approve');
+    await take('plan ready', 'approve');
+    await take('test to do', 'pass');
+    await take('pr ready', 'approve');
+    await waitForState('LUU-1', 'done', 120_000);
+    expect(seen).toEqual([
+      'question EU or US? product', 'approve spec: product sign-off product', 'approve spec ready engineering', 'approve plan ready engineering',
+      'task test to do product', 'approve pr ready engineering',
+    ]);
+    const { runs } = await show('LUU-1');
+    expect(runs.map(r => `${r.stageId} ${r.state}`)).toEqual([
+      'intake passed', 'spec passed', 'plan passed', 'build passed', 'review passed', 'testing passed', 'test passed', 'pr passed', 'watch passed',
+    ]);
+    expect(readFileSync(join(state, 'tickets', 'LUU-1', `${String(runs.find(r => r.stageId === 'testing')!.n).padStart(2, '0')}-testing`, 'testing.md'), 'utf8')).toContain('expect it');
   }), 180_000);
 
   test('five tickets at once all finish', () => explained(async () => {

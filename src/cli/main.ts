@@ -119,11 +119,12 @@ const LOOP_USAGE = 'loop "<goal>" [--until <command>] [--judge <persona>] --pers
 
 const commands: Record<string, Cmd> = {
   init: {
-    usage: 'init [dir]', args: 1, optionalArg: true,
-    run: async ([dirArg]) => {
+    usage: 'init [dir] [--template luumo]', args: 1, optionalArg: true, options: { template: { type: 'string' } },
+    run: async ([dirArg], v) => {
+      if (v.template !== undefined && v.template !== 'luumo') throw new Usage('--template must be luumo');
       let r;
       try {
-        r = initProject(dirArg ?? '.');
+        r = initProject(dirArg ?? '.', v.template ?? 'default');
       } catch (e) {
         if (e instanceof InitRefused) throw new RpcError('exists', e.message);
         throw e;

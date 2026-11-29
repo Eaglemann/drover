@@ -1,0 +1,163 @@
+# drover project file, luumo template: the luumo steps as two flows. `drover project add <this folder>` registers it.
+# What differs from the luumo skills (crt-agentic-tools 5c32520), from which prompts/ was written:
+# - drover commits once per stage, not once per plan task; no prompt commits, pushes or opens a pull request: drover does.
+# - "Ask the user" is `ask --type question --for product|design|engineering`; "stop and wait for approval" is the stage's gate.
+# - The spec's product sign-off is an ask `--for product` raised by spec when its Questions for product / design is not empty; the spec gate is
+#   the engineering and scope approval. Discovery happens before the ticket: its brief is the ticket body (`ticket add --body-file`).
+name: my-project
+
+# Your repos: name -> path. Relative paths are relative to this folder.
+# At least one repo is required before the project loads. Replace {} with your repos.
+repos: {}
+#  api: ../my-api
+#  web: ~/work/my-web
+
+# Branch name for each ticket, in every repo. {key} is the ticket key, {slug} comes from the title.
+branch: "feat/{key}-{slug}"
+
+# Caps on parallel work.
+limits:
+  max_active_tickets: 5   # tickets running at once in this project
+  max_agents: 8           # agents running at once in this project
+  tokens_per_ticket: 2000000
+  supervisor_tokens: 2000000   # tokens the supervisor may spend for this project
+  # billing: {claude: subscription, codex: api}   # per agent kind, default subscription for each: a kind on a plan whose usage limit is
+  #                                                # hit is held for every ticket until the limit resets; an api kind waits by itself
+
+# trusted_git_programs:        # commands of your git config that git starts by itself (a filter, core.fsmonitor, a config hook, a
+#   - "nbstripout"             # relative hooks folder) and that you vouch for. Without this, `ticket start` refuses such a repo and
+#                              # prints the line to add. A listed program that loads code from the folder it runs in can run an agent's files.
+
+# Your knowledge vault: a folder of notes that is a git repository of its own, outside this project and its repos. With it, and a
+# `remember` stage in a flow, the keeper persona writes notes there after a ticket's pull request is opened and again when it ends;
+# drover commits them (as drover <drover@localhost>, never pushed) and checks each commit. See README, The vault.
+# vault:
+#   path: ~/path/to/your/vault
+
+# resume: false   # default true: a stage that starts again after its pane went goes on in its agent's own session (Claude Code only so far)
+
+# The persona that drafts answers to your inbox (personas/dispatcher.md); it reads, it never edits.
+supervisor: dispatcher
+
+# The flows. A flow is a list of stages; a ticket moves through the stages of one flow, in order. You choose the flow
+# with --flow at `drover ticket add` or `drover ticket start` (none given: default_flow); after the start it is fixed.
+# A short flow shortens the ceremony, never a limit: a flow without a `spec` stage declares no scope, so nothing is approved in advance
+# and every important change (a dependency, a migration, ...) asks you. A flow without a `pr` stage pushes nothing. Each stage has:
+#   owner         a persona from personas/, or `human`. A persona's file names its agent (claude, codex, opencode,
+#                 cursor, fake) and its powers (`can:`); without --dry, claude and codex agents really run (see README, Real agents)
+#   owners        instead of owner: a review panel of 1 to 8 read-only personas, each a reviewer in its own pane. drover
+#                 computes the verdict from their findings files: a blocking finding sends the ticket to on_reject
+#   prompt        what the owner is told (instructions: the text shown to a human owner)
+#   check         a command per repo, run in the worktree; it must exit 0 for the stage to pass
+#   goal          with judge: a condition in words. The stage's agent goes on, round after round, until the judge says it is met
+#   judge         with goal: the read-only persona that decides whether the goal is met, and cites its evidence
+#   script        a file of this project that drover runs with bun, on a stage of its own or after an owner's stage has
+#                 passed its gate; exit 0 passes. For example:  - {id: notify, script: scripts/notify.ts}
+#   gate: human   after the stage passes, you must approve before the ticket moves on
+#   panel         on a persona's stage with gate: human: 1 to 8 read-only personas that review what the stage made before you
+#                 see its gate. A finding may point at the stage's own output (for spec: spec.md) or at a repo's file; a
+#                 blocking finding sends the stage back (to on_reject, by default itself), up to max_attempts
+#   panel_prompt  with panel: what each of those reviewers is told
+#   on_reject     the stage the ticket returns to when this one rejects
+#   max_attempts  rounds before the ticket waits for you with a choice: more rounds, take over, or cancel (default 3)
+#   timeout       minutes of agent work per round (default 60)
+#   self_audit    true or false: before the stage's condition is checked, its agent looks at its own work once more and maps the
+#                 acceptance criteria to evidence. Default: true for a stage whose persona holds edit_code (here: build), else false
+# Four stage ids have a fixed meaning: `spec` (its gate approves the scope), `pr`, `remember` and `watch` (below).
+flows:
+  # The luumo process, discovery brief to pull request.
+  luumo:
+    # brainstorm: intake.md; product or design points the brief leaves open are asked --for product or design.
+    - id: intake
+      owner: planner
+      prompt: prompts/brainstorm.md
+
+    # Two reviewers read the spec before you see its gate: can a newcomer follow it, and can it be built as written.
+    - id: spec
+      owner: planner
+      prompt: prompts/spec.md
+      gate: human
+      panel: [comprehension, readiness]
+      panel_prompt: prompts/spec-review.md
+
+    - id: plan
+      owner: planner
+      prompt: prompts/plan.md
+      gate: human
+
+    # execute: the plan task by task, failing test first.
+    - id: build
+      owner: minimalist
+      prompt: prompts/execute.md
+      max_attempts: 3
+
+    # The review panel: four reviewers read the change at once, each through one lens.
+    - id: review
+      owners: [security, skeptic, standards, coverage]
+      prompt: prompts/review.md
+      on_reject: build
+
+    # tester writes testing.md, the testing instructions, in its run directory.
+    - id: testing
+      owner: tester
+      prompt: prompts/testing.md
+
+    # You (or the product person you pass it to) run the manual steps of testing.md.
+    - id: test
+      owner: human
+      instructions: prompts/manual-test.md
+      audience: product
+      on_reject: build
+
+    # scribe writes the pull request's text. Once you approve this gate, drover pushes the ticket's branches and opens
+    # draft pull requests (not on a dry run, and not for a repo without a remote named origin).
+    - id: pr
+      owner: scribe
+      prompt: prompts/pr.md
+      gate: human
+
+    # With a `vault:` block above: keeper writes the vault's notes for the ticket here, and once more when watch ends it.
+    # - {id: remember, owner: keeper, prompt: prompts/remember.md}
+
+    # drover's own stage: it reads the ticket's pull requests every minute until they are merged or closed. Failing
+    # checks or a new comment send the ticket back to on_reject; it passes the pr gate again before anything is pushed.
+    - id: watch
+      on_reject: build
+
+  # A bug: debug finds the root cause (rootcause.md), build fixes it test first. No spec, no plan, no manual test.
+  luumo-fix:
+    - id: debug
+      owner: tester
+      prompt: prompts/debug.md
+
+    - id: build
+      owner: minimalist
+      prompt: prompts/fix.md
+      max_attempts: 3
+
+    - id: review
+      owners: [security, skeptic, standards, coverage]
+      prompt: prompts/review.md
+      on_reject: build
+
+    - id: pr
+      owner: scribe
+      prompt: prompts/pr.md
+      gate: human
+
+    # - {id: remember, owner: keeper, prompt: prompts/remember.md}   # with a `vault:` block: the vault's notes, as in the flow above
+
+    - id: watch
+      on_reject: build
+
+# The flow of a ticket that names none. Required when there is more than one flow.
+default_flow: luumo
+
+# `drover review <pr-url>`: a panel reads someone else's pull request and you get a brief. Nothing is written to the
+# pull request. Every persona named here is launched read-only, whatever its file says.
+review:
+  owners: [security, skeptic, standards, coverage]   # the panel
+  prompt: prompts/review.md                          # what each reviewer is told
+  brief: scribe                                      # the persona that writes the brief
+  brief_prompt: prompts/review-brief.md
+  # remember: keeper                                 # with a `vault:` block: keeper writes the vault's notes once you have read the brief

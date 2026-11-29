@@ -8,7 +8,7 @@ import { FakePr } from '../../src/pr/fake';
 import { openDb } from '../../src/store/db';
 import { Repo } from '../../src/store/repo';
 import { AUDIENCES, type Stage } from '../../src/types';
-import { answer, checks, fakeGit, liveRun, openAsk, started, teardown } from './helpers';
+import { answer, atStage, checks, fakeGit, liveRun, openAsk, started, teardown, withScriptStage } from './helpers';
 
 const temps: string[] = [];
 afterEach(() => {
@@ -112,7 +112,7 @@ test('a failed version 6 migration leaves version 6 untouched', () => {
   db.run('ALTER TABLE asks ADD COLUMN audience INTEGER'); // in the way of the migration
   db.run('PRAGMA user_version = 6');
   db.close();
-  expect(() => openDb(file)).toThrow();
+  expect(() => openDb(file)).toThrow('duplicate column name: audience');
   expect(new Database(file).query('PRAGMA user_version').get()).toEqual({ user_version: 6 });
 });
 
@@ -139,6 +139,11 @@ test('a gate and a human task take their stage\'s audience; a gate that names no
   await answer(env.engine, env.repo, 'S-1', 'pass');
   await pass(env);
   expect(openAsk(env.repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'review ready', audience: 'engineering' });
+});
+
+test('a script stage\'s human gate takes its stage\'s audience', async () => {
+  const { repo } = await atStage('S-1', 'notify', checks(), withScriptStage('scripts/ok.ts', { gate: 'human', audience: 'product' }));
+  expect(openAsk(repo, 'S-1')).toMatchObject({ kind: 'gate', title: 'notify ready', audience: 'product' });
 });
 
 test('after a restart, a gate or a human task raised again takes its stage\'s audience', async () => {

@@ -279,7 +279,7 @@ export function loadProject(rootArg: string): ProjectConfig {
       // Who the stage's gate or human task is for: a label on that ask.
       if (s.audience !== undefined) {
         if (!AUDIENCES.includes(s.audience)) say(`${label}: audience must be product, design or engineering`);
-        if (s.gate !== 'human' && s.owner !== 'human') say(`${label}: audience needs gate: human or a human owner`);
+        if (s.gate !== 'human' && s.owner !== 'human' && !watch && !remember) say(`${label}: audience needs gate: human or a human owner`);
       }
       if (s.id === 'pr' && (s.gate !== 'human' || s.owner === undefined || s.owner === 'human')) {
         say(`${label}: needs gate: human and a persona owner (drover pushes only after you approve)`);

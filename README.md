@@ -72,6 +72,28 @@ $ drover log DEMO-1                # <timestamp>  human  ticket.add / ticket.sta
 - Cleanup: flow ending in `watch` removes clean worktrees itself. Otherwise, or dirty: worktree, branch, workspace stay; `drover ticket close DEMO-1`
   (prints `api  removed`; names dirty ones). A done ticket cannot be cancelled. No command deletes a branch. Ticket, folder, log stay.
 
+## The luumo template
+
+`drover init <dir> --template luumo` writes the luumo spec-driven process as two flows, `default_flow: luumo`. The default template's
+11 personas, plus `tester` (`read_code`, `run_tests`, `comment`: it runs tests without a grant ask).
+
+| Flow | Stages (owner) |
+|---|---|
+| `luumo` | `intake` (planner: brainstorm) · `spec` (planner; panel `comprehension`, `readiness`; gate) · `plan` (planner; gate) · `build` (minimalist: execute) · `review` (4-reviewer panel) · `testing` (tester) · `test` (you; `audience: product`) · `pr` (scribe; gate) · `watch` |
+| `luumo-fix` | `debug` (tester: `rootcause.md`) · `build` (minimalist: fix, test first) · `review` · `pr` (gate) · `watch` |
+
+| Who answers | What |
+|---|---|
+| product, design | questions `intake` and `testing` ask `--for product` or `--for design`; `spec: product sign-off`, an approve ask `spec` raises when its Questions for product / design is not empty; the `test` task |
+| engineering | the `spec` gate (the scope), the `plan` and `pr` gates; every ask drover raises itself |
+
+- Discovery happens before the ticket: the brief is the ticket body (`ticket add ... --body-file brief.md`); `intake` answers its Questions for engineering.
+- `testing.md` stays in the `testing` run directory (`tickets/<key>/<nn>-testing/`). The `test` instructions name it in words; the board's
+  ticket detail and `ticket show --json` give its path as that run's artifact.
+- 9 stages: at 80 columns the board's cells are 8 wide and long keys are cut with `…`.
+- The prompts are a copy written for drover from the luumo skills at crt-agentic-tools `5c32520` (each names its skill on its first line); they do
+  not follow later changes to the skills. drover commits once per stage, not per plan task; no prompt commits, pushes or opens a pull request.
+
 ## When it needs you
 
 `drover inbox`: open asks in id order (`^`; `!` for a failed ticket's ask), then `!  <key>  failed  <reason>` for failed tickets without one.
@@ -89,7 +111,7 @@ Titles only; `drover ticket show <key>` shows bodies. Proposals: `proposed #<id>
 **Audience.** Every ask is for `product`, `design` or `engineering`: an agent's `ask --for`, a stage's `audience` for its gate or human task,
 else `engineering`. Inbox, `ticket show` and board put `[product] ` or `[design] ` before the title; engineering has no tag. It is a label only:
 drover has one human and sends nothing to anyone. `drover inbox --for <audience>` lists that audience's open asks with their bodies, to pass on;
-it reads the ask's field, never its title.
+it reads the ask's field, never its title. In `--json` (`inbox`, `ticket show`) every ask has an `audience` field.
 
 | Ask | Answers |
 |---|---|
@@ -241,7 +263,7 @@ All take `--json` (result, or `{"ok":false,"error":{"code":...,"message":...}}`)
 
 | Command | Does |
 |---|---|
-| `drover init [dir]` | write template (default `.`) |
+| `drover init [dir] [--template luumo]` | write template (default `.`); `luumo`: [The luumo template](#the-luumo-template) |
 | `drover project add <path>` | register; start daemon; warnings, offers; rerun after changing `supervisor_tokens`, `default_flow` |
 | `drover project onboard <project> --repo <r>` | add `ONBOARD-<r>` (not started) |
 | `drover project list` | projects |
@@ -601,7 +623,8 @@ a panel reads it, you get a brief. drover writes nothing on the PR.
   own word on the ask. It does not check that the file supports the answer.
 - Accepted: an agent reads it from a `notes/` file; a daemon choice is carried out. `answer` with other text replaces it.
 - `drover auto on`: applies a proposal at once on an agent's own question or choice with a found source, ticket waiting, not taken over;
-  else `proposal.hold`. Never daemon asks (`more rounds` would run unbounded). Turning on applies nothing open.
+  else `proposal.hold`. Never daemon asks (`more rounds` would run unbounded), nor a `product` or `design` ask (a human decides).
+  Turning on applies nothing open.
 - `pause --reason`; `restart` (stage whose agent timed out; once per ticket and stage; pane must close). A turn is told only what it may run.
 - `limits.supervisor_tokens`: at the cap no turn starts, a live one ends.
 

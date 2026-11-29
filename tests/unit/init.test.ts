@@ -355,3 +355,201 @@ test('the template\'s later stages are pointed at the spec the panel read, kept 
   expect(template('prompts/review.md').split('\n')[1]).toBe(`For a ticket of this project, the approved spec is ${KEPT}: review against it and its acceptance criteria.`);
   expect(template('prompts/manual-test.md').split('\n')[2]).toBe(`2. Run the app and walk through each acceptance criterion in the approved spec. It is ${KEPT}.`);
 });
+
+// ---- the luumo template (plan 6, Task 3) ----
+
+const LUUMO_OWN = ['drover.yaml', 'personas/tester.md', 'prompts/brainstorm.md', 'prompts/spec.md', 'prompts/spec-review.md', 'prompts/plan.md',
+  'prompts/execute.md', 'prompts/review.md', 'prompts/testing.md', 'prompts/manual-test.md', 'prompts/pr.md', 'prompts/debug.md', 'prompts/fix.md',
+  'prompts/review-brief.md', 'prompts/remember.md'];
+const PERSONAS = FILES.filter(f => f.startsWith('personas/'));
+const LUUMO = [...LUUMO_OWN, ...PERSONAS];
+const luumo = (f: string): string => readFileSync(join(import.meta.dir, '../../src/init/template-luumo', f), 'utf8');
+const defaults = (f: string): string => readFileSync(join(import.meta.dir, '../../src/init/template', f), 'utf8');
+const listed = (dir: string): string[] => readdirSync(dir, { recursive: true, withFileTypes: true }).filter(f => f.isFile()).map(f => join(f.parentPath, f.name).slice(dir.length + 1)).sort();
+
+test('init --template luumo writes the luumo files and the default personas, and none of the default prompts', async () => {
+  const dir = tmp();
+  const r = await run('init', dir, '--template', 'luumo');
+  expect(r.code).toBe(0);
+  expect(listed(dir)).toEqual([...LUUMO].sort());
+  expect(listed(join(import.meta.dir, '../../src/init/template-luumo'))).toEqual([...LUUMO_OWN].sort()); // the personas are not copied into the folder
+  for (const p of PERSONAS) expect(readFileSync(join(dir, p), 'utf8')).toBe(defaults(p));
+  for (const p of ['prompts/intake.md', 'prompts/build.md']) expect(existsSync(join(dir, p))).toBe(false);
+  expect(readFileSync(join(dir, 'drover.yaml'), 'utf8')).toMatch(/^name: "[a-z0-9-]+"$/m);
+  expect(r.out).toContain(`drover project initialised in ${dir}\n`);
+});
+
+test('init --template luumo twice exits 1 and changes nothing; another template is a usage error that writes nothing', async () => {
+  const dir = tmp();
+  await run('init', dir, '--template', 'luumo');
+  const before = snapshot(dir);
+  const again = await run('init', dir, '--template', 'luumo');
+  expect(again.code).toBe(1);
+  expect(again.err).toContain(`drover.yaml already exists in ${dir}`);
+  expect(snapshot(dir)).toEqual(before);
+  const other = tmp();
+  expect(await run('init', other, '--template', 'nope')).toEqual({ code: 2, out: '', err: 'error: --template must be luumo\n' });
+  expect(readdirSync(other)).toEqual([]);
+});
+
+test('the luumo project loads once it has one repo: two flows, luumo the default, test for product, the tester runs tests', async () => {
+  const dir = tmp();
+  await run('init', dir, '--template', 'luumo');
+  addRepo(dir);
+  const c = loadProject(dir);
+  expect(Object.keys(c.flows)).toEqual(['luumo', 'luumo-fix']);
+  expect(c.defaultFlow).toBe('luumo');
+  const at = (flow: string) => Object.fromEntries(c.flows[flow]!.map(s => [s.id, s]));
+  expect(c.flows.luumo!.map(s => s.id)).toEqual(['intake', 'spec', 'plan', 'build', 'review', 'testing', 'test', 'pr', 'watch']);
+  expect(c.flows['luumo-fix']!.map(s => s.id)).toEqual(['debug', 'build', 'review', 'pr', 'watch']);
+  const l = at('luumo');
+  expect(l.intake).toMatchObject({ owner: 'planner', prompt: 'prompts/brainstorm.md', gate: undefined, audience: undefined });
+  expect(l.spec).toMatchObject({ owner: 'planner', prompt: 'prompts/spec.md', gate: 'human', panel: ['comprehension', 'readiness'], panelPrompt: 'prompts/spec-review.md', audience: undefined });
+  expect(l.plan).toMatchObject({ owner: 'planner', prompt: 'prompts/plan.md', gate: 'human', audience: undefined });
+  expect(l.build).toMatchObject({ owner: 'minimalist', prompt: 'prompts/execute.md', maxAttempts: 3 });
+  expect(l.review).toMatchObject({ owners: ['security', 'skeptic', 'standards', 'coverage'], prompt: 'prompts/review.md', onReject: 'build' });
+  expect(l.testing).toMatchObject({ owner: 'tester', prompt: 'prompts/testing.md', gate: undefined });
+  expect(l.test).toMatchObject({ owner: 'human', instructions: 'prompts/manual-test.md', audience: 'product', onReject: 'build' });
+  expect(l.pr).toMatchObject({ owner: 'scribe', prompt: 'prompts/pr.md', gate: 'human', audience: undefined });
+  expect(l.watch).toMatchObject({ onReject: 'build' });
+  const f = at('luumo-fix');
+  expect(f.debug).toMatchObject({ owner: 'tester', prompt: 'prompts/debug.md' });
+  expect(f.build).toMatchObject({ owner: 'minimalist', prompt: 'prompts/fix.md', maxAttempts: 3 });
+  expect(f.review).toEqual(l.review!);
+  expect(f.pr).toEqual(l.pr!);
+  expect(f.watch).toEqual(l.watch!);
+  expect(c.personas.tester).toMatchObject({ agent: 'claude', can: ['read_code', 'run_tests', 'comment'] });
+  expect(c.personas.tester!.can).toEqual(['read_code', 'run_tests', 'comment']);
+  expect(c.supervisor).toBe('dispatcher');
+  expect(c.review).toEqual({ owners: ['security', 'skeptic', 'standards', 'coverage'], prompt: 'prompts/review.md', brief: 'scribe', briefPrompt: 'prompts/review-brief.md', remember: undefined });
+  const yaml = readFileSync(join(dir, 'drover.yaml'), 'utf8');
+  expect(yaml).toMatch(/^# vault:\n#   path: ~\/path\/to\/your\/vault\b/m);
+  expect(yaml.match(/^ {4}# - \{id: remember, owner: keeper, prompt: prompts\/remember\.md\}/gm)).toHaveLength(2); // after pr, in both flows
+  expect(yaml).toMatch(/^ {2}# remember: keeper\b/m);
+});
+
+test('every luumo prompt is found and under 2 KB; each written from a skill names it and the commit on its first line', async () => {
+  const dir = tmp();
+  await run('init', dir, '--template', 'luumo');
+  addRepo(dir);
+  const c = loadProject(dir);
+  // Each named in drover.yaml, and nothing else in prompts/ but remember.md, which only the commented remember lines name.
+  expect(Object.keys(c.prompts).sort()).toEqual(LUUMO_OWN.filter(f => f.startsWith('prompts/') && f !== 'prompts/remember.md').sort());
+  for (const [f, text] of Object.entries(c.prompts)) expect([f, Buffer.byteLength(text) < 2048]).toEqual([f, true]);
+  const FROM: Record<string, string> = {
+    brainstorm: 'luumo-brainstorm', spec: 'luumo-spec', plan: 'luumo-plan', execute: 'luumo-execute', review: 'luumo-review', testing: 'luumo-test',
+    'manual-test': 'luumo-test', pr: 'luumo-pr', debug: 'luumo-debug', fix: 'luumo-fix',
+  };
+  for (const [f, skill] of Object.entries(FROM)) expect(luumo(`prompts/${f}.md`).split('\n')[0]).toBe(`<!-- from ${skill}, crt-agentic-tools 5c32520 -->`);
+  for (const f of ['spec-review', 'review-brief', 'remember']) expect(luumo(`prompts/${f}.md`)).toBe(defaults(`prompts/${f}.md`)); // drover's own, as in the default template
+  for (const [f, text] of Object.entries(c.prompts)) expect([f, /\b(git commit|git push|gh pr create)\b/.test(text)]).toEqual([f, false]); // drover commits, pushes and opens the pull request
+});
+
+test('the luumo spec, intake and pr prompts keep every line drover reads back, as the default template says it', () => {
+  const lines = (text: string) => text.split('\n');
+  const keep = (f: string, d: string, starts: string[]) => {
+    for (const s of starts) {
+      const line = lines(defaults(d)).find(l => l.startsWith(s));
+      expect(line).toBeDefined();
+      expect(lines(luumo(f))).toContain(line!);
+    }
+  };
+  keep('prompts/spec.md', 'prompts/spec.md', ['Write spec.md in the run directory', 'A repo may have an ARCHITECTURE.md', 'Also write scope.json', 'Also list the acceptance criteria', 'Do not change any code.']);
+  keep('prompts/brainstorm.md', 'prompts/intake.md', ['If the ticket touches more than one repo', 'a JSON list of the repo names', 'Do not change any code.']);
+  keep('prompts/pr.md', 'prompts/pr.md', ['Write pr.md in the run directory', 'Say why the change is needed', 'Keep it short.', 'Write no title', 'scope.json', 'Do not push and do not open a pull request.']);
+  keep('prompts/execute.md', 'prompts/build.md', ['When the approved spec declares a departure from ARCHITECTURE.md', 'When your done command is refused with audit_required', 'write trace.json']);
+  keep('prompts/fix.md', 'prompts/build.md', ['When your done command is refused with audit_required', 'write trace.json']);
+  expect(luumo('prompts/pr.md')).not.toContain('evidence.md');
+  for (const s of ['## Why', '## What', '## Decisions', '## How tested']) expect(luumo('prompts/pr.md')).toContain(s);
+  // The luumo additions the plan names.
+  for (const s of ['Goal', 'Non-goals', 'Context', 'Decisions', 'Requirements', 'Testing', 'Open questions', 'Questions for product / design']) expect(luumo('prompts/spec.md')).toContain(s);
+  expect(luumo('prompts/spec.md')).toContain('ask --type approve --for product --title "spec: product sign-off"');
+  expect(luumo('prompts/brainstorm.md')).toContain('ask --type question --for product');
+  expect(luumo('prompts/brainstorm.md')).toMatch(/spike.*bounded.*architectural/s);
+  expect(luumo('prompts/brainstorm.md')).toContain('Questions for engineering');
+  expect(luumo('prompts/testing.md')).toContain('ask --type question --for product');
+  expect(luumo('prompts/testing.md')).toContain('--artifact');
+  expect(luumo('prompts/manual-test.md')).toContain('testing.md');
+  expect(luumo('prompts/execute.md')).toContain('plan-progress.md');
+  expect(luumo('prompts/review.md')).toContain('.github/instructions/luumo-review-patterns.instructions.md');
+  for (const l of lines(defaults('prompts/review.md')).filter(Boolean)) expect(lines(luumo('prompts/review.md'))).toContain(l); // the default review prompt, plus
+  expect(luumo('prompts/debug.md')).toContain('rootcause.md');
+  expect(luumo('prompts/fix.md')).toContain('rootcause.md');
+  expect(luumo('prompts/fix.md')).toContain('ask --type question');
+  expect(parsePersona('tester', luumo('personas/tester.md')).can).toEqual(['read_code', 'run_tests', 'comment']);
+  expect(lines(luumo('drover.yaml')).slice(0, 6).every(l => l.startsWith('#'))).toBe(true); // what differs from the skills, at the top
+  expect(luumo('drover.yaml')).toContain('luumo-');
+});
+
+/** Takes `key` to done on the mock herdr as the template's dry run above does; `act` is the stage's agent before it reports, true when it asked. */
+async function dryRunTo(env: Awaited<ReturnType<typeof setup>>, key: string, act: (run: ReturnType<typeof env.repo.liveRuns>[number]) => Promise<boolean>): Promise<string[]> {
+  const asks: string[] = [];
+  for (let i = 0; i < 60 && env.repo.getTicket(key)!.state !== 'done'; i++) {
+    const ticket = env.repo.getTicket(key)!;
+    if (ticket.state === 'waiting_human') {
+      const ask = openAsk(env.repo, key);
+      asks.push(`${ask.type} ${ask.title} ${ask.audience}`);
+      await answer(env.engine, env.repo, key, ask.type === 'task' ? 'pass' : ask.type === 'approve' ? 'approve' : 'EU only');
+      continue;
+    }
+    expect(ticket.state).toBe('active');
+    const seat = env.repo.liveSeats().find(s => s.state === 'working');
+    if (seat) {
+      writeFileSync(join(seatDir(seat.ticket, seat.id), `findings.${seat.persona}.json`), '[]');
+      await seatHandlers(env.engine, env.repo).done!(seat, { summary: 'fake done' });
+    } else {
+      const live = env.repo.liveRuns().find(r => r.ticket === key)!;
+      if (await act(live)) continue;
+      if (live.stageId === 'spec') writeDefaultScope(live);
+      if (live.stageId === 'spec') writeFileSync(join(runDirOf(live), 'spec.md'), '# Spec\n');
+      if (live.stageId === 'pr') writePrText(live);
+      await passAudited(env);
+    }
+    await env.engine.idle();
+  }
+  expect(env.repo.getTicket(key)!.state).toBe('done');
+  return asks;
+}
+
+test('a dry run of the luumo template: a product question at intake, the product sign-off at spec, the test for product; and a fix through luumo-fix', async () => {
+  const env = await setup();
+  try {
+    const dir = tmp();
+    await run('init', dir, '--template', 'luumo');
+    addRepo(dir);
+    const { name } = await env.engine.addProject(dir);
+    await env.engine.addTicket({ project: name, key: 'LUU-1', title: 'First ticket', body: '' });
+    await env.engine.startTicket('LUU-1', { dry: true });
+    const asked = new Set<string>();
+    const once = async (run: { id: number; stageId: string }, a: { type: 'question' | 'approve'; title: string; audience: 'product' }) => {
+      if (asked.has(run.stageId)) return false;
+      asked.add(run.stageId);
+      await env.engine.raiseAsk({ runId: run.id }, a);
+      await env.engine.idle();
+      return true;
+    };
+    const asks = await dryRunTo(env, 'LUU-1', async live => {
+      if (live.stageId === 'intake') return once(live, { type: 'question', title: 'EU or US?', audience: 'product' });
+      if (live.stageId === 'spec') return once(live, { type: 'approve', title: 'spec: product sign-off', audience: 'product' });
+      return false;
+    });
+    expect(asks).toEqual([
+      'question EU or US? product', 'approve spec: product sign-off product', 'approve spec ready engineering', 'approve plan ready engineering',
+      'task test to do product', 'approve pr ready engineering',
+    ]);
+    expect(env.repo.runsFor('LUU-1').map(r => `${r.stageId} ${r.state} ${r.persona ?? '-'}`)).toEqual([
+      'intake passed planner', 'spec passed planner', 'plan passed planner', 'build passed minimalist', 'review passed -', 'testing passed tester',
+      'test passed -', 'pr passed scribe', 'watch passed -',
+    ]);
+    expect(env.repo.seatsForTicket('LUU-1').map(s => s.persona)).toEqual(['comprehension', 'readiness', 'security', 'skeptic', 'standards', 'coverage']);
+
+    await env.engine.addTicket({ project: name, key: 'LUU-2', title: 'A bug', body: '', flow: 'luumo-fix' });
+    await env.engine.startTicket('LUU-2', { dry: true });
+    expect(await dryRunTo(env, 'LUU-2', async () => false)).toEqual(['approve pr ready engineering']);
+    expect(env.repo.runsFor('LUU-2').map(r => `${r.stageId} ${r.state} ${r.persona ?? '-'}`)).toEqual([
+      'debug passed tester', 'build passed minimalist', 'review passed -', 'pr passed scribe', 'watch passed -',
+    ]);
+  } finally {
+    teardown();
+  }
+});
