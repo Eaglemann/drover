@@ -384,6 +384,27 @@ test('self_audit defaults to on for a persona that edits code and off otherwise'
   expect([given('build', false), given('build', true), given('spec', true), given('spec', false)]).toEqual([false, true, true, false]);
 });
 
+test('audience marks a gated or human stage; absent it is not set', () => {
+  const byId = (o: Record<string, unknown>) => Object.fromEntries(loadProject(project(o)).stages.map(s => [s.id, s.audience]));
+  expect(Object.values(byId({ stages: six() })).every(a => a === undefined)).toBe(true);
+  const both = { stages: six().map(s => (s.id === 'spec' ? { ...s, audience: 'design' } : s.id === 'test' ? { ...s, audience: 'product' } : s)) };
+  expect(byId(both)).toMatchObject({ spec: 'design', test: 'product', build: undefined });
+  expect(byId({ stages: six().map(s => (s.id === 'pr' ? { ...s, audience: 'engineering' } : s)) }).pr).toBe('engineering');
+});
+
+test('an audience outside the three, or on a stage with no human gate or owner, is refused', () => {
+  const VALUES = 'audience must be product, design or engineering';
+  const WHERE = 'audience needs gate: human or a human owner';
+  expect(problemsOf(project(withStage('spec', s => ({ ...s, audience: 'sales' }))))).toEqual([`stage spec: ${VALUES}`]);
+  expect(problemsOf(project(withStage('test', s => ({ ...s, audience: ['product'] }))))).toEqual([`stage test: ${VALUES}`]);
+  expect(problemsOf(project(build({ audience: 'product' })))).toEqual([`stage build: ${WHERE}`]);
+  expect(problemsOf(project({ stages: [...six(), { ...WATCH, audience: 'product' }] }))).toEqual([
+    "stage watch: is drover's own: it takes on_reject and nothing else", `stage watch: ${WHERE}`,
+  ]);
+  expect(problemsOf(project(twoFlows([{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md', audience: 'design' }]))))
+    .toEqual([`flow bug: stage build: ${WHERE}`]);
+});
+
 test('resume and the limit keys have their defaults', () => {
   const c = loadProject(FIXTURE);
   expect(c.resume).toBe(true);
@@ -430,6 +451,7 @@ test.each([
   [{ gate: 'human' }, 'stage remember: is drover\'s own: it takes owner, prompt and timeout and nothing else'],
   [{ max_attempts: 2 }, 'stage remember: is drover\'s own: it takes owner, prompt and timeout and nothing else'],
   [{ self_audit: false }, 'stage remember: is drover\'s own: it takes owner, prompt and timeout and nothing else'],
+  [{ audience: 'product' }, 'stage remember: is drover\'s own: it takes owner, prompt and timeout and nothing else'],
   [{ owner: 'planner' }, 'stage remember: needs an owner that holds write_vault'],
   [{ owner: 'human' }, 'stage remember: needs an owner that holds write_vault'],
   [{ owner: undefined }, 'stage remember: needs an owner that holds write_vault'],

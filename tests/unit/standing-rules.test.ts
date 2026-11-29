@@ -432,6 +432,7 @@ test('a v5 store with tickets in flight is taken over: an open grant ask from be
   const file = join(dir, 'drover.db');
   writeFileSync(file, (w.repo as unknown as { db: Database }).db.serialize());
   const v5 = new Database(file);
+  v5.run('ALTER TABLE asks DROP COLUMN audience'); // schema 7's
   v5.run('DROP TABLE rules');
   for (const g of v5.query('SELECT id, detail FROM grants').all() as { id: number; detail: string }[]) { // plan 5 kept no denial reason
     const { reason: _, ...detail } = JSON.parse(g.detail);
@@ -490,7 +491,7 @@ test('a version 5 store is migrated to 6 with an empty rules table; the fixture 
   expect(rules.getRule(1)).toMatchObject({ lifts: 'run_tests', root: '/p' });
 });
 
-test('a failed version 5 migration leaves version 5 untouched; a version 7 store is refused', () => {
+test('a failed version 5 migration leaves version 5 untouched; a version 8 store is refused', () => {
   const dir = mkdtempSync(join(tmpdir(), 'drover-v5-'));
   temps.push(dir);
   const file = join(dir, 'drover.db');
@@ -502,8 +503,8 @@ test('a failed version 5 migration leaves version 5 untouched; a version 7 store
   expect(() => openDb(file)).toThrow();
   expect(new Database(file).query('PRAGMA user_version').get()).toEqual({ user_version: 5 });
   const newer = join(dir, 'newer.db');
-  const n = new Database(newer); n.run('PRAGMA user_version = 7'); n.close();
-  expect(() => openDb(newer)).toThrow('written by a newer drover (schema 7); this one reads up to 6');
+  const n = new Database(newer); n.run('PRAGMA user_version = 8'); n.close();
+  expect(() => openDb(newer)).toThrow('written by a newer drover (schema 8); this one reads up to 7');
 });
 
 // ---- fix round 1 (task-2-review.md) ----

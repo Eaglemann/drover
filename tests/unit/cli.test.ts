@@ -254,6 +254,19 @@ test('ask prints the wait instruction and shows in the inbox', async () => {
   expect((await run('inbox')).out).toBe(`^ #${id}  SHOP-1  choice  Which db?\n`);
 });
 
+test('ask --for names who the ask is for; without it the ask is engineering; another value is a usage error that raises nothing', async () => {
+  const { repo, engine } = await withStartedTicket();
+  expect(await agent(repo, 'ask', '--type', 'question', '--title', 'Q?', '--for', 'sales'))
+    .toEqual({ code: 2, out: '', err: 'error: --for must be product, design or engineering\n' });
+  expect(repo.openAsks()).toEqual([]);
+  expect((await agent(repo, 'ask', '--type', 'question', '--title', 'Q?', '--for', 'design')).code).toBe(0);
+  expect(openAsk(repo, 'SHOP-1')).toMatchObject({ title: 'Q?', audience: 'design' });
+  await engine.answerAsk(openAsk(repo, 'SHOP-1').id, { answer: 'yes' });
+  await engine.idle();
+  expect((await agent(repo, 'ask', '--type', 'question', '--title', 'Again?')).code).toBe(0);
+  expect(openAsk(repo, 'SHOP-1')).toMatchObject({ title: 'Again?', audience: 'engineering' });
+});
+
 test('answer answers an ask', async () => {
   const { repo } = await withStartedTicket();
   await agent(repo, 'ask', '--type', 'question', '--title', 'Q?');
@@ -348,7 +361,7 @@ test('ticket show prints a block ask whole: the screen\'s last line and the answ
   const body = `The agent's screen:\n${Array.from({ length: 40 }, (_, i) => `| s${i}`).join('\n')}\n\n${hint}`;
   const ask = {
     id: 7, ticket: 'S-1', runId: 1, type: 'question', title: 'skeptic is blocked in review', body, options: [], state: 'open', answer: null, note: null,
-    kind: 'block', subject: null, appliedAt: null, deliveredAt: null, deferredAt: null, why: null, answeredAt: null,
+    kind: 'block', subject: null, appliedAt: null, deliveredAt: null, deferredAt: null, why: null, answeredAt: null, audience: 'engineering',
   } as const;
   const ticket = { key: 'S-1', project: 'shop', title: 't', state: 'waiting_human', stageId: 'review', dry: false, queuedSeq: null, budgetGrants: 0, auto: null, takenOver: false, kind: 'ticket', flow: null } as const;
   const lines = showText({ ticket, runs: [], asks: [{ ...ask, options: [] }], worktrees: [], tokens: null, cacheTokens: null, budget: null, prs: [], seats: [] }).split('\n');

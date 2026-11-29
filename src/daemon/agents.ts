@@ -23,7 +23,7 @@ import type { RunPolicy } from '../policy/evaluate';
 import { inRunDir, policyFor, ruleApplies } from '../policy/run-policy';
 import { readApproved, widenProblem } from '../policy/scope';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
-import type { AgentKind, Seat, StageRun, SupervisorRun, Ticket } from '../types';
+import { type AgentKind, AUDIENCES, type Seat, type StageRun, type SupervisorRun, type Ticket } from '../types';
 import { type Judge, type Judged, JUDGE_DEADLINE_MS } from './judge';
 import type { SeatHandler } from './seats';
 import { bad, BadParams, optStr, type Params, str } from './server';
@@ -405,7 +405,7 @@ export function agentHandlers(engine: Engine, repo: Repo, judge?: Judge): Partia
       wired(run);
       return engine.raiseAsk({ runId: run.id }, {
         type: oneOf(p, 'type', ['approve', 'question', 'task', 'choice']), title: str(p, 'title'),
-        body: optStr(p, 'body'), options: optStrings(p, 'options'),
+        body: optStr(p, 'body'), options: optStrings(p, 'options'), audience: p.audience === undefined ? undefined : oneOf(p, 'audience', AUDIENCES),
       });
     },
     context: run => ({

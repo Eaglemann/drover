@@ -1,7 +1,7 @@
 import { cliPath } from '../agents/channel';
 import { isKey, KEY_NAMES } from '../herdr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
-import type { Actor, Ask, AskKind, AskType, Proof, Proposal, Rule, Stage, StageRun, Ticket } from '../types';
+import type { Actor, Ask, AskKind, AskType, Audience, Proof, Proposal, Rule, Stage, StageRun, Ticket } from '../types';
 import { applyBudget, budgetGate, startHeld } from './budget';
 import { cancel, closePane, fakeRun, findRun, move, paneToTake, pause, requireAtWork, restartStage, takeOver } from './control';
 import type { Core } from './core';
@@ -100,8 +100,8 @@ function validAnswer(ask: Ask, answer: string): boolean {
   }
 }
 
-/** Stores an open ask and logs who raised it. */
-export function insertAsk(core: Core, a: Omit<Ask, 'id' | 'state' | 'answer' | 'note' | 'appliedAt' | 'deliveredAt' | 'deferredAt' | 'why' | 'answeredAt'>, actor: Actor): Ask {
+/** Stores an open ask and logs who raised it; with no `audience` it is engineering. */
+export function insertAsk(core: Core, a: Omit<Ask, 'id' | 'state' | 'answer' | 'note' | 'appliedAt' | 'deliveredAt' | 'deferredAt' | 'why' | 'answeredAt' | 'audience'> & { audience?: Audience }, actor: Actor): Ask {
   const ask = core.deps.repo.insertAsk(a);
   core.deps.repo.log({ ticket: a.ticket, actor, action: 'ask.raise', reason: `${a.type}: ${a.title}` });
   try { core.deps.onAsk?.(ask); } catch { /* a notice never fails the engine */ }
@@ -113,10 +113,11 @@ export function insertAsk(core: Core, a: Omit<Ask, 'id' | 'state' | 'answer' | '
  * `approve` ask raised while the run has requests for important changes that no ask carries yet
  * (`unasked`: recorded by the daemon when its hook denied them) is of kind `grant` and carries them:
  * its body starts with one line per request, the agent's own text follows marked line by line
- * (`marked`), and approving it grants those requests and nothing else.
+ * (`marked`), and approving it grants those requests and nothing else. Such an ask is engineering,
+ * whatever `audience` the agent gave; any other is for its `audience` (none: engineering).
  */
 export function raise(
-  core: Core, ref: { runId: number }, a: { type: AskType; title: string; body?: string; options?: string[] },
+  core: Core, ref: { runId: number }, a: { type: AskType; title: string; body?: string; options?: string[]; audience?: Audience },
 ): Ask {
   const { repo } = core.deps;
   const run = findRun(repo, ref);
@@ -141,6 +142,7 @@ export function raise(
     ask = insertAsk(core, {
       ticket: ticket.key, runId: run.id, type: a.type, title: a.title, body, options,
       kind: requests.length ? 'grant' : 'agent', subject: requests.length ? requests.map(g => g.id).join(',') : null,
+      audience: requests.length ? 'engineering' : a.audience,
     }, `persona:${run.persona}`);
     for (const g of requests) repo.updateGrant(g.id, { askId: ask.id });
   });
@@ -192,7 +194,7 @@ export function holdAtGate(core: Core, ticket: Ticket, run: StageRun, stage: Sta
   runTo(repo, run.id, 'waiting_gate', { proof, summary, gateAt: core.deps.clock.now() });
   ticketTo(repo, ticket.key, 'waiting_human');
   repo.log({ ticket: ticket.key, actor: 'daemon', action: 'gate.wait', reason: stage.id });
-  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body, options: [], kind: 'gate', subject: judged(ticket, run) }, 'daemon');
+  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'approve', title: `${stage.id} ready`, body, options: [], kind: 'gate', subject: judged(ticket, run), audience: stage.audience }, 'daemon');
   writeEvidence(core, ticket.key);
 }
 
@@ -206,7 +208,7 @@ export function startHumanStage(core: Core, ticket: Ticket, run: StageRun, stage
     : { title: `${stage.id} to do`, body: stage.instructions === undefined ? '' : ticket.config!.prompts[stage.instructions]! };
   runTo(repo, run.id, 'waiting_gate');
   ticketTo(repo, ticket.key, 'waiting_human');
-  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'task', ...task, options: [], kind: 'human_stage', subject: null }, 'daemon');
+  insertAsk(core, { ticket: ticket.key, runId: run.id, type: 'task', ...task, options: [], kind: 'human_stage', subject: null, audience: stage.audience }, 'daemon');
   writeEvidence(core, ticket.key);
 }
 

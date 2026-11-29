@@ -393,14 +393,15 @@ const commands: Record<string, Cmd> = {
     },
   },
   ask: {
-    usage: 'ask --type approve|question|task|choice --title <t> [--body-file <file in the run directory, or - for stdin>] [--option <o>]...', args: 0, agent: true,
-    options: { type: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' }, option: { type: 'string', multiple: true } },
+    usage: 'ask --type approve|question|task|choice --title <t> [--body-file <file in the run directory, or - for stdin>] [--option <o>]... [--for product|design|engineering]', args: 0, agent: true,
+    options: { type: { type: 'string' }, title: { type: 'string' }, 'body-file': { type: 'string' }, option: { type: 'string', multiple: true }, for: { type: 'string' } },
     run: async (_, v, io) => {
       const type = need(v, 'type'), title = need(v, 'title');
       if (!['approve', 'question', 'task', 'choice'].includes(type)) throw new Usage('--type must be approve, question, task or choice');
+      if (v.for !== undefined && !['product', 'design', 'engineering'].includes(v.for)) throw new Usage('--for must be product, design or engineering');
       const file: string | undefined = v['body-file'];
       const body = file === undefined || file === '-' ? await readBody(file, io) : readRunFile('body-file', file);
-      const a = await fromAgent<Ask>('ask', { type, title, body, options: v.option });
+      const a = await fromAgent<Ask>('ask', { type, title, body, options: v.option, audience: v.for });
       return { data: a, text: `ask ${a.id} raised. Stop here and wait; the answer will arrive as a prompt.` };
     },
   },

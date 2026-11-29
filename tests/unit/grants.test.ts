@@ -299,6 +299,18 @@ test('an agent approve ask with nothing pending grants nothing', async () => {
   expect(grants(env.repo)).toEqual(['once pending']);
 });
 
+test('an approve ask for product that carries pending requests is a grant, for engineering; a question for product keeps it', async () => {
+  const env = await atBuild();
+  await env.write('package.json');
+  const grant = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'approve', title: 'dependencies: package.json', audience: 'product' });
+  expect(grant).toMatchObject({ kind: 'grant', audience: 'engineering' });
+  expect(env.repo.getAsk(grant.id)!.audience).toBe('engineering');
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  await env.write('Dockerfile');
+  const question = await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'q', audience: 'product' });
+  expect(question).toMatchObject({ kind: 'agent', audience: 'product' });
+});
+
 test('a question does not carry the pending requests', async () => {
   const env = await atBuild();
   await env.write('package.json');

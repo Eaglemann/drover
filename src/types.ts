@@ -7,6 +7,9 @@ export type RunState = 'starting' | 'working' | 'checking' | 'waiting_gate' | 'p
 export type AskType = 'approve' | 'question' | 'task' | 'choice';
 export type AskKind = 'agent' | 'gate' | 'human_stage' | 'stopped_stage' | 'missing_worktree'
   | 'reject_limit' | 'failed' | 'grant' | 'diff' | 'budget' | 'block' | 'reviewer' | 'pr' | 'script' | 'note' | 'limit' | 'vault';
+/** Who an ask is for: a label only (drover has one human), shown so its owner can pass the question on. */
+export type Audience = 'product' | 'design' | 'engineering';
+export const AUDIENCES: readonly Audience[] = ['product', 'design', 'engineering'];
 export type Proof = 'verified' | 'judged' | 'reported';
 export type Actor = 'human' | 'supervisor' | 'daemon' | `persona:${string}`;
 
@@ -14,6 +17,8 @@ export interface Persona { name: string; agent: AgentKind; model?: string; effor
 export interface Stage {
   id: string; owner?: string; owners?: string[]; keeper?: string; prompt?: string; instructions?: string; script?: string;
   check?: Record<string, string>; goal?: string; judge?: string; gate?: 'human';
+  /** Who the stage's gate or human task is for; none (and in a snapshot from before) is engineering. */
+  audience?: Audience;
   onReject?: string; maxAttempts: number; timeoutMin: number; selfAudit: boolean;
   /** Read-only reviewers of the stage's own output, seated before its gate, and what they are told (engine/stage-panel.ts). */
   panel?: string[]; panelPrompt?: string;
@@ -43,7 +48,7 @@ export interface StageRun { id: number; ticket: string; stageId: string; n: numb
   audit: { trees: string; trace: string } | null; lastTrees: string | null; session: string | null; limited: number; limitUntil: number | null }
 export interface Ask { id: number; ticket: string; runId: number | null; type: AskType; title: string; body: string;
   options: string[]; state: 'open' | 'answered'; answer: string | null; note: string | null; kind: AskKind; subject: string | null;
-  appliedAt: number | null; deliveredAt: number | null; deferredAt: number | null; why: string | null; answeredAt: number | null }
+  appliedAt: number | null; deliveredAt: number | null; deferredAt: number | null; why: string | null; answeredAt: number | null; audience: Audience }
 export type TurnState = 'starting' | 'working' | 'ended';
 export type TurnOutcome = 'proposed' | 'declined' | 'timed_out' | 'interrupted' | 'superseded' | 'over_budget' | 'paused' | 'restarted' | 'failed' | 'limited';
 export interface SupervisorRun { id: number; project: string; ticket: string; askId: number; persona: string; paneId: string | null; terminalId: string | null;

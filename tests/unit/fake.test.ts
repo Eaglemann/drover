@@ -106,6 +106,12 @@ test('a write step writes the file and the next step follows in the same turn', 
   expect(calls).toEqual([{ method: 'done', params: { status: 'pass', summary: 'fake pass' } }]);
 });
 
+test('an ask step\'s audience goes with the ask', async () => {
+  const step: Step = { ask: { type: 'question', title: 'Which tone?', audience: 'design' } };
+  const { calls } = await drive(context({ build: [step] }), []);
+  expect(calls).toEqual([{ method: 'ask', params: { type: 'question', title: 'Which tone?', audience: 'design' } }]);
+});
+
 test('each line on stdin takes the next step; an ask goes to ask', async () => {
   const ctx = context({ build: [{ ask: { type: 'choice', title: 'Which?', options: ['a', 'b'] } }, 'reject'] });
   const { calls } = await drive(ctx, ['drover-continue', 'anything']);

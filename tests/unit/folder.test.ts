@@ -289,7 +289,7 @@ test('prompt order and the done instruction', () => {
     'Write your outputs to /t/03-build, and any scratch file too: nowhere else outside the worktrees can be written.',
     'Give a file tool one absolute path (no ~) and, where it takes a name pattern, one simple pattern.',
     'When you are finished, run exactly this, as one command by itself, with plain quoted arguments: /s/runs/9/drover done --status pass|reject --summary "<one line>". '
-      + 'If you need a human, run: /s/runs/9/drover ask --type question|choice|task|approve --title "<short>". For longer text write a file in /t/03-build and pass it with --summary-file or --body-file.',
+      + 'If you need a human, run: /s/runs/9/drover ask --type question|choice|task|approve --title "<short>" [--for product|design|engineering]. For longer text write a file in /t/03-build and pass it with --summary-file or --body-file.',
     'Every tool call is checked by drover. A denial that tells you to wait means: stop and wait for the human; you will be told the answer.',
   ].join('\n\n'))).toBe(true);
   expect(p).not.toContain('Feedback from the previous attempt');

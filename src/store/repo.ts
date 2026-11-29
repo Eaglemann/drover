@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { Actor, Ask, Grant, LimitHold, LimitKind, LogEntry, ProjectConfig, Proposal, PrRow, Rule, RunState, Seat, SeatState, Stage, StageRun, SupervisorRun, Ticket, TicketKind, TicketState, TurnState, Worktree } from '../types';
+import type { Actor, Ask, Audience, Grant, LimitHold, LimitKind, LogEntry, ProjectConfig, Proposal, PrRow, Rule, RunState, Seat, SeatState, Stage, StageRun, SupervisorRun, Ticket, TicketKind, TicketState, TurnState, Worktree } from '../types';
 
 type Row = Record<string, any>;
 /** `defaultFlow`: the project's default flow as its file named it when it was added or a ticket of it last started; null when neither has happened since the column came. */
@@ -78,7 +78,7 @@ const toProject = (r: Row): Project => ({ name: r.name, path: r.path, auto: !!r.
 const toAsk = (r: Row): Ask => ({
   id: r.id, ticket: r.ticket, runId: r.run_id, type: r.type, title: r.title, body: r.body,
   options: JSON.parse(r.options_json), state: r.state, answer: r.answer, note: r.note, kind: r.kind, subject: r.subject,
-  appliedAt: r.applied_at, deliveredAt: r.delivered_at, deferredAt: r.deferred_at, why: r.why, answeredAt: r.answered_at,
+  appliedAt: r.applied_at, deliveredAt: r.delivered_at, deferredAt: r.deferred_at, why: r.why, answeredAt: r.answered_at, audience: r.audience,
 });
 const toWorktree = (r: Row): Worktree => ({
   ticket: r.ticket, repo: r.repo, path: r.path, workspaceId: r.workspace_id, rootPaneId: r.root_pane_id,
@@ -225,11 +225,13 @@ export class Repo {
     return this.all(`SELECT * FROM stage_runs WHERE state = 'failed' AND stop_cause = ? AND pane_id IS NOT NULL ORDER BY id`, cause).map(toRun);
   }
 
-  insertAsk(a: Omit<Ask, 'id' | 'state' | 'answer' | 'note' | 'appliedAt' | 'deliveredAt' | 'deferredAt' | 'why' | 'answeredAt'>): Ask {
+  /** `audience`: who the ask is for; none is engineering. */
+  insertAsk(a: Omit<Ask, 'id' | 'state' | 'answer' | 'note' | 'appliedAt' | 'deliveredAt' | 'deferredAt' | 'why' | 'answeredAt' | 'audience'> & { audience?: Audience }): Ask {
+    const audience = a.audience ?? 'engineering';
     const res = this.db.query(
-      `INSERT INTO asks (ticket, run_id, type, title, body, options_json, state, created_at, kind, subject) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
-    ).run(a.ticket, a.runId, a.type, a.title, a.body, JSON.stringify(a.options), Date.now(), a.kind, a.subject);
-    return { ...a, id: Number(res.lastInsertRowid), state: 'open', answer: null, note: null, appliedAt: null, deliveredAt: null, deferredAt: null, why: null, answeredAt: null };
+      `INSERT INTO asks (ticket, run_id, type, title, body, options_json, state, created_at, kind, subject, audience) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
+    ).run(a.ticket, a.runId, a.type, a.title, a.body, JSON.stringify(a.options), Date.now(), a.kind, a.subject, audience);
+    return { ...a, id: Number(res.lastInsertRowid), state: 'open', answer: null, note: null, appliedAt: null, deliveredAt: null, deferredAt: null, why: null, answeredAt: null, audience };
   }
   getAsk(id: number): Ask | null {
     const r = this.one('SELECT * FROM asks WHERE id = ?', id);

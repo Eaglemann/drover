@@ -18,8 +18,9 @@ export const MAX_LINE = 1024 * 1024;
  * 12: the method `drift.start`; the ticket kind `drift`. 13: `remember` in the params of `ask.answer`; `rememberable` on each inbox ask; the
  * methods `rules.list` and `rules.remove`. 14: the method `health`. 15: `rule` in the answer of `ask.answer` (the standing rule kept, or kept
  * already); `lifts`, `root` and `applies` on each rule of `rules.list`.
+ * 16: `audience` on each ask of `inbox`, `board` and `ticket.show`; `audience` in the params of the agent method `ask`.
  */
-export const PROTOCOL = 15;
+export const PROTOCOL = 16;
 /** What a client says of a daemon whose `ping` gives another `PROTOCOL`, or none. */
 export const WRONG_VERSION = 'the running daemon is from another version of drover: run drover daemon stop, then try again';
 

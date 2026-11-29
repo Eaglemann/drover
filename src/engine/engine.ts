@@ -3,7 +3,7 @@ import { flowConfig, loadProject } from '../config/project';
 import { type HerdrDriver, HerdrError, type PaneInfo } from '../herdr/driver';
 import type { PrDriver } from '../pr/driver';
 import { LIVE_RUN_STATES, type Repo } from '../store/repo';
-import type { Actor, Ask, AskType, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
+import type { Actor, Ask, AskType, Audience, ProjectConfig, Proof, Stage, StageRun, Ticket, Worktree } from '../types';
 import { answer, logApplied, raise, raiseBlock, rejectsSinceLastStop, startHumanStage, stopRejects } from './asks';
 import { audit } from './audit';
 import { holdForBudget, raiseBudget } from './budget';
@@ -212,7 +212,7 @@ export class Engine {
     });
   }
 
-  raiseAsk(ref: { runId: number }, a: { type: AskType; title: string; body?: string; options?: string[] }): Promise<Ask> {
+  raiseAsk(ref: { runId: number }, a: { type: AskType; title: string; body?: string; options?: string[]; audience?: Audience }): Promise<Ask> {
     return this.enqueue(() => raise(this.core, ref, a));
   }
 

@@ -45,11 +45,11 @@ import { parseArgs } from 'node:util';
 import { type AgentMethod, agentCall } from './channel';
 import { seatIdOf, turnIdOf } from '../paths';
 import { realNearest } from '../policy/actions';
-import type { AskType } from '../types';
+import type { AskType, Audience } from '../types';
 
 export type Step = 'pass' | 'reject' | 'pass-unaudited' | 'limit' | { limit: { resets: string } }
   | { trace: unknown }
-  | { ask: { type: AskType; title: string; options?: string[] } }
+  | { ask: { type: AskType; title: string; options?: string[]; audience?: Audience } }
   | { write: { file: string; text: string } };
 
 export type SupervisorStep = { propose: { answer: string; source: string } } | 'none' | 'hang';

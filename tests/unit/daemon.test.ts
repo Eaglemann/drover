@@ -884,8 +884,8 @@ test('ask.notes opens an editor on the ask\'s notes file beside the board, and a
   expect(existsSync(join(stateDirOf(), 'tickets', 'SHOP-1', 'reject.human.json'))).toBe(false);
 });
 
-test('the socket protocol is at the version whose ask.answer names the rule it kept', () => { // 10: project.add answers offers; 11: plan 5, Task 9 (board tickets carry vaultFailed); 12: Task 11; 13: plan 6, Task 2; 14: Task 4; 15: Task 2's fix round
-  expect(PROTOCOL).toBe(15);
+test('the socket protocol is at the version whose asks carry their audience', () => { // 10: project.add answers offers; 11: plan 5, Task 9 (board tickets carry vaultFailed); 12: Task 11; 13: plan 6, Task 2; 14: Task 4; 15: Task 2's fix round; 16: luumo flow, Task 1
+  expect(PROTOCOL).toBe(16);
 });
 
 test('concurrent health calls share one herdr check in flight; the next call after it settles starts another', async () => { // plan 6 fix round, Task 4 M1

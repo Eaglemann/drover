@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { parse } from 'yaml';
-import type { ProjectConfig, ReviewConfig, Stage } from '../types';
+import { AUDIENCES, type ProjectConfig, type ReviewConfig, type Stage } from '../types';
 import { stateDir } from '../paths';
 import { ConfigError, parsePersona, READ_ONLY, SUPERVISOR_POWERS } from './persona';
 import { vaultPathProblem, vaultTempProblem } from './vault';
@@ -12,7 +12,7 @@ export { ConfigError, parsePersona };
 const TOP_KEYS = ['name', 'repos', 'branch', 'limits', 'setup', 'never_auto', 'ask_first', 'supervisor',
   'stages', 'flows', 'default_flow', 'resume', 'review', 'vault', 'trusted_git_programs', 'drift'];
 const STAGE_KEYS = ['id', 'owner', 'owners', 'prompt', 'instructions', 'script', 'check', 'goal', 'judge',
-  'gate', 'on_reject', 'max_attempts', 'timeout', 'self_audit', 'panel', 'panel_prompt'];
+  'gate', 'on_reject', 'max_attempts', 'timeout', 'self_audit', 'panel', 'panel_prompt', 'audience'];
 /** The agents drover can hold to a directory of their own: a reviewer, a judge or a brief writer runs one of them. */
 export const SEAT_AGENTS = ['claude', 'codex', 'fake'];
 /** The agents that may keep the vault: no Codex agent that writes has run under drover yet (`CODEX_MAY_WRITE`). */
@@ -276,6 +276,11 @@ export function loadProject(rootArg: string): ProjectConfig {
       noVault(`${prefix}${label}: judge`, s.judge);
       if ((s.goal === undefined) !== (s.judge === undefined)) say(`${label}: goal and judge are set together`);
       if (s.gate !== undefined && s.gate !== 'human') say(`${label}: gate must be human`);
+      // Who the stage's gate or human task is for: a label on that ask.
+      if (s.audience !== undefined) {
+        if (!AUDIENCES.includes(s.audience)) say(`${label}: audience must be product, design or engineering`);
+        if (s.gate !== 'human' && s.owner !== 'human') say(`${label}: audience needs gate: human or a human owner`);
+      }
       if (s.id === 'pr' && (s.gate !== 'human' || s.owner === undefined || s.owner === 'human')) {
         say(`${label}: needs gate: human and a persona owner (drover pushes only after you approve)`);
       }
@@ -315,7 +320,7 @@ export function loadProject(rootArg: string): ProjectConfig {
       stages.push({
         id: s.id, owner: s.owner, owners: s.owners, prompt: s.prompt, instructions: s.instructions,
         script: s.script, check: s.check, goal: s.goal, judge: s.judge, gate: s.gate, onReject: s.on_reject,
-        panel: s.panel, panelPrompt: s.panel_prompt,
+        panel: s.panel, panelPrompt: s.panel_prompt, audience: s.audience,
         maxAttempts: s.max_attempts ?? 3, timeoutMin: s.timeout ?? 60,
         // A persona that edits code audits its own work before `done`, unless the stage says otherwise.
         selfAudit: s.self_audit ?? (has(personas, s.owner) && personas[s.owner]!.can.includes('edit_code')),
