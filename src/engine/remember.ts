@@ -33,6 +33,7 @@ import { heldFor, limitKind } from './limits';
 import { unsafeConfig } from './repo-config';
 import { type Settler, settlers, type Vetter, vetters } from './seat-roles';
 import { openSeats } from './seats'; // a cycle (seats.ts calls into this file): each uses the other's functions only when called
+import { samePath } from './ownership';
 import { lastHead, treesNow } from './stage-diff';
 import { runTo } from './transitions';
 import { orderedWorktrees } from './worktrees';
@@ -598,7 +599,8 @@ async function rejectVault(core: Core, ticket: Ticket, ask: Ask): Promise<void> 
   const through = (why = ''): void => say(core, key, 'vault.reject', plain(`${subject}${ask.note ? `: ${ask.note}` : ''}${why}`));
   const unknown = (): never => { throw new EngineError('bad_state', RESTORE_UNKNOWN); };
   const config = ticket.config;
-  if (config?.vault === undefined || vaultNamed(core, ticket) !== config.vault.path) return through(' (the vault is no longer the project\'s: nothing in it was looked at)');
+  const named = vaultNamed(core, ticket);
+  if (config?.vault === undefined || named === undefined || !samePath(named, config.vault.path)) return through(' (the vault is no longer the project\'s: nothing in it was looked at)');
   const ready = await vaultReady(core.deps, config);
   const co = 'skip' in ready ? await vaultHistory(core.deps, config) : ready.co;
   if (co === null) return unknown();

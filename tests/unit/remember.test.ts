@@ -661,6 +661,18 @@ test('a reject of a vault ask whose project no longer names that vault goes thro
   expect(existsSync(join(w.vault, 'notes/S-1.md'))).toBe(true);
 });
 
+test('a reject after the owner respelled the same vault folder in drover.yaml still looks at it: the found restore is reverted (K1)', async () => {
+  const { w, engine, askId } = await restoredThenDied();
+  const file = join(w.projectRoot, 'drover.yaml');
+  const text = readFileSync(file, 'utf8');
+  expect(text).toContain(w.vault);
+  writeFileSync(file, text.replace(w.vault, `${w.vault}/`)); // the same folder, spelled with a trailing slash
+  await engine.answerAsk(askId, { answer: 'reject' });
+  expect(w.repo.getAsk(askId)).toMatchObject({ state: 'answered', answer: 'reject' });
+  expect(w.logged('vault.reject').at(-1)).not.toContain('no longer the project');
+  expect(existsSync(join(w.vault, 'notes/S-1.md'))).toBe(false);
+});
+
 test('a reject while the vault\'s commits since the revert cannot be read is refused, and goes through once they can (V1)', async () => {
   const { w, engine, askId } = await restoredThenDied();
   const since = w.git.commitsSince;

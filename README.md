@@ -130,12 +130,12 @@ Never shift+tab Claude Code's mode there: next call fails the run, pane closed. 
 
 **Standing rules.** `drover answer <id> approve --why <text> --remember`: approve, and keep a rule.
 - Only from a grant ask with one shell command denied for a missing `run_tests` or `read_code`: what a rule is for is a persona without that
-  power (a reviewer, a docs persona, any Codex persona) running one fixed check, from the same folder, ticket after ticket (`bun test`,
+  power (a read-only stage persona such as `planner`, a docs persona such as `scribe`, any Codex stage persona) running one fixed check, from the same folder, ticket after ticket (`bun test`,
   `bun run typecheck`, `make lint`, `bun install` when the lockfile does not change).
 - Rule: project, persona, repo, folder (from worktree top; `.` = top; Codex `workdir` counts), exact text, the power it stands in for, project
   folder real path. Same project, persona, repo, folder and text in a later ticket: no ask for that power, `rule.used`, no grant spent, named in `evidence.md`.
 - A rule removes only the ask for that power. Never-auto, the ask-first rule of any path the command writes, the fence, the edit powers and the
-  stage's diff check ask as before; hard denials and writes outside every worktree stay denied. Applies only while the project is at that folder.
+  stage's diff check ask as before; hard denials stay denied, and a write outside every worktree is never-auto: asked about every time. Applies only while the project is at that folder.
   A rule removed while a call is being judged allows that call nothing.
 - None for panel runs, review or drift tickets, seats, Keeper, supervisor.
 - Refused, ask open: reject; no `--why`; not a grant; several grants; file or tool grant; a fence, `edit_code` or `edit_docs` denial (the command
@@ -147,7 +147,7 @@ Never shift+tab Claude Code's mode there: next call fails the run, pane closed. 
 - Board, exactly: `tab`, `j`/`k` to the ask, `o`; `j`/`k` until all of it from `| shell:` to `| in "…"` is on screen; `w`; type `remember:`
   as the very first characters, in lower case, then your reason; `enter`. Typed on a line opened from the list, or with the command not all on
   screen, the word sends nothing (`remember: needs the whole command on screen: esc, o, j/k, w; nothing sent`). `Remember:` or ` remember:`
-  sends nothing either (`write remember: in lower case, first on the line; nothing sent`). No single key remembers.
+  sends nothing either (`write remember: in lower case, first on the line; nothing sent`). No single key remembers. On a grant ask that cannot make a rule (its detail has no `to keep a standing rule` line), the word is only part of your reason: it approves once, and the status line says `approved once: no standing rule was kept`.
 - After a grant approval the board's status line says `standing rule <id> kept: drover rules lists it`, `standing rule <id> was kept already`,
   or `approved once: no standing rule was kept`.
 - The CLI prints `standing rule <id> kept: <persona> <repo>:<dir> "<command>", standing in for <power>` (or `was kept already`), then:
@@ -759,7 +759,7 @@ config program of the vault started, and never pushed. Your vault's own commit c
 - A reject goes through, and the log line (`vault.reject`) says which, when nothing is there to look in: the vault folder is gone or is not the
   top of a git repository, the project's `drover.yaml` no longer names that vault (its `vault:` key removed or pointed elsewhere), or the revert
   is no longer in the vault's history (rewritten: `the revert was not found in the vault's history, so no restore of it was looked for`).
-- A reject is refused, ask open, only while git cannot read the vault's history or drover may not (its path or git config refused):
+- Besides the refusals in the table, a reject is refused, ask open, while git cannot read the vault's history or drover may not (its path or git config refused):
   `drover cannot read the vault now, so it cannot tell whether a restore it made before it stopped is in it: answer again once the vault can be read`.
   The way out: make the vault readable again, or remove the `vault:` key (or point it at another vault); then reject goes through.
   Approve, while the vault is not ready for a Keeper, is refused with the reason (`vault: <reason>` below).
