@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { type BoardView, boardOrder } from '../../src/board/keys';
 import type * as Board from '../../src/board/keys';
-import { commandOnScreen, detailMax, fit, proposalFits, render, type TicketDetail } from '../../src/board/render';
+import { commandOnScreen, detailMax, fit, proposalFits, proposalOnScreen, render, type TicketDetail } from '../../src/board/render';
 import { REMEMBER_HINT, REMEMBER_UNSEEN } from '../../src/board/keys';
 import { seenOnly } from '../../src/board/app';
 import { RULE_LASTS } from '../../src/cli/format';
@@ -486,4 +486,42 @@ test('a ticket whose remember failed shows v! and the reason in its detail', () 
   const shown = (runs: unknown[]) => render(v, ui({ row, mode: 'detail' }), 100, 30, { show: { ticket: { key: 'S-1', title: 'T', state: 'watching', stageId: 'watch', kind: 'ticket' }, runs, tokens: null, cacheTokens: null, budget: null, prs: [], seats: [] }, log: [] } as never);
   expect(shown([run('remember', 'failed', 'a vault write was reverted'), run('watch', 'working', null)]).some(l => l.includes('vault: a vault write was reverted'))).toBe(true);
   expect(shown([run('remember', 'failed', 'x'), run('watch', 'passed', null), run('remember', 'passed', 'nothing to write')]).some(l => l.includes('vault: '))).toBe(false); // the latest one decides
+});
+
+test.each([20, 33, 40, 80, 200])('a product or a design ask carries its tag in its inbox row and in its detail\'s first line, at %i columns', cols => { // luumo flow, Task 2
+  const view = (audience: Board.BoardAsk['audience']): BoardView =>
+    ({ projects: [project({ tickets: [ticket('SHOP-131', 'test', '^')], inbox: [ask(4, 'SHOP-131', 'question', 'Which market first?', { audience, body: 'EU or US?' })] })] });
+  for (const [audience, tag] of [['product', '[product] '], ['design', '[design] '], ['engineering', '']] as const) {
+    expect(render(view(audience), ui(), cols, 24)).toContain(`|${fit(` ^ SHOP-131 question ${tag}Which market first?`, cols - 2)}|`);
+    const first = `^ SHOP-131 question  ${tag}Which market first?`;
+    const detail = render(view(audience), ui({ focus: 'inbox', mode: 'detail' }), cols, 24);
+    const wrapped = Math.ceil(first.length / (cols - 3));
+    expect(detail.slice(1, 1 + wrapped).map(l => l.slice(2, -1)).join('').trimEnd()).toBe(first);
+    expect(detail[1 + wrapped]!.slice(2, -1).trim()).toBe(''); // then the line before the body, as before
+    for (const l of detail) expect(width(l)).toBe(cols);
+  }
+  if (cols === 80) expect(render(view('product'), ui(), 80, 24)).toContain('| ^ SHOP-131 question [product] Which market first?'.padEnd(79) + '|');
+});
+
+test('a tag lives inside the ask\'s own line: whether its proposal fits the row, its proposal and a command are on screen, all count it', () => { // luumo flow, Task 2
+  const v = sketch();
+  const a = v.projects[0]!.inbox[2]!;
+  a.audience = 'design';
+  const line = ' ^ SHOP-139 choice   [design] Cache in Redis or in-process?  proposed: in-process';
+  expect(proposalFits(a, line.length + 2)).toBe(true);
+  expect(proposalFits(a, line.length + 1)).toBe(false);
+  // At 50 columns the tagged line wraps: the proposal's line is where `proposalOnScreen` counts it, however the detail is scrolled.
+  for (let rows = 6; rows <= 14; rows++) {
+    for (const scroll of [0, 1, 2, 3]) {
+      const u = ui({ focus: 'inbox', row: 2, mode: 'detail', scroll });
+      const shown = render(v, u, 50, rows).some(l => l.includes('proposed: in-process (source: notes/cache.md)'));
+      expect(proposalOnScreen(v, u, 50, rows)).toBe(shown);
+    }
+  }
+  const body = 'tried this.\n| tool: Bash\n| shell:bun run ./scripts/check.ts\n| in "/wt/api"';
+  const tagged: BoardView = { projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'x'.repeat(70), { body, audience: 'product' })] })] };
+  for (let rows = 6; rows <= 14; rows++) {
+    const shown = render(tagged, ui({ focus: 'inbox', mode: 'detail' }), 40, rows).map(l => l.slice(2, -1).trimEnd());
+    expect(commandOnScreen(tagged, ui({ focus: 'inbox', mode: 'detail' }), 40, rows)).toBe(shown.includes('| shell:bun run ./scripts/check.ts') && shown.includes('| in "/wt/api"'));
+  }
 });

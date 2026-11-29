@@ -7,6 +7,7 @@ import { traceFile } from '../../src/engine/audit';
 import { EVIDENCE_CUT, evidenceFile, evidenceText, MAX_APPROVALS, MAX_EVIDENCE, MAX_EVIDENCE_LINE, MAX_LISTED, MAX_TREE_REPOS, QUOTES, UNREAD } from '../../src/engine/evidence';
 import { keepFile, runPath } from '../../src/engine/folder';
 import { Engine } from '../../src/engine/engine';
+import { supersede } from '../../src/engine/control';
 import { seatDir, ticketDir } from '../../src/paths';
 import { FakePr } from '../../src/pr/fake';
 import type { Finding, Seat, StageRun } from '../../src/types';
@@ -604,4 +605,62 @@ test('a worktree drover adopted after a crash, and a pane it left open, are in e
   env.repo.log({ ticket: 'S-1', actor: 'daemon', action: 'pane.orphan', reason: 'p9: no run, seat or turn records it; drover cannot tell whether it split it, so it is left open' });
   expect(textOf(env)).toEndWith('\n## Vault\nno vault write\n\n## Crash recovery\nworktree adopted: /wt/api on drover/s-1: made by herdr and recorded nowhere; it is used\n'
     + 'pane left open: p9: no run, seat or turn records it; drover cannot tell whether it split it, so it is left open\n');
+});
+
+test('a product or design question answered is under ## Questions; an approval for product carries the word; engineering reads as before', async () => { // luumo flow, Task 2 (R1)
+  const stages = [
+    { id: 'intake', owner: 'planner', prompt: 'prompts/intake.md', self_audit: false },
+    { id: 'spec', owner: 'planner', prompt: 'prompts/spec.md', gate: 'human', audience: 'product', self_audit: false },
+    { id: 'qa', owner: 'human', instructions: 'prompts/manual-test.md', audience: 'product' },
+  ];
+  const env = await flowEnv(undefined, stages);
+  const { engine, repo } = env;
+  await engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await engine.startTicket('S-1');
+  const asked = async (a: { type: 'question' | 'choice'; title: string; options?: string[]; audience?: 'product' | 'design' }, reply: string): Promise<number> => {
+    const ask = await engine.raiseAsk({ runId: runOf(env, 'intake').id }, a);
+    await engine.answerAsk(ask.id, { answer: reply });
+    await engine.idle();
+    return ask.id;
+  };
+  const p = await asked({ type: 'question', title: 'Which market first?', audience: 'product' }, 'the "EU" <b>first</b>\x1b[31m, then [x](y)');
+  const d = await asked({ type: 'choice', title: 'Cards or rows?', options: ['cards', 'rows'], audience: 'design' }, 'cards');
+  await asked({ type: 'question', title: 'Which db?' }, 'pg');
+  // A product question nobody answered (superseded by the daemon) is not the human's answer.
+  const gone = repo.insertAsk({ ticket: 'S-1', runId: runOf(env, 'intake').id, type: 'question', title: 'Dropped?', body: '', options: [], kind: 'agent', subject: null, audience: 'product' });
+  await engine.op(core => supersede(core, 'S-1', x => x.id === gone.id, 'ticket moved to intake'));
+  await engine.agentDone({ runId: runOf(env, 'intake').id }, pass);
+  await engine.idle();
+  writeFileSync(join(runDirOf(runOf(env, 'spec')), 'scope.json'), JSON.stringify({ fence: { api: ['a.txt'] }, important: [] }));
+  await engine.agentDone({ runId: runOf(env, 'spec').id }, { status: 'pass', summary: 'spec written' });
+  await engine.idle();
+  await engine.answerAsk(openAsk(repo, 'S-1').id, { answer: 'approve', why: 'signed off' });
+  await engine.idle();
+  await answer(engine, repo, 'S-1', 'pass', 'works');
+  expect(repo.getTicket('S-1')!.state).toBe('done');
+  const text = readFileSync(evidenceFile('S-1'), 'utf8');
+  expect(text).toMatch(new RegExp([
+    '## Approvals', '#\\d+ gate product "spec ready": approved by the human at [^\\n]*', 'trees: [^\\n]*', 'reason: signed off',
+    '#\\d+ human_stage product "qa to do": passed by the human at [^\\n]*', 'note: "works"', '',
+    '## Questions', `#${p} product "Which market first\\?": answered by the human at \\d{4}-\\d\\d-\\d\\dT[^\\n]*`,
+    'answer: the \'EU\' ‹b›first‹/b›\\?\\[31m, then \\[x\\] \\(y\\)',
+    `#${d} design "Cards or rows\\?": answered by the human at \\d{4}-[^\\n]*`, 'answer: cards', '', '## Stage runs', '',
+  ].join('\\n')));
+  expect(text).not.toContain('Which db?');
+  expect(text).not.toContain('Dropped?');
+
+  // A ticket whose asks are all engineering: no Questions heading, and its approval reads as it always did.
+  const other = await flowEnv();
+  await atSpec(other, 'S-2');
+  const q = await other.engine.raiseAsk({ runId: runOf(other, 'spec', 'S-2').id }, { type: 'question', title: 'Which db?' });
+  await other.engine.answerAsk(q.id, { answer: 'pg' });
+  await other.engine.idle();
+  writeFileSync(join(runDirOf(runOf(other, 'spec', 'S-2')), 'scope.json'), JSON.stringify({ fence: { api: ['a.txt'] }, important: [] }));
+  await other.engine.agentDone({ runId: runOf(other, 'spec', 'S-2').id }, { status: 'pass', summary: 'spec written' });
+  await other.engine.idle();
+  await answer(other.engine, other.repo, 'S-2', 'approve');
+  const plainText = textOf(other, 'S-2');
+  expect(plainText).toMatch(/## Approvals\n#\d+ gate "spec ready": approved by the human at [^\n]*\ntrees: [^\n]*\nreason: none given\n\n## Stage runs\n/);
+  expect(plainText).not.toContain('## Questions');
+  expect(plainText).not.toContain('Which db?');
 });

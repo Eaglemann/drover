@@ -10,9 +10,9 @@ import { RpcError } from '../daemon/protocol';
 import { readRegular, realInside } from '../engine/folder';
 import { InitRefused, initProject } from '../init/init';
 import { stateDir } from '../paths';
-import { type Ask, RULE_POWERS } from '../types';
+import { type Ask, AUDIENCES, RULE_POWERS } from '../types';
 import {
-  type CloseRow, closeText, type FailedRow, failedLine, type InboxLineRow, inboxLine, type LimitsData, limitsText, limitTexts, logLine, plain, projectLine, RULE_LASTS, showText, type StatsData, statsText,
+  bodyLines, type CloseRow, closeText, type FailedRow, failedLine, type InboxLineRow, inboxLine, type LimitsData, limitsText, limitTexts, logLine, plain, projectLine, RULE_LASTS, showText, type StatsData, statsText,
   type TicketRow, ticketLine,
 } from './format';
 
@@ -277,9 +277,15 @@ const commands: Record<string, Cmd> = {
     },
   },
   inbox: {
-    usage: 'inbox', args: 0,
-    run: async () => {
-      const asks = await call<InboxLineRow[]>('inbox', {});
+    usage: 'inbox [--for product|design|engineering]', args: 0, options: { for: { type: 'string' } },
+    run: async (_, v) => {
+      if (v.for !== undefined && !AUDIENCES.includes(v.for)) throw new Usage('--for must be product, design or engineering');
+      const asks = await call<(InboxLineRow & Pick<Ask, 'body' | 'kind'>)[]>('inbox', {});
+      // One audience's asks with their bodies, to pass on: the field decides, never the title's text.
+      if (v.for !== undefined) {
+        const theirs = asks.filter(a => a.audience === v.for);
+        return { data: { asks: theirs }, text: theirs.flatMap(a => [inboxLine(a), ...bodyLines(a)]).join('\n') };
+      }
       const failed = await call<FailedRow[]>('failed', {});
       return { data: { asks, failed }, text: [...asks.map(inboxLine), ...failed.map(failedLine)].join('\n') };
     },

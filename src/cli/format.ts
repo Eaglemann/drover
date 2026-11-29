@@ -1,5 +1,5 @@
 import { SUMMARY_HEADING } from '../engine/heading';
-import type { Ask, LogEntry, PrRow, Seat, StageRun, Ticket, Worktree } from '../types';
+import type { Ask, Audience, LogEntry, PrRow, Seat, StageRun, Ticket, Worktree } from '../types';
 
 /** `otherFlow`: the daemon's word that the ticket's flow is another than its project's default one. */
 export type TicketRow = Omit<Ticket, 'config'> & { runCount?: number; otherFlow?: boolean };
@@ -23,21 +23,27 @@ const stateLabel = (t: TicketRow): string => (t.state === 'queued' && t.runCount
 export const ticketLine = (t: TicketRow): string =>
   plain(`${t.key}  ${stateLabel(t)}  ${t.stageId ?? '-'}${t.kind === 'ticket' ? '' : `  ${t.kind}`}${t.otherFlow ? `  flow ${t.flow}` : ''}`);
 
-export const askLine = (a: Ask): string => plain(`#${a.id}  ${a.ticket}  ${a.type}  ${a.title}`);
+/**
+ * Who an ask is for, as the inbox, `ticket show` and the board put it before its title: none for engineering (so a project that never
+ * names an audience reads as it always did), `[product] ` or `[design] `. A label only: drover sends nothing to anyone.
+ */
+export const audienceTag = (a: Audience): string => (a === 'engineering' ? '' : `[${a}] `);
+
+export const askLine = (a: Ask): string => plain(`#${a.id}  ${a.ticket}  ${a.type}  ${audienceTag(a.audience)}${a.title}`);
 
 const PROPOSAL_CAP = 60;
 
 /** What an inbox line shows of a row (engine/views.ts `InboxRow`; the CLI an agent runs loads no engine code). */
-export type InboxLineRow = Pick<Ask, 'id' | 'ticket' | 'type' | 'title'> & { mark: string; proposal: { id: number; answer: string; sourceOk: boolean } | null };
+export type InboxLineRow = Pick<Ask, 'id' | 'ticket' | 'type' | 'title' | 'audience'> & { mark: string; proposal: { id: number; answer: string; sourceOk: boolean } | null };
 
 /**
- * An inbox row: its mark, the ask, and the supervisor's open proposal with its id (what `drover accept`
+ * An inbox row: its mark, the ask (its audience's tag before the title), and the supervisor's open proposal with its id (what `drover accept`
  * takes) cut to PROPOSAL_CAP characters, said when its source was not found.
  */
 export function inboxLine(r: InboxLineRow): string {
   const p = r.proposal;
   const answer = p === null ? '' : [...p.answer].length > PROPOSAL_CAP ? `${[...p.answer].slice(0, PROPOSAL_CAP - 1).join('')}…` : p.answer;
-  return plain(`${r.mark} #${r.id}  ${r.ticket}  ${r.type}  ${r.title}${p === null ? '' : `  proposed #${p.id}${p.sourceOk ? '' : ' (no source)'}: ${answer}`}`);
+  return plain(`${r.mark} #${r.id}  ${r.ticket}  ${r.type}  ${audienceTag(r.audience)}${r.title}${p === null ? '' : `  proposed #${p.id}${p.sourceOk ? '' : ' (no source)'}: ${answer}`}`);
 }
 
 export interface FailedRow { key: string; stageId: string | null; reason: string }
@@ -81,7 +87,7 @@ const BODY_CAP = 40;
  * answer hint are what the human answers from (its screen is capped in bytes when it is raised).
  * A grant ask's lines that say what an approval grants are never cut either.
  */
-function bodyLines(ask: Ask): string[] {
+export function bodyLines(ask: Pick<Ask, 'body' | 'kind'>): string[] {
   const all = ask.body.split(/\r\n|\r|\n/);
   while (all.length && all[all.length - 1] === '') all.pop();
   // A grant ask's own lines (what is approved) end at its first empty line, or with the body.

@@ -5,7 +5,7 @@
  * and cuts it to its cell, so the only escape sequences printed are the reverse video of the
  * selection and its reset.
  */
-import { logLine, plain, prLine, RULE_LASTS, runLine, seatLine, type TicketRow, tokensLine } from '../cli/format';
+import { audienceTag, logLine, plain, prLine, RULE_LASTS, runLine, seatLine, type TicketRow, tokensLine } from '../cli/format';
 import type { LogEntry, PrRow, Seat, StageRun } from '../types';
 import { BOARD_MAX_WHY, type BoardAsk, type BoardProject, type BoardView, columnsOf, REMEMBER, selection, type Ui, WHY_LONG, whyAsked, whyHint, whyLength, whyOf } from './keys';
 
@@ -104,7 +104,7 @@ export const EDIT_TOO_LONG = 'this proposal is longer than the line: o, then ent
 
 function inboxText(a: BoardAsk): string {
   const p = a.proposal;
-  return `${a.mark} ${a.ticket} ${a.type.padEnd(8)} ${a.title}${p ? `  proposed${p.sourceOk ? '' : ' (no source)'}: ${p.answer}` : ''}`;
+  return `${a.mark} ${a.ticket} ${a.type.padEnd(8)} ${audienceTag(a.audience)}${a.title}${p ? `  proposed${p.sourceOk ? '' : ' (no source)'}: ${p.answer}` : ''}`;
 }
 
 /** The board's column header and `depth` lines of tickets, scrolled to the selected ticket. */
@@ -218,7 +218,7 @@ function detailOf(view: BoardView, ui: Ui, detail: TicketDetail | undefined): { 
     return {
       title: `+ ASK ${ask.id} - ${ask.ticket} `,
       lines: [
-        `${ask.mark} ${ask.ticket} ${ask.type}  ${ask.title}`,
+        `${ask.mark} ${ask.ticket} ${ask.type}  ${audienceTag(ask.audience)}${ask.title}`, // the tag inside the line: `proposalOnScreen` counts lines
         ...(ask.options.length ? [`options: ${ask.options.join(' | ')}`] : []),
         ...(p ? [`proposed: ${p.answer} (source${p.sourceOk ? '' : ' not found'}: ${p.source})`] : []),
         ...(whyAsked(ask) ? ['enter: approve with a reason'] : []),

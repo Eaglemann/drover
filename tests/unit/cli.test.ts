@@ -8,7 +8,7 @@ import { main } from '../../src/cli/main';
 import { call } from '../../src/daemon/client';
 import { PROPOSAL_NEEDED } from '../../src/daemon/server';
 import { ticketDir } from '../../src/paths';
-import { inboxLine, plain, RULE_LASTS, showText, ticketLine } from '../../src/cli/format';
+import { askLine, audienceTag, inboxLine, plain, RULE_LASTS, showText, ticketLine } from '../../src/cli/format';
 import { propose } from '../../src/engine/proposals';
 import { agentHandlers, startAgentChannel } from '../../src/daemon/agents';
 import { turnHandlers } from '../../src/daemon/turns';
@@ -16,7 +16,7 @@ import { acquireLock, lockPath } from '../../src/daemon/lock';
 import { PROTOCOL, WRONG_VERSION } from '../../src/daemon/protocol';
 import { socketPath } from '../../src/paths';
 import type { Repo } from '../../src/store/repo';
-import type { PrRow, Seat } from '../../src/types';
+import { AUDIENCES, type PrRow, type Seat } from '../../src/types';
 import { liveRun, openAsk, runDirOf, teardown, tempProject, withFlows, withSupervisor, writeDefaultScope } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
@@ -579,12 +579,52 @@ test('inbox prints marks and proposals', async () => {
 });
 
 test('an inbox line cuts a proposal to 60 characters and says when its source was not found', () => {
-  const row = { id: 3, ticket: 'S-1', type: 'question', title: 'Which \x1b[31mqueue?', mark: '^' } as const;
+  const row = { id: 3, ticket: 'S-1', type: 'question', title: 'Which \x1b[31mqueue?', mark: '^', audience: 'engineering' } as const;
   const long = 'x'.repeat(70);
   expect(inboxLine({ ...row, proposal: { id: 8, answer: long, sourceOk: false } }))
     .toBe(`^ #3  S-1  question  Which ?[31mqueue?  proposed #8 (no source): ${'x'.repeat(59)}…`);
   expect(inboxLine({ ...row, proposal: { id: 9, answer: 'x'.repeat(60), sourceOk: true } })).toBe(`^ #3  S-1  question  Which ?[31mqueue?  proposed #9: ${'x'.repeat(60)}`);
   expect(inboxLine({ ...row, proposal: null })).toBe('^ #3  S-1  question  Which ?[31mqueue?');
+});
+
+test('an inbox line and an ask line tag a product or a design ask before its title; an engineering one is as it always was', () => { // luumo flow, Task 2
+  expect(AUDIENCES.map(audienceTag)).toEqual(['[product] ', '[design] ', '']);
+  const row = { id: 3, ticket: 'S-1', type: 'question', title: 'Which market?', mark: '^', proposal: null } as const;
+  expect(AUDIENCES.map(audience => inboxLine({ ...row, audience })))
+    .toEqual(['^ #3  S-1  question  [product] Which market?', '^ #3  S-1  question  [design] Which market?', '^ #3  S-1  question  Which market?']);
+  expect(inboxLine({ ...row, audience: 'product', proposal: { id: 9, answer: 'the EU', sourceOk: true } })).toBe('^ #3  S-1  question  [product] Which market?  proposed #9: the EU');
+  const ask = {
+    id: 3, ticket: 'S-1', runId: 1, type: 'question', title: 'Which market?', body: '', options: [], state: 'open', answer: null, note: null,
+    kind: 'agent', subject: null, appliedAt: null, deliveredAt: null, deferredAt: null, why: null, answeredAt: null,
+  } as const;
+  expect(AUDIENCES.map(audience => askLine({ ...ask, options: [], audience })))
+    .toEqual(['#3  S-1  question  [product] Which market?', '#3  S-1  question  [design] Which market?', '#3  S-1  question  Which market?']);
+});
+
+test('inbox --for lists that audience\'s open asks only, each with its body, and no failed ticket; it reads the field, never the title', async () => { // luumo flow, Task 2
+  const { repo } = await withStartedTicket();
+  const runId = liveRun(repo).id;
+  const raise = (title: string, body: string, audience?: 'product' | 'design') =>
+    repo.insertAsk({ ticket: 'SHOP-1', runId, type: 'question', title, body, options: [], kind: 'agent', subject: null, audience });
+  const p = raise('Which market?', 'EU or US?\nBoth, later.\x1b[31m', 'product');
+  const d = raise('Cards or rows?', 'For the list page.', 'design');
+  const e = raise('Which db?', 'pg or sqlite');
+  const forged = raise('[product] Ship it?', ''); // an engineering ask whose title looks like a tag (Review Focus 5)
+  expect((await run('ticket', 'add', 'SHOP-3', '--project', 'shop', '--title', 'Third')).code).toBe(0);
+  repo.setTicketState('SHOP-3', 'failed', { stageId: 'build' });
+  repo.log({ ticket: 'SHOP-3', actor: 'daemon', action: 'ticket.fail', reason: 'gone' });
+  expect((await run('inbox')).out).toBe([
+    `^ #${p.id}  SHOP-1  question  [product] Which market?`, `^ #${d.id}  SHOP-1  question  [design] Cards or rows?`,
+    `^ #${e.id}  SHOP-1  question  Which db?`, `^ #${forged.id}  SHOP-1  question  [product] Ship it?`, '!  SHOP-3  failed  gone', '',
+  ].join('\n'));
+  expect((await run('inbox', '--for', 'product')).out).toBe(`^ #${p.id}  SHOP-1  question  [product] Which market?\n    EU or US?\n    Both, later.?[31m\n`);
+  expect((await run('inbox', '--for', 'design')).out).toBe(`^ #${d.id}  SHOP-1  question  [design] Cards or rows?\n    For the list page.\n`);
+  expect((await run('inbox', '--for', 'engineering')).out).toBe(`^ #${e.id}  SHOP-1  question  Which db?\n    pg or sqlite\n^ #${forged.id}  SHOP-1  question  [product] Ship it?\n`);
+  const json = JSON.parse((await run('inbox', '--json', '--for', 'product')).out);
+  expect(json.asks.map((a: { id: number }) => a.id)).toEqual([p.id]);
+  expect(json.asks[0]).toMatchObject({ audience: 'product', body: 'EU or US?\nBoth, later.\x1b[31m' });
+  expect(JSON.parse((await run('inbox', '--json', '--for', 'engineering')).out).asks.map((a: { id: number }) => a.id)).toEqual([e.id, forged.id]);
+  expect(await run('inbox', '--for', 'sales')).toEqual({ code: 2, out: '', err: 'error: --for must be product, design or engineering\n' });
 });
 
 test('stats prints a row per persona and stage, then each project\'s supervisor', async () => {

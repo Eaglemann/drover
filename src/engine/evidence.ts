@@ -48,6 +48,7 @@ const MAX_TREE = 64; // a tree's id
 const LOGGED = 200; // the characters of a verdict's reasons the log keeps (judging.ts)
 const APPROVALS_ROOM = 128 * 1024; // bytes: of the approvals, and as much of the rejections
 const SCOPE_ROOM = 32 * 1024; // bytes: of the important changes, and as much of the widened paths
+const QUESTIONS_ROOM = 32 * 1024; // bytes: of the questions answered for product or design
 
 export const evidenceFile = (key: string): string => join(ticketDir(key), 'evidence.md');
 
@@ -254,7 +255,7 @@ function approvalLines(asks: Ask[]): string[] {
   const answered = (yes: boolean): Ask[] => asks.filter(a => a.state === 'answered'
     && (task(a) ? a.answer === (yes ? 'pass' : 'fail') : a.type === 'approve' && a.answer === (yes ? 'approve' : 'reject')));
   const at = (a: Ask): string => (a.answeredAt === null ? 'an unrecorded time' : iso(a.answeredAt));
-  const head = (a: Ask): string => `#${a.id} ${a.kind} ${quoted(a.title)}`;
+  const head = (a: Ask): string => `#${a.id} ${a.kind}${a.audience === 'engineering' ? '' : ` ${a.audience}`} ${quoted(a.title)}`;
   const note = (a: Ask): string[] => (task(a) && a.note !== null ? [`note: ${quoted(a.note)}`] : []);
   const lines = [
     ...listed(answered(true), a => (task(a) ? [`${head(a)}: passed by the human at ${at(a)}`, ...note(a)] : [
@@ -265,6 +266,19 @@ function approvalLines(asks: Ask[]): string[] {
     ...listed(answered(false), a => (task(a) ? [`${head(a)}: failed by the human at ${at(a)}`, ...note(a)] : [`${head(a)}: rejected at ${at(a)}`]), MAX_APPROVALS, APPROVALS_ROOM),
   ];
   return lines.length ? lines : [NONE];
+}
+
+/**
+ * The questions and choices for product or design the human answered, oldest first, each with its answer, cleaned as a reason is. None: no
+ * section, so a ticket that never names an audience has the file it always had. One the daemon superseded (control.ts `supersede`, which
+ * logs its id) was answered by nobody.
+ */
+function questionLines(asks: Ask[], log: LogEntry[]): string[] {
+  const superseded = new Set(log.filter(e => e.action === 'ask.supersede').map(e => Number(/^ask (\d+):/.exec(e.reason ?? '')?.[1])));
+  const asked = asks.filter(a => a.state === 'answered' && (a.type === 'question' || a.type === 'choice') && a.audience !== 'engineering' && !superseded.has(a.id));
+  const at = (a: Ask): string => (a.answeredAt === null ? 'an unrecorded time' : iso(a.answeredAt));
+  const lines = listed(asked, a => [`#${a.id} ${a.audience} ${quoted(a.title)}: answered by the human at ${at(a)}`, `answer: ${bare(a.answer)}`], MAX_LISTED, QUESTIONS_ROOM);
+  return lines.length ? ['', '## Questions', ...lines] : [];
 }
 
 const COMMIT_ID = /^[0-9a-f]{40,64}$/;
@@ -298,6 +312,7 @@ function recoveryLines(log: LogEntry[]): string[] {
 export function evidenceText(repo: Repo, ticket: Ticket, now: number): string {
   const usage = ticketUsage(repo, ticket.key);
   const asks = repo.asksForTicket(ticket.key);
+  const log = repo.logFor(ticket.key);
   const head = [
     `# Evidence: ${ticket.key}`,
     WRITER,
@@ -311,10 +326,10 @@ export function evidenceText(repo: Repo, ticket: Ticket, now: number): string {
     '',
     '## Approvals',
     ...approvalLines(asks),
+    ...questionLines(asks, log),
     '',
     '## Stage runs',
   ];
-  const log = repo.logFor(ticket.key);
   const tail = ['', '## Important changes and fence', ...readable(() => scopeLines(ticket.key), [UNREAD]), '', '## Vault', ...vaultLines(log), ...recoveryLines(log)];
   // The runs get what the rest leaves, less the cut line and a last `and <n> more`.
   const text = `${[...head, ...runSection(repo, ticket, asks, MAX_EVIDENCE - size(head) - size(tail) - size([EVIDENCE_CUT]) - 32), ...tail].join('\n')}\n`;

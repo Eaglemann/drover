@@ -16,6 +16,8 @@ export interface BoardReview { key: string; title: string; stageId: string; mark
 export interface BoardAsk {
   id: number; ticket: string; type: 'approve' | 'question' | 'task' | 'choice'; title: string; body: string; options: string[]; kind: string;
   mark: '^' | '!'; proposal: { id: number; answer: string; source: string; sourceOk: boolean } | null;
+  /** Who it is for: its tag (cli/format.ts `audienceTag`) stands before its title in its row and its detail. */
+  audience: 'product' | 'design' | 'engineering';
   /** What the ask is about, where it has one: on a `vault` ask, the revert its approval would undo. */
   subject?: string | null;
   /** Approving it may also make a standing rule of its one shell command (engine/grants.ts `rememberable`): the reason line offers `REMEMBER`. */

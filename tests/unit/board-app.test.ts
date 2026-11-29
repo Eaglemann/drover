@@ -357,6 +357,26 @@ test('enter on a row whose proposal is cut opens its detail, and accepts from th
   await done;
 });
 
+test('a tag counts in whether a row shows its proposal whole: enter on a row cut by it opens the detail, and accepts from there', async () => { // luumo flow, Task 2
+  const v = sketch();
+  const a = v.projects[0]!.inbox[2]!;
+  a.proposal!.answer = 'x'.repeat(78 - ' ^ SHOP-139 choice   Cache in Redis or in-process?  proposed: '.length); // whole at 80 columns without the tag
+  a.audience = 'product';
+  const io = scripted(m => (m === 'board' ? v : { ok: true }));
+  const done = runBoard(io, { intervalMs: 1000 });
+  await until(() => io.screen().includes('+ BOARD'), 'a frame');
+  expect(io.screen()).toContain('choice   [product] Cache in Redis or in-process?  proposed: xxx');
+  io.press('tab', 'down', 'down', 'enter');
+  await until(() => io.screen().includes('+ ASK 3 -'), 'the detail');
+  expect(io.screen()).toContain('^ SHOP-139 choice  [product] Cache in Redis or in-process?');
+  expect(io.calls.filter(c => c[0] !== 'board')).toEqual([]);
+  io.press('enter');
+  await until(() => io.calls.some(c => c[0] === 'ask.accept'), 'the accept');
+  expect(io.calls.find(c => c[0] === 'ask.accept')![1]).toEqual({ id: 3, proposal: 9 });
+  io.press('q');
+  await done;
+});
+
 // E-M11: a reject whose notes file could not be taken is the daemon's word, not an error of the board.
 test('a warning the daemon answers with is shown as the daemon said it', async () => {
   const io = scripted(m => (m === 'board' ? sketch() : { warning: 'the notes file of this ask could not be read: it was rejected without notes' }));

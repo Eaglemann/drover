@@ -9,7 +9,7 @@ export const review = (key: string, stageId: string, mark: BoardReview['mark'], 
   ({ key, title: `Title ${key}`, stageId, mark, url, takenOver: false, auto: null });
 
 export const ask = (id: number, key: string, type: BoardAsk['type'], title: string, extra: Partial<BoardAsk> = {}): BoardAsk =>
-  ({ id, ticket: key, type, title, body: '', options: [], kind: 'agent', mark: '^', proposal: null, ...extra });
+  ({ id, ticket: key, type, title, body: '', options: [], kind: 'agent', mark: '^', proposal: null, audience: 'engineering', ...extra });
 
 export const project = (extra: Partial<BoardProject> = {}): BoardProject => ({
   name: 'shop', active: 3, maxActive: 5, agents: 2, maxAgents: 8, auto: false,
