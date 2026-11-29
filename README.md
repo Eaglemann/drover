@@ -85,14 +85,17 @@ $ drover log DEMO-1                # <timestamp>  human  ticket.add / ticket.sta
 | Who answers | What |
 |---|---|
 | product, design | questions `intake` and `testing` ask `--for product` or `--for design`; `spec: product sign-off`, an approve ask `spec` raises when its Questions for product / design is not empty; the `test` task |
-| engineering | the `spec` gate (the scope), the `plan` and `pr` gates; every ask drover raises itself |
+| engineering | the `spec` gate (the scope), the `plan` and `pr` gates; every other ask drover raises (grants, stops, budget, limits, failures, ...) |
 
 - Discovery happens before the ticket: the brief is the ticket body (`ticket add ... --body-file brief.md`); `intake` answers its Questions for engineering.
 - `testing.md` stays in the `testing` run directory (`tickets/<key>/<nn>-testing/`). The `test` instructions name it in words; the board's
   ticket detail and `ticket show --json` give its path as that run's artifact.
 - 9 stages: at 80 columns the board's cells are 8 wide and long keys are cut with `…`.
-- The prompts are a copy written for drover from the luumo skills at crt-agentic-tools `5c32520` (each names its skill on its first line); they do
-  not follow later changes to the skills. drover commits once per stage, not per plan task; no prompt commits, pushes or opens a pull request.
+- The prompts are a copy written for drover from the luumo skills at crt-agentic-tools `5c32520` (each names its skill on its first line;
+  `manual-test.md`, shown to the product person, in a `drover.yaml` comment); they do not follow later changes to the skills. drover commits
+  once per stage, not per plan task; no prompt commits, pushes or opens a pull request.
+- `pre-commit` itself cannot run in an agent's sandbox (no network, no writes outside the run directory and the worktrees). `build` runs the
+  linters and formatters `.pre-commit-config.yaml` names with the repo's own commands, and says in its summary which it could not run.
 
 ## When it needs you
 
@@ -632,7 +635,8 @@ a panel reads it, you get a brief. drover writes nothing on the PR.
 
 ## Telegram
 
-One message per ask, `<ticket key>: <ask title>`, one attempt, never waited on. Never the body or ticket text; previews off; token never logged.
+One message per ask, `<ticket key>: <ask title>` (`[product] ` or `[design] ` before the title of an ask for them), one attempt, never waited on.
+Never the body or ticket text; previews off; token never logged.
 Bad token or file: one `daemon.log` line, no pings.
 
 ## Architecture guards

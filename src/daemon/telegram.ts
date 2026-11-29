@@ -1,10 +1,11 @@
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { plain } from '../cli/format';
+import { audienceTag, plain } from '../cli/format';
 import { readRegular } from '../engine/folder';
+import type { Audience } from '../types';
 
 /**
- * The optional Telegram ping: a short notice, `<ticket key>: <ask title>`, when an ask is raised. Never a body or ticket text.
+ * The optional Telegram ping: a short notice, `<ticket key>: <ask title>`, when an ask is raised, the title after its audience's tag. Never a body or ticket text.
  *
  * `EngineDeps.onAsk` is called from `insertAsk`, which several callers run inside `repo.atomically`, so a ping can go out for an
  * ask whose transaction then rolls back. The ping carries only the key and the title and is a hint.
@@ -12,7 +13,7 @@ import { readRegular } from '../engine/folder';
  * The bot token is a secret: read from `DROVER_TELEGRAM_TOKEN` or the file `telegram-token`, and in no log line, error message or
  * request other than the URL of the one request that needs it. A failure logs the HTTP status or the error's name only.
  */
-export interface Pinger { ping(ticket: string, title: string): void; idle(): Promise<void> }
+export interface Pinger { ping(ticket: string, title: string, audience?: Audience): void; idle(): Promise<void> }
 
 const MAX_QUEUED = 50;
 const TITLE_CODE_POINTS = 200;
@@ -107,13 +108,13 @@ function pingerFor(dir: string, env: Record<string, string | undefined>, fetchFn
   }
 
   return {
-    ping(ticket, title) {
+    ping(ticket, title, audience = 'engineering') {
       if (queue.length >= MAX_QUEUED) {
         if (!warned) log('drover: Telegram pings are falling behind; some were dropped');
         warned = true;
         return;
       }
-      queue.push(`${plain(ticket)}: ${[...plain(title)].slice(0, TITLE_CODE_POINTS).join('')}`);
+      queue.push(`${plain(ticket)}: ${audienceTag(audience)}${[...plain(title)].slice(0, TITLE_CODE_POINTS).join('')}`);
       if (queue.length === 1) draining = drain();
     },
     idle: () => draining,

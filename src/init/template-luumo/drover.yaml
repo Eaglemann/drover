@@ -2,7 +2,7 @@
 # What differs from the luumo skills (crt-agentic-tools 5c32520), from which prompts/ was written:
 # - drover commits once per stage, not once per plan task; no prompt commits, pushes or opens a pull request: drover does.
 # - "Ask the user" is `ask --type question --for product|design|engineering`; "stop and wait for approval" is the stage's gate.
-# - The spec's product sign-off is an ask `--for product` raised by spec when its Questions for product / design is not empty; the spec gate is
+# - The spec's product sign-off is an ask `--for product` (or design) raised by spec when its Questions for product / design is not empty; the spec gate is
 #   the engineering and scope approval. Discovery happens before the ticket: its brief is the ticket body (`ticket add --body-file`).
 name: my-project
 
@@ -54,6 +54,7 @@ supervisor: dispatcher
 #   script        a file of this project that drover runs with bun, on a stage of its own or after an owner's stage has
 #                 passed its gate; exit 0 passes. For example:  - {id: notify, script: scripts/notify.ts}
 #   gate: human   after the stage passes, you must approve before the ticket moves on
+#   audience      with gate: human or owner: human: who its gate or task is for (product, design; default engineering), a label
 #   panel         on a persona's stage with gate: human: 1 to 8 read-only personas that review what the stage made before you
 #                 see its gate. A finding may point at the stage's own output (for spec: spec.md) or at a repo's file; a
 #                 blocking finding sends the stage back (to on_reject, by default itself), up to max_attempts
@@ -103,6 +104,7 @@ flows:
       prompt: prompts/testing.md
 
     # You (or the product person you pass it to) run the manual steps of testing.md.
+    # prompts/manual-test.md is from luumo-test, crt-agentic-tools 5c32520; it names no source itself, as its text is shown as written.
     - id: test
       owner: human
       instructions: prompts/manual-test.md

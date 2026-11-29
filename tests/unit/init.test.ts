@@ -428,7 +428,7 @@ test('the luumo project loads once it has one repo: two flows, luumo the default
   expect(yaml).toMatch(/^ {2}# remember: keeper\b/m);
 });
 
-test('every luumo prompt is found and under 2 KB; each written from a skill names it and the commit on its first line', async () => {
+test('every luumo prompt is found and under 2 KB; each written from a skill names it and the commit on its first line (manual-test.md: in drover.yaml)', async () => {
   const dir = tmp();
   await run('init', dir, '--template', 'luumo');
   addRepo(dir);
@@ -438,9 +438,12 @@ test('every luumo prompt is found and under 2 KB; each written from a skill name
   for (const [f, text] of Object.entries(c.prompts)) expect([f, Buffer.byteLength(text) < 2048]).toEqual([f, true]);
   const FROM: Record<string, string> = {
     brainstorm: 'luumo-brainstorm', spec: 'luumo-spec', plan: 'luumo-plan', execute: 'luumo-execute', review: 'luumo-review', testing: 'luumo-test',
-    'manual-test': 'luumo-test', pr: 'luumo-pr', debug: 'luumo-debug', fix: 'luumo-fix',
+    pr: 'luumo-pr', debug: 'luumo-debug', fix: 'luumo-fix',
   };
   for (const [f, skill] of Object.entries(FROM)) expect(luumo(`prompts/${f}.md`).split('\n')[0]).toBe(`<!-- from ${skill}, crt-agentic-tools 5c32520 -->`);
+  // manual-test.md is the human task's body as written (inbox --for product): its source is named beside its stage in drover.yaml.
+  expect(luumo('prompts/manual-test.md')).not.toContain('<!--');
+  expect(luumo('drover.yaml')).toContain('# prompts/manual-test.md is from luumo-test, crt-agentic-tools 5c32520');
   for (const f of ['spec-review', 'review-brief', 'remember']) expect(luumo(`prompts/${f}.md`)).toBe(defaults(`prompts/${f}.md`)); // drover's own, as in the default template
   for (const [f, text] of Object.entries(c.prompts)) expect([f, /\b(git commit|git push|gh pr create)\b/.test(text)]).toEqual([f, false]); // drover commits, pushes and opens the pull request
 });

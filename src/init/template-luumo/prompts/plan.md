@@ -10,4 +10,5 @@ Its steps are "- [ ]" checkboxes. Put a checkpoint every three to five tasks: th
 No placeholders: never "add error handling", "write tests", "similar to task N" or TBD; repeat rather than refer back. A name is spelled the same in every task.
 End with a verification list that maps each requirement of the spec to the test or command that proves it.
 Before you finish, check that every section of the spec maps to a task.
+A product or design question a task depends on, open in the spec or found here: ask it with ask --type question --for product or --for design; never settle it by a guess.
 A human approves this plan before any code is written. Do not change any code.

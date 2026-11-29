@@ -54,6 +54,16 @@ test('an ask pings key and title, never the body', async () => {
   expect(seen).toEqual([{ path: `/bot${TOKEN}/sendMessage`, body: { chat_id: '42', text: 'SHOP-1: Which queue?', ...NO_PREVIEW } }]);
 });
 
+test('a product or design ask pings with its audience tag before the title; an engineering one without', async () => {
+  const dir = configure(fake());
+  const p = telegramPinger(dir, { DROVER_TELEGRAM_TOKEN: TOKEN })!;
+  p.ping('SHOP-1', 'EU or US?', 'product');
+  p.ping('SHOP-1', 'Which font?', 'design');
+  p.ping('SHOP-1', 'Which queue?', 'engineering');
+  await p.idle();
+  expect(seen.map(s => (s.body as { text: string }).text)).toEqual(['SHOP-1: [product] EU or US?', 'SHOP-1: [design] Which font?', 'SHOP-1: Which queue?']);
+});
+
 test('the token comes from the file when the variable is unset; its first line, trimmed', async () => {
   const dir = configure(fake(), { 'telegram-token': `  ${TOKEN}  \nsecond line\n` });
   const p = telegramPinger(dir, {})!;
