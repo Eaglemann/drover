@@ -510,18 +510,33 @@ test('a tag lives inside the ask\'s own line: whether its proposal fits the row,
   const line = ' ^ SHOP-139 choice   [design] Cache in Redis or in-process?  proposed: in-process';
   expect(proposalFits(a, line.length + 2)).toBe(true);
   expect(proposalFits(a, line.length + 1)).toBe(false);
-  // At 50 columns the tagged line wraps: the proposal's line is where `proposalOnScreen` counts it, however the detail is scrolled.
-  for (let rows = 6; rows <= 14; rows++) {
-    for (const scroll of [0, 1, 2, 3]) {
-      const u = ui({ focus: 'inbox', row: 2, mode: 'detail', scroll });
-      const shown = render(v, u, 50, rows).some(l => l.includes('proposed: in-process (source: notes/cache.md)'));
-      expect(proposalOnScreen(v, u, 50, rows)).toBe(shown);
+  // At 51 columns the tag wraps the ask's line once more: the proposal comes on screen a row later, and `proposalOnScreen` counts it so, however the detail is scrolled.
+  const proposalRows = (audience: Board.BoardAsk['audience']): string => {
+    a.audience = audience;
+    let seen = '';
+    for (let rows = 5; rows <= 12; rows++) {
+      for (const scroll of [0, 1, 2, 3]) {
+        const u = ui({ focus: 'inbox', row: 2, mode: 'detail', scroll });
+        const shown = render(v, u, 51, rows).some(l => l.includes('proposed: in-process (source: notes/cache.md)'));
+        expect(proposalOnScreen(v, u, 51, rows)).toBe(shown);
+        if (scroll === 0) seen += shown ? '1' : '0';
+      }
     }
-  }
+    return seen;
+  };
+  expect([proposalRows('engineering'), proposalRows('design')]).toEqual(['00011111', '00001111']);
+  // At 40 columns a title of 22 fits the first line untagged and wraps tagged: the command comes whole on screen a row later.
   const body = 'tried this.\n| tool: Bash\n| shell:bun run ./scripts/check.ts\n| in "/wt/api"';
-  const tagged: BoardView = { projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'x'.repeat(70), { body, audience: 'product' })] })] };
-  for (let rows = 6; rows <= 14; rows++) {
-    const shown = render(tagged, ui({ focus: 'inbox', mode: 'detail' }), 40, rows).map(l => l.slice(2, -1).trimEnd());
-    expect(commandOnScreen(tagged, ui({ focus: 'inbox', mode: 'detail' }), 40, rows)).toBe(shown.includes('| shell:bun run ./scripts/check.ts') && shown.includes('| in "/wt/api"'));
-  }
+  const commandRows = (audience: Board.BoardAsk['audience']): string => {
+    const view: BoardView = { projects: [project({ tickets: [ticket('S-1', 'build', '^')], inbox: [ask(7, 'S-1', 'approve', 'x'.repeat(22), { body, audience })] })] };
+    let seen = '';
+    for (let rows = 4; rows <= 14; rows++) {
+      const shown = render(view, ui({ focus: 'inbox', mode: 'detail' }), 40, rows).map(l => l.slice(2, -1).trimEnd());
+      const whole = shown.includes('| shell:bun run ./scripts/check.ts') && shown.includes('| in "/wt/api"');
+      expect(commandOnScreen(view, ui({ focus: 'inbox', mode: 'detail' }), 40, rows)).toBe(whole);
+      seen += whole ? '1' : '0';
+    }
+    return seen;
+  };
+  expect([commandRows('engineering'), commandRows('product')]).toEqual(['00000001111', '00000000111']); // rows 4-14: at 11, whole only untagged
 });

@@ -2,7 +2,8 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { turnDir } from '../../src/agents/channel';
-import { autoOn, propose, setAuto } from '../../src/engine/proposals';
+import { evidenceText } from '../../src/engine/evidence';
+import { accept, autoOn, propose, setAuto } from '../../src/engine/proposals';
 import { stopStage } from '../../src/engine/rounds';
 import { ticketDir } from '../../src/paths';
 import type { Audience } from '../../src/types';
@@ -86,6 +87,15 @@ test.each<Audience>(['product', 'design'])('a sourced proposal on an agent ask f
   expect(repo.getAsk(askId)!.state).toBe('open');
   expect(repo.getTicket('S-1')!.state).toBe('waiting_human');
   expect(holds()).toEqual(['a product or design question: a human decides']);
+});
+
+test('a proposal on a product question is held in autonomous mode; accepted, evidence.md lists it as the human\'s answer, quoted', async () => { // luumo flow fix round (Important 2)
+  const { engine, repo, askId, offer, holds } = await asked({ project: true }, 'product');
+  await offer('the job queue', 'ticket.md');
+  expect(holds()).toEqual(['a product or design question: a human decides']);
+  await engine.op(core => accept(core, askId));
+  expect(repo.logFor('S-1').findLast(e => e.action === 'ask.answer')).toMatchObject({ actor: 'human', reason: 'the job queue' });
+  expect(evidenceText(repo, repo.getTicket('S-1')!, 0)).toMatch(new RegExp(`\\n## Questions\\n#${askId} product "Which queue\\?": answered by the human at [^\\n]*\\nanswer: "the job queue"\\n`));
 });
 
 test('a stopped-stage proposal is never applied alone', async () => {

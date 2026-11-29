@@ -625,6 +625,7 @@ test('a product or design question answered is under ## Questions; an approval f
   };
   const p = await asked({ type: 'question', title: 'Which market first?', audience: 'product' }, 'the "EU" <b>first</b>\x1b[31m, then [x](y)');
   const d = await asked({ type: 'choice', title: 'Cards or rows?', options: ['cards', 'rows'], audience: 'design' }, 'cards');
+  const s = await asked({ type: 'question', title: 'Keep it?', audience: 'product' }, 'superseded'); // the human's own word: the log, not the text, tells a superseded ask
   await asked({ type: 'question', title: 'Which db?' }, 'pg');
   // A product question nobody answered (superseded by the daemon) is not the human's answer.
   const gone = repo.insertAsk({ ticket: 'S-1', runId: runOf(env, 'intake').id, type: 'question', title: 'Dropped?', body: '', options: [], kind: 'agent', subject: null, audience: 'product' });
@@ -643,8 +644,9 @@ test('a product or design question answered is under ## Questions; an approval f
     '## Approvals', '#\\d+ gate product "spec ready": approved by the human at [^\\n]*', 'trees: [^\\n]*', 'reason: signed off',
     '#\\d+ human_stage product "qa to do": passed by the human at [^\\n]*', 'note: "works"', '',
     '## Questions', `#${p} product "Which market first\\?": answered by the human at \\d{4}-\\d\\d-\\d\\dT[^\\n]*`,
-    'answer: the \'EU\' ‹b›first‹/b›\\?\\[31m, then \\[x\\] \\(y\\)',
-    `#${d} design "Cards or rows\\?": answered by the human at \\d{4}-[^\\n]*`, 'answer: cards', '', '## Stage runs', '',
+    'answer: "the \'EU\' ‹b›first‹/b›\\?\\[31m, then \\[x\\] \\(y\\)"',
+    `#${d} design "Cards or rows\\?": answered by the human at \\d{4}-[^\\n]*`, 'answer: "cards"',
+    `#${s} product "Keep it\\?": answered by the human at \\d{4}-[^\\n]*`, 'answer: "superseded"', '', '## Stage runs', '',
   ].join('\\n')));
   expect(text).not.toContain('Which db?');
   expect(text).not.toContain('Dropped?');

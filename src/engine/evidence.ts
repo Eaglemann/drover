@@ -2,8 +2,8 @@
  * The evidence file (addendum section 7): `evidence.md` in the ticket folder, what was checked in each stage run, what became of each
  * finding, every important change and fence widening, and every approval with its reason. The daemon writes it, from its store and the
  * files it keeps where no agent can write, at each gate and at the ticket's end (`writeEvidence`); no agent can change it, and nothing
- * posts it anywhere. It is computed whole each time, never added to: the log is read only for what it shows (check results, applied
- * verdicts, dropped findings), and decides nothing.
+ * posts it anywhere. It is computed whole each time, never added to: the log is read for what it shows (check results, applied
+ * verdicts, dropped findings) and to tell an ask the daemon superseded from one a human answered `superseded`; it decides nothing else.
  *
  * Every heading and sentence here is a constant. A value an agent wrote (an ask's title, a finding's file and text, a verdict's
  * reasons, a path of the scope) and a human's note are cleaned (`plain`), cut, hold no double quote and stand between double quotes,
@@ -269,15 +269,15 @@ function approvalLines(asks: Ask[]): string[] {
 }
 
 /**
- * The questions and choices for product or design the human answered, oldest first, each with its answer, cleaned as a reason is. None: no
- * section, so a ticket that never names an audience has the file it always had. One the daemon superseded (control.ts `supersede`, which
- * logs its id) was answered by nobody.
+ * The questions and choices for product or design the human answered, oldest first, each with its answer, cleaned as a reason is and
+ * between double quotes (an option or an accepted proposal is an agent's words). None: no section, so a ticket that never names an
+ * audience has the file it always had. One the daemon superseded (control.ts `supersede`, which logs its id) was answered by nobody.
  */
 function questionLines(asks: Ask[], log: LogEntry[]): string[] {
   const superseded = new Set(log.filter(e => e.action === 'ask.supersede').map(e => Number(/^ask (\d+):/.exec(e.reason ?? '')?.[1])));
   const asked = asks.filter(a => a.state === 'answered' && (a.type === 'question' || a.type === 'choice') && a.audience !== 'engineering' && !superseded.has(a.id));
   const at = (a: Ask): string => (a.answeredAt === null ? 'an unrecorded time' : iso(a.answeredAt));
-  const lines = listed(asked, a => [`#${a.id} ${a.audience} ${quoted(a.title)}: answered by the human at ${at(a)}`, `answer: ${bare(a.answer)}`], MAX_LISTED, QUESTIONS_ROOM);
+  const lines = listed(asked, a => [`#${a.id} ${a.audience} ${quoted(a.title)}: answered by the human at ${at(a)}`, `answer: ${quoted(a.answer)}`], MAX_LISTED, QUESTIONS_ROOM);
   return lines.length ? ['', '## Questions', ...lines] : [];
 }
 
