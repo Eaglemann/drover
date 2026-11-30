@@ -33,7 +33,7 @@ export class HerdrError extends Error {
 
 export interface HerdrDriver {
   ensureReady(): Promise<void>; // throws HerdrError('not_running' | 'protocol_mismatch')
-  createWorktree(repoPath: string, branch: string): Promise<WorktreeInfo>;
+  createWorktree(repoPath: string, branch: string, label?: string): Promise<WorktreeInfo>; // `label`: the workspace's name in herdr
   openWorktree(path: string, repoPath?: string): Promise<WorktreeInfo>; // a workspace for a checkout that exists; the one already open for it, if any. `repoPath`: its repository's main checkout
   removeWorktree(workspaceId: string): Promise<void>; // throws HerdrError('dirty') when git refuses
   splitPane(paneId: string, opts?: { cwd?: string; env?: Record<string, string> }): Promise<string>; // returns the new pane id; `cwd`: where its shell starts; `env`: variables set for it
@@ -52,6 +52,10 @@ export interface HerdrDriver {
   onReconnect(cb: () => void): void; // fired when the event connection was lost and is back: herdr may have restarted
   socketPath(): Promise<string>; // the socket of the herdr session this driver talks to
   focusPane(paneId: string): Promise<void>;
+  renamePane(paneId: string, label: string): Promise<void>; // the pane's label in herdr
+  renameWorkspace(workspaceId: string, label: string): Promise<void>; // the workspace's label in herdr
+  focusWorkspace(workspaceId: string): Promise<void>; // makes it herdr's active workspace
+  notify(title: string, body: string | null, sound: 'none' | 'done' | 'request'): Promise<void>; // a herdr notification
   closeWorkspace(workspaceId: string): Promise<void>; // no error if already gone; the checkout stays on disk; HerdrError('in_use') when herdr keeps it for a linked worktree workspace
   paneIdle(paneId: string): Promise<boolean>; // whether the pane runs nothing but its shell (only the shell in the foreground); throws when herdr cannot tell
   linkPlugin(dir: string): Promise<{ pluginId: string; warnings: string[] }>; // `dir`: absolute, holds herdr-plugin.toml

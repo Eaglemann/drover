@@ -104,7 +104,9 @@
  *   close --help`, `herdr api schema --json`; 2026-11-21.)
  *
  * Socket requests (`request()`): `{id, method, params}` on a connection of its own, the first line
- * back is the answer, 30 s limit like a CLI command. Used for `pane.focus` and these plugin requests
+ * back is the answer, 30 s limit like a CLI command. Used for `pane.focus`, `pane.rename {pane_id, label}`,
+ * `workspace.rename {workspace_id, label}`, `workspace.focus {workspace_id}`, `notification.show
+ * {title, body, sound}` (sound: none | done | request; checked against `herdr api schema --json`) and these plugin requests
  * (the binary also has a `herdr plugin ...` CLI that `herdr --help` does not list; drover uses the
  * requests). Recorded 2026-11-21 against a `drover-test` server started with `XDG_CONFIG_HOME`,
  * `HERDR_CONFIG_PATH` and `HOME` all under one /tmp folder, every herdr command run with the same
@@ -302,8 +304,8 @@ export class RealHerdr implements HerdrDriver {
     }
   }
 
-  async createWorktree(repoPath: string, branch: string): Promise<WorktreeInfo> {
-    return worktree(await this.herdr(['worktree', 'create', '--cwd', repoPath, '--branch', branch, '--no-focus'], 'result'), 'herdr worktree create');
+  async createWorktree(repoPath: string, branch: string, label?: string): Promise<WorktreeInfo> {
+    return worktree(await this.herdr(['worktree', 'create', '--cwd', repoPath, '--branch', branch, '--no-focus', ...(label === undefined ? [] : ['--label', label])], 'result'), 'herdr worktree create');
   }
 
   async openWorktree(path: string, repoPath?: string): Promise<WorktreeInfo> {
@@ -406,6 +408,22 @@ export class RealHerdr implements HerdrDriver {
 
   async focusPane(paneId: string): Promise<void> {
     await this.request('pane.focus', { pane_id: paneId });
+  }
+
+  async renamePane(paneId: string, label: string): Promise<void> {
+    await this.request('pane.rename', { pane_id: paneId, label });
+  }
+
+  async renameWorkspace(workspaceId: string, label: string): Promise<void> {
+    await this.request('workspace.rename', { workspace_id: workspaceId, label });
+  }
+
+  async focusWorkspace(workspaceId: string): Promise<void> {
+    await this.request('workspace.focus', { workspace_id: workspaceId });
+  }
+
+  async notify(title: string, body: string | null, sound: 'none' | 'done' | 'request'): Promise<void> {
+    await this.request('notification.show', { title, body, sound });
   }
 
   async closeWorkspace(workspaceId: string): Promise<void> {

@@ -224,3 +224,19 @@ test('paneIdle says whether the pane runs only its shell (setBusy) and is record
   expect(h.calls.filter(c => c.method === 'paneIdle')).toHaveLength(2);
   expect(await code(h.paneIdle('w9:p9'))).toBe('failed');
 });
+
+test('the mock records labels, renames, a workspace focus and a notification', async () => {
+  const wt = await h.createWorktree('/repo', 'feat/x', 'S-1 api');
+  await h.renamePane(wt.rootPaneId, 'S-1 build minimalist');
+  await h.renameWorkspace(wt.workspaceId, 'S-1 api');
+  await h.focusWorkspace(wt.workspaceId);
+  await h.notify('S-1 needs you', 'approve: spec ready', 'request');
+  expect(h.calls.map(c => c.method)).toEqual(['createWorktree', 'renamePane', 'renameWorkspace', 'focusWorkspace', 'notify']);
+  expect(h.calls[0]!.args).toEqual(['/repo', 'feat/x', 'S-1 api']);
+  expect(h.calls[4]!.args).toEqual(['S-1 needs you', 'approve: spec ready', 'request']);
+});
+
+test('createWorktree without a label records two arguments, as before', async () => {
+  await h.createWorktree('/repo', 'feat/x');
+  expect(h.calls[0]!.args).toEqual(['/repo', 'feat/x']);
+});
