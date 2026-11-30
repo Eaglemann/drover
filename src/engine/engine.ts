@@ -37,6 +37,7 @@ import { runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
 import { agentReported, held, limited, limitMarked } from './limits';
+import { quietly, runLabel } from './names';
 import { keptRepos, orderedWorktrees, pruneWorktrees, rootPane, writeWorktreeList } from './worktrees';
 
 export interface Clock { now(): number }
@@ -448,6 +449,7 @@ export class Engine {
     const paneId = await herdr.splitPane(root);
     crashPoint('pane.split');
     repo.updateRun(run.id, { paneId });
+    await quietly(this.core, ticket.key, 'pane.rename', () => herdr.renamePane(paneId, runLabel(ticket.key, stage.id, run.persona ?? stage.owner!)));
     // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
     const split = await this.snapshot();
     if (split) this.runPane(ticket, { ...run, paneId }, split);

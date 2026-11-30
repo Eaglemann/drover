@@ -25,6 +25,7 @@ import { crashPoint } from './crashpoint';
 import { EngineError, message } from './errors';
 import { keepFile, readKept } from './folder';
 import { heldFor, seatLimited, seatMarked } from './limits'; // a cycle: used only when called
+import { quietly, seatLabel } from './names';
 import { ours, present } from './ownership';
 import { settlers, vetters } from './seat-roles';
 import { hasOpenAsk } from './recovery';
@@ -222,11 +223,12 @@ export async function closeSeatPane(core: Core, seat: Seat, panes: PaneInfo[] | 
 }
 
 /** A pane split from `root` for the seat, recorded on it with its terminal, from a snapshot. */
-export async function splitSeat(core: Core, seat: Seat, root: string, opts?: { cwd: string; env: Record<string, string> }): Promise<string> {
+export async function splitSeat(core: Core, seat: Seat, root: string, label: string, opts?: { cwd: string; env: Record<string, string> }): Promise<string> {
   const paneId = await core.deps.herdr.splitPane(root, opts);
   crashPoint('pane.split');
   const seen = await core.snapshot();
   core.deps.repo.updateSeat(seat.id, { paneId, terminalId: seen?.find(p => p.paneId === paneId)?.terminalId ?? null });
+  await quietly(core, seat.ticket, 'pane.rename', () => core.deps.herdr.renamePane(paneId, label));
   return paneId;
 }
 
@@ -259,7 +261,7 @@ async function startSeat(core: Core, ticket: Ticket, seat: Seat, panes: PaneInfo
     }
     const root = rootPane(core, ticket, panes);
     if (!fakeRun(ticket, seat.persona)) return await startRealSeat(core, ticket, repo.getRun(seat.runId)!, repo.getSeat(seat.id)!, root);
-    await herdr.runInPane(await splitSeat(core, seat, root), core.deps.fakeAgentCommand(dir, seatCtl(seat.id)));
+    await herdr.runInPane(await splitSeat(core, seat, root, seatLabel(ticket.key, repo.getRun(seat.runId)!.stageId, seat.role, seat.persona)), core.deps.fakeAgentCommand(dir, seatCtl(seat.id)));
     seatTo(repo, seat.id, 'working');
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'seat.start', reason: `${seat.role} ${seat.persona} try ${seat.try}` });
   } catch (e) {

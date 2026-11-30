@@ -26,6 +26,7 @@ import type { Core } from './core';
 import { message } from './errors';
 import { note } from './folder';
 import { cleaned, notReady, READY_WAIT_MS, swept } from './launching';
+import { seatLabel } from './names';
 import { firstBase, type Outputs } from './panel';
 import { type Trigger, triggerOf } from './remember';
 import { endSeat, seatedOn, splitSeat } from './seats';
@@ -199,7 +200,7 @@ export async function startRealSeat(core: Core, ticket: Ticket, run: StageRun, s
   cleaned(core, ticket, plan.removed);
   const unmarked = kind === 'claude' ? trustTurnDir(dir) : null; // the seat directory is drover's own: no dialog for it
   if (unmarked) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'seat.trust', reason: `seat ${seat.id}: no trust mark: ${unmarked}` });
-  const paneId = await splitSeat(core, seat, root, { cwd: plan.cwd, env: plan.env });
+  const paneId = await splitSeat(core, seat, root, seatLabel(ticket.key, run.stageId, seat.role, seat.persona), { cwd: plan.cwd, env: plan.env });
   await herdr.startAgent(paneId, kind, plan.args);
   const waited = notReady(core, paneId, kind, READY_WAIT_MS).then(swept(kind)).then(seen => seen, error => ({ error }));
   core.startJob(-seat.id, { outcome: waited, kill() {} }, async seen => {

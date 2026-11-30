@@ -1,6 +1,6 @@
 import { plain } from '../cli/format';
 import type { Ticket } from '../types';
-import type { Core } from './core';
+import type { Repo } from '../store/repo';
 
 const graphemes = new Intl.Segmenter();
 
@@ -27,7 +27,7 @@ export const seatLabel = (key: string, stage: string, role: string, persona: str
 export const turnLabel = (key: string): string => cut(`${key} supervisor`, LABEL_CELLS);
 
 /** Awaits a herdr call that only names or announces; when herdr refuses it, the refusal is logged (`herdr.error`) and nothing is thrown. */
-export async function quietly(core: Core, ticket: string | null, what: string, call: () => Promise<void>): Promise<void> {
+export async function quietly(core: { deps: { repo: Repo } }, ticket: string | null, what: string, call: () => Promise<void>): Promise<void> {
   try {
     await call();
   } catch {

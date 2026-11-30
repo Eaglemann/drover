@@ -672,7 +672,7 @@ test('approving a missing worktree recreates it on the stored branch and restart
   const runs = env.repo.runsFor('SHOP-1').length;
   await answer(engine, env.repo, 'SHOP-1', 'approve');
   const config = env.repo.getTicket('SHOP-1')!.config!;
-  expect(env.herdr.calls.filter(c => c.method === 'createWorktree').at(-1)!.args).toEqual([config.repos.web, env.web.branch]);
+  expect(env.herdr.calls.filter(c => c.method === 'createWorktree').at(-1)!.args).toEqual([config.repos.web, env.web.branch, 'SHOP-1 web']);
   const web = env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'web')!;
   expect(web.workspaceId).not.toBe(env.web.workspaceId);
   expect(web).toMatchObject({ branch: env.web.branch, setupDone: false });
@@ -1311,7 +1311,7 @@ test('a missing-worktree approve cut short is carried out on the next start, not
   env.repo.log({ ticket: 'SHOP-1', actor: 'human', action: 'ask.answer', reason: 'approve' });
   const engine = await reconciled(env);
   expect(env.repo.openAsks()).toEqual([]);
-  expect(env.herdr.calls.filter(c => c.method === 'createWorktree').at(-1)!.args).toEqual([env.repo.getTicket('SHOP-1')!.config!.repos.web, web.branch]);
+  expect(env.herdr.calls.filter(c => c.method === 'createWorktree').at(-1)!.args).toEqual([env.repo.getTicket('SHOP-1')!.config!.repos.web, web.branch, 'SHOP-1 web']);
   expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', state: 'working' });
   expect(feedbackOf(liveRun(env.repo))).toContain('The worktree for web was recreated.');
   expect(applyEntries(env.repo)).toEqual([`ask ${ask.id}: approve`]);
