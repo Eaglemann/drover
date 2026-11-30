@@ -31,6 +31,9 @@ limits:
 
 # resume: false   # default true: a stage that starts again after its pane went goes on in its agent's own session (Claude Code only so far)
 
+# herdr shows a notification when a ticket needs you or is done. Turn it off here.
+# notifications: false
+
 # The persona that drafts answers to your inbox (personas/dispatcher.md); it reads, it never edits.
 supervisor: dispatcher
 

@@ -10,7 +10,7 @@ import { vaultPathProblem, vaultTempProblem } from './vault';
 export { ConfigError, parsePersona };
 
 const TOP_KEYS = ['name', 'repos', 'branch', 'limits', 'setup', 'never_auto', 'ask_first', 'supervisor',
-  'stages', 'flows', 'default_flow', 'resume', 'review', 'vault', 'trusted_git_programs', 'drift'];
+  'stages', 'flows', 'default_flow', 'resume', 'review', 'vault', 'trusted_git_programs', 'drift', 'notifications'];
 const STAGE_KEYS = ['id', 'owner', 'owners', 'prompt', 'instructions', 'script', 'check', 'goal', 'judge',
   'gate', 'on_reject', 'max_attempts', 'timeout', 'self_audit', 'panel', 'panel_prompt', 'audience'];
 /** The agents drover can hold to a directory of their own: a reviewer, a judge or a brief writer runs one of them. */
@@ -97,6 +97,7 @@ export function loadProject(rootArg: string): ProjectConfig {
     if (warnAt !== undefined && !(Number.isInteger(warnAt) && warnAt >= 1 && warnAt <= 99)) problems.push('limits.warn_at must be an integer from 1 to 99');
   }
   if (raw.resume !== undefined && typeof raw.resume !== 'boolean') problems.push('resume must be true or false');
+  if (raw.notifications !== undefined && typeof raw.notifications !== 'boolean') problems.push('notifications must be true or false');
   if (raw.never_auto !== undefined && !isStrList(raw.never_auto)) problems.push('never_auto must be a list of strings');
   if (raw.trusted_git_programs !== undefined && !isStrList(raw.trusted_git_programs)) problems.push('trusted_git_programs must be a list of strings');
   if (raw.drift !== undefined) {
@@ -379,7 +380,7 @@ export function loadProject(rootArg: string): ProjectConfig {
     },
     setup: raw.setup, neverAuto: raw.never_auto ?? [], askFirst: raw.ask_first ?? DEFAULT_ASK_FIRST,
     supervisor: raw.supervisor, stages: flows[defaultFlow]!, review,
-    vault, flows, defaultFlow, resume: raw.resume ?? true, trustedGitPrograms: raw.trusted_git_programs ?? [],
+    vault, flows, defaultFlow, resume: raw.resume ?? true, notifications: raw.notifications ?? true, trustedGitPrograms: raw.trusted_git_programs ?? [],
     drift: { linters: raw.drift?.linters ?? true }, personas: plain, prompts,
   };
 }
