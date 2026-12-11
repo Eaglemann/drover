@@ -5,9 +5,10 @@ export type AgentStatus = 'working' | 'blocked' | 'done' | 'idle' | 'unknown' | 
  * One pane of the snapshot. `workspacePath` is the checkout its workspace was opened for, as herdr
  * spells it (compare with `samePath`): '' when herdr reports the workspace without one, undefined
  * when the driver cannot tell. `terminalId` names the terminal in the pane: herdr restores pane ids
- * after a restart, on new terminals.
+ * after a restart, on new terminals. `label` is the pane's name in herdr and `workspaceLabel` its workspace's,
+ * each only when herdr sends one.
  */
-export interface PaneInfo { paneId: string; workspaceId: string; status: AgentStatus; workspacePath?: string; terminalId?: string }
+export interface PaneInfo { paneId: string; workspaceId: string; status: AgentStatus; workspacePath?: string; terminalId?: string; label?: string; workspaceLabel?: string }
 export interface WorktreeInfo { path: string; workspaceId: string; rootPaneId: string }
 
 /** The only line sent to drover's fake agent in place of a prompt; harmless if a shell reads it. */

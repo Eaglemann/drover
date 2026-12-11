@@ -49,6 +49,8 @@ drover ticket list                   # DEMO-1  done  watch
 | `drover ticket pause\|resume\|cancel\|move\|close <key>` | steer |
 | `drover daemon status\|stop\|ensure` | daemon; after update: `stop`, then any command |
 
+In herdr: workspace `KEY repo`, pane `KEY stage persona`. Notification on ask and on done; off with `notifications: false`.
+
 Asks: `approve`, `question`, `task`, `choice`. Tag `[product] ` / `[design] ` = not for engineering.
 
 ## Rules

@@ -132,6 +132,21 @@ test('snapshot gives each pane its workspace checkout path and terminal id', asy
   expect(await f.h.snapshot()).toEqual([{ paneId: 'w1:p1', workspaceId: 'w1', status: 'none' }]);
 });
 
+test('snapshot gives each pane its label and its workspace label, when herdr sends them', async () => {
+  const f = await fakeHerdr([]);
+  f.setSnapshot({
+    panes: [
+      { pane_id: 'w1:p1', workspace_id: 'w1', agent_status: 'unknown', label: 'S-1 spec planner' },
+      { pane_id: 'w2:p1', workspace_id: 'w2', agent_status: 'unknown' },
+    ],
+    workspaces: [{ workspace_id: 'w1', label: 'S-1 api' }, { workspace_id: 'w2' }],
+  });
+  expect(await f.h.snapshot()).toEqual([
+    { paneId: 'w1:p1', workspaceId: 'w1', status: 'none', workspacePath: '', label: 'S-1 spec planner', workspaceLabel: 'S-1 api' },
+    { paneId: 'w2:p1', workspaceId: 'w2', status: 'none', workspacePath: '' },
+  ]);
+});
+
 test('openWorktree opens by path and reads the same answer as create; socketPath is the one status reports', async () => {
   const answer = { result: { worktree: { path: '/wt/api' }, workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' }, already_open: true } };
   const f = await fakeHerdr(['w1:p1'], { cases: `  "worktree open"*) echo '${JSON.stringify(answer)}' ;;`, socketPath: '/s/herdr.sock' });
