@@ -103,7 +103,7 @@ export function openSeats(core: Core, ticket: Ticket, run: StageRun, role: SeatR
 }
 
 /** The seat's pane as `panes` shows it, while it is the ticket's own and on the terminal recorded at its start; undefined when gone. */
-function seatPane(core: Core, seat: Seat, panes: PaneInfo[]): PaneInfo | undefined {
+export function seatPane(core: Core, seat: Seat, panes: PaneInfo[]): PaneInfo | undefined {
   const pane = ours(core.deps.repo, core.foreign, seat.ticket, seat.paneId, panes);
   return pane && (seat.terminalId === null || pane.terminalId === undefined || pane.terminalId === seat.terminalId) ? pane : undefined;
 }

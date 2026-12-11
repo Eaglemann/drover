@@ -13,7 +13,7 @@ import { HerdrError } from '../../src/herdr/driver';
 import { createHerdr } from '../../src/herdr/index';
 import { MockHerdr } from '../../src/herdr/mock';
 import { RealHerdr } from '../../src/herdr/real';
-import { liveRun, runDirOf, teardown } from './helpers';
+import { liveRun, runDirOf, seated, teardown } from './helpers';
 import { serve, stopServers } from './helpers-server';
 
 const MAIN = resolve(import.meta.dir, '../../src/daemon/main.ts');
@@ -325,15 +325,50 @@ test('inbox and ask.answer round-trip an agent\'s ask', async () => {
 test('ticket.focus refuses a ticket with no agent pane', async () => {
   const { repo, herdr } = await serve();
   await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
-  await expect(call('ticket.focus', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no agent pane' });
+  await expect(call('ticket.focus', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no workspace left' });
   await call('ticket.start', { key: 'SHOP-1' }, noAuto);
   const run = liveRun(repo);
   expect(await call('ticket.focus', { key: 'SHOP-1' }, noAuto)).toEqual({ ok: true });
   expect(herdr.calls.filter(c => c.method === 'focusPane').map(c => c.args)).toEqual([[run.paneId]]);
   herdr.recyclePane(run.paneId!); // its id now names a pane elsewhere: not the ticket's
-  await expect(call('ticket.focus', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no agent pane' });
+  expect(await call('ticket.focus', { key: 'SHOP-1' }, noAuto)).toEqual({ ok: true }); // so the workspace is what it goes to
   expect(herdr.calls.filter(c => c.method === 'focusPane')).toHaveLength(1);
+  expect(herdr.calls.at(-1)).toEqual({ method: 'focusWorkspace', args: [repo.worktreesFor('SHOP-1')[0]!.workspaceId] });
   await expect(call('ticket.focus', { key: 'NOPE' }, noAuto)).rejects.toMatchObject({ code: 'unknown_ticket' });
+});
+
+test('g on a ticket at its gate focuses its workspace', async () => {
+  const { repo, herdr } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const run = liveRun(repo);
+  const wt = repo.worktreesFor('SHOP-1')[0]!;
+  await herdr.splitPane(run.paneId!); // the workspace stays open
+  herdr.killPane(run.paneId!); // the run has no live pane
+  expect(await call('ticket.focus', { key: 'SHOP-1' }, noAuto)).toEqual({ ok: true });
+  expect(herdr.calls.at(-1)).toEqual({ method: 'focusWorkspace', args: [wt.workspaceId] });
+});
+
+test('g during a review panel focuses a reviewer pane', async () => {
+  const env = await serve();
+  const { repo, herdr } = env;
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const run = liveRun(repo);
+  const [seat] = await seated(env, 'SHOP-1', 'reviewer', ['skeptic']);
+  const paneId = await herdr.splitPane(run.paneId!);
+  repo.setSeatState(seat!.id, 'working', { paneId, terminalId: (await herdr.snapshot()).find(p => p.paneId === paneId)!.terminalId! });
+  herdr.killPane(run.paneId!); // a panel's run has no pane of its own
+  expect(await call('ticket.focus', { key: 'SHOP-1' }, noAuto)).toEqual({ ok: true });
+  expect(herdr.calls.filter(c => c.method === 'focusPane').map(c => c.args)).toEqual([[paneId]]); // the engine's own passes also look at herdr
+});
+
+test('g on a ticket with no workspace left says so', async () => {
+  const { repo, herdr } = await serve();
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  herdr.closeWorkspaceByUser(repo.worktreesFor('SHOP-1')[0]!.workspaceId);
+  await expect(call('ticket.focus', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no workspace left' });
 });
 
 test('ticket.show gives each run its artifact', async () => {

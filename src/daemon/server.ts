@@ -19,6 +19,7 @@ import { keptRounds, roundsDiff } from '../engine/kept';
 import { clearHold, limitsView } from '../engine/limits';
 import { onboardOffers, onboardTicket } from '../engine/onboard';
 import { present } from '../engine/ownership';
+import { seatPane } from '../engine/seats';
 import { type DriftInput, driftPlan, startDrift } from '../engine/drift';
 import { type LoopInput, LOOP_ROUNDS, loopPlan, startLoop } from '../engine/oneoff';
 import { openReview, prepareReview } from '../engine/prreview';
@@ -145,13 +146,21 @@ function artifactOf(key: string, run: StageRun): string | null {
 
 const herdrDown = (): never => { throw new EngineError('herdr_failed', 'herdr cannot be read; try again'); };
 
-/** Brings the pane of the ticket's live run to the front in herdr, while the snapshot shows it as the ticket's own. */
+/**
+ * Brings the ticket to the front in herdr, to the first of these the snapshot shows as the ticket's own: the pane of its latest live
+ * run, the pane of its latest live seat, its first worktree's workspace.
+ */
 async function focusAgent(core: Core, key: string): Promise<void> {
+  const { repo, herdr } = core.deps;
   const ticket = core.ticket(key);
-  const run = core.deps.repo.runsFor(key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
-  const panes = run?.paneId ? await core.snapshot() ?? herdrDown() : [];
-  if (!run || !core.runPane(ticket, run, panes)) throw new EngineError('bad_state', `ticket ${key} has no agent pane`);
-  await core.deps.herdr.focusPane(run.paneId!);
+  const panes = await core.snapshot() ?? herdrDown();
+  const run = repo.runsFor(key).filter(r => LIVE_RUN_STATES.includes(r.state)).at(-1);
+  if (run?.paneId && core.runPane(ticket, run, panes)) return herdr.focusPane(run.paneId);
+  const seat = repo.liveSeats().filter(s => s.ticket === key && s.paneId !== null && seatPane(core, s, panes)).at(-1);
+  if (seat) return herdr.focusPane(seat.paneId!);
+  const wt = repo.worktreesFor(key)[0];
+  if (!wt || !present(wt, panes)) throw new EngineError('bad_state', `ticket ${key} has no workspace left`);
+  await herdr.focusWorkspace(wt.workspaceId);
 }
 
 /**
