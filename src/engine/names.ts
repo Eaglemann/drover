@@ -1,5 +1,6 @@
 import { plain } from '../cli/format';
-import type { Ticket } from '../types';
+import type { Ask, Ticket } from '../types';
+import type { Core } from './core';
 import type { Repo } from '../store/repo';
 
 const graphemes = new Intl.Segmenter();
@@ -37,3 +38,19 @@ export async function quietly(core: { deps: { repo: Repo } }, ticket: string | n
 
 /** Whether herdr is told when this ticket needs the human or is done: on unless the project says `notifications: false`; a snapshot from before reads as on. */
 export const notifies = (ticket: Ticket): boolean => ticket.config?.notifications !== false;
+
+const PING_CELLS = 80;
+
+/** Tells herdr the ticket of `ask` needs the human: its type and title, never its body. Returns at once; herdr's answer is not waited for. */
+export function askPing(core: Core, ask: Ask): void {
+  const ticket = core.deps.repo.getTicket(ask.ticket);
+  if (!ticket || !notifies(ticket)) return;
+  void quietly(core, ask.ticket, 'notify', () => core.deps.herdr.notify(plain(`${ask.ticket} needs you`), cut(`${ask.type}: ${ask.title}`, PING_CELLS), 'request'));
+}
+
+/** Tells herdr the ticket is done. Returns at once; herdr's answer is not waited for. */
+export function donePing(core: Core, key: string): void {
+  const ticket = core.deps.repo.getTicket(key);
+  if (!ticket || !notifies(ticket)) return;
+  void quietly(core, key, 'notify', () => core.deps.herdr.notify(plain(`${key} done`), null, 'done'));
+}

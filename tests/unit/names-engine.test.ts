@@ -6,7 +6,7 @@ import { loadProject } from '../../src/config/project';
 import { openReview, prepareReview } from '../../src/engine/prreview';
 import type { MockHerdr } from '../../src/herdr/mock';
 import type { PrState } from '../../src/pr/driver';
-import { liveRun, ownHome, realSeats, realSupervisor, setup, started, teardown } from './helpers';
+import { answer, atStage, liveRun, openAsk, ownHome, realSeats, realSupervisor, setup, started, teardown } from './helpers';
 
 afterEach(teardown);
 
@@ -86,4 +86,54 @@ test('a review ticket workspace is renamed after herdr opens it, and no other', 
   expect(calls.length).toBe(1);
   expect(calls[0]!.args[1]).toBe(`${ticket.key} api`);
   expect(env.herdr.calls.some(c => c.method === 'createWorktree')).toBe(false);
+});
+
+const pings = (herdr: MockHerdr) => herdr.calls.filter(c => c.method === 'notify').map(c => c.args);
+
+test('an ask pings with its type and title', async () => {
+  const { herdr, repo, engine } = await atStage('S-1', 'spec');
+  await engine.agentDone({ runId: liveRun(repo).id }, { status: 'pass', summary: 'ok' });
+  await engine.idle();
+  const ask = openAsk(repo, 'S-1');
+  expect(ask.title).toBe('spec ready');
+  expect(pings(herdr)).toContainEqual(['S-1 needs you', `${ask.type}: ${ask.title}`, 'request']);
+});
+
+test('a hostile ask title is cleaned and cut to 80 cells', async () => {
+  const env = await started('S-1');
+  await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: `\x1b[2J${'x'.repeat(300)}` });
+  const body = String(pings(env.herdr).at(-1)![1]);
+  expect(body).not.toContain('\x1b');
+  expect(Bun.stringWidth(body)).toBe(80);
+  expect(body.endsWith('…')).toBe(true);
+});
+
+test('the ask body is never sent', async () => {
+  const env = await started('S-1');
+  await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?', body: 'SECRET-BODY-TEXT' });
+  expect(pings(env.herdr).at(-1)).toEqual(['S-1 needs you', 'question: Which queue?', 'request']);
+  expect(pings(env.herdr).some(p => p.join(' ').includes('SECRET-BODY'))).toBe(false);
+});
+
+test('a finished ticket pings once', async () => {
+  const env = await atStage('S-1', 'pr');
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'ok' });
+  await env.engine.idle();
+  await answer(env.engine, env.repo, 'S-1', 'approve');
+  expect(env.repo.getTicket('S-1')!.state).toBe('done');
+  expect(pings(env.herdr).filter(p => p[0] === 'S-1 done')).toEqual([['S-1 done', null, 'done']]);
+});
+
+test('notifications: false sends none', async () => {
+  const { herdr } = await atStage('S-1', 'spec', undefined, { notifications: false });
+  expect(pings(herdr)).toEqual([]);
+});
+
+test('a refused notification does not fail the ask', async () => {
+  const env = await started('S-1');
+  env.herdr.failNext('notify');
+  await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
+  await new Promise(r => setTimeout(r, 0));
+  expect(openAsk(env.repo, 'S-1').title).toBe('Which queue?');
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'herdr.error')).toMatchObject([{ reason: 'notify' }]);
 });

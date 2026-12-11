@@ -37,7 +37,7 @@ import { runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
 import { agentReported, held, limited, limitMarked } from './limits';
-import { quietly, runLabel } from './names';
+import { donePing, quietly, runLabel } from './names';
 import { keptRepos, orderedWorktrees, pruneWorktrees, rootPane, writeWorktreeList } from './worktrees';
 
 export interface Clock { now(): number }
@@ -593,6 +593,7 @@ export class Engine {
     if (next) return this.startStage(ticket, next);
     ticketTo(this.deps.repo, ticket.key, 'done');
     this.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.done' });
+    donePing(this.core, ticket.key);
     await finishTicket(this.core, ticket.key);
   }
 

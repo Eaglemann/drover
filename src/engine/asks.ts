@@ -9,6 +9,7 @@ import { crashPoint } from './crashpoint';
 import { EngineError } from './errors';
 import { writeEvidence } from './evidence';
 import { note } from './folder';
+import { askPing } from './names';
 import { gateBody, scopeKept } from './gates';
 import { applyGrant, marked, requestLine, ruleLine, ruleOf, unasked } from './grants';
 import { DIFF_SENTENCE, keepRound, roundDiff } from './kept';
@@ -105,6 +106,7 @@ export function insertAsk(core: Core, a: Omit<Ask, 'id' | 'state' | 'answer' | '
   const ask = core.deps.repo.insertAsk(a);
   core.deps.repo.log({ ticket: a.ticket, actor, action: 'ask.raise', reason: `${a.type}: ${a.title}` });
   try { core.deps.onAsk?.(ask); } catch { /* a notice never fails the engine */ }
+  try { askPing(core, ask); } catch { /* a notice never fails the engine */ }
   return ask;
 }
 
