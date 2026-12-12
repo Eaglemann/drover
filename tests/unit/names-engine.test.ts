@@ -29,13 +29,35 @@ test('a dry stage run pane is labelled after it is recorded and before anything 
   expect(index(herdr, 'renamePane')).toBeLessThan(index(herdr, 'runInPane'));
 });
 
+test('a run pane is labelled only once its terminal is recorded', async () => {
+  const env = await setup();
+  const seen: (string | null)[] = [];
+  const rename = env.herdr.renamePane.bind(env.herdr);
+  env.herdr.renamePane = async (pane, label) => {
+    seen.push(env.repo.runsFor('S-1').at(-1)!.terminalId);
+    return rename(pane, label);
+  };
+  await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
+  await env.engine.startTicket('S-1');
+  expect(seen).toHaveLength(1);
+  expect(seen[0]).not.toBeNull();
+});
+
 test('a real agent pane is labelled before its agent starts', async () => {
   const env = await setup({ stages: [{ id: 'build', owner: 'minimalist', prompt: 'prompts/build.md' }] });
   writeFileSync(`${env.projectRoot}/personas/minimalist.md`, CLAUDE);
+  const seen: (string | null)[] = [];
+  const rename = env.herdr.renamePane.bind(env.herdr);
+  env.herdr.renamePane = async (pane, label) => {
+    seen.push(env.repo.runsFor('S-1').at(-1)!.terminalId);
+    return rename(pane, label);
+  };
   await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
   await env.engine.startTicket('S-1');
   await env.engine.idle();
   expect(renames(env.herdr)).toEqual(['S-1 build minimalist']);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]).not.toBeNull(); // its terminal was recorded first
   expect(index(env.herdr, 'renamePane')).toBeLessThan(index(env.herdr, 'startAgent'));
 });
 
@@ -45,7 +67,10 @@ test('a real reviewer pane is labelled before its agent starts', async () => {
   expect(env.seatOf('reviewer')).toMatchObject({ state: 'working' });
   expect(renames(env.herdr).some(l => /^S-1 review reviewer skeptic$/.test(String(l)))).toBe(true);
   expect(renames(env.herdr).filter(l => /reviewer/.test(String(l)))).toHaveLength(1);
-  expect(index(env.herdr, 'renamePane')).toBeLessThan(env.herdr.calls.findIndex(c => c.method === 'startAgent' && c.args[1] === 'claude'));
+  const pane = env.seatOf('reviewer').paneId;
+  const rename = env.herdr.calls.findIndex(c => c.method === 'renamePane' && c.args[0] === pane && c.args[1] === 'S-1 review reviewer skeptic');
+  expect(rename).toBeGreaterThan(-1);
+  expect(rename).toBeLessThan(env.herdr.calls.findIndex(c => c.method === 'startAgent' && c.args[0] === pane));
 });
 
 test('a real supervisor pane is labelled before its agent starts', async () => {
@@ -53,9 +78,10 @@ test('a real supervisor pane is labelled before its agent starts', async () => {
   const env = await realSupervisor();
   await env.raise();
   expect(renames(env.herdr)).toContain('S-1 supervisor');
-  const sup = env.herdr.calls.findIndex(c => c.method === 'renamePane' && c.args[1] === 'S-1 supervisor');
-  expect(sup).toBeGreaterThan(env.herdr.calls.findLastIndex(c => c.method === 'splitPane') - 1);
-  expect(env.herdr.calls.findLastIndex(c => c.method === 'startAgent')).toBeGreaterThan(sup);
+  const pane = env.repo.liveTurns()[0]!.paneId;
+  const sup = env.herdr.calls.findIndex(c => c.method === 'renamePane' && c.args[0] === pane && c.args[1] === 'S-1 supervisor');
+  expect(sup).toBeGreaterThan(-1);
+  expect(sup).toBeLessThan(env.herdr.calls.findIndex(c => c.method === 'startAgent' && c.args[0] === pane));
 });
 
 test('a refused rename does not stop the run', async () => {
@@ -64,7 +90,7 @@ test('a refused rename does not stop the run', async () => {
   await env.engine.addTicket({ project: 'shop', key: 'S-1', title: 'T', body: 'B' });
   await env.engine.startTicket('S-1');
   expect(env.repo.runsFor('S-1').at(-1)!.state).toBe('working');
-  expect(env.repo.logFor('S-1').filter(e => e.action === 'herdr.error')).toMatchObject([{ reason: 'pane.rename' }]);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'herdr.error')).toMatchObject([{ reason: 'pane.rename: renamePane failed (injected)' }]);
 });
 
 test('a review ticket workspace is renamed after herdr opens it, and no other', async () => {
@@ -124,9 +150,18 @@ test('a finished ticket pings once', async () => {
   expect(pings(env.herdr).filter(p => p[0] === 'S-1 done')).toEqual([['S-1 done', null, 'done']]);
 });
 
-test('notifications: false sends none', async () => {
-  const { herdr } = await atStage('S-1', 'spec', undefined, { notifications: false });
-  expect(pings(herdr)).toEqual([]);
+test('notifications: false sends none, for an ask or for done', async () => {
+  const env = await atStage('S-1', 'spec', undefined, { notifications: false });
+  await env.engine.agentDone({ runId: liveRun(env.repo).id }, { status: 'pass', summary: 'ok' });
+  await env.engine.idle();
+  expect(openAsk(env.repo, 'S-1').title).toBe('spec ready');
+  expect(pings(env.herdr)).toEqual([]);
+  const last = await atStage('S-2', 'pr', undefined, { notifications: false });
+  await last.engine.agentDone({ runId: liveRun(last.repo).id }, { status: 'pass', summary: 'ok' });
+  await last.engine.idle();
+  await answer(last.engine, last.repo, 'S-2', 'approve');
+  expect(last.repo.getTicket('S-2')!.state).toBe('done');
+  expect(pings(last.herdr)).toEqual([]);
 });
 
 test('a refused notification does not fail the ask', async () => {
@@ -135,5 +170,5 @@ test('a refused notification does not fail the ask', async () => {
   await env.engine.raiseAsk({ runId: liveRun(env.repo).id }, { type: 'question', title: 'Which queue?' });
   await new Promise(r => setTimeout(r, 0));
   expect(openAsk(env.repo, 'S-1').title).toBe('Which queue?');
-  expect(env.repo.logFor('S-1').filter(e => e.action === 'herdr.error')).toMatchObject([{ reason: 'notify' }]);
+  expect(env.repo.logFor('S-1').filter(e => e.action === 'herdr.error')).toMatchObject([{ reason: 'notify: notify failed (injected)' }]);
 });

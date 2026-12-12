@@ -6,6 +6,7 @@ import { insertAsk, logApplied, unapplied } from './asks';
 import { cancel, endRun } from './control';
 import type { Core } from './core';
 import { EngineError, message } from './errors';
+import { nameWorkspace } from './names';
 import { hasOpenAsk, settle } from './recovery';
 import { ticketTo } from './transitions';
 import { makeWorktree, pointerChanged, refreshWorktreeList } from './worktrees';
@@ -112,6 +113,7 @@ export async function answerMissingWorktree(core: Core, ticket: Ticket, ask: Ask
       const moved = await pointerChanged(core.deps, ticket, name); // before herdr's git is led there
       if (moved !== null) throw new HerdrError('failed', moved);
       created = await herdr.openWorktree(wt.path, ticket.config!.repos[name]!);
+      await nameWorkspace({ repo, herdr }, ticket.key, created.workspaceId, name); // herdr names it by its folder
     } else created = await makeWorktree(core.deps, ticket, name, wt.branch);
   } catch (e) {
     logApplied(repo, ask);

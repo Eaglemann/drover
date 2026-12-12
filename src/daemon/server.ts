@@ -148,7 +148,7 @@ const herdrDown = (): never => { throw new EngineError('herdr_failed', 'herdr ca
 
 /**
  * Brings the ticket to the front in herdr, to the first of these the snapshot shows as the ticket's own: the pane of its latest live
- * run, the pane of its latest live seat, its first worktree's workspace.
+ * run, the pane of its latest live seat, its first worktree's workspace still open (config order).
  */
 async function focusAgent(core: Core, key: string): Promise<void> {
   const { repo, herdr } = core.deps;
@@ -158,8 +158,8 @@ async function focusAgent(core: Core, key: string): Promise<void> {
   if (run?.paneId && core.runPane(ticket, run, panes)) return herdr.focusPane(run.paneId);
   const seat = repo.liveSeats().filter(s => s.ticket === key && s.paneId !== null && seatPane(core, s, panes)).at(-1);
   if (seat) return herdr.focusPane(seat.paneId!);
-  const wt = repo.worktreesFor(key)[0];
-  if (!wt || !present(wt, panes)) throw new EngineError('bad_state', `ticket ${key} has no workspace left`);
+  const wt = ticket.config === null ? undefined : orderedWorktrees(repo, ticket).find(w => present(w, panes));
+  if (!wt) throw new EngineError('bad_state', `ticket ${key} has no workspace left`);
   await herdr.focusWorkspace(wt.workspaceId);
 }
 

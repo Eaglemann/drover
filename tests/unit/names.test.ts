@@ -28,7 +28,7 @@ test('quietly logs a herdr refusal and does not throw', async () => {
   const { engine, repo } = await setup();
   const core = (engine as unknown as { core: Core }).core;
   await quietly(core, null, 'pane.rename', async () => { throw new Error('no'); });
-  expect(repo.logFor(null).at(-1)).toMatchObject({ action: 'herdr.error', reason: 'pane.rename' });
+  expect(repo.logFor(null).at(-1)).toMatchObject({ action: 'herdr.error', reason: 'pane.rename: no' });
 });
 
 test('notifications are on unless the project turns them off, and on for an older snapshot', () => {

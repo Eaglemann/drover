@@ -10,7 +10,7 @@ import type { GitReader } from './git';
 import { branchName, ownDir, writeAtomic } from './folder';
 import { message } from './errors';
 import { knownTrees, unsafeConfig } from './repo-config';
-import { quietly, workspaceLabel } from './names';
+import { nameWorkspace, workspaceLabel } from './names';
 import { ours, panesOf, present, samePath } from './ownership';
 
 interface Deps { repo: Repo; herdr: HerdrDriver; git: GitReader }
@@ -26,8 +26,7 @@ export type Removal = 'removed' | 'gone' | 'dirty' | 'failed' | 'unread';
  */
 export async function makeWorktree({ repo, herdr, git }: Deps, ticket: Ticket, name: string, branch: string): Promise<WorktreeInfo> {
   const main = ticket.config!.repos[name]!;
-  const label = workspaceLabel(ticket.key, name);
-  if (ticket.kind !== 'review') return herdr.createWorktree(main, branch, label);
+  if (ticket.kind !== 'review') return herdr.createWorktree(main, branch, workspaceLabel(ticket.key, name));
   const path = reviewTree(ticket.key, name);
   const refused = ownDir(path) && await git.branch(path, main) === branch ? null : await git.addWorktree(main, path, branch);
   if (refused !== null) {
@@ -37,7 +36,7 @@ export async function makeWorktree({ repo, herdr, git }: Deps, ticket: Ticket, n
     throw new HerdrError('failed', `the worktree of ${name} at ${path} on ${branch} was not made: ${refused}`);
   }
   const opened = await herdr.openWorktree(path, main);
-  await quietly({ deps: { repo } }, ticket.key, 'workspace.rename', () => herdr.renameWorkspace(opened.workspaceId, label)); // herdr names it by its folder
+  await nameWorkspace({ repo, herdr }, ticket.key, opened.workspaceId, name); // herdr names it by its folder
   return opened;
 }
 
@@ -136,6 +135,7 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
       repo.deleteMeta(makingKey(ticket.key, name));
     });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${wt.path} on ${branch}` });
+    if (left) await nameWorkspace({ repo, herdr }, ticket.key, wt.workspaceId, name); // an adopted one is named by its folder
     const after = before && await snapshot();
     // An adopted worktree's create opened the main checkout's workspace before this snapshot: drover's when it appeared during that
     // create (the mark's `made`), or, after a daemon that died in it, when it was not open before drover first asked (`open`).

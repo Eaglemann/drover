@@ -152,6 +152,7 @@ test('a daemon that dies right after herdr made a worktree and before it recorde
   expect(env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'api')!.path).toBe(first!);
   expect(env.repo.logFor('SHOP-1').filter(e => e.action === 'worktree.adopt').map(e => e.reason)).toEqual([expect.stringContaining(first!)]);
   expect(new Set((await env.herdr.snapshot()).map(p => p.workspaceId)).size).toBe(2); // no workspace left behind
+  expect(env.herdr.calls.filter(c => c.method === 'renameWorkspace').map(c => c.args)).toContainEqual([env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'api')!.workspaceId, 'SHOP-1 api']); // the adopted one is named
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
   expect(liveRun(env.repo)).toMatchObject({ state: 'working' });
 });
@@ -699,6 +700,7 @@ test('a worktree whose workspace was closed keeps its checkout: approving opens 
   const again = env.repo.worktreesFor('SHOP-1').find(w => w.repo === 'web')!;
   expect(again).toMatchObject({ path: web.path, branch: web.branch, setupDone: false });
   expect(again.workspaceId).not.toBe(web.workspaceId);
+  expect(env.herdr.calls.filter(c => c.method === 'renameWorkspace').at(-1)!.args).toEqual([again.workspaceId, 'SHOP-1 web']); // opened by its folder's name, so named again
   expect(env.repo.getTicket('SHOP-1')!.state).toBe('active');
   expect(liveRun(env.repo)).toMatchObject({ stageId: 'build', state: 'working' });
   await secondChangesNothing(env, engine);

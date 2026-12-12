@@ -363,11 +363,24 @@ test('g during a review panel focuses a reviewer pane', async () => {
   expect(herdr.calls.filter(c => c.method === 'focusPane').map(c => c.args)).toEqual([[paneId]]); // the engine's own passes also look at herdr
 });
 
+test('g goes to the first worktree in config order that is still open', async () => {
+  const { repo, herdr } = await serve({ repos: { web: 'repos/web', api: 'repos/api' } });
+  await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
+  await call('ticket.start', { key: 'SHOP-1' }, noAuto);
+  const [web, api] = ['web', 'api'].map(name => repo.worktreesFor('SHOP-1').find(w => w.repo === name)!);
+  herdr.killPane(liveRun(repo).paneId!); // no pane of the run: the workspace is what g goes to
+  expect(await call('ticket.focus', { key: 'SHOP-1' }, noAuto)).toEqual({ ok: true });
+  expect(herdr.calls.at(-1)).toEqual({ method: 'focusWorkspace', args: [web!.workspaceId] });
+  herdr.closeWorkspaceByUser(web!.workspaceId);
+  expect(await call('ticket.focus', { key: 'SHOP-1' }, noAuto)).toEqual({ ok: true });
+  expect(herdr.calls.at(-1)).toEqual({ method: 'focusWorkspace', args: [api!.workspaceId] });
+});
+
 test('g on a ticket with no workspace left says so', async () => {
   const { repo, herdr } = await serve();
   await call('ticket.add', { project: 'shop', key: 'SHOP-1', title: 'T', body: '' }, noAuto);
   await call('ticket.start', { key: 'SHOP-1' }, noAuto);
-  herdr.closeWorkspaceByUser(repo.worktreesFor('SHOP-1')[0]!.workspaceId);
+  for (const wt of repo.worktreesFor('SHOP-1')) herdr.closeWorkspaceByUser(wt.workspaceId); // every one: another still open is where g goes
   await expect(call('ticket.focus', { key: 'SHOP-1' }, noAuto)).rejects.toMatchObject({ code: 'bad_state', message: 'ticket SHOP-1 has no workspace left' });
 });
 

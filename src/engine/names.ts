@@ -1,7 +1,9 @@
 import { plain } from '../cli/format';
 import type { Ask, Ticket } from '../types';
 import type { Core } from './core';
+import type { HerdrDriver } from '../herdr/driver';
 import type { Repo } from '../store/repo';
+import { message } from './errors';
 
 const graphemes = new Intl.Segmenter();
 
@@ -27,14 +29,18 @@ export const runLabel = (key: string, stage: string, persona: string): string =>
 export const seatLabel = (key: string, stage: string, role: string, persona: string): string => cut(`${key} ${stage} ${role} ${persona}`, LABEL_CELLS);
 export const turnLabel = (key: string): string => cut(`${key} supervisor`, LABEL_CELLS);
 
-/** Awaits a herdr call that only names or announces; when herdr refuses it, the refusal is logged (`herdr.error`) and nothing is thrown. */
+/** Awaits a herdr call that only names or announces; when herdr refuses it, the refusal is logged (`herdr.error`, `what: why`) and nothing is thrown. */
 export async function quietly(core: { deps: { repo: Repo } }, ticket: string | null, what: string, call: () => Promise<void>): Promise<void> {
   try {
     await call();
-  } catch {
-    core.deps.repo.log({ ticket, actor: 'daemon', action: 'herdr.error', reason: what });
+  } catch (e) {
+    core.deps.repo.log({ ticket, actor: 'daemon', action: 'herdr.error', reason: `${what}: ${message(e)}` });
   }
 }
+
+/** Names the ticket's herdr workspace `workspaceId` for its repo `name`; a refusal is logged, not thrown. */
+export const nameWorkspace = ({ repo, herdr }: { repo: Repo; herdr: HerdrDriver }, key: string, workspaceId: string, name: string): Promise<void> =>
+  quietly({ deps: { repo } }, key, 'workspace.rename', () => herdr.renameWorkspace(workspaceId, workspaceLabel(key, name)));
 
 /** Whether herdr is told when this ticket needs the human or is done: on unless the project says `notifications: false`; a snapshot from before reads as on. */
 export const notifies = (ticket: Ticket): boolean => ticket.config?.notifications !== false;
