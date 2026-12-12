@@ -21,6 +21,7 @@ import { feedbackFile } from './folder';
 import { sendLaunch } from './pending';
 import { buildPrompt } from './prompt';
 import { resumable, resumedLine, resumeFallback } from './resume';
+import { quietly, runLabel } from './names';
 import { runTo } from './transitions';
 import { orderedWorktrees } from './worktrees';
 import { reviewedOutputs } from './stage-panel';
@@ -149,6 +150,7 @@ export async function startReal(core: Core, ticket: Ticket, run: StageRun, o: {
   // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
   const split = await core.snapshot();
   if (split) core.runPane(ticket, { ...run, paneId }, split);
+  await quietly(core, ticket.key, 'pane.rename', () => herdr.renamePane(paneId, runLabel(ticket.key, o.stage.id, run.persona ?? o.stage.owner!)));
   try {
     await herdr.startAgent(paneId, persona.agent as Exclude<AgentKind, 'fake'>, plan.args);
   } catch (e) {

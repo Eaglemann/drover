@@ -132,6 +132,21 @@ test('snapshot gives each pane its workspace checkout path and terminal id', asy
   expect(await f.h.snapshot()).toEqual([{ paneId: 'w1:p1', workspaceId: 'w1', status: 'none' }]);
 });
 
+test('snapshot gives each pane its label and its workspace label, when herdr sends them', async () => {
+  const f = await fakeHerdr([]);
+  f.setSnapshot({
+    panes: [
+      { pane_id: 'w1:p1', workspace_id: 'w1', agent_status: 'unknown', label: 'S-1 spec planner' },
+      { pane_id: 'w2:p1', workspace_id: 'w2', agent_status: 'unknown' },
+    ],
+    workspaces: [{ workspace_id: 'w1', label: 'S-1 api' }, { workspace_id: 'w2' }],
+  });
+  expect(await f.h.snapshot()).toEqual([
+    { paneId: 'w1:p1', workspaceId: 'w1', status: 'none', workspacePath: '', label: 'S-1 spec planner', workspaceLabel: 'S-1 api' },
+    { paneId: 'w2:p1', workspaceId: 'w2', status: 'none', workspacePath: '' },
+  ]);
+});
+
 test('openWorktree opens by path and reads the same answer as create; socketPath is the one status reports', async () => {
   const answer = { result: { worktree: { path: '/wt/api' }, workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' }, already_open: true } };
   const f = await fakeHerdr(['w1:p1'], { cases: `  "worktree open"*) echo '${JSON.stringify(answer)}' ;;`, socketPath: '/s/herdr.sock' });
@@ -380,3 +395,32 @@ test('paneIdle reads herdr pane process-info: idle only while the shell alone is
   expect(f.calls()[0]).toBe('pane process-info --pane w1:p1');
 });
 
+
+test('createWorktree passes --label after --no-focus when given', async () => {
+  const answer = { result: { worktree: { path: '/wt/api' }, workspace: { workspace_id: 'w7' }, root_pane: { pane_id: 'w7:p1' } } };
+  const f = await fakeHerdr(['w1:p1'], { cases: `  "worktree create"*) echo '${JSON.stringify(answer)}' ;;` });
+  await f.h.createWorktree('/repo', 'feat/x', 'S-1 api');
+  await f.h.createWorktree('/repo', 'feat/y');
+  expect(f.calls()).toEqual([
+    'worktree create --cwd /repo --branch feat/x --no-focus --label S-1 api',
+    'worktree create --cwd /repo --branch feat/y --no-focus',
+  ]);
+});
+
+test('renamePane, renameWorkspace, focusWorkspace and notify send their socket requests', async () => {
+  const ok = { result: { type: 'ok' } };
+  const f = await fakeHerdr([], { answers: { 'pane.rename': ok, 'workspace.rename': ok, 'workspace.focus': ok, 'notification.show': ok } });
+  await f.h.renamePane('w1:p2', 'S-1 build');
+  await f.h.renameWorkspace('w1', 'S-1 api');
+  await f.h.focusWorkspace('w1');
+  await f.h.notify('S-1 needs you', 'approve: spec ready', 'request');
+  await f.h.notify('S-1 done', null, 'done');
+  expect(f.requests).toEqual([
+    expect.objectContaining({ method: 'pane.rename', params: { pane_id: 'w1:p2', label: 'S-1 build' } }),
+    expect.objectContaining({ method: 'workspace.rename', params: { workspace_id: 'w1', label: 'S-1 api' } }),
+    expect.objectContaining({ method: 'workspace.focus', params: { workspace_id: 'w1' } }),
+    expect.objectContaining({ method: 'notification.show', params: { title: 'S-1 needs you', body: 'approve: spec ready', sound: 'request' } }),
+    expect.objectContaining({ method: 'notification.show', params: { title: 'S-1 done', body: null, sound: 'done' } }),
+  ]);
+
+});

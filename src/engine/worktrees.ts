@@ -10,6 +10,7 @@ import type { GitReader } from './git';
 import { branchName, ownDir, writeAtomic } from './folder';
 import { message } from './errors';
 import { knownTrees, unsafeConfig } from './repo-config';
+import { nameWorkspace, workspaceLabel } from './names';
 import { ours, panesOf, present, samePath } from './ownership';
 
 interface Deps { repo: Repo; herdr: HerdrDriver; git: GitReader }
@@ -23,9 +24,9 @@ export type Removal = 'removed' | 'gone' | 'dirty' | 'failed' | 'unread';
  * files, so drover makes that worktree itself with every hook and filter off (`addWorktree`, git.ts), at `reviewTree`, and herdr only
  * opens it. One that is there on that branch already (herdr failed to open it the last time) is opened as it is.
  */
-export async function makeWorktree({ herdr, git }: Pick<Deps, 'herdr' | 'git'>, ticket: Ticket, name: string, branch: string): Promise<WorktreeInfo> {
+export async function makeWorktree({ repo, herdr, git }: Deps, ticket: Ticket, name: string, branch: string): Promise<WorktreeInfo> {
   const main = ticket.config!.repos[name]!;
-  if (ticket.kind !== 'review') return herdr.createWorktree(main, branch);
+  if (ticket.kind !== 'review') return herdr.createWorktree(main, branch, workspaceLabel(ticket.key, name));
   const path = reviewTree(ticket.key, name);
   const refused = ownDir(path) && await git.branch(path, main) === branch ? null : await git.addWorktree(main, path, branch);
   if (refused !== null) {
@@ -34,7 +35,9 @@ export async function makeWorktree({ herdr, git }: Pick<Deps, 'herdr' | 'git'>, 
     } catch { /* not empty, or not there */ }
     throw new HerdrError('failed', `the worktree of ${name} at ${path} on ${branch} was not made: ${refused}`);
   }
-  return herdr.openWorktree(path, main);
+  const opened = await herdr.openWorktree(path, main);
+  await nameWorkspace({ repo, herdr }, ticket.key, opened.workspaceId, name); // herdr names it by its folder
+  return opened;
 }
 
 /**
@@ -116,7 +119,7 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
     if (!mark && before) repo.setMeta(makingKey(ticket.key, name), JSON.stringify({ branch, open: openPaths(before) }));
     let wt: WorktreeInfo;
     try {
-      wt = left ?? await makeWorktree({ herdr, git }, ticket, name, branch);
+      wt = left ?? await makeWorktree({ repo, herdr, git }, ticket, name, branch);
     } catch (e) {
       const now = making(repo, ticket.key, name);
       const after = now && before && await snapshot();
@@ -132,6 +135,7 @@ export async function createWorktrees({ repo, herdr, git }: Deps, ticket: Ticket
       repo.deleteMeta(makingKey(ticket.key, name));
     });
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'worktree.create', reason: `${name} at ${wt.path} on ${branch}` });
+    if (left) await nameWorkspace({ repo, herdr }, ticket.key, wt.workspaceId, name); // an adopted one is named by its folder
     const after = before && await snapshot();
     // An adopted worktree's create opened the main checkout's workspace before this snapshot: drover's when it appeared during that
     // create (the mark's `made`), or, after a daemon that died in it, when it was not open before drover first asked (`open`).

@@ -33,6 +33,7 @@ import { message } from './errors';
 import { askFile, writeAskFile } from './folder';
 import { cleaned, notReady, READY_WAIT_MS, swept } from './launching';
 import { freeTurn, heldReason, limitKind, MAX_LIMITED, turnLimited } from './limits'; // a cycle: used only when called
+import { quietly, turnLabel } from './names';
 import { ours, present } from './ownership';
 import { turnTo } from './transitions';
 import { orderedWorktrees, rootPane } from './worktrees';
@@ -219,7 +220,7 @@ export async function startTurn(core: Core, ticket: Ticket, ask: Ask): Promise<v
     prepareTurn(turn.id, dir);
     const root = rootPane(core, ticket, panes);
     if (fakeRun(ticket, persona)) {
-      await herdr.runInPane(await splitTurn(core, turn, root), core.deps.fakeAgentCommand(dir, turnCtl(turn.id)));
+      await herdr.runInPane(await splitTurn(core, turn, root, turnLabel(ticket.key)), core.deps.fakeAgentCommand(dir, turnCtl(turn.id)));
       turnTo(repo, turn.id, 'working');
     } else await startReal(core, ticket, ask, turn, root);
     repo.log({ ticket: ticket.key, actor: 'daemon', action: 'supervisor.start', reason: `ask ${ask.id}` });
@@ -229,11 +230,12 @@ export async function startTurn(core: Core, ticket: Ticket, ask: Ask): Promise<v
 }
 
 /** A pane split from `root` for the turn, recorded on it with its terminal. */
-async function splitTurn(core: Core, turn: SupervisorRun, root: string, opts?: { cwd: string; env: Record<string, string> }): Promise<string> {
+async function splitTurn(core: Core, turn: SupervisorRun, root: string, label: string, opts?: { cwd: string; env: Record<string, string> }): Promise<string> {
   const paneId = await core.deps.herdr.splitPane(root, opts);
   crashPoint('pane.split');
   const seen = await core.snapshot();
   core.deps.repo.updateTurn(turn.id, { paneId, terminalId: seen?.find(p => p.paneId === paneId)?.terminalId ?? null });
+  await quietly(core, turn.ticket, 'pane.rename', () => core.deps.herdr.renamePane(paneId, label));
   return paneId;
 }
 
@@ -283,7 +285,7 @@ async function startReal(core: Core, ticket: Ticket, ask: Ask, turn: SupervisorR
   cleaned(core, ticket, plan.removed);
   const unmarked = kind === 'claude' ? trustTurnDir(turnDir(ticket.key, turn.id)) : null; // the turn directory is drover's own: no dialog for it
   if (unmarked) repo.log({ ticket: ticket.key, actor: 'daemon', action: 'supervisor.trust', reason: `supervisor run ${turn.id}: no trust mark: ${unmarked}` });
-  const paneId = await splitTurn(core, turn, root, { cwd: plan.cwd, env: plan.env });
+  const paneId = await splitTurn(core, turn, root, turnLabel(ticket.key), { cwd: plan.cwd, env: plan.env });
   await herdr.startAgent(paneId, kind, plan.args);
   // Typed only at the agent's own input box: a dialog on screen all the same (the mark was lost to a live session's rewrite, say)
   // would take the prompt's Enter as its answer.

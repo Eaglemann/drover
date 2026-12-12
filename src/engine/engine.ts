@@ -37,6 +37,7 @@ import { runTo, ticketTo } from './transitions';
 import { handleMissing, holdForWorktree, missingWorktreeOpen } from './worktree-recovery';
 import { closeMisplaced, lookFirst, PANE_TO_CLOSE, startReal } from './launching';
 import { agentReported, held, limited, limitMarked } from './limits';
+import { donePing, quietly, runLabel } from './names';
 import { keptRepos, orderedWorktrees, pruneWorktrees, rootPane, writeWorktreeList } from './worktrees';
 
 export interface Clock { now(): number }
@@ -451,6 +452,7 @@ export class Engine {
     // The pane's terminal is recorded now, not at its first review: herdr may restart before that.
     const split = await this.snapshot();
     if (split) this.runPane(ticket, { ...run, paneId }, split);
+    await quietly(this.core, ticket.key, 'pane.rename', () => herdr.renamePane(paneId, runLabel(ticket.key, stage.id, run.persona ?? stage.owner!)));
     await herdr.runInPane(paneId, this.deps.fakeAgentCommand(dir, ctlDir(run.id)));
     runTo(repo, run.id, 'working');
     this.timers.start(run.id, this.deps.clock.now());
@@ -591,6 +593,7 @@ export class Engine {
     if (next) return this.startStage(ticket, next);
     ticketTo(this.deps.repo, ticket.key, 'done');
     this.deps.repo.log({ ticket: ticket.key, actor: 'daemon', action: 'ticket.done' });
+    donePing(this.core, ticket.key);
     await finishTicket(this.core, ticket.key);
   }
 

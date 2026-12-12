@@ -36,6 +36,8 @@ export interface ProjectConfig {
   trustedGitPrograms?: string[];
   /** `drift.linters`: whether the daemon runs a repo's dependency linter after a stage that edits code (engine/rules.ts); a snapshot from before reads as true. */
   drift: { linters: boolean };
+  /** `notifications`: whether herdr is told when a ticket needs the human or is done; a snapshot from before reads as true. */
+  notifications?: boolean;
   flows: Record<string, Stage[]>; defaultFlow: string; resume: boolean;   // stages: the default flow's, or the one flow of a ticket's snapshot
   personas: Record<string, Persona>; prompts: Record<string, string>;   // prompts: file path -> contents
 }

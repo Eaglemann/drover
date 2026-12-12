@@ -241,6 +241,12 @@ describe.skipIf(Boolean(skip))('dry run', () => {
       review: ['reject', 'pass'],
       spec: [{ ask: { type: 'question', title: 'Which queue?' } }, 'pass'],
     });
+    // herdr shows the ticket: its workspace `<KEY> <repo>`, its run panes `<KEY> <stage> <persona>`. The spec pane waits on the question.
+    await whenAsked('SHOP-1', 'Which queue?');
+    const h = new RealHerdr({ session: SESSION, bin: HERDR });
+    const labels = (await h.snapshot()).flatMap(p => [p.label, p.workspaceLabel]);
+    expect(labels).toContain('SHOP-1 api');
+    expect(labels.some(l => /^SHOP-1 spec \S+$/.test(l ?? ''))).toBe(true);
     await answerWhenAsked('SHOP-1', 'Which queue?', 'the job queue');
     await acceptWhenAsked('SHOP-1', 'spec ready');
     await acceptWhenAsked('SHOP-1', /^test/); // the human test stage

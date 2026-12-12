@@ -229,6 +229,12 @@ function project(overrides: Record<string, unknown>, ...agents: string[]): strin
 }
 const twoFlows = (bug: Record<string, unknown>[], extra: object = {}) => ({ stages: undefined, flows: { feature: six(), bug }, default_flow: 'feature', ...extra });
 
+test('notifications defaults to true, takes false, and refuses anything else', () => {
+  expect(loadProject(project({})).notifications).toBe(true);
+  expect(loadProject(project({ notifications: false })).notifications).toBe(false);
+  expect(problemsOf(project({ notifications: 'no' }))).toEqual(['notifications must be true or false']);
+});
+
 test('drift.linters defaults to true, takes false, and refuses anything else', () => { // plan 5, P22
   expect(loadProject(project({})).drift).toEqual({ linters: true });
   expect(loadProject(project({ drift: {} })).drift).toEqual({ linters: true });

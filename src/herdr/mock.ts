@@ -54,8 +54,8 @@ export class MockHerdr implements HerdrDriver {
     this.record('ensureReady', []);
   }
 
-  async createWorktree(repoPath: string, branch: string) {
-    this.record('createWorktree', [repoPath, branch]);
+  async createWorktree(repoPath: string, branch: string, label?: string) {
+    this.record('createWorktree', label === undefined ? [repoPath, branch] : [repoPath, branch, label]);
     const open = (p: string) => [...this.paths].some(([id, x]) => x === p && [...this.panes.values()].some(q => q.workspaceId === id));
     if (this.opensMainCheckout && !open(repoPath)) this.workspace(repoPath);
     const path = mkdtempSync(join(tmpdir(), 'drover-mock-wt-'));
@@ -167,6 +167,22 @@ export class MockHerdr implements HerdrDriver {
     this.record('paneIdle', [paneId]);
     this.pane(paneId);
     return !this.busy.has(paneId);
+  }
+
+  async renamePane(paneId: string, label: string): Promise<void> {
+    this.record('renamePane', [paneId, label]);
+  }
+
+  async renameWorkspace(workspaceId: string, label: string): Promise<void> {
+    this.record('renameWorkspace', [workspaceId, label]);
+  }
+
+  async focusWorkspace(workspaceId: string): Promise<void> {
+    this.record('focusWorkspace', [workspaceId]);
+  }
+
+  async notify(title: string, body: string | null, sound: 'none' | 'done' | 'request'): Promise<void> {
+    this.record('notify', [title, body, sound]);
   }
 
   async closeWorkspace(workspaceId: string): Promise<void> {

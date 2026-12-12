@@ -79,7 +79,8 @@
  * - `api snapshot` → `result.snapshot.panes[]` with `pane_id`, `workspace_id`, `terminal_id`,
  *   `agent_status` (idle | working | blocked | done | unknown) and `agent` (absent for a plain shell,
  *   whose `agent_status` is `unknown`): no `agent` maps to `none`. `result.snapshot.workspaces[]` has
- *   `workspace_id` and, for a workspace opened for a git checkout, `worktree.checkout_path`; a
+ *   `workspace_id`, `label` and, for a workspace opened for a git checkout, `worktree.checkout_path`; panes
+ *   have a `label` too (both only once named); a
  *   workspace made with `workspace create --cwd <plain dir>` has no `worktree`. herdr does not spell
  *   paths one way: create answers `/var/folders/x/T//d/wt/repo/b` and the snapshot may say that or
  *   `/private/var/folders/x/T/d/wt/repo/b` for the same checkout, so paths are compared by real path.
@@ -104,7 +105,9 @@
  *   close --help`, `herdr api schema --json`; 2026-11-21.)
  *
  * Socket requests (`request()`): `{id, method, params}` on a connection of its own, the first line
- * back is the answer, 30 s limit like a CLI command. Used for `pane.focus` and these plugin requests
+ * back is the answer, 30 s limit like a CLI command. Used for `pane.focus`, `pane.rename {pane_id, label}`,
+ * `workspace.rename {workspace_id, label}`, `workspace.focus {workspace_id}`, `notification.show
+ * {title, body, sound}` (sound: none | done | request; checked against `herdr api schema --json`) and these plugin requests
  * (the binary also has a `herdr plugin ...` CLI that `herdr --help` does not list; drover uses the
  * requests). Recorded 2026-11-21 against a `drover-test` server started with `XDG_CONFIG_HOME`,
  * `HERDR_CONFIG_PATH` and `HOME` all under one /tmp folder, every herdr command run with the same
@@ -302,8 +305,8 @@ export class RealHerdr implements HerdrDriver {
     }
   }
 
-  async createWorktree(repoPath: string, branch: string): Promise<WorktreeInfo> {
-    return worktree(await this.herdr(['worktree', 'create', '--cwd', repoPath, '--branch', branch, '--no-focus'], 'result'), 'herdr worktree create');
+  async createWorktree(repoPath: string, branch: string, label?: string): Promise<WorktreeInfo> {
+    return worktree(await this.herdr(['worktree', 'create', '--cwd', repoPath, '--branch', branch, '--no-focus', ...(label === undefined ? [] : ['--label', label])], 'result'), 'herdr worktree create');
   }
 
   async openWorktree(path: string, repoPath?: string): Promise<WorktreeInfo> {
@@ -388,10 +391,11 @@ export class RealHerdr implements HerdrDriver {
     const panes = result.snapshot?.panes;
     if (!Array.isArray(panes)) throw new HerdrError('failed', 'herdr api snapshot returned an unexpected answer');
     // A workspace herdr lists without a worktree was not opened for a checkout: its path is ''.
-    const workspaces: { workspace_id: string; worktree?: { checkout_path?: string } }[] | undefined =
+    const workspaces: { workspace_id: string; label?: string; worktree?: { checkout_path?: string } }[] | undefined =
       Array.isArray(result.snapshot.workspaces) ? result.snapshot.workspaces : undefined;
     const paths = workspaces && new Map(workspaces.map(w => [w.workspace_id, typeof w.worktree?.checkout_path === 'string' ? w.worktree.checkout_path : '']));
-    return (panes as { pane_id: string; workspace_id: string; terminal_id?: string; agent?: string | null; agent_status: string }[])
+    const workspaceLabels = new Map((workspaces ?? []).flatMap(w => typeof w.label === 'string' ? [[w.workspace_id, w.label] as const] : []));
+    return (panes as { pane_id: string; workspace_id: string; terminal_id?: string; label?: string; agent?: string | null; agent_status: string }[])
       .map(p => {
         const pane: PaneInfo = {
           paneId: p.pane_id,
@@ -400,12 +404,31 @@ export class RealHerdr implements HerdrDriver {
         };
         if (paths) pane.workspacePath = paths.get(p.workspace_id) ?? '';
         if (typeof p.terminal_id === 'string') pane.terminalId = p.terminal_id;
+        if (typeof p.label === 'string') pane.label = p.label;
+        const workspaceLabel = workspaceLabels.get(p.workspace_id);
+        if (workspaceLabel !== undefined) pane.workspaceLabel = workspaceLabel;
         return pane;
       });
   }
 
   async focusPane(paneId: string): Promise<void> {
     await this.request('pane.focus', { pane_id: paneId });
+  }
+
+  async renamePane(paneId: string, label: string): Promise<void> {
+    await this.request('pane.rename', { pane_id: paneId, label });
+  }
+
+  async renameWorkspace(workspaceId: string, label: string): Promise<void> {
+    await this.request('workspace.rename', { workspace_id: workspaceId, label });
+  }
+
+  async focusWorkspace(workspaceId: string): Promise<void> {
+    await this.request('workspace.focus', { workspace_id: workspaceId });
+  }
+
+  async notify(title: string, body: string | null, sound: 'none' | 'done' | 'request'): Promise<void> {
+    await this.request('notification.show', { title, body, sound });
   }
 
   async closeWorkspace(workspaceId: string): Promise<void> {
